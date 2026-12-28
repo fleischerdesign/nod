@@ -126,6 +126,10 @@ struct ActivationEnvironment {
     activation_timeout: Duration,
     poll_interval: Duration,
     stale_launch_grace: Duration,
+    /// Optional `PATH` override used by local health probes in tests.
+    probe_path: Option<std::ffi::OsString>,
+    /// Reboot-required marker path (injectable for tests).
+    reboot_required_path: PathBuf,
 }
 
 impl ActivationEnvironment {
@@ -156,7 +160,14 @@ impl ActivationEnvironment {
             activation_timeout: Duration::from_secs(600),
             poll_interval: Duration::from_millis(100),
             stale_launch_grace: Duration::from_secs(5),
+            probe_path: None,
+            reboot_required_path: PathBuf::from("/run/reboot-required"),
         }
+    }
+
+    /// Whether the running system asks for a reboot to complete the change.
+    fn reboot_required(&self) -> bool {
+        self.reboot_required_path.exists()
     }
 }
 
@@ -262,6 +273,7 @@ async fn verify_local_health(
     baseline: Option<&HealthSnapshot>,
     touched: &[String],
     lock_path: &Path,
+    probe_path: Option<&std::ffi::OsStr>,
 ) -> Result<HealthVerdict, NodError> {
     use crate::health::probe;
     use nod_domain::health::verdict_against;
@@ -283,11 +295,22 @@ async fn verify_local_health(
         }
     };
 
-    let failed =
-        run_local_probe(host, "systemctl", &["--failed", "--no-legend", "--plain"]).await?;
-    let restarting = run_local_probe(host, "sh", &["-c", probe::RESTARTING_UNITS_COMMAND]).await?;
+    let failed = run_local_probe(
+        host,
+        "systemctl",
+        &["--failed", "--no-legend", "--plain"],
+        probe_path,
+    )
+    .await?;
+    let restarting = run_local_probe(
+        host,
+        "sh",
+        &["-c", probe::RESTARTING_UNITS_COMMAND],
+        probe_path,
+    )
+    .await?;
     let extra = match probe::extra_probe_command(host, touched) {
-        Some(command) => run_local_probe(host, "sh", &["-c", &command]).await?,
+        Some(command) => run_local_probe(host, "sh", &["-c", &command], probe_path).await?,
         None => String::new(),
     };
     let current = probe::snapshot(host, &failed, &restarting, &extra);
@@ -299,30 +322,40 @@ async fn verify_local_health(
     ))
 }
 
-/// Whether the running system asks for a reboot to complete the change.
-fn reboot_required() -> bool {
-    Path::new("/run/reboot-required").exists()
-}
-
 /// Observes the local host's health inputs, tolerating probe failures.
 ///
 /// `None` means "could not observe", which the verdict treats as no baseline
 /// rather than as a clean host.
-async fn snapshot_local(host: &HostEntity) -> Option<HealthSnapshot> {
+async fn snapshot_local(
+    host: &HostEntity,
+    probe_path: Option<&std::ffi::OsStr>,
+) -> Option<HealthSnapshot> {
     use crate::health::probe;
 
     if !probe::enabled(host) {
         return Some(HealthSnapshot::clean());
     }
 
-    let failed = run_local_probe(host, "systemctl", &["--failed", "--no-legend", "--plain"])
-        .await
-        .ok()?;
-    let restarting = run_local_probe(host, "sh", &["-c", probe::RESTARTING_UNITS_COMMAND])
-        .await
-        .ok()?;
+    let failed = run_local_probe(
+        host,
+        "systemctl",
+        &["--failed", "--no-legend", "--plain"],
+        probe_path,
+    )
+    .await
+    .ok()?;
+    let restarting = run_local_probe(
+        host,
+        "sh",
+        &["-c", probe::RESTARTING_UNITS_COMMAND],
+        probe_path,
+    )
+    .await
+    .ok()?;
     let extra = match probe::extra_probe_command(host, &[]) {
-        Some(command) => run_local_probe(host, "sh", &["-c", &command]).await.ok()?,
+        Some(command) => run_local_probe(host, "sh", &["-c", &command], probe_path)
+            .await
+            .ok()?,
         None => String::new(),
     };
 
@@ -334,14 +367,16 @@ async fn run_local_probe(
     host: &HostEntity,
     program: &str,
     args: &[&str],
+    probe_path: Option<&std::ffi::OsStr>,
 ) -> Result<String, NodError> {
     use crate::health::probe;
 
-    let probe_run = tokio::time::timeout(
-        probe::timeout(host),
-        Command::new(program).args(args).output(),
-    )
-    .await;
+    let mut command = Command::new(program);
+    command.args(args);
+    if let Some(path) = probe_path {
+        command.env("PATH", path);
+    }
+    let probe_run = tokio::time::timeout(probe::timeout(host), command.output()).await;
 
     match probe_run {
         Ok(Ok(output)) => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
@@ -540,18 +575,47 @@ impl LocalDeployer {
         })
     }
 
-    fn idempotent_report(&self, host: &HostEntity, reason: &str) -> DeploymentReport {
+    /// Runs a fresh local health observation with `baseline = None`.
+    ///
+    /// Probes disabled -> `Unverified`; reboot required -> `PendingReboot`;
+    /// otherwise the real probe verdict is returned (existing failures are
+    /// `Degraded` because no pre-activation baseline survives a restart).
+    async fn fresh_health_report(
+        &self,
+        host: &HostEntity,
+        baseline: Option<&HealthSnapshot>,
+        touched: &[String],
+    ) -> DeploymentReport {
         use crate::health::probe;
         let health = if !probe::enabled(host) {
             HealthVerdict::Unverified {
                 reason: "health checks are disabled for this host".to_string(),
             }
+        } else if self.environment.reboot_required() {
+            HealthVerdict::PendingReboot
         } else {
-            HealthVerdict::Unverified {
-                reason: reason.to_string(),
+            match verify_local_health(
+                host,
+                baseline,
+                touched,
+                &self.lock_path,
+                self.environment.probe_path.as_deref(),
+            )
+            .await
+            {
+                Ok(verdict) => verdict,
+                Err(error) => HealthVerdict::Unverified {
+                    reason: error.to_string(),
+                },
             }
         };
         DeploymentReport { health }
+    }
+
+    async fn idempotent_report(&self, host: &HostEntity, _reason: &str) -> DeploymentReport {
+        // Callers release the activation lock before resolving an already
+        // applied activation; verification re-takes it non-blocking.
+        self.fresh_health_report(host, None, &[]).await
     }
 
     fn record_success_is_active(
@@ -741,7 +805,6 @@ impl LocalDeployer {
         resumed: bool,
         verbose: bool,
     ) -> Result<DeploymentReport, NodError> {
-        use crate::health::probe;
         let start = Instant::now();
         if done.lock_busy {
             let _ = store.clear();
@@ -766,23 +829,15 @@ impl LocalDeployer {
         let touched: Vec<String> = activation::touched_units(&store.captured_output(record))
             .into_iter()
             .collect();
-        let health = if !probe::enabled(host) {
-            HealthVerdict::Unverified {
-                reason: "health checks are disabled for this host".to_string(),
-            }
-        } else if reboot_required() {
-            HealthVerdict::PendingReboot
-        } else if resumed {
-            HealthVerdict::Unverified {
-                reason: "activation was resumed after a caller or daemon restart; pre-activation baseline unavailable".to_string(),
-            }
+        let health = if resumed {
+            // No pre-activation baseline survives a caller/daemon restart;
+            // observe the host freshly (problems become Degraded, not hidden
+            // behind Unverified).
+            self.fresh_health_report(host, None, &touched).await.health
         } else {
-            match verify_local_health(host, baseline.as_ref(), &touched, &self.lock_path).await {
-                Ok(verdict) => verdict,
-                Err(error) => HealthVerdict::Unverified {
-                    reason: error.to_string(),
-                },
-            }
+            self.fresh_health_report(host, baseline.as_ref(), &touched)
+                .await
+                .health
         };
         if verbose {
             tracing::debug!(
@@ -840,10 +895,12 @@ impl LocalDeployer {
                 match status.state.as_str() {
                     "succeeded" => {
                         if self.record_success_is_active(&record, &closure_str, action) {
-                            return Ok(self.idempotent_report(
-                                host,
-                                "activation already completed for this closure",
-                            ));
+                            return Ok(self
+                                .idempotent_report(
+                                    host,
+                                    "activation already completed for this closure",
+                                )
+                                .await);
                         }
                     }
                     "failed" => {
@@ -900,10 +957,12 @@ impl LocalDeployer {
                     "succeeded" => {
                         if self.record_success_is_active(&record, &closure_str, action) {
                             drop(lock);
-                            return Ok(self.idempotent_report(
-                                host,
-                                "activation already completed for this closure",
-                            ));
+                            return Ok(self
+                                .idempotent_report(
+                                    host,
+                                    "activation already completed for this closure",
+                                )
+                                .await);
                         }
                     }
                     "failed" => {
@@ -935,10 +994,12 @@ impl LocalDeployer {
             .await?
         {
             drop(activation_lock);
-            return Ok(self.idempotent_report(host, "activation already applied for this closure"));
+            return Ok(self
+                .idempotent_report(host, "activation already applied for this closure")
+                .await);
         }
 
-        let baseline = snapshot_local(host).await;
+        let baseline = snapshot_local(host, self.environment.probe_path.as_deref()).await;
         let previous_profile = link_target_string(&self.environment.profile_path);
         let mut record = store.new_record(
             &host.name,
@@ -1239,7 +1300,6 @@ impl LocalDeployer {
         action: &str,
         verbose: bool,
     ) -> Result<DeploymentReport, NodError> {
-        use crate::health::probe;
         let start = Instant::now();
         tracing::info!(host = %host.name, "Activating configuration...");
 
@@ -1251,7 +1311,7 @@ impl LocalDeployer {
         // Observe the host as it is, before this activation can change it.
         // Best-effort: an unreadable baseline is a statement of ignorance, not
         // a reason to skip verification (ADR-029).
-        let baseline = snapshot_local(host).await;
+        let baseline = snapshot_local(host, self.environment.probe_path.as_deref()).await;
 
         let watched = if generic_activation {
             let activate_bin = resolve_activation_binary(closure, &host.name)?;
@@ -1343,20 +1403,10 @@ impl LocalDeployer {
             .into_iter()
             .collect();
 
-        let health = if !probe::enabled(host) {
-            HealthVerdict::Unverified {
-                reason: "health checks are disabled for this host".to_string(),
-            }
-        } else if reboot_required() {
-            HealthVerdict::PendingReboot
-        } else {
-            match verify_local_health(host, baseline.as_ref(), &touched, &self.lock_path).await {
-                Ok(verdict) => verdict,
-                Err(error) => HealthVerdict::Unverified {
-                    reason: error.to_string(),
-                },
-            }
-        };
+        let health = self
+            .fresh_health_report(host, baseline.as_ref(), &touched)
+            .await
+            .health;
 
         if verbose {
             tracing::debug!(
@@ -1412,7 +1462,14 @@ impl DeployerPort for LocalDeployer {
                 reason: "health checks are disabled for this host".to_string(),
             });
         }
-        verify_local_health(host, None, &[], &self.lock_path).await
+        verify_local_health(
+            host,
+            None,
+            &[],
+            &self.lock_path,
+            self.environment.probe_path.as_deref(),
+        )
+        .await
     }
 
     async fn activation_status(&self) -> Result<Option<serde_json::Value>, NodError> {
@@ -2027,6 +2084,15 @@ exit 1
         assert!(args.contains("--unit\nnod-activate-test\n"));
     }
 
+    fn probe_path(dir: &Path, systemctl_body: &str) -> std::ffi::OsString {
+        write_executable(&dir.join("systemctl"), systemctl_body);
+        let mut paths = vec![dir.to_path_buf()];
+        if let Some(base) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&base));
+        }
+        std::env::join_paths(paths).unwrap()
+    }
+
     fn test_flock(dir: &Path) -> PathBuf {
         if let Some(path) = resolve_program("flock") {
             return path;
@@ -2069,6 +2135,8 @@ exit 1
             activation_timeout: Duration::from_secs(5),
             poll_interval: Duration::from_millis(10),
             stale_launch_grace: Duration::from_millis(100),
+            probe_path: None,
+            reboot_required_path: dir.join("reboot-required"),
         }
     }
 
@@ -2099,7 +2167,7 @@ exit 1
         std::os::unix::fs::symlink(&old_closure, &current_path).unwrap();
         let nix_env = fake_nix_env(&root, &nix_env_log);
         let systemd_run = fake_systemd_run(&root, &unit_log);
-        let environment = detached_environment(
+        let mut environment = detached_environment(
             &root,
             &profile_path,
             &current_path,
@@ -2107,7 +2175,9 @@ exit 1
             &systemd_run,
             &unit_log,
         );
-        let host = test_host("self-host");
+        environment.probe_path = Some(probe_path(&root, "#!/bin/sh\nexit 0\n"));
+        let mut host = test_host("self-host");
+        host.nod_config.health_checks.enable = Some(true);
         let store = ActivationRecordStore::for_lock(&lock_path);
 
         let lock_for_task = lock_path.clone();
@@ -2166,7 +2236,11 @@ exit 1
             .expect("resumed caller timed out")
             .unwrap()
             .unwrap();
-        assert!(matches!(report.health, HealthVerdict::Unverified { .. }));
+        assert_eq!(
+            report.health,
+            HealthVerdict::Healthy,
+            "resumed activation must run fresh health probes instead of returning Unverified"
+        );
         let new_closure_canonical = std::fs::canonicalize(&new_closure).unwrap();
         assert_eq!(
             std::fs::canonicalize(&profile_path).unwrap(),
@@ -2186,10 +2260,11 @@ exit 1
         // A later call for the same closure is idempotent and does not switch again.
         let mut deployer = LocalDeployer::with_lock_path(&lock_path);
         deployer.environment = environment.clone();
-        deployer
+        let idempotent = deployer
             .deploy_and_activate(&host, &new_closure, "switch", false)
             .await
             .unwrap();
+        assert_eq!(idempotent.health, HealthVerdict::Healthy);
         assert_eq!(
             std::fs::read_to_string(&activation_log)
                 .unwrap()
@@ -2197,6 +2272,104 @@ exit 1
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn detached_idempotent_activation_probes_fresh_health_reboot_and_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let profile_path = root.join("profile-system");
+        let current_path = root.join("current-system");
+        let lock_path = root.join("run-nod/deploy.lock");
+        let activation_log = root.join("activations.log");
+        let nix_env_log = root.join("nix-env.log");
+        let unit_log = root.join("units.log");
+        let old_closure = make_closure(&root, "old-closure", "exit 0", true);
+        let new_closure_path = root.join("new-closure");
+        let body = format!(
+            "printf 'switch\n' >> {log}\nln -sfn {new} {current}",
+            log = host_lock::shell_quote(&activation_log.display().to_string()),
+            new = host_lock::shell_quote(&new_closure_path.display().to_string()),
+            current = host_lock::shell_quote(&current_path.display().to_string()),
+        );
+        let new_closure = make_closure(&root, "new-closure", &body, true);
+        std::os::unix::fs::symlink(&old_closure, &profile_path).unwrap();
+        std::os::unix::fs::symlink(&old_closure, &current_path).unwrap();
+        let nix_env = fake_nix_env(&root, &nix_env_log);
+        let systemd_run = fake_systemd_run(&root, &unit_log);
+        let mut environment = detached_environment(
+            &root,
+            &profile_path,
+            &current_path,
+            &nix_env,
+            &systemd_run,
+            &unit_log,
+        );
+        environment.probe_path = Some(probe_path(&root, "#!/bin/sh\nexit 0\n"));
+        let mut deployer = LocalDeployer::with_lock_path(&lock_path);
+        deployer.environment = environment.clone();
+        let mut host = test_host("self-host");
+        host.nod_config.health_checks.enable = Some(true);
+
+        let first = deployer
+            .deploy_and_activate(&host, &new_closure, "switch", false)
+            .await
+            .unwrap();
+        assert_eq!(first.health, HealthVerdict::Healthy);
+        let activation_count = || {
+            std::fs::read_to_string(&activation_log)
+                .map(|log| log.lines().count())
+                .unwrap_or(0)
+        };
+        assert_eq!(activation_count(), 1);
+
+        let idempotent = deployer
+            .deploy_and_activate(&host, &new_closure, "switch", false)
+            .await
+            .unwrap();
+        assert_eq!(idempotent.health, HealthVerdict::Healthy);
+        assert_eq!(
+            activation_count(),
+            1,
+            "idempotent replay must not switch again"
+        );
+
+        write_executable(
+            &root.join("systemctl"),
+            "#!/bin/sh\nif [ \"$1\" = \"--failed\" ]; then echo failed.service; fi\n",
+        );
+        let degraded = deployer
+            .deploy_and_activate(&host, &new_closure, "switch", false)
+            .await
+            .unwrap();
+        match degraded.health {
+            HealthVerdict::Degraded { problems } => {
+                assert!(
+                    problems
+                        .iter()
+                        .any(|problem| problem.contains("failed.service")),
+                    "{problems:?}"
+                );
+            }
+            other => panic!("expected fresh Degraded verdict, got {other:?}"),
+        }
+        assert_eq!(activation_count(), 1);
+
+        std::fs::write(&environment.reboot_required_path, "reboot\n").unwrap();
+        let reboot = deployer
+            .deploy_and_activate(&host, &new_closure, "switch", false)
+            .await
+            .unwrap();
+        assert_eq!(reboot.health, HealthVerdict::PendingReboot);
+        std::fs::remove_file(&environment.reboot_required_path).unwrap();
+
+        host.nod_config.health_checks.enable = Some(false);
+        let disabled = deployer
+            .deploy_and_activate(&host, &new_closure, "switch", false)
+            .await
+            .unwrap();
+        assert!(matches!(disabled.health, HealthVerdict::Unverified { .. }));
     }
 
     #[tokio::test]
