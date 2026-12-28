@@ -401,6 +401,20 @@ Feature: Node identity has an explicit enrollment, rotation and revocation lifec
       increasing version and fresh nonce
     And stale trust updates/revocation versions fail closed
     And identity/trust state persists privately
+
+  Scenario: configured trust anchors reconcile until a signed update takes over
+    Given persisted identity state has trust anchors and trust_version is zero
+    When configure_state runs with an added or removed configured anchor set
+    Then persisted anchors are reconciled to the effective configured set
+    And tenant/trust-domain, enrolled nodes, revocations, trust_version and
+      revocation_list_version are preserved
+    And a second configure_state with the same anchors does not rewrite state
+    Given a signed TrustUpdate has set trust_version greater than zero
+    When configure_state runs with a different configured anchor set
+    Then the signed persisted anchors remain unchanged
+    And invalid persisted anchors fail configure_state as a configuration
+      error without wiping state
+    And empty configured anchors leave existing persisted anchors unchanged
 ```
 
 ---

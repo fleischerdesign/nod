@@ -153,6 +153,15 @@ rejected:
   Removed legacy fields (`[artifacts].nix_store_root`/`max_closure_paths`/
   `require_nix_signatures`/`trusted_nix_public_keys`/`serve_store_paths`,
   `[store.serve].namespaces`/`allow_store_paths`) fail strict config load.
+- **Trust anchor startup reconciliation**: root-owned configured anchors
+  (`[trust].trust_anchors`, peers and enrollment coordinator/`trust_anchor`)
+  reconcile into `private/identity-state.json` on daemon startup while
+  `trust_version` is 0; adding/removing a node in the config takes effect
+  without wiping tenant/trust-domain, enrollments, revocations or version
+  counters. Once a signed `TrustUpdate` sets `trust_version > 0`, signed
+  anchors own persisted state and startup leaves them unchanged. Empty
+  configured anchors do not erase persisted anchors; invalid persisted anchors
+  fail startup as a configuration error.
 - **NixOS module (`modules/nixos/default.nix`)**: exposes `options.nod`
   (`enable`, `roles` open list, `tags`, `peerEndpoint`, `nodeId`,
   `expectedCapabilities`, `dependsOn`, `description`, `build`, `rollout`,

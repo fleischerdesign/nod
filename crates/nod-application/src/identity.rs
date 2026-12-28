@@ -43,7 +43,9 @@ impl IdentityService {
         Ok(keypair)
     }
 
-    /// Initializes tenant/trust-domain and trust anchors on first use.
+    /// Initializes tenant/trust-domain and trust anchors on first use, and
+    /// reconciles root-owned configuration anchors into persisted state until
+    /// a signed trust update takes ownership.
     pub fn configure_state(
         &self,
         tenant: Option<String>,
@@ -52,7 +54,34 @@ impl IdentityService {
     ) -> Result<IdentityState, NodError> {
         let mut state = self.state_store.load()?;
         if state.trust.anchors.is_empty() {
+            // A signed TrustUpdate always carries at least one anchor, so a
+            // non-zero trust_version with no anchors is corrupt state; never
+            // silently reset it via first-use initialization.
+            if state.trust.trust_version > 0 {
+                return Err(NodError::config(
+                    "invalid identity trust state: trust_version > 0 with no persisted trust anchors",
+                ));
+            }
             state.trust = nod_domain::identity::TrustState::new(tenant, trust_domain, anchors);
+            self.state_store.save(&state)?;
+            return Ok(state);
+        }
+        // Validate persisted anchors before comparing/reconciling: corrupt
+        // state must fail as a configuration error and never be silently
+        // overwritten or wiped by configured anchors.
+        let persisted = state.trust.trust_anchors().map_err(|error| {
+            NodError::config(format!("invalid persisted identity trust anchors: {error}"))
+        })?;
+        // While trust_version is zero, root-owned node configuration owns the
+        // persisted anchor set: reconcile added/removed configured anchors
+        // without replacing tenant/trust-domain bindings, enrollment/nodes,
+        // revocations or revocation/trust version counters. Once a signed
+        // TrustUpdate has set trust_version, signed anchors take ownership and
+        // configuration startup must not overwrite them. Empty configured
+        // anchors are handled conservatively as a no-op so a partial config
+        // cannot erase persisted trust state.
+        if state.trust.trust_version == 0 && !anchors.is_empty() && &persisted != anchors {
+            state.trust.anchors = anchors.to_hex_vec();
             self.state_store.save(&state)?;
         }
         Ok(state)
@@ -479,5 +508,254 @@ mod tests {
         assert!(service
             .verify_request(&request, &scope, from_unix_secs(1_700_000_301))
             .is_err());
+    }
+
+    #[test]
+    fn configure_state_initializes_first_use_state_once() {
+        let anchor = NodeKeypair::from_secret_bytes([40; 32]);
+        let store = Arc::new(MemoryStateStore::new());
+        let service = IdentityService::new(
+            Arc::new(MemoryKeyStore::new(NodeKeypair::from_secret_bytes(
+                [41; 32],
+            ))),
+            store.clone(),
+        );
+        let anchors = TrustAnchors::new([anchor.node_id()]);
+
+        let state = service
+            .configure_state(Some("acme".into()), Some("default".into()), &anchors)
+            .unwrap();
+        assert_eq!(state.trust.tenant.as_deref(), Some("acme"));
+        assert_eq!(state.trust.trust_domain.as_deref(), Some("default"));
+        assert_eq!(state.trust.anchors, anchors.to_hex_vec());
+        assert_eq!(state.trust.trust_version, 0);
+        assert_eq!(state.trust.revocation_list_version, 0);
+        assert_eq!(*store.saves.lock().unwrap(), 1);
+
+        service
+            .configure_state(Some("acme".into()), Some("default".into()), &anchors)
+            .unwrap();
+        assert_eq!(*store.saves.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn configure_state_reconciles_added_and_removed_anchors_before_signed_update() {
+        let first = NodeKeypair::from_secret_bytes([42; 32]);
+        let second = NodeKeypair::from_secret_bytes([43; 32]);
+        let store = Arc::new(MemoryStateStore::new());
+        let service = IdentityService::new(
+            Arc::new(MemoryKeyStore::new(NodeKeypair::from_secret_bytes(
+                [44; 32],
+            ))),
+            store.clone(),
+        );
+
+        let first_only = TrustAnchors::new([first.node_id()]);
+        service
+            .configure_state(Some("acme".into()), Some("default".into()), &first_only)
+            .unwrap();
+        assert_eq!(*store.saves.lock().unwrap(), 1);
+
+        let both = TrustAnchors::new([first.node_id(), second.node_id()]);
+        let state = service
+            .configure_state(Some("acme".into()), Some("default".into()), &both)
+            .unwrap();
+        assert_eq!(state.trust.anchors, both.to_hex_vec());
+        assert_eq!(*store.saves.lock().unwrap(), 2);
+
+        let second_only = TrustAnchors::new([second.node_id()]);
+        let state = service
+            .configure_state(Some("acme".into()), Some("default".into()), &second_only)
+            .unwrap();
+        assert_eq!(state.trust.anchors, second_only.to_hex_vec());
+        assert_eq!(*store.saves.lock().unwrap(), 3);
+
+        service
+            .configure_state(Some("acme".into()), Some("default".into()), &second_only)
+            .unwrap();
+        assert_eq!(*store.saves.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn configure_state_reconcile_preserves_enrollment_revocations_and_versions() {
+        let coordinator = NodeKeypair::from_secret_bytes([45; 32]);
+        let node = NodeKeypair::from_secret_bytes([46; 32]);
+        let revoked = NodeKeypair::from_secret_bytes([47; 32]);
+        let added = NodeKeypair::from_secret_bytes([48; 32]);
+        let store = Arc::new(MemoryStateStore::new());
+        let service =
+            IdentityService::new(Arc::new(MemoryKeyStore::new(node.clone())), store.clone());
+        let initial = TrustAnchors::new([coordinator.node_id()]);
+        service
+            .configure_state(Some("acme".into()), Some("default".into()), &initial)
+            .unwrap();
+        let token = make_token(&coordinator, "tok-preserve");
+        service
+            .enroll_new(
+                &token,
+                "web-1",
+                BTreeMap::new(),
+                Nonce::from_bytes([15; 32]),
+                now(),
+                &coordinator.node_id(),
+            )
+            .unwrap();
+        let mut list = RevocationList {
+            version: 3,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issuer: coordinator.node_id(),
+            issued_at: now(),
+            expires_at: from_unix_secs(1_700_000_600),
+            entries: vec![RevocationEntry {
+                node_id: revoked.node_id(),
+                revoked_at: now(),
+                grace_until: None,
+                reason: "preserve".into(),
+            }],
+            signature: Signature::from_bytes([0; 64]),
+        };
+        list.sign(&coordinator).unwrap();
+        service.apply_revocation_list(&list, now()).unwrap();
+        let before = store.load().unwrap();
+        let saves_before = *store.saves.lock().unwrap();
+
+        let updated = TrustAnchors::new([coordinator.node_id(), added.node_id()]);
+        let state = service
+            .configure_state(Some("other".into()), Some("other-domain".into()), &updated)
+            .unwrap();
+        assert_eq!(state.trust.anchors, updated.to_hex_vec());
+        assert_eq!(state.trust.tenant.as_deref(), Some("acme"));
+        assert_eq!(state.trust.trust_domain.as_deref(), Some("default"));
+        assert_eq!(state.trust.nodes, before.trust.nodes);
+        assert_eq!(state.trust.revocations, before.trust.revocations);
+        assert_eq!(
+            state.trust.nodes.get("web-1").unwrap().active,
+            node.node_id()
+        );
+        assert!(state.enrollment.is_active(&node.node_id()));
+        assert!(state.trust.is_revoked(&revoked.node_id(), now()));
+        assert_eq!(state.trust.revocation_list_version, 3);
+        assert_eq!(state.trust.trust_version, before.trust.trust_version);
+        assert_eq!(*store.saves.lock().unwrap(), saves_before + 1);
+    }
+
+    #[test]
+    fn configure_state_does_not_override_signed_trust_update_anchors() {
+        let original = NodeKeypair::from_secret_bytes([49; 32]);
+        let signed_first = NodeKeypair::from_secret_bytes([50; 32]);
+        let signed_second = NodeKeypair::from_secret_bytes([51; 32]);
+        let store = Arc::new(MemoryStateStore::new());
+        let service = IdentityService::new(
+            Arc::new(MemoryKeyStore::new(NodeKeypair::from_secret_bytes(
+                [52; 32],
+            ))),
+            store.clone(),
+        );
+        let initial = TrustAnchors::new([original.node_id()]);
+        service
+            .configure_state(Some("acme".into()), Some("default".into()), &initial)
+            .unwrap();
+        let mut state = store.load().unwrap();
+        let signed = TrustAnchors::new([signed_first.node_id(), signed_second.node_id()]);
+        state
+            .trust
+            .apply_trust_update(4, &signed, Some(0), now())
+            .unwrap();
+        store.save(&state).unwrap();
+        let saves_before = *store.saves.lock().unwrap();
+
+        let configured = TrustAnchors::new([original.node_id(), signed_first.node_id()]);
+        let state = service
+            .configure_state(Some("acme".into()), Some("default".into()), &configured)
+            .unwrap();
+        assert_eq!(state.trust.anchors, signed.to_hex_vec());
+        assert_eq!(state.trust.trust_version, 4);
+        assert_eq!(*store.saves.lock().unwrap(), saves_before);
+    }
+
+    #[test]
+    fn configure_state_rejects_invalid_persisted_anchors() {
+        let anchor = NodeKeypair::from_secret_bytes([53; 32]);
+        let store = Arc::new(MemoryStateStore::new());
+        let mut state = IdentityState::default();
+        state.trust.anchors = vec!["not-a-node-id".into()];
+        store.save(&state).unwrap();
+        let service = IdentityService::new(
+            Arc::new(MemoryKeyStore::new(NodeKeypair::from_secret_bytes(
+                [54; 32],
+            ))),
+            store.clone(),
+        );
+
+        let error = service
+            .configure_state(
+                Some("acme".into()),
+                Some("default".into()),
+                &TrustAnchors::new([anchor.node_id()]),
+            )
+            .unwrap_err();
+        assert!(matches!(error, NodError::Config { .. }), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid persisted identity trust anchors"),
+            "{error}"
+        );
+        assert_eq!(
+            store.load().unwrap().trust.anchors,
+            vec!["not-a-node-id".to_string()]
+        );
+        assert_eq!(*store.saves.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn configure_state_rejects_signed_version_without_persisted_anchors() {
+        let anchor = NodeKeypair::from_secret_bytes([55; 32]);
+        let store = Arc::new(MemoryStateStore::new());
+        let mut state = IdentityState::default();
+        state.trust.trust_version = 2;
+        store.save(&state).unwrap();
+        let service = IdentityService::new(
+            Arc::new(MemoryKeyStore::new(NodeKeypair::from_secret_bytes(
+                [56; 32],
+            ))),
+            store.clone(),
+        );
+
+        let error = service
+            .configure_state(
+                Some("acme".into()),
+                Some("default".into()),
+                &TrustAnchors::new([anchor.node_id()]),
+            )
+            .unwrap_err();
+        assert!(matches!(error, NodError::Config { .. }), "{error:?}");
+        assert_eq!(*store.saves.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn configure_state_empty_configured_anchors_preserves_persisted_state() {
+        let anchor = NodeKeypair::from_secret_bytes([57; 32]);
+        let store = Arc::new(MemoryStateStore::new());
+        let service = IdentityService::new(
+            Arc::new(MemoryKeyStore::new(NodeKeypair::from_secret_bytes(
+                [58; 32],
+            ))),
+            store.clone(),
+        );
+        let anchors = TrustAnchors::new([anchor.node_id()]);
+        service
+            .configure_state(Some("acme".into()), Some("default".into()), &anchors)
+            .unwrap();
+        let saves_before = *store.saves.lock().unwrap();
+
+        let state = service
+            .configure_state(None, None, &TrustAnchors::default())
+            .unwrap();
+        assert_eq!(state.trust.anchors, anchors.to_hex_vec());
+        assert_eq!(state.trust.tenant.as_deref(), Some("acme"));
+        assert_eq!(state.trust.trust_domain.as_deref(), Some("default"));
+        assert_eq!(*store.saves.lock().unwrap(), saves_before);
     }
 }
