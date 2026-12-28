@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -1404,6 +1405,180 @@ impl ExecutionRouter {
         self.execute_for_host(host, capability, arguments, progress)
             .await
     }
+
+    async fn reconcile_remote_activation(
+        &self,
+        host: &HostEntity,
+        closure: &Path,
+        action: &str,
+        verbose: bool,
+        initial_error: NodError,
+    ) -> Result<DeploymentReport, NodError> {
+        let closure_str = closure.display().to_string();
+        let deadline = tokio::time::Instant::now() + REMOTE_ACTIVATION_RECONCILE_TIMEOUT;
+        let arguments = json!({
+            "host": host,
+            "closure": closure_str,
+            "action": action,
+            "verbose": verbose,
+        });
+        let mut resent = false;
+        loop {
+            let status = self
+                .execute_json(
+                    host,
+                    builtin::EXEC_STATUS,
+                    json!({ "kind": "activation", "host": host.name }),
+                    None,
+                )
+                .await;
+            match status {
+                Ok(value) => {
+                    let activation = value.get("activation").filter(|value| value.is_object());
+                    let current_closure = value.get("current_closure").and_then(Value::as_str);
+                    if let Some(activation) = activation {
+                        let state = activation
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let matches = activation.get("closure").and_then(Value::as_str)
+                            == Some(closure_str.as_str())
+                            && activation.get("action").and_then(Value::as_str) == Some(action);
+                        if matches {
+                            match state {
+                                "succeeded" => {
+                                    let consistent = activation
+                                        .get("consistent")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    if !consistent {
+                                        return Err(NodError::deployment(format!(
+                                            "activation of {closure_str} on `{}` completed but profile/current-system state is inconsistent",
+                                            host.name
+                                        )));
+                                    }
+                                    match self
+                                        .execute_json(
+                                            host,
+                                            builtin::EXEC_HEALTH,
+                                            json!({ "host": host.name }),
+                                            None,
+                                        )
+                                        .await
+                                    {
+                                        Ok(value) => {
+                                            return Ok(DeploymentReport {
+                                                health: parse_health(&value)?,
+                                            })
+                                        }
+                                        Err(error) if activation_outcome_unknown(&error) => {
+                                            if tokio::time::Instant::now() >= deadline {
+                                                return Ok(DeploymentReport::unverified(format!(
+                                                    "activation succeeded on `{}` but health observation timed out: {error}",
+                                                    host.name
+                                                )));
+                                            }
+                                        }
+                                        Err(error) => {
+                                            return Ok(DeploymentReport::unverified(format!(
+                                                "activation succeeded on `{}` but health observation failed: {error}",
+                                                host.name
+                                            )))
+                                        }
+                                    }
+                                }
+                                "failed" => {
+                                    let detail = activation
+                                        .get("detail")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("activation failed");
+                                    return Err(NodError::deployment(format!(
+                                        "activation of {closure_str} on `{}` failed: {detail}",
+                                        host.name
+                                    )));
+                                }
+                                "running" => {}
+                                "none" if !resent => {
+                                    resent = true;
+                                    match self
+                                        .execute_json(
+                                            host,
+                                            builtin::EXEC_ACTIVATE,
+                                            arguments.clone(),
+                                            None,
+                                        )
+                                        .await
+                                    {
+                                        Ok(result) => {
+                                            return Ok(DeploymentReport {
+                                                health: parse_health(&result)?,
+                                            });
+                                        }
+                                        Err(error) if activation_outcome_unknown(&error) => {}
+                                        Err(error) => return Err(error),
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if state == "none" && !resent {
+                            resent = true;
+                            match self
+                                .execute_json(host, builtin::EXEC_ACTIVATE, arguments.clone(), None)
+                                .await
+                            {
+                                Ok(result) => {
+                                    return Ok(DeploymentReport {
+                                        health: parse_health(&result)?,
+                                    });
+                                }
+                                Err(error) if activation_outcome_unknown(&error) => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    } else if current_closure == Some(closure_str.as_str())
+                        && matches!(action, "switch" | "test")
+                    {
+                        // Older targets do not expose activation records; the
+                        // live current closure is the observable proof that the
+                        // switch applied. Observe health without rolling back.
+                        return match self
+                            .execute_json(
+                                host,
+                                builtin::EXEC_HEALTH,
+                                json!({ "host": host.name }),
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(value) => Ok(DeploymentReport {
+                                health: parse_health(&value)?,
+                            }),
+                            Err(error) => Ok(DeploymentReport::unverified(format!(
+                                "activation converged on `{}` but health observation failed: {error}",
+                                host.name
+                            ))),
+                        };
+                    }
+                }
+                Err(error) if activation_outcome_unknown(&error) => {}
+                Err(error) => return Err(error),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(initial_error);
+            }
+            tokio::time::sleep(REMOTE_ACTIVATION_RECONCILE_INTERVAL).await;
+        }
+    }
+}
+
+const REMOTE_ACTIVATION_RECONCILE_TIMEOUT: Duration = Duration::from_secs(300);
+const REMOTE_ACTIVATION_RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
+
+fn activation_outcome_unknown(error: &NodError) -> bool {
+    matches!(
+        error,
+        NodError::Transport { .. } | NodError::Timeout { .. } | NodError::Unavailable { .. }
+    )
 }
 
 fn build_arguments(
@@ -1667,9 +1842,18 @@ impl DeployerPort for ExecutionRouter {
                 }),
                 None,
             )
-            .await?;
-        let health = parse_health(&result)?;
-        Ok(DeploymentReport { health })
+            .await;
+        match result {
+            Ok(result) => {
+                let health = parse_health(&result)?;
+                Ok(DeploymentReport { health })
+            }
+            Err(error) if !host.is_self && activation_outcome_unknown(&error) => {
+                self.reconcile_remote_activation(host, closure, action, verbose, error)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn rollback(&self, host: &HostEntity) -> Result<(), NodError> {
@@ -2111,6 +2295,172 @@ mod tests {
         ) -> Result<NodeDescriptor, NodError> {
             Ok(self.0.descriptor.clone())
         }
+    }
+
+    struct SequenceRemote {
+        descriptor: NodeDescriptor,
+        calls: Mutex<Vec<(String, Value)>>,
+        responses: Mutex<std::collections::VecDeque<Result<Value, NodError>>>,
+    }
+
+    impl SequenceRemote {
+        fn new(responses: Vec<Result<Value, NodError>>) -> Arc<Self> {
+            Arc::new(Self {
+                descriptor: descriptor(&[
+                    "exec.activate",
+                    "exec.status",
+                    "exec.health",
+                    "exec.probe",
+                ]),
+                calls: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses.into()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl RemoteNodePort for SequenceRemote {
+        async fn execute_capability(
+            &self,
+            _peer: &nod_domain::host::NodePeer,
+            request: CapabilityRequest,
+            _progress: Option<CapabilityProgressCallback>,
+        ) -> Result<CapabilityResult, NodError> {
+            self.calls.lock().unwrap().push((
+                request.capability.as_str().to_string(),
+                request.arguments.clone(),
+            ));
+            let response = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted remote response");
+            response.map(|result| CapabilityResult {
+                result,
+                duration_ms: None,
+            })
+        }
+
+        async fn descriptor(
+            &self,
+            _peer: &nod_domain::host::NodePeer,
+        ) -> Result<NodeDescriptor, NodError> {
+            Ok(self.descriptor.clone())
+        }
+    }
+
+    fn activation_status_response(
+        action: &str,
+        state: &str,
+        consistent: bool,
+        detail: Option<&str>,
+    ) -> Value {
+        json!({
+            "host": "target",
+            "activation": {
+                "state": state,
+                "activation_id": "activation-1",
+                "host": "target",
+                "closure": CLOSURE,
+                "action": action,
+                "unit": "nod-activate-target-1",
+                "started_at": "2026-12-28T00:00:00Z",
+                "exit_code": if state == "succeeded" { json!(0) } else { json!(42) },
+                "lock_busy": false,
+                "current_closure": CLOSURE,
+                "profile_closure": CLOSURE,
+                "consistent": consistent,
+                "detail": detail,
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn remote_activation_transport_loss_reconciles_succeeded_record_and_health() {
+        let remote = SequenceRemote::new(vec![
+            Err(NodError::transport(
+                "transport.unavailable",
+                "peer closed the operation stream before a terminal result",
+            )),
+            Ok(activation_status_response(
+                "switch",
+                "succeeded",
+                true,
+                None,
+            )),
+            Ok(json!({
+                "host": "target",
+                "health": { "verdict": "healthy" }
+            })),
+        ]);
+        let local = Arc::new(FakeLocal {
+            descriptor: descriptor(&[]),
+            calls: Mutex::new(Vec::new()),
+        });
+        let router = ExecutionRouter::new(local, remote.clone());
+        let host = HostEntity::new("target", "nod-iroh:v1:ticket", false);
+        let report = router
+            .deploy_and_activate(&host, Path::new(CLOSURE), "switch", false)
+            .await
+            .unwrap();
+        assert_eq!(report.health, HealthVerdict::Healthy);
+        let calls = remote.calls.lock().unwrap();
+        let names: Vec<&str> = calls.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["exec.activate", "exec.status", "exec.health"]);
+        assert_eq!(calls[1].1["kind"], "activation");
+        assert_eq!(calls[2].1["host"], "target");
+    }
+
+    #[tokio::test]
+    async fn remote_activation_transport_loss_reports_recorded_activation_failure() {
+        let remote = SequenceRemote::new(vec![
+            Err(NodError::transport(
+                "transport.unavailable",
+                "peer closed the operation stream before a terminal result",
+            )),
+            Ok(activation_status_response(
+                "switch",
+                "failed",
+                false,
+                Some("activation exited with status 42"),
+            )),
+        ]);
+        let local = Arc::new(FakeLocal {
+            descriptor: descriptor(&[]),
+            calls: Mutex::new(Vec::new()),
+        });
+        let router = ExecutionRouter::new(local, remote.clone());
+        let host = HostEntity::new("target", "nod-iroh:v1:ticket", false);
+        let error = router
+            .deploy_and_activate(&host, Path::new(CLOSURE), "switch", false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Deployment { ref detail } if detail.contains("failed") && detail.contains("status 42")),
+            "{error:?}"
+        );
+        assert_eq!(remote.calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn remote_activation_typed_failure_is_not_reconciled() {
+        let remote = SequenceRemote::new(vec![Err(NodError::capability(
+            "capability.precondition",
+            "target refused activation",
+        ))]);
+        let local = Arc::new(FakeLocal {
+            descriptor: descriptor(&[]),
+            calls: Mutex::new(Vec::new()),
+        });
+        let router = ExecutionRouter::new(local, remote.clone());
+        let host = HostEntity::new("target", "nod-iroh:v1:ticket", false);
+        let error = router
+            .deploy_and_activate(&host, Path::new(CLOSURE), "switch", false)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, NodError::Capability { .. }), "{error:?}");
+        assert_eq!(remote.calls.lock().unwrap().len(), 1);
     }
 
     fn trust_node_config(trusted: &[&str], node_id: Option<&str>) -> NodeConfig {

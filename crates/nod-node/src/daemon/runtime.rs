@@ -1412,19 +1412,21 @@ impl DaemonRuntime {
                 .with_cache_http_listen(cache.http_addr().map(|addr| addr.to_string()));
         }
         let handler_ctx = Arc::new(handler_app);
-        let handler: Arc<dyn CapabilityExecutorPort> = Arc::new(
-            LocalCapabilityHandler::new(
-                handler_ctx.clone(),
-                config.flake_path.clone(),
-                config.options.state_dir.clone(),
-                config.node_config.clone(),
-                runtime_descriptor.clone(),
-            )
-            .with_enforce_capabilities(true)
-            .with_enforce_policy(true)
-            .with_policy_slot(policy_slot.clone())
-            .with_event_source(Arc::new(EventBusQuery(event_bus.clone()))),
-        );
+        let local_handler = LocalCapabilityHandler::new(
+            handler_ctx.clone(),
+            config.flake_path.clone(),
+            config.options.state_dir.clone(),
+            config.node_config.clone(),
+            runtime_descriptor.clone(),
+        )
+        .with_enforce_capabilities(true)
+        .with_enforce_policy(true)
+        .with_policy_slot(policy_slot.clone())
+        .with_event_source(Arc::new(EventBusQuery(event_bus.clone())));
+        if let Err(error) = local_handler.recover_interrupted_operations().await {
+            tracing::warn!(%error, "failed to recover interrupted capability journal operations");
+        }
+        let handler: Arc<dyn CapabilityExecutorPort> = Arc::new(local_handler);
         handle.set_capability_executor(handler.clone());
         if let Some(router) = ctx.execution_router() {
             router.set_local_executor(handler.clone());

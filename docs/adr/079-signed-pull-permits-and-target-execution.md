@@ -7,6 +7,15 @@
 - **Related:** ADR-066 (artifacts), ADR-075 (optional workers), ADR-077 (distribution), [gitops-pull-permits.spec.md](../spec/gitops-pull-permits.spec.md), [node-protocol-identity-and-trust.spec.md](../spec/node-protocol-identity-and-trust.spec.md), [deployment-pipeline.spec.md](../spec/deployment-pipeline.spec.md), [daemon-control.spec.md](../spec/daemon-control.spec.md)
 
 
+> **Amended 2026-12-28 (ADR-085):** target activation and rollback use the
+> durable detached activation record/lock flow (ADR-085); on daemon restart
+> orphaned `InProgress` capability journal entries are cleared before the pull
+> worker replays a pending permit, and replay is idempotent (current-closure
+> skip, activation-record wait/consistency verification, rollback
+> idempotence). Pushed remote `exec.activate` transport losses are reconciled
+> through `exec.status` kind `activation` instead of being treated as failed
+> while activation succeeded. Permit wire/state schemas are unchanged.
+>
 > **Amended 2026-12-27 (ADR-084):** permits use optional feature
 > `gitops-permit-v2`, `StoreClosureSource` (`store_sources`),
 > `expected_closure_digest` and persisted state schema version 2. Targets pull

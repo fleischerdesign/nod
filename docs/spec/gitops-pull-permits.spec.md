@@ -1,7 +1,8 @@
 # nod — Signed GitOps Pull Permits and Target-Side Pull Execution Specification
 
 > Gherkin feature specification for ADR-079
-> (`../adr/079-signed-pull-permits-and-target-execution.md`). It defines the
+> (`../adr/079-signed-pull-permits-and-target-execution.md`), amended by
+> ADR-084 (store paths) and ADR-085 (restart-safe replay). It defines the
 > `[gitops.pull]` target worker, optional `gitops-permit-v2` protocol messages,
 > target verification/private queue, local execution under policy/trust/audit,
 > store-closure acquisition/rollback preflight, coordinator send/poll/rollback/
@@ -193,6 +194,19 @@ Feature: Accepted permits execute locally in sequence under policy and trust
     And it verifies health through `exec.health`
     And `test`/`boot` actions follow their activation action
     And a rollback permit executes `exec.rollback` and health verification
+
+  Scenario: daemon restart during permit activation replays safely
+    Given a permit's activation or rollback restarting `nod-daemon` mid-execution
+    When the new daemon starts before the pending permit was recorded terminal
+    Then orphaned `InProgress` capability journal records are dropped on
+      startup and the pending permit is replayed in sequence
+    And the target activation/rollback durable record and deployment lock are
+      consulted: a running unit is awaited, a completed consistent target is
+      skipped/idempotent, and no second activation or generation is mixed
+    And the permit completes from the true recorded result and health verdict
+    And pushed `exec.activate` transport loss during the same restart is
+      reconciled through `exec.status` kind activation instead of failing the
+      activation while it actually succeeded
 
   Scenario: local policy, actor and audit
     Then every capability call uses the local capability handler with actor

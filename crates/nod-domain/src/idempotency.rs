@@ -135,6 +135,19 @@ impl OperationJournal {
         self.entries.retain(|_, record| record.expires_at > now);
     }
 
+    /// Drops records still marked in progress by a previous process.
+    ///
+    /// Only call when the caller has excluded concurrent execution of the
+    /// previous process (for example after acquiring the single daemon runtime
+    /// lock on restart): an orphaned `InProgress` record must not block an
+    /// idempotent replay forever. Returns the number of removed records.
+    pub fn clear_in_progress(&mut self) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|_, record| record.state != JournalState::InProgress);
+        before.saturating_sub(self.entries.len())
+    }
+
     /// Number of retained records.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -341,6 +354,28 @@ mod tests {
             .begin("op-3", "key-3", None, "exec.status", later)
             .unwrap();
         assert_eq!(journal.len(), 1);
+    }
+
+    #[test]
+    fn clear_in_progress_removes_only_orphaned_running_records() {
+        let mut journal = OperationJournal::new(8, 3600);
+        journal
+            .begin("op-run", "key-run", None, "exec.activate", now())
+            .unwrap();
+        journal
+            .begin("op-done", "key-done", None, "exec.status", now())
+            .unwrap();
+        journal
+            .complete("op-done", serde_json::json!({"ok": true}), now())
+            .unwrap();
+        assert_eq!(journal.clear_in_progress(), 1);
+        assert!(journal.by_operation_id("op-run").is_none());
+        assert!(journal.by_operation_id("op-done").is_some());
+        // The cleared idempotency key is immediately usable again.
+        let replay = journal
+            .begin("op-run", "key-run", None, "exec.activate", now())
+            .unwrap();
+        assert!(matches!(replay, JournalOutcome::Accepted(_)));
     }
 
     #[test]

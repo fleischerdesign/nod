@@ -4,18 +4,23 @@
 //! providers through their node protocol capabilities (ADR-001).
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 
 use crate::deployment::{
     activation,
+    activation_record::{
+        self, ActivationDone, ActivationRecord, ActivationRecordStore, DetachedWrapper,
+    },
     host_lock::{self, LocalHostLock},
 };
 use nod_domain::errors::NodError;
 use nod_domain::health::{DeploymentReport, HealthSnapshot, HealthVerdict};
 use nod_domain::host::HostEntity;
 use nod_domain::ports::deployer::DeployerPort;
+use nod_domain::time::{now as domain_now, Timestamp};
 
 /// True when this process already holds root privileges.
 ///
@@ -102,6 +107,110 @@ fn sanitize_unit_name(name: &str) -> String {
         })
         .collect()
 }
+
+/// Program and filesystem locations used by local activation.
+///
+/// The fields are fixed for the host in production and injectable in unit
+/// tests so the detached activation flow can be exercised without touching
+/// `/nix` or the real systemd instance.
+#[derive(Debug, Clone)]
+struct ActivationEnvironment {
+    profile_path: PathBuf,
+    current_system_path: PathBuf,
+    systemd_run: Option<PathBuf>,
+    systemctl: Option<PathBuf>,
+    sh: Option<PathBuf>,
+    nix_env: Option<PathBuf>,
+    flock: Option<PathBuf>,
+    detached: bool,
+    activation_timeout: Duration,
+    poll_interval: Duration,
+    stale_launch_grace: Duration,
+}
+
+impl ActivationEnvironment {
+    fn detect() -> Self {
+        let systemd_run = resolve_program("systemd-run");
+        let systemctl = resolve_program("systemctl");
+        let sh = resolve_program("sh").or_else(|| {
+            Path::new("/bin/sh")
+                .exists()
+                .then(|| PathBuf::from("/bin/sh"))
+        });
+        let nix_env = resolve_program("nix-env");
+        let flock = resolve_program("flock");
+        let detached = running_as_root()
+            && Path::new("/run/systemd/system").is_dir()
+            && systemd_run.is_some()
+            && sh.is_some()
+            && flock.is_some();
+        Self {
+            profile_path: PathBuf::from("/nix/var/nix/profiles/system"),
+            current_system_path: PathBuf::from("/run/current-system"),
+            systemd_run,
+            systemctl,
+            sh,
+            nix_env,
+            flock,
+            detached,
+            activation_timeout: Duration::from_secs(600),
+            poll_interval: Duration::from_millis(100),
+            stale_launch_grace: Duration::from_secs(5),
+        }
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+/// Resolves an executable through `PATH` and standard NixOS fallback paths.
+fn resolve_program(name: &str) -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for dir in [
+        "/run/current-system/sw/bin",
+        "/nix/var/nix/profiles/default/bin",
+        "/usr/bin",
+        "/bin",
+    ] {
+        let candidate = Path::new(dir).join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn canonical_string(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn link_target_string(path: &Path) -> Option<String> {
+    std::fs::canonicalize(path)
+        .ok()
+        .map(|target| target.display().to_string())
+}
+
+fn is_real_nixos_closure(closure: &Path) -> bool {
+    closure.join("nixos-version").is_file()
+}
+
+/// How long the detached wrapper waited for the lock handoff from the
+/// launcher. It is embedded in the generated script.
+const DETACHED_LOCK_WAIT_SECS: u32 = 30;
 
 /// Verifies the freshly activated local system against its baseline.
 ///
@@ -215,12 +324,14 @@ enum ActivationLock {
 /// Deploys local hosts through `sudo <closure>/bin/switch-to-configuration`.
 pub struct LocalDeployer {
     lock_path: PathBuf,
+    environment: ActivationEnvironment,
 }
 
 impl LocalDeployer {
     pub fn new() -> Self {
         Self {
             lock_path: host_lock::default_lock_path(),
+            environment: ActivationEnvironment::detect(),
         }
     }
 
@@ -228,6 +339,7 @@ impl LocalDeployer {
     pub fn with_lock_path(lock_path: impl Into<PathBuf>) -> Self {
         Self {
             lock_path: lock_path.into(),
+            environment: ActivationEnvironment::detect(),
         }
     }
 
@@ -274,26 +386,818 @@ fn local_activation_script(switch_bin: &Path, action: &str, closure: &Path) -> S
     }
 }
 
-#[async_trait]
-impl DeployerPort for LocalDeployer {
-    async fn check_reachability(&self, _host: &HostEntity) -> Result<bool, NodError> {
-        // A local host is always reachable from the machine it runs on.
-        Ok(true)
-    }
+/// Target-side activation status exposed through `exec.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalActivationStatus {
+    /// `none`, `running`, `succeeded` or `failed`.
+    pub state: String,
+    /// Activation attempt id.
+    #[serde(default)]
+    pub activation_id: Option<String>,
+    /// Host name.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Target closure.
+    #[serde(default)]
+    pub closure: Option<String>,
+    /// Activation action.
+    #[serde(default)]
+    pub action: Option<String>,
+    /// Transient unit name.
+    #[serde(default)]
+    pub unit: Option<String>,
+    /// Start time.
+    #[serde(default)]
+    pub started_at: Option<Timestamp>,
+    /// Completion time when known.
+    #[serde(default)]
+    pub finished_at: Option<Timestamp>,
+    /// Recorded exit status.
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    /// Whether the activation failed on deployment lock contention.
+    #[serde(default)]
+    pub lock_busy: bool,
+    /// Current `/run/current-system` target.
+    #[serde(default)]
+    pub current_closure: Option<String>,
+    /// Current system profile target.
+    #[serde(default)]
+    pub profile_closure: Option<String>,
+    /// Whether profile/current-system match the activation's target closure.
+    pub consistent: bool,
+    /// Human-readable detail.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
 
-    async fn current_closure(&self, _host: &HostEntity) -> Result<Option<PathBuf>, NodError> {
-        // The live local closure is the `/run/current-system` link. Reading
-        // the link so the store path is comparable to a fresh `nix build`
-        // output (both resolve under `/nix/store/...`).
-        let current = Path::new("/run/current-system");
-        if !current.exists() {
-            return Ok(None);
+fn activation_record_consistent(
+    record: &ActivationRecord,
+    current: Option<&str>,
+    profile: Option<&str>,
+) -> bool {
+    if record.generic {
+        return true;
+    }
+    let profile_ok = profile == Some(record.closure.as_str());
+    match record.action.as_str() {
+        "switch" | "rollback" => {
+            if is_real_nixos_closure(Path::new(&record.closure)) {
+                profile_ok && current == Some(record.closure.as_str())
+            } else {
+                profile_ok
+            }
         }
-        let resolved = std::fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
-        Ok(Some(resolved))
+        "boot" => profile_ok,
+        "test" => true,
+        _ => true,
+    }
+}
+
+impl LocalDeployer {
+    /// Returns the durable local activation record and live link consistency.
+    pub fn activation_snapshot(&self) -> Result<LocalActivationStatus, NodError> {
+        let store = ActivationRecordStore::for_lock(&self.lock_path);
+        let current = link_target_string(&self.environment.current_system_path);
+        let profile = link_target_string(&self.environment.profile_path);
+        let Some(record) = store.load()? else {
+            return Ok(LocalActivationStatus {
+                state: "none".to_string(),
+                activation_id: None,
+                host: None,
+                closure: None,
+                action: None,
+                unit: None,
+                started_at: None,
+                finished_at: None,
+                exit_code: None,
+                lock_busy: false,
+                current_closure: current,
+                profile_closure: profile,
+                consistent: false,
+                detail: None,
+            });
+        };
+        let status = store.status_of(&record);
+        let consistent =
+            activation_record_consistent(&record, current.as_deref(), profile.as_deref());
+        Ok(LocalActivationStatus {
+            state: status.state,
+            activation_id: Some(status.activation_id),
+            host: Some(status.host),
+            closure: Some(status.closure),
+            action: Some(status.action),
+            unit: Some(status.unit),
+            started_at: Some(status.started_at),
+            finished_at: status.finished_at,
+            exit_code: status.exit_code,
+            lock_busy: status.lock_busy,
+            current_closure: current,
+            profile_closure: profile,
+            consistent,
+            detail: status.detail,
+        })
     }
 
-    async fn deploy_and_activate(
+    fn idempotent_report(&self, host: &HostEntity, reason: &str) -> DeploymentReport {
+        use crate::health::probe;
+        let health = if !probe::enabled(host) {
+            HealthVerdict::Unverified {
+                reason: "health checks are disabled for this host".to_string(),
+            }
+        } else {
+            HealthVerdict::Unverified {
+                reason: reason.to_string(),
+            }
+        };
+        DeploymentReport { health }
+    }
+
+    fn record_success_is_active(
+        &self,
+        record: &ActivationRecord,
+        closure_str: &str,
+        action: &str,
+    ) -> bool {
+        if !record.matches(closure_str, action) {
+            return false;
+        }
+        let current = link_target_string(&self.environment.current_system_path);
+        let profile = link_target_string(&self.environment.profile_path);
+        activation_record_consistent(record, current.as_deref(), profile.as_deref())
+    }
+
+    fn record_age(&self, record: &ActivationRecord) -> Option<Duration> {
+        (domain_now() - record.started_at).to_std().ok()
+    }
+
+    async fn record_is_stale(
+        &self,
+        store: &ActivationRecordStore,
+        record: &ActivationRecord,
+    ) -> bool {
+        if store.started(record) {
+            return false;
+        }
+        if !self
+            .record_age(record)
+            .is_some_and(|age| age >= self.environment.stale_launch_grace)
+        {
+            return false;
+        }
+        self.unit_gone(&record.unit).await
+    }
+
+    async fn unit_gone(&self, unit: &str) -> bool {
+        let Some(systemctl) = &self.environment.systemctl else {
+            return false;
+        };
+        let output = Command::new(systemctl)
+            .args([
+                "show",
+                "--property=LoadState",
+                "--property=ActiveState",
+                "--value",
+                unit,
+            ])
+            .output()
+            .await;
+        let Ok(output) = output else {
+            return false;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lower = format!("{stdout} {stderr}").to_ascii_lowercase();
+        lower.contains("not-found")
+            || lower.contains("could not be found")
+            || lower.contains("not loaded")
+            || stdout.split_whitespace().any(|value| value == "failed")
+    }
+
+    async fn wait_detached_activation(
+        &self,
+        store: &ActivationRecordStore,
+        record: &ActivationRecord,
+    ) -> Result<ActivationDone, NodError> {
+        let deadline = Instant::now() + self.environment.activation_timeout;
+        loop {
+            if let Some(done) = store.read_done(record) {
+                return Ok(done);
+            }
+            if store.started(record) && self.unit_gone(&record.unit).await {
+                if self.activation_record_live_consistent(record) {
+                    return Ok(ActivationDone {
+                        exit_code: 0,
+                        lock_busy: false,
+                    });
+                }
+                return Err(NodError::local_activate(format!(
+                    "activation unit {} ended without recording a result",
+                    record.unit
+                )));
+            }
+            if !store.started(record)
+                && self
+                    .record_age(record)
+                    .is_some_and(|age| age >= self.environment.stale_launch_grace)
+                && self.unit_gone(&record.unit).await
+            {
+                return Err(NodError::local_activate(format!(
+                    "activation unit {} failed to start",
+                    record.unit
+                )));
+            }
+            if Instant::now() >= deadline {
+                return Err(NodError::timeout(format!(
+                    "activation of {} did not finish within {}s",
+                    record.closure,
+                    self.environment.activation_timeout.as_secs()
+                )));
+            }
+            tokio::time::sleep(self.environment.poll_interval).await;
+        }
+    }
+
+    fn activation_record_live_consistent(&self, record: &ActivationRecord) -> bool {
+        let current = link_target_string(&self.environment.current_system_path);
+        let profile = link_target_string(&self.environment.profile_path);
+        activation_record_consistent(record, current.as_deref(), profile.as_deref())
+    }
+
+    async fn pin_profile(&self, closure: &Path) -> Result<(), NodError> {
+        let program = self
+            .environment
+            .nix_env
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("nix-env"));
+        let output = Command::new(program)
+            .arg("-p")
+            .arg(&self.environment.profile_path)
+            .arg("--set")
+            .arg(closure)
+            .output()
+            .await;
+        match output {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => Err(NodError::local_activate(format!(
+                "failed to update {} generation: {}",
+                self.environment.profile_path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ))),
+            Err(error) => Err(NodError::local_activate(format!(
+                "failed to run nix-env for {}: {error}",
+                self.environment.profile_path.display()
+            ))),
+        }
+    }
+
+    async fn live_state_already_active(
+        &self,
+        closure: &Path,
+        closure_str: &str,
+        action: &str,
+        generic: bool,
+        real_nixos: bool,
+    ) -> Result<bool, NodError> {
+        if generic {
+            return Ok(false);
+        }
+        let profile = link_target_string(&self.environment.profile_path);
+        let current = link_target_string(&self.environment.current_system_path);
+        match action {
+            "switch" => {
+                let profile_ok = profile.as_deref() == Some(closure_str);
+                let current_ok = current.as_deref() == Some(closure_str);
+                if real_nixos {
+                    if current_ok {
+                        if !profile_ok {
+                            self.pin_profile(closure).await?;
+                        }
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                } else {
+                    Ok(profile_ok)
+                }
+            }
+            "boot" => Ok(profile.as_deref() == Some(closure_str)),
+            "test" => Ok(false),
+            _ => Ok(false),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_detached_activation(
+        &self,
+        host: &HostEntity,
+        closure_str: &str,
+        action: &str,
+        store: &ActivationRecordStore,
+        record: &ActivationRecord,
+        done: ActivationDone,
+        baseline: Option<HealthSnapshot>,
+        resumed: bool,
+        verbose: bool,
+    ) -> Result<DeploymentReport, NodError> {
+        use crate::health::probe;
+        let start = Instant::now();
+        if done.lock_busy {
+            let _ = store.clear();
+            return Err(host_lock::host_busy_error(&host.name));
+        }
+        if done.exit_code != 0 {
+            return Err(NodError::local_activate(format!(
+                "activation of {} ({}) reported non-zero failure exit code {}",
+                closure_str, action, done.exit_code
+            )));
+        }
+        let current = link_target_string(&self.environment.current_system_path);
+        let profile = link_target_string(&self.environment.profile_path);
+        if !activation_record_consistent(record, current.as_deref(), profile.as_deref()) {
+            let _ = store.clear();
+            return Err(NodError::local_activate(format!(
+                "activation of {closure_str} completed but profile/current-system state is inconsistent (profile={}, current-system={})",
+                profile.as_deref().unwrap_or("missing"),
+                current.as_deref().unwrap_or("missing")
+            )));
+        }
+        let touched: Vec<String> = activation::touched_units(&store.captured_output(record))
+            .into_iter()
+            .collect();
+        let health = if !probe::enabled(host) {
+            HealthVerdict::Unverified {
+                reason: "health checks are disabled for this host".to_string(),
+            }
+        } else if reboot_required() {
+            HealthVerdict::PendingReboot
+        } else if resumed {
+            HealthVerdict::Unverified {
+                reason: "activation was resumed after a caller or daemon restart; pre-activation baseline unavailable".to_string(),
+            }
+        } else {
+            match verify_local_health(host, baseline.as_ref(), &touched, &self.lock_path).await {
+                Ok(verdict) => verdict,
+                Err(error) => HealthVerdict::Unverified {
+                    reason: error.to_string(),
+                },
+            }
+        };
+        if verbose {
+            tracing::debug!(
+                host = %host.name,
+                elapsed = ?start.elapsed(),
+                "Activation finished"
+            );
+        }
+        Ok(DeploymentReport { health })
+    }
+
+    async fn deploy_detached(
+        &self,
+        host: &HostEntity,
+        closure: &Path,
+        action: &str,
+        generic_activation: bool,
+        verbose: bool,
+    ) -> Result<DeploymentReport, NodError> {
+        let closure_str = canonical_string(closure);
+        let real_nixos = !generic_activation && is_real_nixos_closure(closure);
+        let store = ActivationRecordStore::for_lock(&self.lock_path);
+
+        // First observe an existing record without taking the deployment lock:
+        // a detached wrapper from a previous daemon can still own that lock.
+        if let Some(record) = store.load()? {
+            if record.matches(&closure_str, action) {
+                let status = store.status_of(&record);
+                match status.state.as_str() {
+                    "running" => {
+                        if !self.record_is_stale(&store, &record).await {
+                            tracing::info!(
+                                host = %host.name,
+                                unit = %record.unit,
+                                "Waiting for in-flight detached activation"
+                            );
+                            let done = self.wait_detached_activation(&store, &record).await?;
+                            return self
+                                .finish_detached_activation(
+                                    host,
+                                    &closure_str,
+                                    action,
+                                    &store,
+                                    &record,
+                                    done,
+                                    None,
+                                    true,
+                                    verbose,
+                                )
+                                .await;
+                        }
+                        store.clear()?;
+                    }
+                    "succeeded" => {
+                        if self.record_success_is_active(&record, &closure_str, action) {
+                            return Ok(self.idempotent_report(
+                                host,
+                                "activation already completed for this closure",
+                            ));
+                        }
+                    }
+                    "failed" => {
+                        store.clear()?;
+                        if status.lock_busy {
+                            return Err(host_lock::host_busy_error(&host.name));
+                        }
+                        return Err(NodError::local_activate(format!(
+                            "activation of {} ({}) failed with exit status {}",
+                            closure_str,
+                            action,
+                            status.exit_code.unwrap_or(-1)
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let activation_lock = self.acquire_activation_lock(&host.name)?;
+        // Re-read under the lock: another caller may have started or finished
+        // an activation while this process waited.
+        if let Some(record) = store.load()? {
+            if record.matches(&closure_str, action) {
+                let status = store.status_of(&record);
+                match status.state.as_str() {
+                    "running" => {
+                        drop(activation_lock);
+                        let done = self.wait_detached_activation(&store, &record).await?;
+                        return self
+                            .finish_detached_activation(
+                                host,
+                                &closure_str,
+                                action,
+                                &store,
+                                &record,
+                                done,
+                                None,
+                                true,
+                                verbose,
+                            )
+                            .await;
+                    }
+                    "succeeded" => {
+                        if self.record_success_is_active(&record, &closure_str, action) {
+                            drop(activation_lock);
+                            return Ok(self.idempotent_report(
+                                host,
+                                "activation already completed for this closure",
+                            ));
+                        }
+                    }
+                    "failed" => {
+                        store.clear()?;
+                        drop(activation_lock);
+                        if status.lock_busy {
+                            return Err(host_lock::host_busy_error(&host.name));
+                        }
+                        return Err(NodError::local_activate(format!(
+                            "activation of {} ({}) failed with exit status {}",
+                            closure_str,
+                            action,
+                            status.exit_code.unwrap_or(-1)
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if self
+            .live_state_already_active(
+                closure,
+                &closure_str,
+                action,
+                generic_activation,
+                real_nixos,
+            )
+            .await?
+        {
+            drop(activation_lock);
+            return Ok(self.idempotent_report(host, "activation already applied for this closure"));
+        }
+
+        let baseline = snapshot_local(host).await;
+        let previous_profile = link_target_string(&self.environment.profile_path);
+        let mut record = store.new_record(
+            &host.name,
+            &closure_str,
+            action,
+            String::new(),
+            true,
+            generic_activation,
+            previous_profile,
+        );
+        let host_token: String = sanitize_unit_name(&host.name).chars().take(48).collect();
+        let short_id: String = record.activation_id.chars().take(12).collect();
+        record.unit = format!("nod-activate-{host_token}-{short_id}");
+        store.save(&record)?;
+
+        let switch_bin = if generic_activation {
+            resolve_activation_binary(closure, &host.name)?
+        } else {
+            closure.join("bin/switch-to-configuration")
+        };
+        let command = activation_record::activation_command(
+            self.environment.nix_env.as_deref(),
+            &self.environment.profile_path,
+            &switch_bin,
+            action,
+            closure,
+            generic_activation,
+        );
+        let flock = self
+            .environment
+            .flock
+            .as_ref()
+            .expect("detached activation requires flock");
+        let script = activation_record::detached_wrapper_script(&DetachedWrapper {
+            lock_path: &self.lock_path,
+            started_path: Path::new(&record.started_path),
+            done_path: Path::new(&record.done_path),
+            stdout_path: Path::new(&record.stdout_path),
+            stderr_path: Path::new(&record.stderr_path),
+            flock_program: flock,
+            lock_wait_secs: DETACHED_LOCK_WAIT_SECS,
+            activation_command: &command,
+        });
+        let systemd_run = self
+            .environment
+            .systemd_run
+            .as_ref()
+            .expect("detached activation requires systemd-run");
+        let sh = self
+            .environment
+            .sh
+            .as_ref()
+            .expect("detached activation requires sh");
+        let output = Command::new(systemd_run)
+            .args([
+                "--quiet",
+                "--collect",
+                "--no-block",
+                "--unit",
+                &record.unit,
+                "--property=Type=oneshot",
+                "--property=StandardOutput=journal",
+                "--property=StandardError=journal",
+                "--",
+            ])
+            .arg(sh)
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .await;
+        let spawn_ok = matches!(&output, Ok(output) if output.status.success());
+        if !spawn_ok {
+            let detail = match output {
+                Ok(output) => format!(
+                    "{} {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                Err(error) => error.to_string(),
+            };
+            store.clear()?;
+            drop(activation_lock);
+            tracing::warn!(
+                host = %host.name,
+                error = %detail,
+                "detached activation launch failed; falling back to direct activation"
+            );
+            return self.deploy_direct(host, closure, action, verbose).await;
+        }
+        drop(activation_lock);
+        let done = self.wait_detached_activation(&store, &record).await?;
+        self.finish_detached_activation(
+            host,
+            &closure_str,
+            action,
+            &store,
+            &record,
+            done,
+            baseline,
+            false,
+            verbose,
+        )
+        .await
+    }
+
+    async fn finish_detached_rollback(
+        &self,
+        host: &HostEntity,
+        store: &ActivationRecordStore,
+        record: &ActivationRecord,
+        done: ActivationDone,
+    ) -> Result<(), NodError> {
+        if done.lock_busy {
+            let _ = store.clear();
+            return Err(host_lock::host_busy_error(&host.name));
+        }
+        if done.exit_code != 0 {
+            return Err(NodError::rollback_failure(format!(
+                "rollback to {} reported non-zero failure exit code {}",
+                record.closure, done.exit_code
+            )));
+        }
+        let current = link_target_string(&self.environment.current_system_path);
+        let profile = link_target_string(&self.environment.profile_path);
+        if !activation_record_consistent(record, current.as_deref(), profile.as_deref()) {
+            let _ = store.clear();
+            return Err(NodError::rollback_failure(format!(
+                "rollback completed for {} but profile/current-system state is inconsistent (profile={}, current-system={})",
+                record.closure,
+                profile.as_deref().unwrap_or("missing"),
+                current.as_deref().unwrap_or("missing")
+            )));
+        }
+        Ok(())
+    }
+
+    async fn rollback_detached(&self, host: &HostEntity) -> Result<(), NodError> {
+        let store = ActivationRecordStore::for_lock(&self.lock_path);
+        if let Some(record) = store.load()? {
+            if record.action == "rollback" {
+                let status = store.status_of(&record);
+                match status.state.as_str() {
+                    "running" => {
+                        if !self.record_is_stale(&store, &record).await {
+                            tracing::info!(
+                                host = %host.name,
+                                unit = %record.unit,
+                                "Waiting for in-flight detached rollback"
+                            );
+                            let done = self.wait_detached_activation(&store, &record).await?;
+                            return self
+                                .finish_detached_rollback(host, &store, &record, done)
+                                .await;
+                        }
+                        store.clear()?;
+                    }
+                    "succeeded" => {
+                        if self.activation_record_live_consistent(&record) {
+                            return Ok(());
+                        }
+                    }
+                    "failed" => {
+                        store.clear()?;
+                        if status.lock_busy {
+                            return Err(host_lock::host_busy_error(&host.name));
+                        }
+                        return Err(NodError::rollback_failure(format!(
+                            "rollback to {} failed with exit status {}",
+                            record.closure,
+                            status.exit_code.unwrap_or(-1)
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let activation_lock = self.acquire_activation_lock(&host.name)?;
+        if let Some(record) = store.load()? {
+            if record.action == "rollback" {
+                let status = store.status_of(&record);
+                match status.state.as_str() {
+                    "running" => {
+                        drop(activation_lock);
+                        let done = self.wait_detached_activation(&store, &record).await?;
+                        return self
+                            .finish_detached_rollback(host, &store, &record, done)
+                            .await;
+                    }
+                    "succeeded" => {
+                        if self.activation_record_live_consistent(&record) {
+                            drop(activation_lock);
+                            return Ok(());
+                        }
+                    }
+                    "failed" => {
+                        store.clear()?;
+                        drop(activation_lock);
+                        if status.lock_busy {
+                            return Err(host_lock::host_busy_error(&host.name));
+                        }
+                        return Err(NodError::rollback_failure(format!(
+                            "rollback to {} failed with exit status {}",
+                            record.closure,
+                            status.exit_code.unwrap_or(-1)
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let target = crate::deployment::rollback::previous_generation(
+            &self.environment.profile_path,
+            Some(&self.environment.current_system_path),
+        )?;
+        let target_closure = PathBuf::from(&target.closure);
+        let switch_bin = target_closure.join("bin/switch-to-configuration");
+        if !switch_bin.exists() {
+            drop(activation_lock);
+            return Err(NodError::rollback_failure(format!(
+                "previous generation {} has no switch-to-configuration executable",
+                target_closure.display()
+            )));
+        }
+        let previous_profile = link_target_string(&self.environment.profile_path);
+        let mut record = store.new_record(
+            &host.name,
+            &target.closure,
+            "rollback",
+            String::new(),
+            true,
+            false,
+            previous_profile,
+        );
+        let host_token: String = sanitize_unit_name(&host.name).chars().take(48).collect();
+        let short_id: String = record.activation_id.chars().take(12).collect();
+        record.unit = format!("nod-rollback-{host_token}-{short_id}");
+        store.save(&record)?;
+        let command = activation_record::activation_command(
+            self.environment.nix_env.as_deref(),
+            &self.environment.profile_path,
+            &switch_bin,
+            "switch",
+            &target_closure,
+            false,
+        );
+        let flock = self
+            .environment
+            .flock
+            .as_ref()
+            .expect("detached rollback requires flock");
+        let script = activation_record::detached_wrapper_script(&DetachedWrapper {
+            lock_path: &self.lock_path,
+            started_path: Path::new(&record.started_path),
+            done_path: Path::new(&record.done_path),
+            stdout_path: Path::new(&record.stdout_path),
+            stderr_path: Path::new(&record.stderr_path),
+            flock_program: flock,
+            lock_wait_secs: DETACHED_LOCK_WAIT_SECS,
+            activation_command: &command,
+        });
+        let systemd_run = self
+            .environment
+            .systemd_run
+            .as_ref()
+            .expect("detached rollback requires systemd-run");
+        let sh = self
+            .environment
+            .sh
+            .as_ref()
+            .expect("detached rollback requires sh");
+        let output = Command::new(systemd_run)
+            .args([
+                "--quiet",
+                "--collect",
+                "--no-block",
+                "--unit",
+                &record.unit,
+                "--property=Type=oneshot",
+                "--property=StandardOutput=journal",
+                "--property=StandardError=journal",
+                "--",
+            ])
+            .arg(sh)
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .await;
+        let spawn_ok = matches!(&output, Ok(output) if output.status.success());
+        if !spawn_ok {
+            let detail = match output {
+                Ok(output) => format!(
+                    "{} {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                Err(error) => error.to_string(),
+            };
+            store.clear()?;
+            drop(activation_lock);
+            return Err(NodError::rollback_failure(format!(
+                "failed to launch detached rollback for generation {}: {detail}",
+                target.generation
+            )));
+        }
+        drop(activation_lock);
+        let done = self.wait_detached_activation(&store, &record).await?;
+        self.finish_detached_rollback(host, &store, &record, done)
+            .await
+    }
+
+    async fn deploy_direct(
         &self,
         host: &HostEntity,
         closure: &Path,
@@ -428,6 +1332,42 @@ impl DeployerPort for LocalDeployer {
         }
         Ok(DeploymentReport { health })
     }
+}
+
+#[async_trait]
+impl DeployerPort for LocalDeployer {
+    async fn check_reachability(&self, _host: &HostEntity) -> Result<bool, NodError> {
+        // A local host is always reachable from the machine it runs on.
+        Ok(true)
+    }
+
+    async fn current_closure(&self, _host: &HostEntity) -> Result<Option<PathBuf>, NodError> {
+        // The live local closure is the `/run/current-system` link. Reading
+        // the link so the store path is comparable to a fresh `nix build`
+        // output (both resolve under `/nix/store/...`).
+        let current = &self.environment.current_system_path;
+        if !current.exists() {
+            return Ok(None);
+        }
+        let resolved = std::fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+        Ok(Some(resolved))
+    }
+
+    async fn deploy_and_activate(
+        &self,
+        host: &HostEntity,
+        closure: &Path,
+        action: &str,
+        verbose: bool,
+    ) -> Result<DeploymentReport, NodError> {
+        let generic_activation = !closure.join("bin/switch-to-configuration").exists();
+        if self.environment.detached {
+            return self
+                .deploy_detached(host, closure, action, generic_activation, verbose)
+                .await;
+        }
+        self.deploy_direct(host, closure, action, verbose).await
+    }
 
     async fn observe_health(&self, host: &HostEntity) -> Result<HealthVerdict, NodError> {
         use crate::health::probe;
@@ -438,6 +1378,13 @@ impl DeployerPort for LocalDeployer {
             });
         }
         verify_local_health(host, None, &[], &self.lock_path).await
+    }
+
+    async fn activation_status(&self) -> Result<Option<serde_json::Value>, NodError> {
+        let snapshot = self.activation_snapshot()?;
+        serde_json::to_value(snapshot).map(Some).map_err(|error| {
+            NodError::internal(format!("cannot serialize activation status: {error}"))
+        })
     }
 
     async fn activation_preview(
@@ -453,6 +1400,9 @@ impl DeployerPort for LocalDeployer {
             host = %host.name,
             "Rolling back local host to previous generation..."
         );
+        if self.environment.detached {
+            return self.rollback_detached(host).await;
+        }
         let activation_lock = self.acquire_activation_lock(&host.name)?;
         // Re-invoke the previous generation's switch directly. Asking
         // `nixos-rebuild --rollback` resolves `/etc/nixos` first and fails
@@ -485,6 +1435,7 @@ impl DeployerPort for LocalDeployer {
                 "the rollback script reported failure",
             ));
         }
+        let _ = ActivationRecordStore::for_lock(&self.lock_path).clear();
         Ok(())
     }
 
@@ -960,5 +1911,453 @@ mod tests {
         assert_eq!(sanitize_unit_name("cld-ops-01"), "cld-ops-01");
         assert_eq!(sanitize_unit_name("host.example"), "host-example");
         assert_eq!(sanitize_unit_name("möbius"), "m-bius");
+    }
+
+    fn write_executable(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn test_host(name: &str) -> HostEntity {
+        let mut host = HostEntity::new(name, "local", true);
+        host.nod_config.health_checks.enable = Some(false);
+        host
+    }
+
+    fn fake_nix_env(dir: &Path, log: &Path) -> PathBuf {
+        let path = dir.join("fake-nix-env");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = "-p" ] && [ "$3" = "--set" ]; then
+  printf '%s\n' "$4" >> {log}
+  profile="$2"
+  parent=$(dirname "$profile")
+  max=0
+  for entry in "$parent"/system-*-link; do
+    [ -e "$entry" ] || continue
+    name=${{entry##*/}}
+    number=${{name#system-}}
+    number=${{number%-link}}
+    case "$number" in
+      ''|*[!0-9]*) ;;
+      *) if [ "$number" -gt "$max" ]; then max=$number; fi ;;
+    esac
+  done
+  next=$((max + 1))
+  ln -sfn "$4" "$parent/system-$next-link"
+  ln -sfn "system-$next-link" "$profile"
+  exit 0
+fi
+exit 1
+"#,
+            log = host_lock::shell_quote(&log.display().to_string())
+        );
+        write_executable(&path, &script);
+        path
+    }
+
+    fn fake_systemd_run(dir: &Path, unit_log: &Path) -> PathBuf {
+        let path = dir.join("fake-systemd-run");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nunit=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --unit) unit=\"$2\"; shift 2;;\n    --quiet|--collect|--no-block|--property=*) shift;;\n    --) shift; break;;\n    *) break;;\n  esac\ndone\nprintf '%s\\n' \"$unit\" >> {log}\n\"$@\" </dev/null >/dev/null 2>&1 &\nexit 0\n",
+            log = host_lock::shell_quote(&unit_log.display().to_string())
+        );
+        write_executable(&path, &script);
+        path
+    }
+
+    fn test_flock(dir: &Path) -> PathBuf {
+        if let Some(path) = resolve_program("flock") {
+            return path;
+        }
+        let path = dir.join("fake-flock");
+        write_executable(&path, "#!/bin/sh\nexit 0\n");
+        path
+    }
+
+    fn make_closure(dir: &Path, name: &str, body: &str, nixos_marker: bool) -> PathBuf {
+        let closure = dir.join(name);
+        std::fs::create_dir_all(closure.join("bin")).unwrap();
+        if nixos_marker {
+            std::fs::write(closure.join("nixos-version"), "test\n").unwrap();
+        }
+        write_executable(
+            &closure.join("bin/switch-to-configuration"),
+            &format!("#!/bin/sh\nset -eu\n{body}\n"),
+        );
+        closure
+    }
+
+    fn detached_environment(
+        dir: &Path,
+        profile_path: &Path,
+        current_path: &Path,
+        nix_env: &Path,
+        systemd_run: &Path,
+        _unit_log: &Path,
+    ) -> ActivationEnvironment {
+        ActivationEnvironment {
+            profile_path: profile_path.to_path_buf(),
+            current_system_path: current_path.to_path_buf(),
+            systemd_run: Some(systemd_run.to_path_buf()),
+            systemctl: None,
+            sh: Some(PathBuf::from("/bin/sh")),
+            nix_env: Some(nix_env.to_path_buf()),
+            flock: Some(test_flock(dir)),
+            detached: true,
+            activation_timeout: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(10),
+            stale_launch_grace: Duration::from_millis(100),
+        }
+    }
+
+    #[tokio::test]
+    async fn detached_activation_survives_caller_abort_and_resumes_without_double_activation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let profile_path = root.join("profile-system");
+        let current_path = root.join("current-system");
+        let lock_path = root.join("run-nod/deploy.lock");
+        let activation_log = root.join("activations.log");
+        let nix_env_log = root.join("nix-env.log");
+        let unit_log = root.join("units.log");
+        let gate = root.join("release-gate");
+
+        let old_closure = make_closure(&root, "old-closure", "exit 0", true);
+        let new_closure_path = root.join("new-closure");
+        let body = format!(
+            "while [ ! -f {gate} ]; do sleep 0.01; done\nprintf 'switch\\n' >> {log}\nln -sfn {new} {current}",
+            gate = host_lock::shell_quote(&gate.display().to_string()),
+            log = host_lock::shell_quote(&activation_log.display().to_string()),
+            new = host_lock::shell_quote(&new_closure_path.display().to_string()),
+            current = host_lock::shell_quote(&current_path.display().to_string()),
+        );
+        let new_closure = make_closure(&root, "new-closure", &body, true);
+        std::os::unix::fs::symlink(&old_closure, &profile_path).unwrap();
+        std::os::unix::fs::symlink(&old_closure, &current_path).unwrap();
+        let nix_env = fake_nix_env(&root, &nix_env_log);
+        let systemd_run = fake_systemd_run(&root, &unit_log);
+        let environment = detached_environment(
+            &root,
+            &profile_path,
+            &current_path,
+            &nix_env,
+            &systemd_run,
+            &unit_log,
+        );
+        let host = test_host("self-host");
+        let store = ActivationRecordStore::for_lock(&lock_path);
+
+        let lock_for_task = lock_path.clone();
+        let env_for_task = environment.clone();
+        let host_for_task = host.clone();
+        let closure_for_task = new_closure.clone();
+        let first = tokio::spawn(async move {
+            let mut deployer = LocalDeployer::with_lock_path(lock_for_task);
+            deployer.environment = env_for_task;
+            deployer
+                .deploy_and_activate(&host_for_task, &closure_for_task, "switch", false)
+                .await
+        });
+
+        // Wait until the detached wrapper has started and is waiting on the gate.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let record = loop {
+            if let Some(record) = store.load().unwrap() {
+                if Path::new(&record.started_path).exists() {
+                    break record;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "detached activation did not start in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        // Dropping the future models the daemon being stopped by the switch.
+        first.abort();
+        let _ = first.await;
+        assert!(store.read_done(&record).is_none());
+
+        let lock_second = lock_path.clone();
+        let env_second = environment.clone();
+        let host_second = host.clone();
+        let closure_second = new_closure.clone();
+        let second = tokio::spawn(async move {
+            let mut deployer = LocalDeployer::with_lock_path(lock_second);
+            deployer.environment = env_second;
+            deployer
+                .deploy_and_activate(&host_second, &closure_second, "switch", false)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !second.is_finished(),
+            "second caller must wait for the running activation"
+        );
+        assert!(!activation_log.exists());
+
+        std::fs::write(&gate, "go\n").unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("resumed caller timed out")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(report.health, HealthVerdict::Unverified { .. }));
+        let new_closure_canonical = std::fs::canonicalize(&new_closure).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&profile_path).unwrap(),
+            new_closure_canonical
+        );
+        assert_eq!(
+            std::fs::canonicalize(&current_path).unwrap(),
+            new_closure_canonical
+        );
+        let activations = std::fs::read_to_string(&activation_log).unwrap();
+        assert_eq!(activations.lines().count(), 1);
+        assert_eq!(
+            store.status_of(&store.load().unwrap().unwrap()).state,
+            "succeeded"
+        );
+
+        // A later call for the same closure is idempotent and does not switch again.
+        let mut deployer = LocalDeployer::with_lock_path(&lock_path);
+        deployer.environment = environment.clone();
+        deployer
+            .deploy_and_activate(&host, &new_closure, "switch", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&activation_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_switch_failure_is_reported_as_an_activation_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let profile_path = root.join("profile-system");
+        let current_path = root.join("current-system");
+        let lock_path = root.join("run-nod/deploy.lock");
+        let activation_log = root.join("activations.log");
+        let nix_env_log = root.join("nix-env.log");
+        let unit_log = root.join("units.log");
+        let old_closure_path = root.join("old-closure");
+        let old_body = format!(
+            "printf '%s switch\\n' '{}' >> {}\nln -sfn '{}' '{}'",
+            old_closure_path.display(),
+            host_lock::shell_quote(&activation_log.display().to_string()),
+            old_closure_path.display(),
+            host_lock::shell_quote(&current_path.display().to_string()),
+        );
+        let old_closure = make_closure(&root, "old-closure", &old_body, true);
+        let failed_closure = make_closure(
+            &root,
+            "failed-closure",
+            &format!(
+                "printf 'failed\\n' >> {log}\nexit 42",
+                log = host_lock::shell_quote(&activation_log.display().to_string())
+            ),
+            true,
+        );
+        std::os::unix::fs::symlink(&old_closure, root.join("system-1-link")).unwrap();
+        std::os::unix::fs::symlink("system-1-link", &profile_path).unwrap();
+        std::os::unix::fs::symlink(&old_closure, &current_path).unwrap();
+        let nix_env = fake_nix_env(&root, &nix_env_log);
+        let systemd_run = fake_systemd_run(&root, &unit_log);
+        let mut deployer = LocalDeployer::with_lock_path(&lock_path);
+        deployer.environment = detached_environment(
+            &root,
+            &profile_path,
+            &current_path,
+            &nix_env,
+            &systemd_run,
+            &unit_log,
+        );
+        let host = test_host("self-host");
+        let error = deployer
+            .deploy_and_activate(&host, &failed_closure, "switch", false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Deployment { ref detail } if detail.contains("exit code 42")),
+            "{error:?}"
+        );
+        let store = ActivationRecordStore::for_lock(&lock_path);
+        let status = store.status_of(&store.load().unwrap().unwrap());
+        assert_eq!(status.state, "failed");
+        assert_eq!(status.exit_code, Some(42));
+        // The failed switch leaves the profile advanced to the failed closure
+        // while /run/current-system still runs the previous generation; the
+        // explicit rollback settles both links back to the previous generation.
+        assert_eq!(
+            std::fs::canonicalize(&profile_path).unwrap(),
+            std::fs::canonicalize(&failed_closure).unwrap()
+        );
+        deployer.rollback(&host).await.unwrap();
+        let old_canonical = std::fs::canonicalize(&old_closure).unwrap();
+        assert_eq!(std::fs::canonicalize(&profile_path).unwrap(), old_canonical);
+        assert_eq!(std::fs::canonicalize(&current_path).unwrap(), old_canonical);
+        let log = std::fs::read_to_string(&activation_log).unwrap();
+        assert_eq!(log.lines().count(), 2, "{log}");
+        assert!(log.lines().any(|line| line.contains("failed")));
+        assert!(log
+            .lines()
+            .any(|line| line.contains("switch") && !line.contains("failed")));
+    }
+
+    #[tokio::test]
+    async fn detached_success_requires_profile_and_current_system_consistency() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let profile_path = root.join("profile-system");
+        let current_path = root.join("current-system");
+        let lock_path = root.join("run-nod/deploy.lock");
+        let nix_env_log = root.join("nix-env.log");
+        let unit_log = root.join("units.log");
+        let old_closure = make_closure(&root, "old-closure", "exit 0", true);
+        // Exits zero but leaves /run/current-system on the old closure.
+        let liar_closure = make_closure(&root, "liar-closure", "exit 0", true);
+        std::os::unix::fs::symlink(&old_closure, &profile_path).unwrap();
+        std::os::unix::fs::symlink(&old_closure, &current_path).unwrap();
+        let nix_env = fake_nix_env(&root, &nix_env_log);
+        let systemd_run = fake_systemd_run(&root, &unit_log);
+        let mut deployer = LocalDeployer::with_lock_path(&lock_path);
+        deployer.environment = detached_environment(
+            &root,
+            &profile_path,
+            &current_path,
+            &nix_env,
+            &systemd_run,
+            &unit_log,
+        );
+        let host = test_host("self-host");
+        let error = deployer
+            .deploy_and_activate(&host, &liar_closure, "switch", false)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Deployment { ref detail } if detail.contains("inconsistent")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_resume_repairs_profile_when_current_already_matches() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let profile_path = root.join("profile-system");
+        let current_path = root.join("current-system");
+        let lock_path = root.join("run-nod/deploy.lock");
+        let activation_log = root.join("activations.log");
+        let nix_env_log = root.join("nix-env.log");
+        let unit_log = root.join("units.log");
+        let old_closure = make_closure(&root, "old-closure", "exit 0", true);
+        let new_closure = make_closure(&root, "new-closure", "exit 0", true);
+        std::os::unix::fs::symlink(&old_closure, &profile_path).unwrap();
+        std::os::unix::fs::symlink(&new_closure, &current_path).unwrap();
+        let nix_env = fake_nix_env(&root, &nix_env_log);
+        let systemd_run = fake_systemd_run(&root, &unit_log);
+        let mut deployer = LocalDeployer::with_lock_path(&lock_path);
+        deployer.environment = detached_environment(
+            &root,
+            &profile_path,
+            &current_path,
+            &nix_env,
+            &systemd_run,
+            &unit_log,
+        );
+        let host = test_host("self-host");
+        deployer
+            .deploy_and_activate(&host, &new_closure, "switch", false)
+            .await
+            .unwrap();
+        let new_closure_canonical = std::fs::canonicalize(&new_closure).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&profile_path).unwrap(),
+            new_closure_canonical
+        );
+        assert_eq!(
+            std::fs::canonicalize(&current_path).unwrap(),
+            new_closure_canonical
+        );
+        assert!(!activation_log.exists());
+        assert!(std::fs::read_to_string(&nix_env_log)
+            .unwrap()
+            .contains(&new_closure.display().to_string()));
+    }
+
+    #[tokio::test]
+    async fn detached_rollback_switches_previous_generation_and_is_idempotent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let profile_path = root.join("profile-system");
+        let current_path = root.join("current-system");
+        let lock_path = root.join("run-nod/deploy.lock");
+        let activation_log = root.join("activations.log");
+        let nix_env_log = root.join("nix-env.log");
+        let unit_log = root.join("units.log");
+        let old_closure_path = root.join("old-closure");
+        let old_body = format!(
+            "printf '%s switch\\n' '{}' >> {}\nln -sfn '{}' '{}'",
+            old_closure_path.display(),
+            host_lock::shell_quote(&activation_log.display().to_string()),
+            old_closure_path.display(),
+            host_lock::shell_quote(&current_path.display().to_string()),
+        );
+        let old_closure = make_closure(&root, "old-closure", &old_body, true);
+        let new_closure = make_closure(&root, "new-closure", "exit 0", true);
+        std::os::unix::fs::symlink(&old_closure, root.join("system-1-link")).unwrap();
+        std::os::unix::fs::symlink(&new_closure, root.join("system-2-link")).unwrap();
+        std::os::unix::fs::symlink("system-2-link", &profile_path).unwrap();
+        std::os::unix::fs::symlink(&new_closure, &current_path).unwrap();
+        let nix_env = fake_nix_env(&root, &nix_env_log);
+        let systemd_run = fake_systemd_run(&root, &unit_log);
+        let mut deployer = LocalDeployer::with_lock_path(&lock_path);
+        deployer.environment = detached_environment(
+            &root,
+            &profile_path,
+            &current_path,
+            &nix_env,
+            &systemd_run,
+            &unit_log,
+        );
+        let host = test_host("self-host");
+        deployer.rollback(&host).await.unwrap();
+        let old_canonical = std::fs::canonicalize(&old_closure).unwrap();
+        assert_eq!(std::fs::canonicalize(&profile_path).unwrap(), old_canonical);
+        assert_eq!(std::fs::canonicalize(&current_path).unwrap(), old_canonical);
+        let log = std::fs::read_to_string(&activation_log).unwrap();
+        assert_eq!(log.lines().count(), 1);
+        assert!(log.contains(&old_closure.display().to_string()));
+        let store = ActivationRecordStore::for_lock(&lock_path);
+        let record = store.load().unwrap().unwrap();
+        assert_eq!(record.action, "rollback");
+        assert_eq!(store.status_of(&record).state, "succeeded");
+
+        // A replayed rollback for the same converged state is a no-op.
+        deployer.rollback(&host).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&activation_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
     }
 }

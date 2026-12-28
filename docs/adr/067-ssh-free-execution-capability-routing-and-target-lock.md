@@ -14,6 +14,15 @@
 > `[store.trust]`/peer `store_serve` grants. The generic artifact plane remains
 > for opaque content only. Target lock/capability routing/deploy semantics are
 > unchanged.
+>
+> **Amended 2026-12-28 (ADR-085):** root/systemd local activation and rollback
+> use a detached transient unit and durable `/run/nod/activation.json` record;
+> the wrapper owns `/run/nod/deploy.lock` for the whole switch, writes its exit
+> status separately from the lock, and is reconciled after daemon restarts
+> (`exec.status` kind `activation`). `systemd-run --wait` in the daemon cgroup
+> is retired for the detached path; the direct privileged/sudo wrapper remains
+> the fallback when detached activation is unavailable. Rollback selects the
+> previous generation numerically and is itself restart-safe/idempotent.
 
 ## Context
 
@@ -113,14 +122,18 @@ Local activation and rollback are serialized on the target by
   `LocalHostLock` (or an elevated `flock` wrapper script when the process is
   not root and cannot create `/run/nod`); lock contention maps to
   `NodError::Busy`/`host.busy` (retryable, exit 4).
-- Root activation uses a transient systemd unit (`systemd-run --wait
-  --collect --unit nod-activate-...`) when root/systemd is available, so
-  activating the daemon's own host does not kill the activation with the
-  service; non-root/non-systemd hosts use the wrapped command.
+- Root activation uses a detached transient systemd unit (`systemd-run
+  --no-block --collect --unit nod-activate-...`) with a durable activation
+  record when root/systemd is available (ADR-085). The wrapper owns the
+  deployment lock for the whole switch and records its exit status outside the
+  calling daemon's cgroup/lifetime; non-root/non-systemd hosts use the wrapped
+  command. Rollback uses the same detached record/lock flow.
 - Activation updates `/nix/var/nix/profiles/system` for `switch`/`boot` and
   invokes the closure's `bin/switch-to-configuration <action>` (or the generic
   activation binary when the closure has none), capturing activation markers
-  for touched units.
+  for touched units. Real NixOS `switch` success is verified against both the
+  profile and `/run/current-system`; an in-flight or completed record from a
+  previous daemon is reconciled/waited for without duplicate activation.
 - Health verification during an active deployment acquires the lock
   non-blocking and reports `HealthVerdict::Unverified` with reason
   `deployment in progress` if busy; it never reports Healthy/Degraded from a

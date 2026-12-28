@@ -60,4 +60,11 @@ pub trait DeployerPort: Send + Sync {
         let _ = host;
         Err(NodError::internal("reboot not supported for this deployer"))
     }
+
+    /// Returns the durable activation record status when the deployer keeps
+    /// one (used by `exec.status` kind `activation` for restart-safe
+    /// reconciliation).
+    async fn activation_status(&self) -> Result<Option<serde_json::Value>, NodError> {
+        Ok(None)
+    }
 }

@@ -96,6 +96,27 @@ impl LocalCapabilityHandler {
         self
     }
 
+    /// Clears orphaned in-progress journal records left by a previous daemon
+    /// process after restart.
+    ///
+    /// The daemon runtime lock guarantees no operation from the previous
+    /// process still executes inside this process, and side effects with a
+    /// durable activation record are reconciled idempotently by their own
+    /// record/lock. Removing the stale `InProgress` entry lets a replayed
+    /// idempotency key run again instead of failing forever with a conflict.
+    pub async fn recover_interrupted_operations(&self) -> Result<usize, NodError> {
+        if !self.journal_enabled {
+            return Ok(0);
+        }
+        let _guard = self.journal_lock.lock().await;
+        let mut journal = self.journal.load()?;
+        let cleared = journal.clear_in_progress();
+        if cleared > 0 {
+            self.journal.save(&journal)?;
+        }
+        Ok(cleared)
+    }
+
     /// Enables or disables effective-capability enforcement (daemon nodes
     /// enforce; embedded single-shot CLI contexts may opt out).
     pub fn with_enforce_capabilities(mut self, enforce: bool) -> Self {
@@ -708,6 +729,13 @@ impl LocalCapabilityHandler {
                 Ok(json!({
                     "host": host.name,
                     "current_closure": closure.map(|path| path.display().to_string()),
+                }))
+            }
+            "activation" => {
+                let activation = self.ctx.local_deployer().activation_status().await?;
+                Ok(json!({
+                    "host": host.name,
+                    "activation": activation,
                 }))
             }
             "gitops_pull" => {
@@ -1637,6 +1665,46 @@ mod tests {
             .unwrap();
         let second = handler.execute_capability(request, None).await.unwrap();
         assert_eq!(first.result, second.result);
+        assert_eq!(deployer.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn interrupted_in_progress_operation_is_recovered_after_daemon_restart() {
+        let deployer = Arc::new(FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        });
+        let handler = handler(deployer.clone(), &[builtin::EXEC_ACTIVATE], true);
+        let request = CapabilityRequest::new(
+            NodeCapabilityId::parse(builtin::EXEC_ACTIVATE).unwrap(),
+            "target",
+            json!({"host": "target", "closure": "/nix/store/x", "action": "switch"}),
+        )
+        .with_idempotency_key("permit-restart-key");
+        {
+            let mut journal = handler.journal.load().unwrap();
+            let outcome = journal
+                .begin(
+                    &request.operation_id,
+                    &request.idempotency_key,
+                    None,
+                    builtin::EXEC_ACTIVATE,
+                    now(),
+                )
+                .unwrap();
+            assert!(matches!(outcome, JournalOutcome::Accepted(_)));
+            handler.journal.save(&journal).unwrap();
+        }
+        let conflict = handler
+            .execute_capability(request.clone(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(conflict, NodError::Conflict { .. }),
+            "{conflict:?}"
+        );
+        assert_eq!(handler.recover_interrupted_operations().await.unwrap(), 1);
+        let replayed = handler.execute_capability(request, None).await.unwrap();
+        assert_eq!(replayed.result["health"]["verdict"], "healthy");
         assert_eq!(deployer.calls.lock().unwrap().len(), 1);
     }
 

@@ -3538,6 +3538,7 @@ in
         pkgs.gawk
         pkgs.git
         pkgs.nix
+        pkgs.util-linux
       ];
     };
   };

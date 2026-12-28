@@ -3,7 +3,8 @@
 > Gherkin feature specification for the resilient deployment pipeline, rollback
 > engine and fleet orchestration (ADR-003 `003-deployment-state-machine.md`,
 > ADR-005 `005-fleet-concurrency.md`, ADR-071
-> `071-evaluate-once-realize-once.md`, refined by GitOps 2.0 ADRs 076–079:
+> `071-evaluate-once-realize-once.md`, refined by ADR-085 restart-safe
+> activation/rollback and GitOps 2.0 ADRs 076–079:
 > deterministic plans, builder pool/distribution, rollout state/federation and
 > pull permits). Each `Feature` is behavior-observable against **mock adapters** —
 > no real Nix/network is required. Plan/builder/distribution details live in
@@ -57,11 +58,22 @@ Feature: A failing host reverts through an explicit rollback stage
 
   Scenario: switch failure triggers rollback recovery
     Given a host in `Switching`
-    When the switch step reports failure
-    Then the host transitions to `RollbackTriggered`
+    When the switch step reports a genuine failure (e.g. detached
+      `switch-to-configuration` exits non-zero)
+    Then the activation error is typed and the host transitions to `RollbackTriggered`
     When the rollback completes successfully
-    Then the host ends in `RolledBack`
+    Then the profile and `/run/current-system` links are consistent at the
+      restored generation (no split profile/current state)
+    And the host ends in `RolledBack`
     And the outcome is degraded, not `Completed`
+
+  Scenario: activation that restarts the daemon is not reported failed
+    Given an activation unit outlives the calling daemon and completes successfully
+    When the daemon restarts and observes the durable activation record
+    Then the host activation is treated as succeeded (no rollback, no second
+      activation) and a resumed attempt reports health `Unverified`
+    And a profile/current split is repaired only when live consistency proves
+      the target activation already applied
 
   Scenario: verification failure triggers rollback recovery
     Given a host in `Verifying`

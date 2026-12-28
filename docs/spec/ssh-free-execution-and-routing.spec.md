@@ -1,7 +1,8 @@
 # nod — SSH-Free Execution, Capability Routing and Target Lock Specification
 
 > Gherkin feature specification for ADR-067
-> (`../adr/067-ssh-free-execution-capability-routing-and-target-lock.md`):
+> (`../adr/067-ssh-free-execution-capability-routing-and-target-lock.md`),
+> amended by ADR-085 for restart-safe activation/rollback and journal recovery:
 > local node capabilities, optional argv-only `exec.command`, capability
 > routing, Git/source handling, target-side deployment lock and removal of SSH
 > execution/bootstrap. Scenarios are observable against handlers, the router,
@@ -30,6 +31,8 @@ Feature: Every node executes local capabilities without SSH
       `boot` or `reboot`) with closure and progress
     And `exec.rollback` rolls back the local generation
     And `exec.health` observes local health
+    And `exec.status` kind `activation` exposes the durable local activation
+      record, profile/current-system targets and consistency flag
     And no remote shell command is invoked
 
   Scenario: store maintenance via exec.store
@@ -124,6 +127,9 @@ Feature: The engine routes operations to local or remote node capability executo
     And deploy_and_activate serves/pulls the closure via `store.serve`/
       `store.pull` when advertised then invokes `exec.activate` and parses the
       health verdict
+    And a transport/timeout unknown outcome of remote exec.activate is
+      reconciled through `exec.status` kind activation (ADR-085) instead of
+      being marked failed while activation succeeded
     And rollback -> `exec.rollback`, observe_health -> `exec.health`,
       reboot -> `exec.activate` action reboot
     And StorePort methods -> `exec.store` actions
@@ -224,10 +230,66 @@ Feature: Local activation and rollback are serialized by /run/nod/deploy.lock
     Given a closure with bin/switch-to-configuration
     When switch/test/boot activates it
     Then switch/boot update `/nix/var/nix/profiles/system` first
-    And the action runs under the lock (root systemd-run transient unit when
-      available, else privileged/sudo wrapper)
+    And root/systemd activation runs in a detached transient unit
+      (`systemd-run --no-block --collect`) that owns the deployment lock for
+      the whole switch and records its exit status in a durable activation
+      record, while non-root/non-systemd hosts use the privileged/sudo wrapper
     And the closure's activation markers are parsed for touched units
     And a non-zero activation fails with local activation error
+
+  Scenario: detached activation survives daemon/self restart idempotently
+    Given a matching detached activation record is running
+    When a new daemon/caller observes the record
+    Then it waits for the recorded result without starting a second unit or
+      requiring the previous caller process
+    And a matching succeeded record with consistent live links is idempotent
+      and does not activate again
+    And a recorded failure is reported typed (or host.busy for lock
+      contention) and not confused with caller termination
+    And a real NixOS switch is accepted only when profile and
+      `/run/current-system` both match the target closure (boot checks the
+      profile); a profile/current split with current already at the target is
+      repaired by pinning the profile
+    And a stale launch record whose wrapper never started and whose unit is
+      gone is discarded; a unit that ended without a done record may be
+      accepted only if live consistency proves success
+    And a resumed/idempotent activation reports health Unverified because no
+      pre-activation baseline survived the restart
+
+  Scenario: genuine switch failure still rolls back consistently
+    Given detached switch-to-configuration exits non-zero
+    When the local deployer reports the typed activation error
+    Then the profile may have advanced to the failed closure while
+      `/run/current-system` remains on the previous generation
+    And rollback selects the generation before the current profile generation
+      (or the older of the divergent profile/current generations), restores
+      both links and clears/overwrites the failed state
+    And rollback itself uses the detached lock/record flow so restarting the
+      daemon during rollback does not kill the rollback
+    And replaying a completed rollback for the already converged state is a
+      no-op
+
+  Scenario: interrupted capability journal records recover after restart
+    Given the previous daemon left an `InProgress` capability journal record
+    When a new daemon starts under the single runtime lock
+    Then it drops orphaned `InProgress` records before workers start
+    And an idempotent replay with the same key re-executes the capability,
+      relying on the durable activation record/lock (or store-pull journal)
+      to avoid duplicate side effects
+    And completed/failed journal records retain their existing replay
+      semantics
+
+  Scenario: remote exec.activate unknown outcome reconciles idempotently
+    Given a remote exec.activate call fails with transport loss/timeout
+    When the execution router polls the target's `exec.status` kind activation
+    Then a matching running record is awaited, a failed record is returned as
+      a deployment error, and a succeeded record requires the target's
+      consistency flag before returning its health verdict
+    And the router reissues exec.activate only when a new target explicitly
+      reports state `none`, and typed activation refusals are never reconciled
+    And older targets without activation records fall back to checking
+      `current_closure` for switch/test without reporting a succeeded switch
+      as failed
 
   Scenario: health verification is protected by the lock
     Given another process holds the lock
