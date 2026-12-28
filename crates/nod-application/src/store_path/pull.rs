@@ -312,8 +312,9 @@ impl StoreDistributionService {
         );
         let _guard = self.journal_lock.lock().await;
         let mut loaded = journal.load().map_err(journal_io)?;
+        let now_ts = now();
         let outcome = loaded
-            .begin(&operation_id, key, None, "store.pull", now())
+            .begin(&operation_id, key, None, "store.pull", now_ts)
             .map_err(journal_error)?;
         match outcome {
             JournalOutcome::Accepted(_) => {
@@ -360,22 +361,20 @@ impl StoreDistributionService {
                     Ok(PullBegin::Replay(report))
                 }
                 JournalState::Cancelled => Err(StorePathError::Cancelled),
+                // A transient failure must not poison automatic retries for
+                // the retention window: reopen the failed record under the
+                // same idempotency key and re-execute the pull (staging
+                // resume/cleanup still applies to any partial progress).
                 JournalState::Failed => {
-                    if let Some(error) = record.error {
-                        let code = error
-                            .get("code")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("store.unavailable");
-                        let detail = error
-                            .get("detail")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("previous store pull failed");
-                        Err(StorePathError::from_code(code, detail))
-                    } else {
-                        Err(StorePathError::Conflict(format!(
-                            "store pull with idempotency key `{key}` previously failed"
-                        )))
-                    }
+                    loaded
+                        .restart_failed(&operation_id, now_ts)
+                        .map_err(journal_error)?;
+                    journal.save(&loaded).map_err(journal_io)?;
+                    self.active_ops
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(operation_id.clone());
+                    Ok(PullBegin::Proceed(Some(PullJournalKey { operation_id })))
                 }
                 JournalState::InProgress => Err(StorePathError::Busy(format!(
                     "store pull with idempotency key `{key}` is still in progress"

@@ -276,8 +276,13 @@ Feature: Local activation and rollback are serialized by /run/nod/deploy.lock
     And an idempotent replay with the same key re-executes the capability,
       relying on the durable activation record/lock (or store-pull journal)
       to avoid duplicate side effects
-    And completed/failed journal records retain their existing replay
-      semantics
+    And completed journal records replay their recorded result
+    And failed `store.pull` capability journal records are reopened and
+      retried under the same key (normal execute_inner re-authorization and
+      verification still run; completed replay, cancelled replay, live busy
+      and stale resume are preserved; ADR-086)
+    And failed records for other capabilities keep replaying
+      capability.idempotency_replay_failed (ADR-086)
 
   Scenario: remote exec.activate unknown outcome reconciles idempotently
     Given a remote exec.activate call fails with transport loss/timeout

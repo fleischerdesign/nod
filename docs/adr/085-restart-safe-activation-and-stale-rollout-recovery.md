@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-28
 - **Deciders:** maintainers
-- **Refines:** ADR-003 (deployment state machine), ADR-026 (universal target activation), ADR-028 (GitOps reconciler semantics), ADR-029 (health verdicts), ADR-047 (machine interface), ADR-050 (deployment locks), ADR-067 (target lock and local activation), ADR-075 (unified runtime), ADR-078 (rollout state/resume), ADR-079 (target-side pull execution), ADR-084 (store-path distribution)
+- **Refines:** ADR-003 (deployment state machine), ADR-026 (universal target activation), ADR-028 (GitOps reconciler semantics), ADR-029 (health verdicts), ADR-047 (machine interface), ADR-050 (deployment locks), ADR-067 (target lock and local activation), ADR-075 (unified runtime), ADR-078 (rollout state/resume), ADR-079 (target-side pull execution), ADR-084 (store-path distribution); refined by ADR-086 (failed `store.pull` journal retry)
 - **Related:** [ssh-free-execution-and-routing.spec.md](../spec/ssh-free-execution-and-routing.spec.md), [gitops-rollout-state-and-authority.spec.md](../spec/gitops-rollout-state-and-authority.spec.md), [gitops-pull-permits.spec.md](../spec/gitops-pull-permits.spec.md), [deployment-pipeline.spec.md](../spec/deployment-pipeline.spec.md), [store-distribution.md](../operations/store-distribution.md)
 
 ## Context
@@ -96,7 +96,9 @@ records left `InProgress` by the previous process. Such records cannot still
 belong to a live in-process operation; dropping them lets an idempotent
 pull-permit replay run `store.pull`/`exec.activate` again while the durable
 activation record and deployment lock prevent duplicate activation. Completed
-and failed records keep their existing replay/fail semantics.
+records keep their replay semantics; failed `store.pull` records are reopened
+for retry under the same key per ADR-086, while failed records for other
+capabilities keep their fail-closed replay semantics.
 
 ### 4. Remote activation reconciliation
 

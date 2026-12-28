@@ -82,6 +82,14 @@ pub enum JournalError {
     /// A key was reused for a different operation.
     #[error("idempotency key `{0}` was already used for another operation")]
     IdempotencyConflict(String),
+    /// The operation is not in a failed state that may be restarted.
+    #[error("operation `{operation_id}` in state {state:?} cannot be restarted")]
+    InvalidState {
+        /// Operation id.
+        operation_id: String,
+        /// Current state.
+        state: JournalState,
+    },
     /// Invalid input.
     #[error("invalid operation journal input: {0}")]
     InvalidInput(String),
@@ -278,6 +286,43 @@ impl OperationJournal {
         self.update(operation_id, JournalState::Failed, None, Some(error), now)
     }
 
+    /// Reopens a failed record for a retry under the same idempotency key.
+    ///
+    /// Only `JournalState::Failed` may transition back to
+    /// `JournalState::InProgress`. Completed, cancelled, in-progress and
+    /// unknown records are rejected so existing replay/busy semantics stay
+    /// intact. The operation id, idempotency key, peer and capability are
+    /// preserved, recorded result/error are cleared, and the retention window
+    /// restarts at `now`; no duplicate entry is created.
+    pub fn restart_failed(
+        &mut self,
+        operation_id: &str,
+        now: Timestamp,
+    ) -> Result<OperationRecord, JournalError> {
+        let key = self
+            .entries
+            .iter()
+            .find(|(_, record)| record.operation_id == operation_id)
+            .map(|(key, _)| key.clone())
+            .ok_or_else(|| JournalError::NotFound(operation_id.to_string()))?;
+        let record = self
+            .entries
+            .get_mut(&key)
+            .expect("key was found in the same map");
+        if record.state != JournalState::Failed {
+            return Err(JournalError::InvalidState {
+                operation_id: operation_id.to_string(),
+                state: record.state,
+            });
+        }
+        record.state = JournalState::InProgress;
+        record.result = None;
+        record.error = None;
+        record.recorded_at = now;
+        record.expires_at = now + chrono::Duration::seconds(self.retention_secs);
+        Ok(record.clone())
+    }
+
     /// Records a safe-point cancellation with its final state.
     pub fn cancel(
         &mut self,
@@ -409,5 +454,99 @@ mod tests {
             journal.complete("missing", serde_json::json!({}), now()),
             Err(JournalError::NotFound("missing".into()))
         );
+    }
+
+    #[test]
+    fn restart_failed_clears_error_and_refreshes_retention_without_duplicate() {
+        let mut journal = OperationJournal::new(8, 3600);
+        let peer = Some(NodeId::parse_hex(&"a".repeat(64)).unwrap());
+        journal
+            .begin("op-retry", "key-retry", peer, "store.pull", now())
+            .unwrap();
+        journal
+            .fail(
+                "op-retry",
+                serde_json::json!({"code": "store.disk_space"}),
+                now(),
+            )
+            .unwrap();
+        let later = from_unix_secs(1_700_000_100);
+        let restarted = journal.restart_failed("op-retry", later).unwrap();
+        assert_eq!(restarted.state, JournalState::InProgress);
+        assert_eq!(restarted.result, None);
+        assert_eq!(restarted.error, None);
+        assert_eq!(restarted.operation_id, "op-retry");
+        assert_eq!(restarted.idempotency_key, "key-retry");
+        assert_eq!(restarted.peer, peer);
+        assert_eq!(restarted.capability, "store.pull");
+        assert_eq!(restarted.recorded_at, later);
+        assert_eq!(
+            restarted.expires_at,
+            later + chrono::Duration::seconds(3600)
+        );
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal.by_operation_id("op-retry"), Some(&restarted));
+        let duplicate = journal
+            .begin("op-retry", "key-retry", peer, "store.pull", later)
+            .unwrap();
+        match duplicate {
+            JournalOutcome::InProgress(record) => assert_eq!(record, restarted),
+            other => panic!("expected in-progress duplicate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn restart_failed_rejects_completed_cancelled_in_progress_and_unknown() {
+        let mut journal = OperationJournal::new(8, 3600);
+        assert_eq!(
+            journal.restart_failed("missing", now()),
+            Err(JournalError::NotFound("missing".into()))
+        );
+
+        journal
+            .begin("op-running", "key-running", None, "store.pull", now())
+            .unwrap();
+        assert_eq!(
+            journal.restart_failed("op-running", now()),
+            Err(JournalError::InvalidState {
+                operation_id: "op-running".into(),
+                state: JournalState::InProgress,
+            })
+        );
+
+        journal
+            .begin("op-done", "key-done", None, "store.pull", now())
+            .unwrap();
+        let result = serde_json::json!({"ok": true});
+        journal.complete("op-done", result.clone(), now()).unwrap();
+        assert_eq!(
+            journal.restart_failed("op-done", now()),
+            Err(JournalError::InvalidState {
+                operation_id: "op-done".into(),
+                state: JournalState::Completed,
+            })
+        );
+        let completed = journal.by_operation_id("op-done").unwrap();
+        assert_eq!(completed.state, JournalState::Completed);
+        assert_eq!(completed.result, Some(result));
+
+        journal
+            .begin("op-cancelled", "key-cancelled", None, "store.pull", now())
+            .unwrap();
+        let final_state = serde_json::json!({"code": "store.cancelled"});
+        journal
+            .cancel("op-cancelled", final_state.clone(), now())
+            .unwrap();
+        assert_eq!(
+            journal.restart_failed("op-cancelled", now()),
+            Err(JournalError::InvalidState {
+                operation_id: "op-cancelled".into(),
+                state: JournalState::Cancelled,
+            })
+        );
+        let cancelled = journal.by_operation_id("op-cancelled").unwrap();
+        assert_eq!(cancelled.state, JournalState::Cancelled);
+        assert_eq!(cancelled.result, Some(final_state));
+        assert_eq!(journal.len(), 3);
     }
 }

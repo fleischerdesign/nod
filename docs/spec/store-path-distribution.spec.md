@@ -262,7 +262,17 @@ Feature: Pulls verify one pinned closure and import only locally missing paths
     And reusing the key for a different request digest fails store.conflict
     And a live in-progress duplicate returns store.busy; a stale in-progress
       record after crash resumes under the same key while staging remains
-    And a previous failed/cancelled outcome is replayed typed
+    And a previous cancelled outcome is replayed typed as store.cancelled
+    And a previous failed outcome is reopened under the same key and the pull
+      re-executes (staging resume/cleanup applies) instead of replaying the
+      recorded error; completed records still replay idempotent_replay=true
+      (ADR-086)
+    And the outer store.pull capability journal applies the same failed-record
+      reopen only for store.pull; failed records for other capabilities keep
+      replaying capability.idempotency_replay_failed (ADR-086)
+    And executor-local store.pull capability requests derive a deterministic
+      operation id from the local request key, closure, digest and ordered
+      sources so retries are duplicates under the same key (ADR-086)
     And retries (retry_attempts) use bounded exponential backoff (100 ms
       base doubling to a 1 s cap) for retryable source/capacity errors;
       request_timeout_secs bounds lock waits/requests and path_timeout_secs

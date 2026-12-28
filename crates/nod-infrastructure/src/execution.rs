@@ -271,13 +271,14 @@ impl LocalCapabilityHandler {
         }
         let _guard = self.journal_lock.lock().await;
         let mut journal = self.journal.load()?;
+        let now_ts = now();
         let outcome = journal
             .begin(
                 &request.operation_id,
                 &request.idempotency_key,
                 request.peer,
                 request.capability.as_str(),
-                now(),
+                now_ts,
             )
             .map_err(|error| NodError::conflict(error.to_string()))?;
         match outcome {
@@ -294,6 +295,20 @@ impl LocalCapabilityHandler {
                     .result
                     .ok_or_else(|| NodError::internal("completed journal record has no result"))
                     .map(Some),
+                // Only a failed store.pull capability record is retryable
+                // under the same key (ADR-086): reopen it and let normal
+                // execute_inner re-authorize/re-verify and run the pull.
+                // Failed records for every other capability stay fail-closed.
+                JournalState::Failed
+                    if record.capability.as_str() == builtin::STORE_PULL
+                        && request.capability.as_str() == builtin::STORE_PULL =>
+                {
+                    journal
+                        .restart_failed(&request.operation_id, now_ts)
+                        .map_err(|error| NodError::conflict(error.to_string()))?;
+                    self.journal.save(&journal)?;
+                    Ok(None)
+                }
                 JournalState::Failed => {
                     let message = record
                         .error
@@ -1293,6 +1308,7 @@ mod tests {
             ..Default::default()
         };
         env.transports.insert("uds".into());
+        env.transports.insert("iroh".into());
         if config.exec.command.enabled {
             env.features.insert("exec.command".into());
         }
@@ -1325,6 +1341,225 @@ mod tests {
         )
         .with_enforce_capabilities(enforce)
         .with_enforce_policy(false)
+    }
+
+    fn preload_failed_journal_record(
+        handler: &LocalCapabilityHandler,
+        request: &CapabilityRequest,
+        message: &str,
+    ) -> nod_domain::idempotency::OperationRecord {
+        let mut journal = handler.journal.load().unwrap();
+        let outcome = journal
+            .begin(
+                &request.operation_id,
+                &request.idempotency_key,
+                None,
+                request.capability.as_str(),
+                now(),
+            )
+            .unwrap();
+        assert!(matches!(outcome, JournalOutcome::Accepted(_)));
+        journal
+            .fail(
+                &request.operation_id,
+                json!({"code": "store.unavailable", "message": message}),
+                now(),
+            )
+            .unwrap();
+        handler.journal.save(&journal).unwrap();
+        journal
+            .by_operation_id(&request.operation_id)
+            .unwrap()
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn failed_store_pull_journal_record_retries_while_other_capabilities_replay_failed() {
+        let deployer = Arc::new(FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        });
+        let handler = handler(
+            deployer.clone(),
+            &[builtin::STORE_PULL, builtin::EXEC_ACTIVATE],
+            true,
+        );
+        let store_pull = NodeCapabilityId::parse(builtin::STORE_PULL).unwrap();
+        let pull_request = CapabilityRequest::new(
+            store_pull.clone(),
+            "local",
+            json!({
+                "sources": [{
+                    "node_id": "a".repeat(64),
+                    "ticket": "nod-iroh:v1:test"
+                }],
+                "root": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target",
+                "idempotency_key": "gitops-deploy:target-b:path:digest:sources"
+            }),
+        )
+        .with_idempotency_key("gitops-deploy:target-b:path:digest:sources:local-request");
+        let before = preload_failed_journal_record(
+            &handler,
+            &pull_request,
+            "stale recorded store pull failure",
+        );
+
+        // A failed store.pull capability record is reopened under the same
+        // operation id/idempotency key and re-executed through execute_inner
+        // (here it reaches the store service lookup and records the new
+        // failure instead of replaying the stale one).
+        let error = handler
+            .execute_capability(pull_request.clone(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                NodError::Config { detail }
+                    if detail.contains("StoreDistributionService")
+            ),
+            "{error:?}"
+        );
+        let journal = handler.journal.load().unwrap();
+        assert_eq!(journal.len(), 1, "reopen must reuse the journal entry");
+        let record = journal.by_operation_id(&pull_request.operation_id).unwrap();
+        assert_eq!(record.state, JournalState::Failed);
+        assert_eq!(record.operation_id, before.operation_id);
+        assert_eq!(record.idempotency_key, before.idempotency_key);
+        assert_eq!(record.peer, before.peer);
+        assert_eq!(record.capability, builtin::STORE_PULL);
+        assert_eq!(record.result, None);
+        let message = record
+            .error
+            .as_ref()
+            .and_then(|value| value.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            message.contains("StoreDistributionService"),
+            "re-executed failure must come from the new execution: {message}"
+        );
+        assert!(
+            !message.contains("stale recorded store pull failure"),
+            "stale recorded failure must not be replayed: {message}"
+        );
+
+        // Completed store.pull records still replay their recorded result
+        // without executing again.
+        let completed_request = CapabilityRequest::new(store_pull, "local", json!({}))
+            .with_idempotency_key("gitops-deploy:target-b:completed:local-request");
+        let completed_payload = json!({
+            "root": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target",
+            "closure_digest": "b".repeat(64),
+            "paths_total": 1,
+            "paths_imported": 1,
+            "idempotent_replay": true
+        });
+        {
+            let mut journal = handler.journal.load().unwrap();
+            let outcome = journal
+                .begin(
+                    &completed_request.operation_id,
+                    &completed_request.idempotency_key,
+                    None,
+                    builtin::STORE_PULL,
+                    now(),
+                )
+                .unwrap();
+            assert!(matches!(outcome, JournalOutcome::Accepted(_)));
+            journal
+                .complete(
+                    &completed_request.operation_id,
+                    completed_payload.clone(),
+                    now(),
+                )
+                .unwrap();
+            handler.journal.save(&journal).unwrap();
+        }
+        let replayed = handler
+            .execute_capability(completed_request, None)
+            .await
+            .unwrap();
+        assert_eq!(replayed.result, completed_payload);
+        assert_eq!(replayed.duration_ms, Some(0));
+
+        // Failed records for other capabilities remain fail-closed replays.
+        let activate = NodeCapabilityId::parse(builtin::EXEC_ACTIVATE).unwrap();
+        let activate_request = CapabilityRequest::new(
+            activate,
+            "target",
+            json!({"host": "target", "closure": "/nix/store/x", "action": "switch"}),
+        )
+        .with_idempotency_key("gitops-deploy:target-b:activate");
+        preload_failed_journal_record(&handler, &activate_request, "recorded activate failure");
+        let error = handler
+            .execute_capability(activate_request, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                NodError::Capability { code, detail }
+                    if code.as_str() == "capability.idempotency_replay_failed"
+                        && detail.contains("recorded activate failure")
+            ),
+            "{error:?}"
+        );
+        assert!(
+            deployer.calls.lock().unwrap().is_empty(),
+            "failed capability replay must not execute"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_store_pull_reopen_still_enforces_policy() {
+        use nod_domain::governance::PolicyDocument;
+        let deployer = Arc::new(FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        });
+        let policy = PolicySet::from_document(
+            PolicyDocument::from_toml_str("version = 1\ndefault = \"deny\"\n").unwrap(),
+        );
+        let policy_slot = Arc::new(std::sync::RwLock::new(Some(Arc::new(policy))));
+        let handler = handler(deployer, &[builtin::STORE_PULL], true)
+            .with_enforce_policy(true)
+            .with_policy_slot(policy_slot);
+        let pull_request = CapabilityRequest::new(
+            NodeCapabilityId::parse(builtin::STORE_PULL).unwrap(),
+            "local",
+            json!({
+                "sources": [{
+                    "node_id": "a".repeat(64),
+                    "ticket": "nod-iroh:v1:test"
+                }],
+                "root": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target"
+            }),
+        )
+        .with_idempotency_key("gitops-deploy:target-b:policy:local-request");
+        preload_failed_journal_record(&handler, &pull_request, "stale policy failure");
+        let error = handler
+            .execute_capability(pull_request.clone(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                NodError::Policy { code, .. } if code.as_str() == "policy.denied"
+            ),
+            "{error:?}"
+        );
+        let journal = handler.journal.load().unwrap();
+        let record = journal.by_operation_id(&pull_request.operation_id).unwrap();
+        assert_eq!(record.state, JournalState::Failed);
+        let message = record
+            .error
+            .as_ref()
+            .and_then(|value| value.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            message.contains("policy refused") && !message.contains("stale policy failure"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

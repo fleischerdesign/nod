@@ -186,8 +186,10 @@ connection and retries once on a fresh connection.
    separators in the journal id) replays a completed report
    (`idempotent_replay=true`), rejects a different request with
    `store.conflict`, returns `store.busy` for a live duplicate, resumes a
-   stale in-progress record, and replays recorded failure/cancellation
-   outcomes. CLI pull binds a Ctrl-C cancellation token into the operations
+   stale in-progress record, replays a recorded cancellation outcome, and
+   reopens a failed record to retry under the same idempotency key (ADR-086;
+   completed/cancelled replay and live/stale in-progress semantics unchanged).
+   CLI pull binds a Ctrl-C cancellation token into the operations
    context; MCP has no external transport cancel trigger, so its pull uses a
    fresh token that is never externally cancelled. Retries (`retry_attempts`)
    use bounded exponential backoff (100 ms base doubling to a 1 s cap) for
@@ -652,6 +654,10 @@ No compatibility shims are provided:
   code/wire/schemas are gone.
 - Limits are explicit: Lix-tested/CppNix untested, optional heavy VM, no WAN
   benchmark, source export cost and best-effort GC-root cleanup unchanged.
+- Failed `store.pull` journal records are retryable under the same key at the
+  inner pull and outer capability layers per ADR-086; completed/cancelled
+  replay, in-progress busy/stale-resume and fail-closed failed replay for
+  other capabilities are preserved.
 
 ## Rejected alternatives
 

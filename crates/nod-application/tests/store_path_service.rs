@@ -27,7 +27,7 @@ use nod_domain::errors::NodError;
 use nod_domain::event::Event;
 use nod_domain::governance::{PolicyDocument, PolicySet};
 use nod_domain::host::{BuilderHost, HostEntity};
-use nod_domain::idempotency::OperationJournal;
+use nod_domain::idempotency::{JournalState, OperationJournal};
 use nod_domain::identity::{NodeId, NodeKeypair};
 use nod_domain::ports::approval_store::{
     validate_approval, Approval, ApprovalCheck, ApprovalError, ApprovalStorePort,
@@ -38,11 +38,11 @@ use nod_domain::ports::evaluator::EvaluatorPort;
 use nod_domain::ports::events::EventSink;
 use nod_domain::ports::identity::OperationJournalPort;
 use nod_domain::ports::store_path::{
-    StoreClosureStream, StorePathChunkStream, StorePathGcLeasePort, StorePathListStream,
-    StorePathLockGuard, StorePathLockPort, StorePathManifestStream, StorePathNixPort,
-    StorePathPorts, StorePathScratchFile, StorePathScratchPort, StorePathServePort,
-    StorePathServiceLimits, StorePathSourceIdentityPort, StorePathSourcePort, StorePathStagingPort,
-    StorePathStatePort,
+    StoreClosureStream, StorePathChunkStream, StorePathDistributionPort, StorePathGcLeasePort,
+    StorePathListStream, StorePathLockGuard, StorePathLockPort, StorePathManifestStream,
+    StorePathNixPort, StorePathPorts, StorePathScratchFile, StorePathScratchPort,
+    StorePathServePort, StorePathServiceLimits, StorePathSourceIdentityPort, StorePathSourcePort,
+    StorePathStagingPort, StorePathStatePort,
 };
 use nod_domain::store_path::path::{path_hash_key, store_path_fingerprint, NixSha256};
 use nod_domain::store_path::{
@@ -5054,13 +5054,15 @@ async fn gc_leases_guard_export_import_windows_and_failures_clean_up() {
 }
 
 #[tokio::test]
-async fn cancelled_and_failed_pull_replay_journal_outcome_without_refetch() {
+async fn cancelled_pull_replays_and_failed_pull_retries_under_same_key() {
     let source = NodeKit::new(1);
     let target = NodeKit::new(2);
     let (_base, root) = normal_fixture(&source);
     let source_service = publish_source(&source, target.node_id, &root).await;
+    let summary = source_service.closure_summary(&root).await.unwrap();
+    let digest_hex = summary.closure_digest.to_hex();
     let source_port = Arc::new(FakeSourcePort::new(target.node_id));
-    source_port.add_server(source.node_id, source_service);
+    source_port.add_server(source.node_id, source_service.clone());
     let target_service = target.target_service_for(&source_port);
     let ticket = format!("fake-ticket-{}", source.node_id);
 
@@ -5089,33 +5091,156 @@ async fn cancelled_and_failed_pull_replay_journal_outcome_without_refetch() {
     assert_eq!(replay.code(), "store.cancelled");
     assert_eq!(source_port.calls().len(), calls_after_cancel);
 
-    // Failed pull (disk preflight) records the failure; replaying the same key
-    // returns the recorded typed failure without fetching.
+    // A deterministic GitOps-style key: failed disk preflight records Failed,
+    // then fixing free space and retrying the same key must reopen/re-execute
+    // the pull and import instead of replaying the stale error.
     let target2 = NodeKit::new(3);
     let target2_service = target2.target_service_for(&source_port);
     target2.nix.set_available(1);
+    let path_token = path_hash_key(&root).unwrap();
+    let deterministic_key = format!(
+        "gitops-deploy:target-b:{path_token}:{}:{}",
+        &digest_hex[..16],
+        source.node_id.to_hex()
+    );
     let fail_request = StoreClosurePullRequest {
         sources: vec![source_option(source.node_id, &ticket)],
         root: root.clone(),
-        closure_digest: None,
-        idempotency_key: Some("fail-replay".into()),
+        closure_digest: Some(summary.closure_digest),
+        idempotency_key: Some(deterministic_key.clone()),
     };
+    let calls_before_fail = source_port.calls().len();
     let err = target2_service
         .pull_closure(fail_request.clone())
         .await
         .err()
         .unwrap();
     assert_eq!(err.code(), "store.disk_space");
-    let calls_after_fail = source_port.calls().len();
+    assert_eq!(source_port.calls().len(), calls_before_fail);
+    let failed_journal = target2.journal.load().unwrap();
+    let failed_record = failed_journal
+        .by_key(None, &deterministic_key)
+        .expect("failed pull journal record");
+    assert_eq!(failed_record.state, JournalState::Failed);
+    let failed_operation_id = failed_record.operation_id.clone();
+
     target2.nix.set_available(u64::MAX);
-    let replay = target2_service
-        .pull_closure(fail_request)
+    let retried = target2_service
+        .pull_closure(fail_request.clone())
+        .await
+        .unwrap();
+    assert!(!retried.idempotent_replay);
+    assert_eq!(retried.root, root);
+    assert_eq!(retried.closure_digest, summary.closure_digest);
+    assert_eq!(retried.paths_imported, 2);
+    assert_eq!(target2.nix.import_order().len(), 2);
+    assert!(
+        source_port.calls().len() > calls_before_fail,
+        "failed pull retry must re-execute and fetch from the source"
+    );
+    let completed_journal = target2.journal.load().unwrap();
+    let completed_record = completed_journal
+        .by_key(None, &deterministic_key)
+        .expect("completed pull journal record");
+    assert_eq!(completed_record.state, JournalState::Completed);
+    assert_eq!(completed_record.operation_id, failed_operation_id);
+    assert_eq!(
+        completed_journal.len(),
+        1,
+        "reopen must not duplicate entries"
+    );
+
+    // After completion the same key still replays without refetching.
+    let calls_after_retry = source_port.calls().len();
+    let replay = target2_service.pull_closure(fail_request).await.unwrap();
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.paths_imported, retried.paths_imported);
+    assert_eq!(replay.closure_digest, retried.closure_digest);
+    assert_eq!(source_port.calls().len(), calls_after_retry);
+
+    // A stale InProgress record with no active in-process operation resumes
+    // under the same key.
+    let target3 = NodeKit::new(4);
+    let target3_service = target3.target_service_for(&source_port);
+    let stale_key = "gitops-pull:stale-in-progress";
+    let stale_request = StoreClosurePullRequest {
+        sources: vec![source_option(source.node_id, &ticket)],
+        root: root.clone(),
+        closure_digest: None,
+        idempotency_key: Some(stale_key.into()),
+    };
+    let stale_digest = stale_request.request_digest().unwrap();
+    let stale_operation_id = format!(
+        "store_pull:{}",
+        ArtifactHash::of_bytes(format!("{stale_key}\0{}", stale_digest.to_hex()).as_bytes())
+            .to_hex()
+    );
+    {
+        let mut journal = target3.journal.load().unwrap();
+        let outcome = journal
+            .begin(&stale_operation_id, stale_key, None, "store.pull", now())
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            nod_domain::idempotency::JournalOutcome::Accepted(_)
+        ));
+        target3.journal.save(&journal).unwrap();
+    }
+    let resumed = target3_service.pull_closure(stale_request).await.unwrap();
+    assert!(!resumed.idempotent_replay);
+    assert_eq!(resumed.paths_imported, 2);
+    let resumed_journal = target3.journal.load().unwrap();
+    assert_eq!(
+        resumed_journal.by_key(None, stale_key).unwrap().state,
+        JournalState::Completed
+    );
+
+    // A live in-progress pull returns store.busy for the same key and then
+    // replays its completed report after finishing.
+    let target4 = NodeKit::new(5);
+    let live_port = Arc::new(FakeSourcePort::new(target.node_id));
+    live_port.add_server(source.node_id, source_service);
+    live_port.set_manifest_delay(Duration::from_millis(200));
+    let target4_service = target4.target_service_for(&live_port);
+    let live_key = "gitops-deploy:target-live:in-progress";
+    let live_request = StoreClosurePullRequest {
+        sources: vec![source_option(source.node_id, &ticket)],
+        root: root.clone(),
+        closure_digest: None,
+        idempotency_key: Some(live_key.into()),
+    };
+    let first = {
+        let service = target4_service.clone();
+        let request = live_request.clone();
+        tokio::spawn(async move { service.pull_closure(request).await })
+    };
+    let mut saw_in_progress = false;
+    for _ in 0..200 {
+        if target4
+            .journal
+            .load()
+            .unwrap()
+            .by_key(None, live_key)
+            .is_some_and(|record| record.state == JournalState::InProgress)
+        {
+            saw_in_progress = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(saw_in_progress, "first pull must be recorded in progress");
+    let busy = target4_service
+        .pull_closure(live_request.clone())
         .await
         .err()
         .unwrap();
-    assert_eq!(replay.code(), "store.disk_space");
-    assert_eq!(source_port.calls().len(), calls_after_fail);
-    assert!(target2.nix.import_order().is_empty());
+    assert_eq!(busy.code(), "store.busy");
+    let first_report = first.await.unwrap().unwrap();
+    assert!(!first_report.idempotent_replay);
+    assert_eq!(first_report.paths_imported, 2);
+    let live_replay = target4_service.pull_closure(live_request).await.unwrap();
+    assert!(live_replay.idempotent_replay);
+    assert_eq!(live_replay.paths_imported, first_report.paths_imported);
 }
 
 #[tokio::test]

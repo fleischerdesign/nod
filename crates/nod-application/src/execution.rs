@@ -608,18 +608,21 @@ impl ExecutionRouter {
         idempotency_key: &str,
     ) -> Result<(), NodError> {
         let pull = NodeCapabilityId::parse(builtin::STORE_PULL).expect("builtin capability id");
+        let request_key = format!("{idempotency_key}:local-request");
+        let mut request = CapabilityRequest::new(
+            pull,
+            "local".to_string(),
+            store_pull_arguments(sources, closure, digest, idempotency_key),
+        )
+        .with_idempotency_key(request_key.clone())
+        .with_actor_chain(self.actor_chain.clone());
+        // Derive the outer capability operation id from the deterministic
+        // request material so retries are journal duplicates and can reopen a
+        // failed store.pull record instead of conflicting on a fresh uuid.
+        request.operation_id = local_pull_operation_id(&request_key, closure, digest, sources);
         let result = self
             .local()
-            .execute_capability(
-                CapabilityRequest::new(
-                    pull,
-                    "local".to_string(),
-                    store_pull_arguments(sources, closure, digest, idempotency_key),
-                )
-                .with_idempotency_key(format!("{idempotency_key}:local-request"))
-                .with_actor_chain(self.actor_chain.clone()),
-                None,
-            )
+            .execute_capability(request, None)
             .await
             .map_err(|error| {
                 NodError::capability(
@@ -1644,6 +1647,29 @@ fn sources_idempotency_token(sources: &[StoreClosureSource]) -> String {
     ArtifactHash::of_bytes(&material).to_hex()[..16].to_string()
 }
 
+fn local_pull_operation_id(
+    request_key: &str,
+    closure: &str,
+    digest: &str,
+    sources: &[StoreClosureSource],
+) -> String {
+    let mut material = Vec::new();
+    for part in [request_key, closure, digest] {
+        material.extend_from_slice(part.as_bytes());
+        material.push(0);
+    }
+    for source in sources {
+        material.extend_from_slice(source.node_id.to_hex().as_bytes());
+        material.push(0);
+        material.extend_from_slice(source.source_ticket.as_bytes());
+        material.push(0);
+    }
+    format!(
+        "store_pull_local:{}",
+        ArtifactHash::of_bytes(&material).to_hex()
+    )
+}
+
 fn store_pull_arguments(
     sources: &[StoreClosureSource],
     root: &str,
@@ -2223,6 +2249,8 @@ mod tests {
     struct ScriptedState {
         descriptor: NodeDescriptor,
         calls: Mutex<Vec<(String, Value)>>,
+        request_identities: Mutex<Vec<(String, String, String)>>,
+        failures: Mutex<std::collections::HashMap<String, usize>>,
         responses: Mutex<std::collections::HashMap<String, Value>>,
     }
 
@@ -2231,6 +2259,8 @@ mod tests {
             Arc::new(Self {
                 descriptor: descriptor(caps),
                 calls: Mutex::new(Vec::new()),
+                request_identities: Mutex::new(Vec::new()),
+                failures: Mutex::new(std::collections::HashMap::new()),
                 responses: Mutex::new(
                     responses
                         .iter()
@@ -2240,11 +2270,39 @@ mod tests {
             })
         }
 
+        fn fail_next(&self, capability: &str, count: usize) {
+            self.failures
+                .lock()
+                .unwrap()
+                .insert(capability.to_string(), count);
+        }
+
         fn record(&self, request: &CapabilityRequest) -> Result<CapabilityResult, NodError> {
             self.calls.lock().unwrap().push((
                 request.capability.as_str().to_string(),
                 request.arguments.clone(),
             ));
+            self.request_identities.lock().unwrap().push((
+                request.capability.as_str().to_string(),
+                request.operation_id.clone(),
+                request.idempotency_key.clone(),
+            ));
+            let failing = {
+                let mut failures = self.failures.lock().unwrap();
+                match failures.get_mut(request.capability.as_str()) {
+                    Some(remaining) if *remaining > 0 => {
+                        *remaining -= 1;
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if failing {
+                return Err(NodError::capability(
+                    "store.disk_space",
+                    "scripted transient pull failure",
+                ));
+            }
             let response = self
                 .responses
                 .lock()
@@ -2294,6 +2352,58 @@ mod tests {
             _peer: &nod_domain::host::NodePeer,
         ) -> Result<NodeDescriptor, NodError> {
             Ok(self.0.descriptor.clone())
+        }
+    }
+
+    struct RetryingPullRemote {
+        descriptor: NodeDescriptor,
+        calls: Mutex<Vec<(String, Value)>>,
+        remaining_failures: Mutex<usize>,
+        result: Value,
+    }
+
+    impl RetryingPullRemote {
+        fn new(failures: usize, result: Value) -> Arc<Self> {
+            Arc::new(Self {
+                descriptor: descriptor(&["store.pull"]),
+                calls: Mutex::new(Vec::new()),
+                remaining_failures: Mutex::new(failures),
+                result,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl RemoteNodePort for RetryingPullRemote {
+        async fn execute_capability(
+            &self,
+            _peer: &nod_domain::host::NodePeer,
+            request: CapabilityRequest,
+            _progress: Option<CapabilityProgressCallback>,
+        ) -> Result<CapabilityResult, NodError> {
+            self.calls.lock().unwrap().push((
+                request.capability.as_str().to_string(),
+                request.arguments.clone(),
+            ));
+            let mut remaining = self.remaining_failures.lock().unwrap();
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err(NodError::capability(
+                    "store.disk_space",
+                    "simulated transient pull failure",
+                ));
+            }
+            Ok(CapabilityResult {
+                result: self.result.clone(),
+                duration_ms: None,
+            })
+        }
+
+        async fn descriptor(
+            &self,
+            _peer: &nod_domain::host::NodePeer,
+        ) -> Result<NodeDescriptor, NodError> {
+            Ok(self.descriptor.clone())
         }
     }
 
@@ -2557,6 +2667,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deployment_retry_reuses_deterministic_pull_key_after_failure() {
+        let builder_id = "b".repeat(64);
+        let executor_id = "e".repeat(64);
+        let local_state = ScriptedState::new(&["store.serve", "store.pull"], &[]);
+        let remote = RetryingPullRemote::new(1, pull_response(CLOSURE, DIGEST_B));
+        let router =
+            ExecutionRouter::new(Arc::new(ScriptedLocal(local_state.clone())), remote.clone())
+                .with_local_node_config(trust_node_config(&[&builder_id], Some(&executor_id)));
+        let mut target = HostEntity::new("target", "nod-iroh:v1:ticket", false);
+        target.nod_config.node = Some(trust_node_config(&[&builder_id], None));
+        let closure = RealizedClosure {
+            target: "target".into(),
+            path: CLOSURE.into(),
+            provenance: Some(provenance(
+                "builder",
+                &builder_id,
+                "ticket-builder",
+                CLOSURE,
+                DIGEST_B,
+            )),
+        };
+
+        let first_error = router
+            .distribute_closure(&target, &closure)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&first_error, NodError::Capability { code, detail }
+                if code == "capability.precondition"
+                    && detail.contains("simulated transient pull failure")),
+            "{first_error:?}"
+        );
+
+        router.distribute_closure(&target, &closure).await.unwrap();
+        let calls = remote.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "store.pull");
+        assert_eq!(calls[1].0, "store.pull");
+        let first_key = calls[0].1["idempotency_key"]
+            .as_str()
+            .expect("deterministic pull key");
+        let second_key = calls[1].1["idempotency_key"]
+            .as_str()
+            .expect("deterministic pull key");
+        assert_eq!(first_key, second_key);
+        assert!(
+            first_key.starts_with("gitops-deploy:target:"),
+            "key: {first_key}"
+        );
+        assert!(first_key.contains(&DIGEST_B[..16]), "key: {first_key}");
+        assert_eq!(calls[0].1["sources"], calls[1].1["sources"]);
+        assert_eq!(calls[0].1["root"], calls[1].1["root"]);
+        assert_eq!(calls[0].1["closure_digest"], calls[1].1["closure_digest"]);
+        assert!(local_state.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn distribution_falls_back_to_executor_pull_and_serve() {
         let builder_id = "b".repeat(64);
         let executor_id = "e".repeat(64);
@@ -2600,6 +2767,82 @@ mod tests {
         let remote_calls = remote_state.calls.lock().unwrap();
         assert_eq!(remote_calls.len(), 1);
         assert_eq!(remote_calls[0].1["sources"][0]["ticket"], "ticket-executor");
+        assert_eq!(remote_calls[0].1["closure_digest"], DIGEST_B);
+    }
+
+    #[tokio::test]
+    async fn executor_local_pull_retry_reuses_deterministic_operation_and_key() {
+        let builder_id = "b".repeat(64);
+        let executor_id = "e".repeat(64);
+        let local_state = ScriptedState::new(
+            &["store.serve", "store.pull"],
+            &[
+                ("store.pull", pull_response(CLOSURE, DIGEST_B)),
+                (
+                    "store.serve",
+                    serve_response(CLOSURE, DIGEST_B, &executor_id, "ticket-executor"),
+                ),
+            ],
+        );
+        local_state.fail_next("store.pull", 1);
+        let remote_state = ScriptedState::new(
+            &["store.pull"],
+            &[("store.pull", pull_response(CLOSURE, DIGEST_B))],
+        );
+        let router = ExecutionRouter::new(
+            Arc::new(ScriptedLocal(local_state.clone())),
+            Arc::new(ScriptedRemote(remote_state.clone())),
+        )
+        .with_local_node_config(trust_node_config(&[&builder_id], Some(&executor_id)));
+        let mut target = HostEntity::new("target", "nod-iroh:v1:ticket", false);
+        target.nod_config.node = Some(trust_node_config(&[&executor_id], None));
+        let closure = RealizedClosure {
+            target: "target".into(),
+            path: CLOSURE.into(),
+            provenance: Some(provenance(
+                "builder",
+                &builder_id,
+                "ticket-builder",
+                CLOSURE,
+                DIGEST_B,
+            )),
+        };
+
+        let first_error = router
+            .distribute_closure(&target, &closure)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&first_error, NodError::Capability { code, detail }
+                if code == "capability.precondition"
+                    && detail.contains("scripted transient pull failure")),
+            "{first_error:?}"
+        );
+        assert!(remote_state.calls.lock().unwrap().is_empty());
+
+        router.distribute_closure(&target, &closure).await.unwrap();
+        let identities = local_state.request_identities.lock().unwrap();
+        let pull_requests: Vec<&(String, String, String)> = identities
+            .iter()
+            .filter(|(capability, _, _)| capability == "store.pull")
+            .collect();
+        assert_eq!(pull_requests.len(), 2);
+        assert_eq!(pull_requests[0].1, pull_requests[1].1);
+        assert_eq!(pull_requests[0].2, pull_requests[1].2);
+        assert!(
+            pull_requests[0].1.starts_with("store_pull_local:"),
+            "operation_id: {}",
+            pull_requests[0].1
+        );
+        assert!(
+            pull_requests[0].2.starts_with("gitops-pull:")
+                && pull_requests[0].2.ends_with(":local-request"),
+            "idempotency_key: {}",
+            pull_requests[0].2
+        );
+        let remote_calls = remote_state.calls.lock().unwrap();
+        assert_eq!(remote_calls.len(), 1);
+        assert_eq!(remote_calls[0].0, "store.pull");
         assert_eq!(remote_calls[0].1["closure_digest"], DIGEST_B);
     }
 
