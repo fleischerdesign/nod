@@ -649,6 +649,7 @@ impl SyncReconcilerUseCase {
         let mut reports = Vec::new();
         let mut plan = Vec::new();
         let mut target_plans = Vec::<GitOpsTargetPlan>::new();
+        let mut observed_at_target = HashMap::<String, String>::new();
         for inspection in inspections {
             let host = inspection.host.clone();
             let execution = if host
@@ -727,6 +728,12 @@ impl SyncReconcilerUseCase {
                 Reachability::Reachable => {
                     if !options.dry_run {
                         state.observe_reachable(&host.name, now);
+                    }
+                    if let Declared::Closure(declared) = &inspection.declared {
+                        if inspection.current.as_ref() == Some(&declared.out_path) {
+                            observed_at_target
+                                .insert(host.name.clone(), declared.out_path.display().to_string());
+                        }
                     }
                     match &inspection.declared {
                         Declared::Closure(declared) => {
@@ -978,6 +985,64 @@ impl SyncReconcilerUseCase {
             changed_hosts = remaining;
         }
 
+        // Reconcile saved rollout host entries for hosts observed at the target
+        // closure during a resume. A host that finished (or was already)
+        // matching while the daemon was down is not in `changed_hosts`, so
+        // without this it would keep a stale `prepared`/`failed` entry, old
+        // closure and missing health forever. Re-probe health fresh here so an
+        // incomplete rollout can establish `last_verified_rev` immediately
+        // once every host is healthy instead of waiting for HEALTH_REFRESH_SECS.
+        if resume_state.is_some() && !options.dry_run {
+            let timestamp = nod_domain::time::now();
+            if let Some(saved) = resume_state.as_mut() {
+                for saved_host in saved.hosts.keys().cloned().collect::<Vec<_>>() {
+                    let Some(target_closure) = observed_at_target.get(&saved_host).cloned() else {
+                        continue;
+                    };
+                    let Some(host) = hosts.iter().find(|host| host.name == saved_host) else {
+                        continue;
+                    };
+                    let verdict = match self.ctx.deployer_for(host).observe_health(host).await {
+                        Ok(verdict) => verdict,
+                        Err(error) => HealthVerdict::Unverified {
+                            reason: error.to_string(),
+                        },
+                    };
+                    state.record_health(&saved_host, verdict.clone(), now);
+                    let prior_state = saved
+                        .hosts
+                        .get(&saved_host)
+                        .map(|entry| entry.state)
+                        .unwrap_or(GitOpsHostRolloutState::Pending);
+                    let settled_state = if prior_state == GitOpsHostRolloutState::Unchanged {
+                        GitOpsHostRolloutState::Unchanged
+                    } else {
+                        GitOpsHostRolloutState::Deployed
+                    };
+                    saved.set_host_state(
+                        &saved_host,
+                        settled_state,
+                        Some(target_closure.clone()),
+                        Some(target_closure.clone()),
+                        None,
+                        Some(verdict.clone()),
+                        timestamp,
+                    );
+                    if let Some(report) =
+                        reports.iter_mut().find(|report| report.host == saved_host)
+                    {
+                        report.health = Some(verdict);
+                    } else {
+                        reports.push(
+                            SyncHostReport::new(saved_host, SyncHostResult::Unchanged)
+                                .with_detail("resumed: host already at target")
+                                .with_health(Some(verdict)),
+                        );
+                    }
+                }
+            }
+        }
+
         if options.dry_run {
             for host in &changed_hosts {
                 reports.push(SyncHostReport::new(
@@ -1091,7 +1156,7 @@ impl SyncReconcilerUseCase {
             // probe round, not another evaluation. The marker is created only
             // from a complete, fresh observation.
             let mut problems = Vec::new();
-            if !options.dry_run && state.verification_is_due(now) {
+            if !options.dry_run && (resume_state.is_some() || state.verification_is_due(now)) {
                 problems = VerifyFleetUseCase::new(self.ctx.clone())
                     .observe_stale(&hosts, &mut state, now)
                     .await?;
@@ -1286,7 +1351,7 @@ impl SyncReconcilerUseCase {
         // Hosts that did not change were not observed by this deployment;
         // refresh them before the fleet-wide marker is considered.
         let mut problems = Vec::new();
-        if applied && state.verification_is_due(now) {
+        if applied && (resume_state.is_some() || state.verification_is_due(now)) {
             problems = VerifyFleetUseCase::new(self.ctx.clone())
                 .observe_stale(&hosts, &mut state, now)
                 .await?;
@@ -3292,6 +3357,263 @@ effect = "deny"
             .await
             .unwrap();
         *report.gitops_plan.expect("dry-run plan")
+    }
+
+    struct HealthDeployer {
+        closures: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        deployed: std::sync::Mutex<Vec<String>>,
+        observed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl HealthDeployer {
+        fn new(closures: &[(&str, &str)]) -> Arc<Self> {
+            Arc::new(Self {
+                closures: std::sync::Mutex::new(
+                    closures
+                        .iter()
+                        .map(|(host, closure)| ((*host).to_string(), (*closure).to_string()))
+                        .collect(),
+                ),
+                deployed: std::sync::Mutex::new(Vec::new()),
+                observed: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn deployed(&self) -> Vec<String> {
+            self.deployed.lock().unwrap().clone()
+        }
+
+        fn observed(&self) -> Vec<String> {
+            self.observed.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl DeployerPort for HealthDeployer {
+        async fn check_reachability(&self, _: &HostEntity) -> Result<bool, NodError> {
+            Ok(true)
+        }
+
+        async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError> {
+            Ok(self
+                .closures
+                .lock()
+                .unwrap()
+                .get(&host.name)
+                .map(PathBuf::from))
+        }
+
+        async fn deploy_and_activate(
+            &self,
+            host: &HostEntity,
+            closure: &Path,
+            _action: &str,
+            _verbose: bool,
+        ) -> Result<DeploymentReport, NodError> {
+            self.deployed.lock().unwrap().push(host.name.clone());
+            self.closures
+                .lock()
+                .unwrap()
+                .insert(host.name.clone(), closure.display().to_string());
+            Ok(DeploymentReport::healthy())
+        }
+
+        async fn rollback(&self, _: &HostEntity) -> Result<(), NodError> {
+            Ok(())
+        }
+
+        async fn observe_health(&self, host: &HostEntity) -> Result<HealthVerdict, NodError> {
+            self.observed.lock().unwrap().push(host.name.clone());
+            Ok(HealthVerdict::Healthy)
+        }
+    }
+
+    fn matching_rollout_state(
+        plan: &GitOpsPlan,
+        overrides: impl FnOnce(&mut GitOpsRolloutState),
+    ) -> GitOpsRolloutState {
+        let now = nod_domain::time::now();
+        let mut state = GitOpsRolloutState::from_plan(plan, now);
+        state.phase = GitOpsRolloutPhase::Activating;
+        state.wave_index = 1;
+        for target in &plan.targets {
+            state.build_results.insert(
+                target.host.clone(),
+                nod_domain::rollout::GitOpsBuildResult {
+                    target: target.host.clone(),
+                    state: nod_domain::rollout::GitOpsBuildResultState::Succeeded,
+                    closure_path: target.target_closure.clone(),
+                    provenance: None,
+                    failure: None,
+                },
+            );
+        }
+        overrides(&mut state);
+        state
+    }
+
+    fn resume_sync_state(now: u64) -> SyncState {
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_deployed("bbb");
+        state.last_verified_rev = None;
+        // A recent refresh timestamp means the normal idle refresh path is not
+        // due; resume must still verify freshly and set the marker.
+        state.last_verification_at = Some(now);
+        for host in ["a", "b"] {
+            state.observe_reachable(host, now);
+            state.record_health(
+                host,
+                HealthVerdict::Unverified {
+                    reason: "stale verdict".to_string(),
+                },
+                now,
+            );
+        }
+        state
+    }
+
+    async fn run_resume_reconciliation(
+        saved: GitOpsRolloutState,
+        state: SyncState,
+        deployer: Arc<HealthDeployer>,
+    ) -> (
+        SyncReport,
+        GitOpsRolloutState,
+        Option<SyncState>,
+        Arc<MemoryRolloutStore>,
+    ) {
+        let options = two_host_options();
+        let rollout_store = MemoryRolloutStore::new(Some(saved));
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        let saved_sync = Arc::new(std::sync::Mutex::new(None::<SyncState>));
+        let saved_sync_save = saved_sync.clone();
+        let mut sync_store = MockState::new();
+        sync_store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        sync_store.expect_save().returning(move |state| {
+            *saved_sync_save.lock().unwrap() = Some(state.clone());
+            Ok(())
+        });
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator.expect_realize_closures().times(0);
+        evaluator.expect_build_toplevel().times(0);
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), deployer.clone(), deployer)
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(sync_store))
+                .with_gitops_rollout(rollout_store.clone()),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async { Ok(two_hosts()) })
+            .await
+            .unwrap();
+        let stored = rollout_store.get().expect("persisted rollout state");
+        let saved_state = saved_sync.lock().unwrap().clone();
+        (report, stored, saved_state, rollout_store)
+    }
+
+    #[tokio::test]
+    async fn resumed_rollout_reconciles_prepared_host_at_target_and_deploys_remaining() {
+        let options = two_host_options();
+        let saved_plan = compute_two_host_plan(&options).await;
+        let saved = matching_rollout_state(&saved_plan, |state| {
+            let a = state.hosts.get_mut("a").unwrap();
+            a.state = GitOpsHostRolloutState::Prepared;
+            a.current_closure = Some("/nix/store/old".into());
+            a.detail = Some("stale prepared".into());
+            let b = state.hosts.get_mut("b").unwrap();
+            b.state = GitOpsHostRolloutState::Prepared;
+            b.current_closure = Some("/nix/store/old".into());
+        });
+        let deployer = HealthDeployer::new(&[("a", "/nix/store/a-new"), ("b", "/nix/store/old")]);
+        let (report, stored, saved_state, _store) =
+            run_resume_reconciliation(saved, resume_sync_state(now_secs()), deployer.clone()).await;
+
+        assert!(report.applied, "{report:?}");
+        assert!(
+            report.verified,
+            "resume must refresh health and set marker: {report:?}"
+        );
+        assert_eq!(deployer.deployed(), vec!["b".to_string()]);
+        assert_eq!(
+            deployer.observed(),
+            vec!["a".to_string()],
+            "already-matching resumed host is probed fresh; deployed host health comes from activation"
+        );
+        let saved_state = saved_state.expect("sync state saved");
+        assert_eq!(saved_state.last_verified_rev.as_deref(), Some("bbb"));
+        assert!(matches!(
+            saved_state.host("a").unwrap().health,
+            Some(HealthVerdict::Healthy)
+        ));
+        assert_eq!(stored.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(stored.hosts["a"].state, GitOpsHostRolloutState::Deployed);
+        assert_eq!(
+            stored.hosts["a"].current_closure.as_deref(),
+            Some("/nix/store/a-new")
+        );
+        assert_eq!(
+            stored.hosts["a"].target_closure.as_deref(),
+            Some("/nix/store/a-new")
+        );
+        assert_eq!(stored.hosts["a"].detail, None);
+        assert_eq!(stored.hosts["a"].health, Some(HealthVerdict::Healthy));
+        assert_eq!(stored.hosts["b"].state, GitOpsHostRolloutState::Deployed);
+        assert_eq!(
+            stored.hosts["b"].current_closure.as_deref(),
+            Some("/nix/store/b-new")
+        );
+        assert_eq!(stored.hosts["b"].health, Some(HealthVerdict::Healthy));
+        stored.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumed_rollout_with_all_hosts_at_target_settles_stale_entries_and_sets_marker() {
+        let options = two_host_options();
+        let saved_plan = compute_two_host_plan(&options).await;
+        let saved = matching_rollout_state(&saved_plan, |state| {
+            state.last_error = Some("previous failure".into());
+            let a = state.hosts.get_mut("a").unwrap();
+            a.state = GitOpsHostRolloutState::Prepared;
+            a.current_closure = Some("/nix/store/old".into());
+            a.detail = Some("stale prepared".into());
+            let b = state.hosts.get_mut("b").unwrap();
+            b.state = GitOpsHostRolloutState::Failed;
+            b.current_closure = Some("/nix/store/old".into());
+            b.detail = Some("stale failed".into());
+        });
+        let deployer = HealthDeployer::new(&[("a", "/nix/store/a-new"), ("b", "/nix/store/b-new")]);
+        let (report, stored, saved_state, _store) =
+            run_resume_reconciliation(saved, resume_sync_state(now_secs()), deployer.clone()).await;
+
+        assert!(report.applied, "{report:?}");
+        assert!(
+            report.verified,
+            "all hosts healthy fresh on resume: {report:?}"
+        );
+        assert!(deployer.deployed().is_empty());
+        assert_eq!(deployer.observed(), vec!["a".to_string(), "b".to_string()]);
+        let saved_state = saved_state.expect("sync state saved");
+        assert_eq!(saved_state.last_verified_rev.as_deref(), Some("bbb"));
+        assert_eq!(stored.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(stored.last_error, None);
+        for (host, target) in [("a", "/nix/store/a-new"), ("b", "/nix/store/b-new")] {
+            assert_eq!(stored.hosts[host].state, GitOpsHostRolloutState::Deployed);
+            assert_eq!(stored.hosts[host].current_closure.as_deref(), Some(target));
+            assert_eq!(stored.hosts[host].target_closure.as_deref(), Some(target));
+            assert_eq!(stored.hosts[host].detail, None);
+            assert_eq!(stored.hosts[host].health, Some(HealthVerdict::Healthy));
+        }
+        stored.validate().unwrap();
     }
 
     #[tokio::test]
