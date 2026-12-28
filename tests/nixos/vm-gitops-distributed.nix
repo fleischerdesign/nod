@@ -933,29 +933,48 @@ in
     deadline = time.time() + 180
     active = False
 
-    def builder_a_active():
+    def builder_a_slow_step_accepted():
         for state in campaign_files(control):
             if state.get("phase") == "completed":
                 continue
-            for step in state.get("steps", {}).values():
-                lease = step.get("active_lease") or {}
+            leases = {
+                lease.get("lease_id"): lease
+                for lease in state.get("leases", [])
+            }
+            steps = state.get("steps", {})
+            for step_id, step in steps.items():
+                active_lease = step.get("active_lease") or {}
+                lease = leases.get(active_lease.get("lease_id")) or {}
                 if (
-                    lease.get("builder_node_id") == builder_a_id
-                    and step.get("status")
-                    in ("leased", "running", "output_available")
+                    active_lease.get("builder_node_id") != builder_a_id
+                    or step.get("status") not in ("leased", "running")
+                    or lease.get("builder_node_id") != builder_a_id
+                    # The coordinator persists the lease before send_lease()
+                    # returns, so a merely persisted `leased` step may still
+                    # be in flight and never reach builder-a. SIGKILL at that
+                    # point leaves an orphaned lease that only expires after
+                    # TTL + skew, permanently disqualifying builder-a for the
+                    # step. Require the builder acknowledgement persisted in
+                    # the lease ledger before killing the coordinator.
+                    or lease.get("status") != "accepted"
+                ):
+                    continue
+                # Only the slow target derivation sleeps; wait for both leaf
+                # dependencies to finish so the accepted lease is for that
+                # slow step (and its inputs are ready), not an early leaf.
+                if all(
+                    other.get("status")
+                    in ("done", "verified", "consumed", "skipped_cached")
+                    for other_id, other in steps.items()
+                    if other_id != step_id
                 ):
                     return True
         return False
 
     while time.time() < deadline:
-        if builder_a_active():
-            # Keep the lease active for a moment so a fast leaf step has
-            # advanced to the slow target step (and its inputs are already
-            # materialized) before the coordinator is killed.
-            time.sleep(2.5)
-            if builder_a_active():
-                active = True
-                break
+        if builder_a_slow_step_accepted():
+            active = True
+            break
         time.sleep(0.2)
     assert active, "expected an active distributed campaign before restart"
     # Simulate an abrupt coordinator crash (SIGKILL, no graceful drain wait).
