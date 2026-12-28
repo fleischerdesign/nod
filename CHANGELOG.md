@@ -1,11 +1,52 @@
 # Changelog
 
 All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
-`v6.0.0` is the current release and `v4.0.0` is the first public tagged release.
+`v6.0.1` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (6.0.0):** 58 catalog operations, 57 MCP tools, 29
+> **Current machine surface (6.0.1):** 58 catalog operations, 57 MCP tools, 29
 > read-only tools, 17 streaming operations. Counts cited in older release
 > sections below are historical for those releases.
+
+## 6.0.1 — 2026-12-28
+
+Patch release fixing store-path distribution local closure verification when
+the local Nix store DB records optional deriver metadata differently from the
+verified closure entry (for example `unknown-deriver` on substituted paths or a
+different recorded `.drv` path for the same content-addressed output). No
+configuration, protocol or wire-format changes.
+
+### Fixes
+
+- **Ignore deriver provenance in local closure checks**: final local closure
+  verification for store-path pulls (and the public local-closure helper) now
+  compares each path's NAR hash/size, references and CA metadata while treating
+  `deriver` as optional provenance rather than local Nix store DB equality.
+  Manifest/serving metadata matching and post-import metadata checks likewise
+  no longer require local `deriver` equality. Deriver remains in manifests,
+  closure entries and closure digests for wire compatibility and provenance.
+  Real local NAR hash/size, reference or CA conflicts remain fail-closed as
+  `store.path.conflict`; no local store path is overwritten.
+- Added regression coverage for `unknown-deriver`/different derivers accepted
+  on the pull-finalize and local-verification paths, rejection of NAR hash/size,
+  reference and CA mismatches, and manifest local-metadata matching.
+
+### Verification
+
+Verified at the 6.0.1 release commit (2026-12-28) on Linux x86_64 (`hom-wrk-01`)
+with the Nix development shell and optimized release package build:
+
+- `nix develop --offline --command cargo fmt --all -- --check` — passed.
+- `nix develop --offline --command cargo clippy --offline --all-targets -- -D warnings` — passed.
+- Full workspace tests isolated in a mount namespace masking `/etc/nod` and
+  `/var/lib/nod` (`cargo test --workspace --offline --no-fail-fast`) —
+  **1644 passed, 0 failed, 14 ignored**.
+- Both contract schema snapshot suites (`tests/schema_snapshots.rs` and
+  `nod-protocol` `tests/schema_snapshots.rs`) — passed against committed files
+  with no diff.
+- `nix build --offline --no-link --print-out-paths .#default` — produced
+  `...-nod-6.0.1`; `bin/nod --version` reports `nod 6.0.1`.
+- `nix flake check --offline -L` — all 15 checks passed: `providers`,
+  `module-eval` and the 13 offline NixOS VM checks.
 
 ## 6.0.0 — 2026-12-27
 

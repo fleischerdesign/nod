@@ -4,13 +4,14 @@
 > local security hardening (H1–H6), the Iroh-only transport migration, the
 > complete self-hosted namespace cache/peer mesh, GitOps 2.0 (ADRs 075–079),
 > Distributed Build D0–D4 (ADRs 080–083) and core store-path distribution
-> (ADR-084), with documentation synchronized on `develop` and 6.0.0
+> (ADR-084), with documentation synchronized on `develop` and 6.0.1
 > release/migration notes in `CHANGELOG.md`. Historical SSH/agentless entries
 > in older ADRs/specs are annotated as superseded.
 >
-> **Next:** `nod` 6.0.0 is released (2026-12-27), including core store-path
-> distribution after its final pre-release full gate on code commit `bc721a0`
-> and the 6.0.0 release-commit full gate (see `docs/verification-matrix.md`).
+> **Next:** `nod` 6.0.1 is released (2026-12-28), including core store-path
+> distribution and the 6.0.1 local closure deriver-provenance fix, after the
+> final pre-release full gate on code commit `bc721a0` and the 6.0.0 / 6.0.1
+> release-commit full gates (see `docs/verification-matrix.md`).
 > Nixfiles migration to the current
 > `nod.node.gitops`/runtime-only/worker module options is in progress as a
 > consumer follow-up outside this repository; next features (F5→F9) remain
@@ -318,14 +319,15 @@
   rollout/build-through/fleet flows, policy/approvals/agent auth/audit and
   no-SSH package checks. The optional >8 GiB `vm-store-path-heavy` check is
   under `legacyPackages.<system>` and excluded from the default gate.
-  Last recorded full gate at the 6.0.0 release commit (2026-12-27): 1640
-  passed, 0 failed, 14 ignored; the earlier 5.0.3 release gate (1468 passed,
-  0 failed, 13 ignored), post-release slice 9 evidence (1600 passed,
-  0 failed, 14 ignored) and the final post-doc full gate on `bc721a0`
-  (1640 passed, 0 failed, 14 ignored; 15 `nix flake check` checks passed in
-  10m42s; `nix build` output `...-nod-5.0.3`) remain recorded in
-  `docs/verification-matrix.md` (`doCheck = false` package; full suite via
-  `cargo test --no-fail-fast --offline`).
+  Last recorded full gate at the 6.0.1 release commit (2026-12-28): 1644
+  passed, 0 failed, 14 ignored; the earlier 6.0.0 release gate (1640 passed,
+  0 failed, 14 ignored), 5.0.3 release gate (1468 passed, 0 failed, 13
+  ignored), post-release slice 9 evidence (1600 passed, 0 failed, 14 ignored)
+  and the final post-doc full gate on `bc721a0` (1640 passed, 0 failed, 14
+  ignored; 15 `nix flake check` checks passed in 10m42s; `nix build` output
+  `...-nod-5.0.3`) remain recorded in `docs/verification-matrix.md`
+  (`doCheck = false` package; full suite via `cargo test --no-fail-fast
+  --offline`).
 - Ignored reproducible performance baselines for transport, streams,
   coordinator operations, audit/policy overhead, large `iroh-blobs` transfer,
   real-Iroh store-path delta/single-path/parallel/resume/relay/real-Nix
@@ -342,16 +344,17 @@
   integration, RebuildVerify and federation specs),
   `docs/reference/configuration.md`, core store-path distribution and
   self-hosted cache operations guides, cache positioning/limits, GitOps 2.0
-  and distributed build release notes plus 6.0.0 store-path migration notes
-  in `CHANGELOG.md`, updated README/architecture/agent guide and
-  verification matrix.
+  and distributed build release notes plus 6.0.0 store-path migration and
+  6.0.1 fix notes in `CHANGELOG.md`, updated README/architecture/agent guide
+  and verification matrix.
 
 ## Deferred / future roadmap
 
-- **Current release status**: `nod` 6.0.0 (2026-12-27) releases core
-  store-path distribution (`store-path-v1`, ADR-084) together with GitOps 2.0
-  and Distributed Build D0–D4. It includes the 5.0.1 zstd packaging fix, the
-  5.0.2 NixOS-module metadata deserialization fix, the 5.0.3 CppNix/Lix
+- **Current release status**: `nod` 6.0.1 (2026-12-28) includes the 6.0.0
+  core store-path distribution (`store-path-v1`, ADR-084) together with GitOps
+  2.0 and Distributed Build D0–D4 plus the 6.0.1 local closure
+  deriver-provenance fix. It includes the 5.0.1 zstd packaging fix, the 5.0.2
+  NixOS-module metadata deserialization fix, the 5.0.3 CppNix/Lix
   source-snapshot materialization fix and the 6.0.0 store-path
   protocol/config/CLI/state breaking changes. Nixfiles
   migration to the current `nod.node.gitops`/runtime-only/worker module options
