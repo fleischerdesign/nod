@@ -8,8 +8,10 @@
 > completed Distributed Build capability D0–D4 (ADRs 080–083), core
 > store-path distribution (`store-path-v1`, ADR-084) shared with cache, GitOps
 > and build, restart-safe activation/rollback, journal recovery and stale
-> rollout supersession (ADR-085), and retryable failed `store.pull` journal
-> records under the same idempotency key (ADR-086).
+> rollout supersession (ADR-085), retryable failed `store.pull` journal
+> records under the same idempotency key (ADR-086), and bounded service
+> shutdown, persistent activation records, pull progress/default keepalive and
+> resumed health/rollout reconciliation (ADR-087).
 
 ## Purpose
 
@@ -117,9 +119,10 @@ Test support:   crates/nod-testkit (transport conformance, loopback TLS gateway,
   hash (`gitops_plan.rs`), rollout waves/canary, deployment state machine,
   builder pool placement and evaluate-once/drift-only realization, core
   store-path distribution delta pull/serve/publication/journal (`store_path/`)
-  with failed-pull retry under the same key (ADR-086), store-closure
-  distribution/rollback, sync/GitOps with rollout
-  persistence/resume (`rollout.rs`) and stale terminal-failure supersession,
+  with failed-pull retry under the same key (ADR-086) and capability progress
+  forwarding (ADR-087), store-closure distribution/rollback, sync/GitOps with
+  rollout persistence/resume (`rollout.rs`), stale terminal-failure
+  supersession and resumed host reconciliation/fresh verification (ADR-087),
   pull permits/target worker (`pull.rs`) with replay after journal recovery,
   provider reconciliation, generic artifact export/pull/import, namespace
   cache engine and tier/peer orchestration (`cache.rs`, `cache_peer/`),
@@ -146,7 +149,7 @@ Adapters implement the domain ports:
 | Port | Adapter | Backing |
 |---|---|---|
 | Evaluator | `NixCliEvaluator` | Nix CLI; source snapshot via `nix flake metadata --json`; batched resolve/realize |
-| Deployer | `LocalDeployer`, `ExecutionRouter` | local activation/rollback under `/run/nod/deploy.lock` with detached transient-unit wrapper and durable `/run/nod/activation.json` record (ADR-085), reconciled across daemon restarts; capability routing over node protocol with activation-record reconciliation; distribution before activation |
+| Deployer | `LocalDeployer`, `ExecutionRouter` | local activation/rollback under `/run/nod/deploy.lock` with detached transient-unit wrapper and durable `/run/nod/activation.json` record preserved across daemon stop/restart (ADR-085/087), fresh health probes on resumed/idempotent activation reconciled across daemon restarts; capability routing over node protocol with activation-record reconciliation; distribution before activation |
 | Store path distribution | `LocalStorePathNix`, `LocalStorePathGcRoots`, `LocalStorePathStaging`, `FileStorePathState`, `FileStorePathLocks`, `StorePathIrohClient`, `StorePathServeRouter` | shared Nix/NAR/FastCDC/GC/staging state machine, persistent staging/state under `shared/store`, `store-path-v1` Iroh client/server (core and cache scope); independent of cache/artifacts |
 | Generic artifacts | `LocalArtifactCache`, `IrohArtifactDataPlane`, `HttpArtifactCache` | content-addressed opaque cache, `iroh-blobs`, optional HTTP cache; graph documents and non-Nix adapter payloads only (no Nix closure semantics) |
 | Build | `NixBuildAdapter` (`NixBuildPlanner`/`NixBuildExecutor`/`NixBuildVerifier`), `LocalBuildArtifactTransfer`, `RemoteBuildArtifactTransfer`, `JsonBuildCampaignStore`, `FileBuildCampaignLock`, `PrivateBuildBuilderStateStore`, `LocalNixStoreAdapter` | Nix derivation graph extraction/local sandbox execution/canonical NAR verification; `BuildContentRef` store-closure transfer via core store-path distribution plus generic graph/opaque artifacts; content-addressed build graph/blob store; shared campaign state/lock; private builder lease/fencing/result state; explicit GC-root lease/release |
@@ -369,4 +372,4 @@ infrastructure. No vendor or SaaS product logic lives in `domain/` or
 - [Cache comparison and limits](cache-positioning.md)
 - [Verification matrix](../verification-matrix.md)
 - [Store-path benchmark](../performance/store-path-benchmark.md), [Iroh performance baseline](../performance/iroh-baseline.md), [cache benchmark baseline](../performance/cache-benchmark.md) and [distributed build D0 spike](../performance/distributed-build-d0-spike.md)/[D4 benchmark](../performance/distributed-build-benchmark.md)
-- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084, restart-safe activation/stale rollout recovery ADR-085 and failed `store.pull` journal retry ADR-086) and [specifications](../spec/)
+- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084, restart-safe activation/stale rollout recovery ADR-085, failed `store.pull` journal retry ADR-086 and bounded shutdown/persistent activation/resumed rollout ADR-087) and [specifications](../spec/)

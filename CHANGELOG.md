@@ -1,11 +1,107 @@
 # Changelog
 
 All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
-`v6.0.3` is the current release and `v4.0.0` is the first public tagged release.
+`v6.0.4` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (6.0.3):** 58 catalog operations, 57 MCP tools, 29
+> **Current machine surface (6.0.4):** 58 catalog operations, 57 MCP tools, 29
 > read-only tools, 17 streaming operations. Counts cited in older release
 > sections below are historical for those releases.
+
+## 6.0.4 — 2026-12-28
+
+Patch release fixing the additional issues surfaced by the real 6.0.3 fleet
+rollout (ADR-087): long store-pull operations had no capability progress and
+could idle-close the coordinator's Iroh stream; stopping `nod-daemon` during
+its own self-activation deadlocked drain against the detached activation;
+`/run/nod` was removed on daemon stop, losing the durable activation record;
+and resumed/idempotent activations reported `Unverified` while resumed
+rollouts left already-at-target hosts stale and delayed the fleet verified
+marker. No catalog, MCP, protocol, rollout or permit schema changes; the
+machine surface remains 58 catalog operations, 57 MCP tools, 29 read-only
+tools and 17 streaming operations.
+
+### Fixes
+
+- **`store.pull` progress and default Iroh keepalive (ADR-087)**:
+  `store_pull_with_progress` forwards validated `StorePathProgress` through
+  the capability progress callback with `step = phase`, a concise bounded
+  (<=256-character) message and an optional percent derived from path or byte
+  counts (0..=100), while public `store_pull` CLI/MCP events/audit/results and
+  operation schemas stay unchanged. `LocalCapabilityHandler` dispatch for
+  `store.pull` uses the progress wrapper so the node protocol emits
+  `OperationProgress` frames during long pulls. Iroh now derives a default QUIC
+  keepalive when `keepalive_interval_secs` is unset:
+  `max(1, effective_idle_timeout_secs / 3)` (default 60 s idle -> 20 s), while
+  an explicit `keepalive_interval_secs` always wins (including values above the
+  derived default), so quiet long operations do not hit the idle timeout.
+- **Bounded service shutdown during self-activation (ADR-087)**:
+  SIGTERM/SIGINT requests `RuntimeHandle::shutdown(5 s)` instead of unbounded
+  drain: the runtime stops starting new activity, waits up to the grace for
+  the active activity, then aborts that activity task (bounded join), resets
+  the activity snapshot to idle, emits/flushes `daemon_stopped`, shuts down
+  worker tasks, protocol server, artifacts/cache/store-path runtimes and
+  transports, releases runtime/GitOps locks and exits 0 without writing a
+  failed rollout or rolling back. A detached activation unit is independent
+  and continues to completion; persisted rollout state plus the durable
+  activation record let the restarted daemon resume and reconcile. Blocked
+  startup shutdown is likewise bounded at the deadline. The `nod daemon drain`
+  control command keeps its existing semantics (waits for the active activity
+  without a deadline).
+- **Persistent activation record across daemon restart (ADR-087)**:
+  `modules/nixos/default.nix` sets `RuntimeDirectoryPreserve = "yes"` on
+  `nod-daemon.service`, so `/run/nod` (`activation.json`, started/done/stdout/
+  stderr files and the `deploy.lock` file) survives stop/restart while the
+  `flock` is still released on process exit and tmpfs clears on reboot.
+  LocalDeployer's existing stale-record handling for other closures/actions
+  and matching failed records remains in place; `module-eval` asserts the
+  setting and `vm-daemon` verifies a `/run/nod` marker survives a real service
+  restart.
+- **Fresh health probes for idempotent/resumed activation (ADR-087)**:
+  `LocalDeployer` releases the activation lock and performs fresh health
+  probes with `baseline = None` for idempotent and resumed activation: probes
+  disabled -> `Unverified`, reboot marker -> `PendingReboot`, otherwise the
+  real verdict (`Healthy` when clean, `Degraded` for existing problems since
+  no baseline survived); normal in-process activation keeps baseline
+  attribution and `DegradedPreExisting`.
+- **Resumed rollout host reconciliation and immediate verified marker
+  (ADR-087)**: on a matching incomplete-rollout resume every saved host whose
+  fresh inspection observes its current closure equal to the target is settled
+  (`Unchanged` preserved, otherwise `Deployed`) with target
+  `current_closure`/`target_closure`, cleared detail and freshly probed
+  health recorded in both `SyncState` and the rollout host entry, even when
+  the host no longer appears in `changed_hosts` and in the
+  `changed_hosts`-empty all-hosts-match completion path. Resume forces fresh
+  fleet health verification even before `HEALTH_REFRESH_SECS` (900 s) elapses,
+  so `last_verified_rev` is set immediately once every selected host is
+  healthy without manual state repair.
+- **Regression coverage**: capability `store.pull` progress forwarding with
+  bounded message/percent, default keepalive derivation/clamp/override and real
+  Iroh default-keepalive vs explicit-idle-timeout tests; runtime blocked
+  activity bounded shutdown vs graceful drain tests asserting task abort,
+  lock release, `daemon_stopped` flush/follower close and no leaked cleanup;
+  LocalDeployer fresh-probe tests for healthy/degraded/disabled/pending-reboot
+  idempotent and resumed activation; resumed rollout tests for a prepared host
+  already at target plus one deploying host, an all-hosts-at-target resume
+  settling stale entries, and immediate fresh-verification marker creation.
+
+### Verification
+
+Verified at the 6.0.4 release commit (2026-12-28) on Linux x86_64 (`hom-wrk-01`)
+with the Nix development shell and optimized release package build:
+
+- `nix develop --offline --command cargo fmt --all -- --check` — passed.
+- `nix develop --offline --command cargo clippy --offline --all-targets -- -D warnings` — passed.
+- Full workspace tests isolated in a mount namespace masking `/etc/nod` and
+  `/var/lib/nod` with capabilities dropped
+  (`cargo test --workspace --offline --no-fail-fast`) — **1682 passed,
+  0 failed, 14 ignored**.
+- Both contract schema snapshot suites (`tests/schema_snapshots.rs` and
+  `nod-protocol` `tests/schema_snapshots.rs`) — passed against committed files
+  with no diff.
+- `nix build --offline --no-link --print-out-paths .#default` — produced
+  `...-nod-6.0.4`; `bin/nod --version` reports `nod 6.0.4`.
+- `nix flake check --offline -L` — all 15 checks passed: `providers`,
+  `module-eval` and the 13 offline NixOS VM checks.
 
 ## 6.0.3 — 2026-12-28
 

@@ -5,16 +5,16 @@
 > complete self-hosted namespace cache/peer mesh, GitOps 2.0 (ADRs 075–079),
 > Distributed Build D0–D4 (ADRs 080–083), core store-path distribution
 > (ADR-084), restart-safe activation/rollback, journal recovery and stale
-> rollout recovery (ADR-085), and retryable failed `store.pull` journal records
-> under the same idempotency key (ADR-086), with documentation synchronized on
-> `develop` and 6.0.3 release/migration notes in `CHANGELOG.md`. Historical
+> rollout recovery (ADR-085), retryable failed `store.pull` journal records
+> under the same idempotency key (ADR-086), and bounded service shutdown,
+> persistent activation records, pull progress/default keepalive and resumed
+> health/rollout reconciliation (ADR-087), with documentation synchronized on
+> `develop` and 6.0.4 release/migration notes in `CHANGELOG.md`. Historical
 > SSH/agentless entries in older ADRs/specs are annotated as superseded.
 >
-> **Next:** `nod` 6.0.3 is released (2026-12-28), including failed `store.pull`
-> journal retry under deterministic GitOps keys (inner pull service and outer
-> capability journal) with completed/cancelled/in-progress semantics and
-> fail-closed replay for other capabilities preserved, after the 6.0.3
-> release-commit full gate (see `docs/verification-matrix.md`).
+> **Next:** `nod` 6.0.4 is released (2026-12-28), including the fixes from the
+> real 6.0.3 rollout (ADRs 086/087) after the 6.0.4 release-commit full gate
+> (see `docs/verification-matrix.md`).
 > Nixfiles migration to the current
 > `nod.node.gitops`/runtime-only/worker module options is in progress as a
 > consumer follow-up outside this repository; next features (F5→F9) remain
@@ -35,7 +35,11 @@
   group before activation. On root/systemd hosts activation and rollback run
   in detached transient units with durable `/run/nod/activation.json` records
   under the target deploy lock, so a daemon restarting itself does not turn a
-  successful switch into a false failure or duplicate activation (ADR-085).
+  successful switch into a false failure or duplicate activation (ADR-085);
+  `/run/nod` is preserved across service stop/restart, SIGTERM/SIGINT service
+  shutdown is bounded (5 s grace then abort active activity without failed
+  rollout/rollback), and resumed/idempotent activations run fresh health probes
+  (ADR-087).
 
 ### GitOps 2.0
 - Unified node runtime default for `nod daemon` with optional GitOps,
@@ -54,7 +58,9 @@
   optional trusted `earlier_wave_store` peers); typed trust/precondition
   refusals before activation. Existing plan hashes/approvals are invalid.
 - Persistent rollout state (`shared/gitops-rollout.json`, schema v2) with
-  semantic resume, changed-plan reset/refusal (`gitops.plan_changed`) and
+  semantic resume (including settling saved hosts observed at target closure
+  with fresh health and setting `last_verified_rev` immediately once all are
+  healthy; ADR-087), changed-plan reset/refusal (`gitops.plan_changed`) and
   corrupt-state reset (`gitops.rollout_state_invalid`), next-epoch
   supersession of stale terminal failed/aborted rollouts by clean no-change
   reconciliation, durable authority epochs and monotonic per-target permit
@@ -140,8 +146,9 @@
   delta pulls skipping locally valid paths, deterministic Kosaraju SCC cycle
   ordering, bounded parallel paths/chunks with bounded exponential backoff
   and path requeue for serving-capacity `store.busy`/`store.rate_limited`,
-  failed-pull journal reopen/retry under the same key (ADR-086),
-  disk-backed planning bounded by
+  failed-pull journal reopen/retry under the same key (ADR-086), capability
+  progress forwarding and default Iroh keepalive derived from the idle
+  timeout when unset (ADR-087), disk-backed planning bounded by
   spool/plan metadata caps, persistent staging with reservations/refcounts/TTL
   resume and non-destructive pid/TTL cleanup, GC-root leases/roots,
   cross-process root/path/staging/published locks including `published.lock`,
@@ -331,8 +338,9 @@
   rollout/build-through/fleet flows, policy/approvals/agent auth/audit and
   no-SSH package checks. The optional >8 GiB `vm-store-path-heavy` check is
   under `legacyPackages.<system>` and excluded from the default gate.
-  Last recorded full gate at the 6.0.3 release commit (2026-12-28):
-  1673 passed, 0 failed, 14 ignored; the earlier 6.0.2 release gate
+  Last recorded full gate at the 6.0.4 release commit (2026-12-28):
+  1682 passed, 0 failed, 14 ignored; the earlier 6.0.3 release gate
+  (1673 passed, 0 failed, 14 ignored), 6.0.2 release gate
   (1667 passed, 0 failed, 14 ignored), 6.0.1 release gate (1644 passed, 0
   failed, 14 ignored), 6.0.0 release gate (1640 passed, 0 failed, 14
   ignored), 5.0.3 release gate (1468 passed, 0 failed, 13 ignored),
@@ -352,26 +360,30 @@
   `docs/performance/cache-benchmark.md` and
   `docs/performance/distributed-build-benchmark.md` (plus D0 spike in
   `docs/performance/distributed-build-d0-spike.md`).
-- Documentation handoff: ADRs 058–086, authoritative subsystem specs
+- Documentation handoff: ADRs 058–087, authoritative subsystem specs
   (including store-path distribution, cache engine/tiers/trust specs, four
   GitOps 2.0 specs, distributed build core, adapter contract, GitOps
   integration, RebuildVerify and federation specs),
   `docs/reference/configuration.md`, core store-path distribution and
   self-hosted cache operations guides, cache positioning/limits, GitOps 2.0
   and distributed build release notes plus 6.0.0 store-path migration and
-  6.0.1/6.0.2/6.0.3 fix notes in `CHANGELOG.md`, updated
+  6.0.1/6.0.2/6.0.3/6.0.4 fix notes in `CHANGELOG.md`, updated
   README/architecture/agent guide and verification matrix.
 
 ## Deferred / future roadmap
 
-- **Current release status**: `nod` 6.0.3 (2026-12-28) includes the 6.0.0
+- **Current release status**: `nod` 6.0.4 (2026-12-28) includes the 6.0.0
   core store-path distribution (`store-path-v1`, ADR-084) together with GitOps
   2.0 and Distributed Build D0–D4 plus the 6.0.1 local closure
   deriver-provenance fix, the 6.0.2 store-path busy backoff/requeue,
   restart-safe activation/rollback with durable records and journal recovery,
   remote activation reconciliation and stale terminal rollout supersession
-  fixes (ADR-085), and the 6.0.3 failed `store.pull` journal retry fix
-  (ADR-086). It includes the 5.0.1 zstd packaging fix, the 5.0.2
+  fixes (ADR-085), the 6.0.3 failed `store.pull` journal retry fix (ADR-086),
+  and the 6.0.4 real-rollout fixes: pull progress/default keepalive, bounded
+  service shutdown without self-activation deadlock, persistent `/run/nod`
+  activation records, fresh resumed/idempotent health probes and resumed
+  rollout host/verified-marker reconciliation (ADR-087). It includes the 5.0.1
+  zstd packaging fix, the 5.0.2
   NixOS-module metadata deserialization fix, the 5.0.3 CppNix/Lix
   source-snapshot materialization fix and the 6.0.0 store-path
   protocol/config/CLI/state breaking changes. Nixfiles
