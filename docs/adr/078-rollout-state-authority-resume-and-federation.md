@@ -14,6 +14,16 @@
 > rollouts continue to use semantic resume and are not replaced. Active or
 > unsettled cycles never overwrite rollout state. The document schema is
 > unchanged.
+>
+> **Amended 2026-12-28 (ADR-087):** on a matching incomplete-rollout resume,
+> every saved host whose fresh observation shows its current closure equals
+> the target closure is reconciled to a settled state (`Unchanged` preserved,
+> otherwise `Deployed`) with current/target closures, cleared detail/error and
+> freshly probed health — including the `changed_hosts`-empty completion path
+> where every host already matches. Resume forces fresh fleet health
+> verification even before `HEALTH_REFRESH_SECS` elapses, so `last_verified_rev`
+> is set immediately once every selected host is healthy. Hosts still needing
+> work deploy through the normal wave path.
 
 ## Context
 
@@ -107,7 +117,12 @@ incomplete:
   saved plan/hash and epoch, skips hosts already `deployed`/`unchanged`,
   reuses persisted `succeeded` build results whose closure still matches the
   declared output, and continues remaining work/waves idempotently under the
-  target deploy lock (never duplicate activation).
+  target deploy lock (never duplicate activation). Saved hosts observed at the
+  target closure are settled with fresh health even when they no longer appear
+  in `changed_hosts` (including an all-hosts-already-matching completion), so
+  stale `prepared`/`failed` entries/old closures do not survive; resumed
+  cycles force fresh health verification and set `last_verified_rev`
+  immediately once all selected hosts are healthy (ADR-087).
 - **Changed plan**: emit `RolloutReset { code: "gitops.plan_changed", ... }`,
   mark the saved rollout `aborted` with `last_error` naming
   `gitops.plan_changed`, clear pending permits, and return typed

@@ -441,8 +441,8 @@ Feature: Reload applies provider and declaration changes, deferred on SIGHUP
 ## Feature: Drain, SIGTERM and SIGINT
 
 ```gherkin
-@daemon @drain @shutdown @adr-048
-Feature: Drain finishes the active activity and exits cleanly
+@daemon @drain @shutdown @adr-048 @adr-087
+Feature: Drain finishes the active activity; SIGTERM/SIGINT performs bounded service shutdown
 
   Scenario: drain while idle stops immediately
     Given the daemon is idle
@@ -480,11 +480,37 @@ Feature: Drain finishes the active activity and exits cleanly
     Then the request is served
     And the snapshot lifecycle is `draining`
 
-  Scenario: SIGTERM and SIGINT behave like drain
-    Given a running activity
+  Scenario: drain control still waits for the active activity
+    Given a blocked active activity
+    When `nod daemon drain` is requested
+    Then the daemon stays draining without a deadline
+    And the activity is not aborted
+    And after the activity completes `daemon_stopped` is emitted and the daemon exits 0
+
+  Scenario: SIGTERM or SIGINT waits a bounded grace then aborts the active activity
+    Given a blocked active activity (for example a sweep awaiting a detached activation)
     When SIGTERM or SIGINT arrives
-    Then the activity completes before exit
-    And the daemon exits 0 after `daemon_stopped`
+    Then `daemon_draining` is emitted and no new activity starts
+    And the daemon waits at most the 5-second service shutdown grace for the activity
+    And at the deadline the active activity task is aborted/reset to idle without
+      writing a failed rollout or triggering rollback
+    And `daemon_stopped` is emitted and flushed, workers, protocol server,
+      artifacts/cache/store-path runtimes and transports shut down, event
+      subscribers close, the local socket is removed and runtime/GitOps locks
+      are released
+    And the process exits 0
+    And a detached activation unit continues independently and the restarted
+      daemon reconciles it from persisted rollout/activation state
+
+  Scenario: service shutdown while idle exits without waiting for the grace
+    Given the daemon is idle
+    When SIGTERM or SIGINT arrives
+    Then `daemon_draining` and `daemon_stopped` are emitted, cleanup runs and the process exits 0
+
+  Scenario: service shutdown during a blocked startup is bounded
+    Given startup is blocked and no activity has started
+    When SIGTERM or SIGINT arrives with the grace deadline
+    Then the startup task is aborted at the deadline, `daemon_stopped` is flushed and the process exits 0
 ```
 
 ---

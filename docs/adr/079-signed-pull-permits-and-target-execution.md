@@ -7,6 +7,23 @@
 - **Related:** ADR-066 (artifacts), ADR-075 (optional workers), ADR-077 (distribution), [gitops-pull-permits.spec.md](../spec/gitops-pull-permits.spec.md), [node-protocol-identity-and-trust.spec.md](../spec/node-protocol-identity-and-trust.spec.md), [deployment-pipeline.spec.md](../spec/deployment-pipeline.spec.md), [daemon-control.spec.md](../spec/daemon-control.spec.md)
 
 
+> **Amended 2026-12-28 (ADR-087):** the fixes from the real 6.0.3 rollout
+> also apply to pull permits: NixOS `RuntimeDirectoryPreserve = "yes"` keeps
+> `/run/nod/activation.json`/logs across a daemon stop/restart; SIGTERM/SIGINT
+> service shutdown is bounded (5 s grace then abort active activity and exit
+> 0) without marking the interrupted rollout failed or rolling back, while the
+> detached activation unit continues and the restarted daemon resumes/
+> reconciles from persisted rollout + activation state; idempotent/resumed
+> activation runs fresh health probes with `baseline = None` (disabled ->
+> `Unverified`, reboot required -> `PendingReboot`, else real verdict) and
+> resumed rollouts settle already-at-target hosts and set `last_verified_rev`
+> immediately when all are healthy. `store.pull` forwards safe bounded
+> `StorePathProgress` through the capability progress callback
+> (`OperationProgress` on the wire) and Iroh derives a default keepalive from
+> the effective idle timeout when `keepalive_interval_secs` is unset (explicit
+> override wins), preventing coordinator operation streams from idle-closing
+> during long pulls.
+>
 > **Amended 2026-12-28 (ADR-085):** target activation and rollback use the
 > durable detached activation record/lock flow (ADR-085); on daemon restart
 > orphaned `InProgress` capability journal entries are cleared before the pull
@@ -152,11 +169,16 @@ the queue in sequence under `PullPermitRuntime` state locking:
    The returned root/digest must equal the permit values; a local policy denial
    fails the permit immediately (`stage: policy`, no later source); no source
    delivering the closure fails `gitops.pull_closure_unavailable`. The target
-   never activates without a verified closure.
+   never activates without a verified closure. Store-path progress is forwarded
+   through the capability progress callback (`OperationProgress` frames over
+   the node protocol) with bounded phase/message/percent so long pulls keep
+   the coordinator connection alive; the Iroh transport default keepalive is
+   derived from the idle timeout when unset (ADR-087).
 4. If the action is `switch` or `boot` and the current closure already equals
    `expected_closure`, activation is skipped (idempotent); otherwise execute
    `exec.activate` with `{host, closure, action, verbose:false}`. Activation
    runs under the existing target deployment lock `/run/nod/deploy.lock`.
+   Idempotent/resumed activation performs fresh health probes (ADR-087).
 5. Observe health through `exec.health`; failure records a health stage.
 
 Every capability call goes through the local capability handler with actor

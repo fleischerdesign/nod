@@ -169,8 +169,10 @@ rejected:
   when `node.build` is set and emits no GitOps sync flags on the unit. It
   renders one `nod-daemon` systemd unit with
   `--node-config /etc/nod/node.toml`, optional `--flake`/`--config`/`--policy`/
-  `--event-notify`, private/shared state permissions, `UMask 0007`, a PATH
-  containing bash/coreutils/gawk/git/nix (no SSH packages), installs the node
+  `--event-notify`, private/shared state permissions, `UMask 0007`,
+  `RuntimeDirectoryPreserve = "yes"` (so `/run/nod` activation records/logs
+  and the lock file survive daemon stop/restart), a PATH containing
+  bash/coreutils/gawk/git/nix (no SSH packages), installs the node
   config (0644) and system policy (0644 when configured), and creates the
   `nod` service account by default. `node.store.*` carries core store-path
   configuration (`serve`, `trust`, `limits`, `transfer`, `staging`,
@@ -194,7 +196,10 @@ rejected:
   + URLs opt-in). `bind_addr`, `ipv4`/`ipv6` (at least one), `port` (`0` =
   ephemeral), optional `max_connections`, `max_streams`, `idle_timeout_secs`,
   `keepalive_interval_secs` and `alpn` (default `nod-node/1`) bound the
-  endpoint. Iroh opens **UDP sockets only** (no inbound TCP listener):
+  endpoint; when `keepalive_interval_secs` is unset the transport derives a
+  default keepalive of `max(1, effective_idle_timeout_secs / 3)` (20 s at the
+  60 s default idle timeout), while an explicit `keepalive_interval_secs`
+  always overrides it. Iroh opens **UDP sockets only** (no inbound TCP listener):
   outbound UDP/QUIC to configured relays and peers is required, inbound UDP is
   optional and only improves direct/holepunching, and an outbound-only network
   can work through a configured relay. Relay outage degrades to direct paths
@@ -723,25 +728,39 @@ exit 4) because activations are serialized by the target-side lock
 
 Activation/rollback are restart-safe on root/systemd hosts (ADR-085): the
 switch runs in a detached transient unit that owns `/run/nod/deploy.lock` and
-writes its exit status to a durable `/run/nod/activation.json` record. A
-daemon stopped/restarted by its own upgrade is not treated as a failed
-activation; a restarted daemon waits for or reconciles the record (matching
-running/succeeded records are idempotent, genuine non-zero exits fail typed and
-roll back to the previous numeric generation with consistent
-profile/`/run/current-system` links). Resumed/idempotent activation health is
-`Unverified` (no pre-activation baseline survived); a normal activation keeps
-the baseline verdict. `exec.status` kind `activation` exposes the local record
-and link consistency; remote `exec.activate` transport loss/timeout is
-reconciled through it instead of being marked failed while activation
-succeeded. Orphaned `InProgress` capability journal entries are dropped when a
-new daemon starts under the runtime lock so permit replay can re-run
-idempotently. Failed `store.pull` journal records (inner pull service and
-outer capability journal) are reopened for retry under the same idempotency
-key (ADR-086): only `Failed -> InProgress` is reopened with result/error
-cleared and retention refreshed; completed/cancelled replay, live busy and
-stale resume are preserved, failed records for other capabilities still
-replay `capability.idempotency_replay_failed`, and re-execution still runs
-policy/authorization and trust verification.
+writes its exit status to a durable `/run/nod/activation.json` record. The
+NixOS unit sets `RuntimeDirectoryPreserve = "yes"` (ADR-087) so `/run/nod`
+(record, started/done/log files and lock file) survives daemon stop/restart;
+the `flock` itself is released when its holder exits. A daemon
+stopped/restarted by its own upgrade is not treated as a failed activation; a
+restarted daemon waits for or reconciles the record (matching running/succeeded
+records are idempotent, genuine non-zero exits fail typed and roll back to the
+previous numeric generation with consistent profile/`/run/current-system`
+links). Resumed/idempotent activation releases the deployment lock, runs fresh
+health probes with `baseline = None` (disabled probes -> `Unverified`, reboot
+marker -> `PendingReboot`, otherwise the real verdict; existing problems are
+`Degraded` because no baseline survived), while normal activation keeps
+baseline comparison. SIGTERM/SIGINT requests a bounded service shutdown
+(ADR-087): the daemon waits at most the 5-second grace for the active
+activity, then aborts it, emits/flushes `daemon_stopped`, closes workers/
+transports/store-path, releases locks and exits 0 without marking a failed
+rollout or rolling back; the detached activation unit continues independently.
+`nod daemon drain` still waits indefinitely for the active activity.
+`exec.status` kind `activation` exposes the local record and link consistency;
+remote `exec.activate` transport loss/timeout is reconciled through it instead
+of being marked failed while activation succeeded. Orphaned `InProgress`
+capability journal entries are dropped when a new daemon starts under the
+runtime lock so permit replay can re-run idempotently. Failed `store.pull`
+journal records (inner pull service and outer capability journal) are reopened
+for retry under the same idempotency key (ADR-086): only `Failed ->
+InProgress` is reopened with result/error cleared and retention refreshed;
+completed/cancelled replay, live busy and stale resume are preserved, failed
+records for other capabilities still replay
+`capability.idempotency_replay_failed`, and re-execution still runs
+policy/authorization and trust verification. Remote `store.pull` forwards
+bounded progress through the capability progress callback (`OperationProgress`
+frames) and Iroh derives a default keepalive when unset so long pulls do not
+idle-close the coordinator stream (ADR-087).
 
 Build placement is shared by `nod build`, `switch`/`test`/`boot`, TUI
 switch, `sync` and the daemon: `--builder` (where offered) > `.nod.toml`
@@ -798,7 +817,12 @@ build groups/results, per-host state/closures including
 status, pending pull permits and last error). An interrupted rollout resumes after a daemon restart only when the
 recomputed plan matches the saved plan snapshot semantically: completed hosts
 are skipped, successful build results are reused and the authority epoch and
-per-target permit sequence watermarks carry forward. A changed source/plan
+per-target permit sequence watermarks carry forward. On resume, every saved
+host freshly observed with its current closure equal to the target is settled
+(`deployed`, or preserved `unchanged`) with target closures, cleared
+details and fresh health—including when no changed hosts remain—and resume
+forces fresh fleet verification so `last_verified_rev` is set immediately once
+all hosts are healthy (ADR-087). A changed source/plan
 emits `RolloutReset` with `gitops.plan_changed`, marks the saved rollout
 `aborted` and refuses to mix revisions; corrupt/inconsistent state emits
 `gitops.rollout_state_invalid`, resets the store and continues. A successful
@@ -1006,6 +1030,11 @@ between pages/chunks/paths (never mid-import); MCP pulls have no external
 cancel trigger; retries use bounded exponential backoff (100 ms base, 1 s cap),
 and serving-capacity `store.busy`/`store.rate_limited` requeues a path within
 its `path_timeout_secs` deadline after sibling paths release capacity.
+When executed as a capability, `store.pull` forwards validated
+`StorePathProgress` through the capability progress callback (`step=phase`,
+concise bounded message, optional path/byte percent 0..=100) as
+`OperationProgress` frames so the coordinator connection stays active during
+long pulls; CLI/MCP events and schemas are unchanged.
 
 `nod store serve` and MCP `store_serve` probe for a running local daemon and
 route publication through capability `store.serve` when present, otherwise
@@ -1688,9 +1717,15 @@ state dir is refused.
   reloads providers/policy fail-closed and fails with `daemon.busy` while an
   activity runs; runtime/scope/identity/transport changes require a restart
   (SIGHUP defers a reload until
-  idle). `drain` and SIGTERM/SIGINT finish the active activity, flush the
-  journal, remove the socket, release the lock and exit 0; status and events
-  remain served while draining.
+  idle). `drain` finishes the active activity (no deadline), flushes the
+  journal, removes the socket, releases the lock and exits 0; status and events
+  remain served while draining. SIGTERM/SIGINT performs a bounded service
+  shutdown (ADR-087): it drains, waits a 5-second grace for the active
+  activity, aborts it at the deadline without writing a failed rollout or
+  rolling back, emits/flushes `daemon_stopped`, shuts down workers/server/
+  transports/store-path, releases locks and exits 0; a detached activation
+  unit continues and the restarted daemon reconciles/resumes from persisted
+  state.
 - **Event notify**: `--event-notify COMMAND` (module option `eventNotify`)
   invokes `sh -c COMMAND` asynchronously for each `EventRecord` with one JSON
   line on stdin. Delivery uses a bounded 256-record queue, drops records with a

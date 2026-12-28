@@ -71,9 +71,14 @@ Feature: A failing host reverts through an explicit rollback stage
     Given an activation unit outlives the calling daemon and completes successfully
     When the daemon restarts and observes the durable activation record
     Then the host activation is treated as succeeded (no rollback, no second
-      activation) and a resumed attempt reports health `Unverified`
+      activation) and a resumed attempt runs fresh health probes with
+      baseline None (probes disabled -> Unverified, reboot required ->
+      PendingReboot, otherwise the real Healthy/Degraded verdict)
     And a profile/current split is repaired only when live consistency proves
       the target activation already applied
+    And the detached unit continues independently of a bounded SIGTERM/SIGINT
+      service shutdown, and `/run/nod` activation state persists across
+      daemon stop/restart
 
   Scenario: verification failure triggers rollback recovery
     Given a host in `Verifying`
@@ -302,7 +307,11 @@ Feature: GitOps rollout state survives restart without mixing plans
     Then RolloutResumed is emitted
     And the completed host is skipped
     And persisted successful build results are reused
-    And remaining hosts deploy and the rollout completes
+    And every saved host freshly observed at its target closure is settled
+      with current/target closure, cleared detail and fresh health (including
+      when no changed hosts remain and all hosts already match)
+    And remaining hosts deploy and the rollout completes and the verified
+      marker is set immediately once every selected host is healthy
 
   Scenario: changed plan aborts instead of mixing revisions
     Given a saved incomplete rollout

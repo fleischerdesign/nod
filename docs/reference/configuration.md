@@ -184,7 +184,7 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[trust]` | optional `tenant`, `trust_domain`, unique 64-hex `trust_anchors`, optional absolute `revocation_file` |
 | `[peers.<name>]` | required `node_id` (64-hex), optional `endpoint` (Iroh ticket/address token), unique `expected_capabilities` (capability ids), `namespaces` (explicit cache namespace grants; empty = default deny; cache-only), `store_serve` (bool, default false; explicit core store-path serving grant), optional `max_concurrent_requests` (1..=256; store/cache peer cap), optional `max_bytes_per_sec` (>0; store/cache bandwidth cap) |
 | `[capabilities]` | `enabled` (unique capability ids; empty = none), optional `descriptors` (validated `CapabilityDescriptor`s, no duplicates) |
-| `[transport.iroh]` | `enabled` (default false), `relay_mode` (`disabled`\|`direct_only` default\|`configured`\|`default`), `relay_urls` (HTTPS; required with `configured`, rejected otherwise), `relay_tls_roots` (absolute CA file paths; only with `configured`), `discovery.{enabled,urls}`, `bind_addr`, `ipv4`/`ipv6` (at least one), `port` (0 ephemeral), `max_connections`/`max_streams` (>0), `idle_timeout_secs`/`keepalive_interval_secs` (>0), `alpn` (default `nod-node/1`) |
+| `[transport.iroh]` | `enabled` (default false), `relay_mode` (`disabled`\|`direct_only` default\|`configured`\|`default`), `relay_urls` (HTTPS; required with `configured`, rejected otherwise), `relay_tls_roots` (absolute CA file paths; only with `configured`), `discovery.{enabled,urls}`, `bind_addr`, `ipv4`/`ipv6` (at least one), `port` (0 ephemeral), `max_connections`/`max_streams` (>0), `idle_timeout_secs` (default 60), `keepalive_interval_secs` (>0; default `max(1, effective_idle_timeout_secs / 3)` when unset, explicit value overrides), `alpn` (default `nod-node/1`) |
 | `[transport.tls_fallback]` | optional `enabled` (default false), `endpoint` (`https://...`, required when enabled), optional `server_name`, `trust_anchor` (CA file path), `timeout_secs` (>0) |
 | `[state]` | `root` (absolute, default `/var/lib/nod`), optional absolute `private_dir`, `shared_dir` |
 | `[policy]` | `trust_anchors` (unique 64-hex anchors permitted to sign platform policy layers); policy file paths are not node configuration |
@@ -224,9 +224,11 @@ Node config caveats verified against the current runtime:
   outputs carry `source_ticket` only where needed.
 - Store-path stream writes time out after 30 seconds. The Iroh connection
   accept loop keeps connections with active streams (an idle connection may
-  be reaped after the 10-second timer), and a client that hits a handshake
+  be reaped after the 10-second timer), a client that hits a handshake
   failure on a stale cached connection evicts it and retries once on a fresh
-  connection.
+  connection, and when `keepalive_interval_secs` is unset Iroh applies
+  `max(1, effective_idle_timeout_secs / 3)` (default 60 s idle -> 20 s) unless
+  an explicit keepalive interval overrides it.
 - Strict CA validation requires canonical `text:sha256:`,
   `fixed:sha256:` or `fixed:r:sha256:` fields bound to the store-path
   derivation; `fixed:r` must equal the NAR hash and flat/text paths require a
@@ -442,8 +444,9 @@ namespace invariants. It installs:
   already `/etc/nod/policy.toml`, alongside `--policy` on the daemon;
 - one `nod-daemon` systemd unit (`User`/`Group` default `nod`, state dirs
   `0750`/`0700`/`2770`, `UMask 0007`, `RuntimeDirectory=nod`,
-  `StateDirectory=nod` when under `/var/lib/`, PATH bash/coreutils/gawk/git/
-  nix — no SSH packages);
+  `RuntimeDirectoryPreserve=yes` so activation records/logs and the lock file
+  survive daemon stop/restart, `StateDirectory=nod` when under `/var/lib/`,
+  PATH bash/coreutils/gawk/git/nix — no SSH packages);
 - `StateDirectoryMode 0750`, tmpfiles for root/private/shared, and the
   `nod` system user/group by default.
 
@@ -474,7 +477,11 @@ namespace invariants. It installs:
   only as explicit read-through fallback sources.
 - Iroh (`[transport.iroh]`): UDP-only QUIC endpoint; one per runtime; NodeId
   equals Iroh `EndpointId`; tickets `nod-iroh:v1:<base64url>`; relay modes as
-  above; public relays only with `relay_mode = "default"`. Iroh endpoint
+  above; public relays only with `relay_mode = "default"`. `idle_timeout_secs`
+  defaults to 60; when `keepalive_interval_secs` is unset the transport derives
+  a keepalive of `max(1, effective_idle_timeout_secs / 3)` (20 s at default)
+  and an explicit value always wins, keeping long quiet operations such as
+  `store.pull` from being idle-closed. Iroh endpoint
   tickets are public addressing metadata (node id plus addresses/relay URL),
   never private key material or credentials; reports/events/audit/metrics/
   logs still omit them, while explicit serve/closure outputs and `store pull

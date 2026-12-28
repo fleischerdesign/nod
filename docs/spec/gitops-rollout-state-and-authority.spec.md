@@ -111,7 +111,40 @@ Feature: An interrupted rollout resumes only when the recomputed plan matches
     And the persisted succeeded build result is reused when its closure matches
       the declared output
     And remaining hosts deploy without duplicate activation
+    And every saved host freshly observed with its current closure equal to the
+      target closure is settled (`deployed`, or `unchanged` when it was
+      `unchanged`) with current/target closures set to the target, detail/error
+      cleared and fresh health recorded/queried
+    And a host that matched the target while the daemon was down is refreshed
+      even though it is absent from `changed_hosts` (stale `prepared`/`failed`
+      entries do not survive)
+    And resume forces fresh health verification even before
+      `HEALTH_REFRESH_SECS` elapses, so `last_verified_rev` is set immediately
+      once all selected hosts are healthy
     And the rollout completes and persists `completed`
+
+  Scenario: resumed rollout with every host already at target completes cleanly
+    Given a saved incomplete rollout whose saved hosts include stale
+      `prepared`/`failed` entries and old current closures
+    And a fresh inspection observes every host's current closure equal to its
+      target closure (no changed hosts)
+    When the matching rollout resumes
+    Then no host is activated
+    And every saved host entry is settled with target current/target closures,
+      cleared detail and fresh health
+    And stale rollout `last_error` is cleared on `completed`
+    And the fleet verified marker is set once every selected host is healthy
+      (without manual state edits or waiting for the refresh interval)
+
+  Scenario: resumed rollout with one host already at target and one deploying
+    Given a saved incomplete rollout where host A is `prepared` with an old
+      current closure and host B still drifted
+    And host A's fresh observation already equals its target closure
+    When the matching rollout resumes
+    Then host A is settled with fresh health and target closure, not left stale
+    And only host B is built/activated
+    And the rollout completes with both hosts settled and the verified marker
+      set once all hosts are healthy
 
   Scenario: semantic plan comparison
     Then resume compares revision, normalized scope, action, source snapshot,

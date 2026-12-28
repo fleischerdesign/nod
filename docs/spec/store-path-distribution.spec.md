@@ -197,6 +197,9 @@ Feature: Store paths move over the existing nod-node/1 Iroh endpoint using store
       active instead of closing it on the 10-second idle timer; a client that
       reuses a stale cached connection evicts it after handshake failure and
       retries once on a fresh connection
+    And when keepalive_interval_secs is unset the transport applies a default
+      keepalive of max(1, effective_idle_timeout_secs / 3) (default 60 s idle
+      -> 20 s), while an explicit keepalive_interval_secs overrides it
 
   Scenario: closure pages
     Then StoreClosurePageRequest carries request_id, root, optional
@@ -603,6 +606,12 @@ Feature: Operators configure, invoke and observe core store-path distribution
       store_path_pull_progress/completed/failed with safe path-hash/root/
       digest/code/detail fields (no tickets, raw path lists, credentials or
       secrets)
+    And when invoked as a capability, store_pull forwards validated
+      StorePathProgress through the capability progress callback with
+      step=phase, a concise <=256-character bounded message and an optional
+      percent (paths when known, else bytes; 0..=100), emitted as
+      OperationProgress frames over the node protocol so long pulls keep the
+      coordinator connection alive; CLI/MCP results and events are unchanged
     And store_serve emits store_path_publication_changed; serving emits
       store_path_served/denied; source failures emit
       store_path_source_quarantined/fallback

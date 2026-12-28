@@ -2,9 +2,11 @@
 
 > Gherkin feature specification for ADR-067
 > (`../adr/067-ssh-free-execution-capability-routing-and-target-lock.md`),
-> amended by ADR-085 for restart-safe activation/rollback and journal recovery:
-> local node capabilities, optional argv-only `exec.command`, capability
-> routing, Git/source handling, target-side deployment lock and removal of SSH
+> amended by ADR-085 for restart-safe activation/rollback and journal recovery
+> and by ADR-087 for bounded service shutdown, persistent `/run/nod`,
+> fresh resumed/idempotent health probes and pull progress/keepalive: local
+> node capabilities, optional argv-only `exec.command`, capability routing,
+> Git/source handling, target-side deployment lock and removal of SSH
 > execution/bootstrap. Scenarios are observable against handlers, the router,
 > local deployer tests and VM checks; no SSH daemon or real network is
 > required.
@@ -253,8 +255,16 @@ Feature: Local activation and rollback are serialized by /run/nod/deploy.lock
     And a stale launch record whose wrapper never started and whose unit is
       gone is discarded; a unit that ended without a done record may be
       accepted only if live consistency proves success
-    And a resumed/idempotent activation reports health Unverified because no
-      pre-activation baseline survived the restart
+    And the NixOS service preserves `/run/nod` across daemon stop/restart
+      (`RuntimeDirectoryPreserve = yes`) so `activation.json`, started/done
+      markers, logs and the lock file survive while the lock itself is
+      released on process exit; a new activation safely replaces stale records
+      for other closures/actions and cleans failed ones
+    And a resumed/idempotent activation releases the deployment lock and runs
+      fresh health probes with `baseline = None`
+    And probes disabled returns Unverified; a reboot marker returns
+      PendingReboot; otherwise the real verdict is returned (Healthy when
+      clean, Degraded for existing problems because no baseline survived)
 
   Scenario: genuine switch failure still rolls back consistently
     Given detached switch-to-configuration exits non-zero
@@ -268,6 +278,28 @@ Feature: Local activation and rollback are serialized by /run/nod/deploy.lock
       daemon during rollback does not kill the rollback
     And replaying a completed rollback for the already converged state is a
       no-op
+
+  Scenario: store.pull forwards progress and keeps the coordinator stream alive
+    Given a long-running store.pull capability execution over the node protocol
+    When the store-path service emits validated progress events
+    Then capability progress is forwarded with step=phase, a concise bounded
+      message and optional percent derived from paths or bytes (0..=100)
+    And the node protocol emits OperationProgress frames to the coordinator
+    And the default Iroh keepalive when keepalive_interval_secs is unset is
+      max(1, effective_idle_timeout_secs / 3) while an explicit override wins,
+      so quiet long operations do not idle-close the connection
+    And CLI/MCP operation events, results and schemas are unchanged
+
+  Scenario: service stop/restart during self-activation is bounded and does not fail the rollout
+    Given the daemon is running a sweep that awaits a detached self-activation
+    When SIGTERM/SIGINT requests service shutdown
+    Then the daemon waits at most the 5-second service shutdown grace for the
+      active activity, aborts it at the deadline and exits 0 cleanly
+    And no failed rollout state is written and no rollback is issued
+    And the detached activation unit continues to completion
+    And the restarted daemon resumes the persisted rollout state and settles
+      already-at-target hosts with fresh health, setting the verified marker once
+      every selected host is healthy
 
   Scenario: interrupted capability journal records recover after restart
     Given the previous daemon left an `InProgress` capability journal record

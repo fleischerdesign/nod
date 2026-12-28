@@ -4,6 +4,16 @@
 >
 > **Historical note (GitOps 2.0 / I10):** this ADR records the P2 four-check SSH-era matrix. The current matrix in `flake.nix`/`docs/verification-matrix.md` has `providers`, `module-eval`, `vm-daemon`, `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet`. `module-eval` now asserts the split `options.nod.daemon` runtime unit (`--node-config /etc/nod/node.toml`, optional `--flake`/`--config`, no GitOps sync flags), `options.nod.node.gitops`/`providers.reconcile` rendering, runtime-only assertions and `desired.gitops` append; the unit PATH has bash/coreutils/gawk/git/nix (no SSH); `vm-daemon`/`vm-fleet` run without SSH. See ADRs 070, 075–079 and `docs/verification-matrix.md`.
 
+> **Amended 2026-12-28 (ADR-087):** `module-eval` additionally asserts
+> `RuntimeDirectoryPreserve = "yes"` on `nod-daemon.service`; `vm-daemon` now
+> writes a marker in `/run/nod`, restarts `nod-daemon.service` and asserts that
+> `/run/nod` (and therefore activation records/logs/lock file) survived and
+> the socket/status returned. The current check set is 15 checks: `providers`,
+> `module-eval` and 13 VMs (`vm-daemon`, `vm-fleet`, `vm-gitops-build`,
+> `vm-gitops-pull`, `vm-gitops-distributed`, `vm-gitops-federation`,
+> `vm-store-path`, `vm-artifacts`, `vm-cache`, `vm-cache-peer`,
+> `vm-cache-rollout`, `vm-cache-build`, `vm-cache-fleet`).
+
 - **Status:** Accepted
 - **Date:** 2026-12-22
 - **Deciders:** maintainers
@@ -45,8 +55,9 @@ daemon flags derived from every option, including `--socket`, `--flake`,
 `--state-dir`, sync/selection/rollout flags, `--canary-hold-secs`
 (`canaryHoldSecs`), `--require-canary-healthy` (`requireCanaryHealthy`),
 `--last-host`, `--reconcile-providers` and `extraArgs`. It also asserts the
-unit's `WorkingDirectory`, `RuntimeDirectory` (`nod`, mode `0750`),
-`StateDirectory`, user/group, restart and signal settings, that the disabled
+unit's `WorkingDirectory`, `RuntimeDirectory` (`nod`, mode `0750`,
+`RuntimeDirectoryPreserve = "yes"`), `StateDirectory`, user/group, restart
+and signal settings, that the disabled
 configuration renders no unit, and that enabling without `package`/`flakePath`
 adds the two expected assertion failures.
 
@@ -77,6 +88,8 @@ control commands:
   exit 2 and `daemon.cursor_expired`;
 - a non-root reader user can read status and events but gets
   `control.unauthorized` (kind `auth`) on trigger;
+- a marker in `/run/nod` survives `systemctl restart nod-daemon.service` and
+  the daemon returns to running with its socket (ADR-087);
 - drain stops the unit and removes the socket.
 
 The fixture flake has an empty `nixosConfigurations` set so the daemon can

@@ -3,6 +3,8 @@
 > **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
 >
 > **Amended by GitOps 2.0 (ADRs 075–079):** `nod daemon` is the runtime with optional workers; GitOps scope now derives from `node.gitops` (not `DaemonEndpointConfig`/`daemon` scope fields), runtime-only daemons need no flake path and do not participate in ownership, and `options.nod.daemon` is runtime-only with GitOps settings under `options.nod.node.gitops`. The module service PATH no longer includes SSH; `/run/nod/deploy.lock` still serializes target activation and pull-target activation.
+>
+> **Amended 2026-12-28 (ADR-085, ADR-087):** the daemon unit sets `RuntimeDirectoryPreserve = "yes"` so `/run/nod` (durable activation records/logs and the deployment lock file) survives stop/restart during self-activation; the `flock` itself is released when its holder exits, and tmpfs still clears on reboot. SIGTERM/SIGINT performs a bounded service shutdown (5 s grace before aborting the active activity and exiting 0) while `nod daemon drain` keeps waiting for active work. Health verification of idempotent/resumed activations runs fresh probes after releasing the lock instead of returning `Unverified`.
 
 - **Status:** Accepted
 - **Date:** 2026-12-21
@@ -104,12 +106,15 @@ When `enable` is true the module renders `systemd.services.nod-daemon`:
   `--node-config /etc/nod/node.toml`, `--socket`, `--state-dir`, optional
   `--flake`/`--config`, optional `--policy`/`--event-notify`, and `extraArgs`.
 - `WorkingDirectory = flakePath` when `flakePath` is non-null.
-- `RuntimeDirectory = "nod"` with `RuntimeDirectoryMode = "0750"`.
+- `RuntimeDirectory = "nod"` with `RuntimeDirectoryMode = "0750"` and
+  `RuntimeDirectoryPreserve = "yes"` (ADR-087: activation records/logs and the
+  lock file survive daemon stop/restart; the lock is released on process exit).
 - `StateDirectory` is set from the `/var/lib/`-relative path when `stateDir`
   is under `/var/lib/` (the default `stateDir = "/var/lib/nod"` yields
   `StateDirectory = "nod"`), and omitted otherwise.
 - `Restart = "on-failure"`.
-- `KillSignal = "SIGTERM"`.
+- `KillSignal = "SIGTERM"`; SIGTERM/SIGINT requests a bounded 5-second
+  service shutdown in the daemon runtime (ADR-087).
 - `EnvironmentFile=` entries from `environmentFiles` (paths or strings).
 - `User` and `Group` from `user` and `group`.
 - `path` includes bash, coreutils, gawk, git and nix (no SSH package; SSH was
@@ -197,6 +202,8 @@ deployers, lock-aware health verification, `options.nod.daemon` and unit
 rendering in `modules/nixos/default.nix`, `DaemonEndpointConfig` in the host
 `NodConfig`, `nod daemon status --all` aggregation and overlap warnings, and
 the lock-contention and module-evaluation tests. ADR-052 added the enforceable
-preflight and `daemon_ownership`; ADR-057 added the real VM checks. See
+preflight and `daemon_ownership`; ADR-057 added the real VM checks; ADR-087
+added `RuntimeDirectoryPreserve = "yes"`, bounded SIGTERM/SIGINT shutdown and
+fresh idempotent/resumed health observation. See
 [daemon-control.spec.md](../spec/daemon-control.spec.md) and
 [machine-interface.spec.md](../spec/machine-interface.spec.md).

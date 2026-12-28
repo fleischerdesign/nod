@@ -1,6 +1,18 @@
 # ADR-084: Store-Path Distribution (`store-path-v1`), Shared with Cache and Used by GitOps/Build
 
-- **Status:** Accepted
+> **Amended 2026-12-28 (ADR-087):** `store.pull` forwards validated
+> `StorePathProgress` through the capability progress callback as bounded
+> `step=phase`, concise message (<=256 chars) and optional percent (paths or
+> bytes), so remote `OperationProgress` frames are emitted during long pulls;
+> CLI/MCP events and operation schemas are unchanged. Iroh derives a default
+> QUIC keepalive when `keepalive_interval_secs` is unset:
+> `max(1, effective_idle_timeout_secs / 3)` (default 60 s idle -> 20 s), while
+> an explicit value always wins, so a quiet connection waiting on a long pull
+> is not idle-closed. The daemon also bounds SIGTERM/SIGINT shutdown and
+> preserves `/run/nod` across restarts so store-path rollouts reconcile as
+> described in ADR-087; no wire/state schema changes.
+
+- **Status:** Accepted — **amended by ADR-086 (failed `store.pull` journal retry) and ADR-087 (pull progress/keepalive)**
 - **Date:** 2026-12-27
 - **Deciders:** maintainers
 - **Refines:** ADR-064 (node protocol and identity), ADR-065 (Iroh transport), ADR-067 (SSH-free execution and target lock), ADR-068 (remote trust, policy, approvals and authority), ADR-071 (evaluate once, realize once)
@@ -172,7 +184,13 @@ Transport recovery: the Iroh connection accept loop does not close an active
 connection merely because it was idle for 10 seconds (a completely idle
 connection with no active streams may be reaped); when a client reuses a
 stale cached connection, its handshake fails and the client evicts that
-connection and retries once on a fresh connection.
+connection and retries once on a fresh connection. The QUIC transport applies
+a default keepalive of `max(1, effective_idle_timeout_secs / 3)` when
+`keepalive_interval_secs` is unset (default 60 s idle -> 20 s keepalive) and
+honors an explicit override, so long quiet operations such as `store.pull`
+do not hit the idle timeout (ADR-087). `store.pull` also emits capability
+progress (`step=phase`, bounded message, optional path/byte percent) through
+the progress callback in addition to its typed operation/store-path events.
 
 ### 4. Pull algorithm and serving algorithm
 

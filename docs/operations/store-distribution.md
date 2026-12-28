@@ -376,7 +376,13 @@ not `[artifacts].trusted_nodes`.
 - Events: `store_path_pull_progress`, `store_path_pull_completed`,
   `store_path_pull_failed`, `store_path_served`, `store_path_denied`,
   `store_path_publication_changed`, `store_path_source_quarantined` and
-  `store_path_fallback`. Events use root/path SHA-256 hash keys, closure
+  `store_path_fallback`. Capability-executed `store.pull` also forwards
+  validated progress through the capability callback (`step=phase`, concise
+  bounded message, optional path/byte percent) as `OperationProgress` frames
+  over the node protocol so long pulls keep the coordinator connection alive;
+  Iroh derives a default keepalive of `max(1, idle_timeout_secs / 3)` when
+  `keepalive_interval_secs` is unset (explicit override wins). Events use
+  root/path SHA-256 hash keys, closure
   digests, bounded codes/reasons and peer node ids; they never contain
   tickets, secrets or raw path lists in metric labels. Denial events are
   bounded to at most one per peer per second and 100 globally; global rate
@@ -462,6 +468,13 @@ When a store-path rollout or pull permit installs a closure containing `nod`,
 the switch (and rollback) runs in a detached transient unit that owns
 `/run/nod/deploy.lock` for the whole operation and writes its exit status to a
 durable `/run/nod/activation.json` record; the output logs live next to it.
+The NixOS module sets `RuntimeDirectoryPreserve = "yes"` so `/run/nod` and the
+record/logs/lock file survive a daemon stop/restart (the `flock` itself is
+released on process exit; tmpfs clears at reboot). SIGTERM/SIGINT performs a
+bounded 5-second service shutdown: the daemon aborts an active activity at the
+deadline, flushes `daemon_stopped`, shuts down workers/transports/store-path,
+releases locks and exits 0 without marking a failed rollout or rolling back;
+the detached unit continues. `nod daemon drain` still waits for active work.
 The calling daemon may disappear without classifying the activation as failed,
 and the restarted daemon observes the same record:
 
@@ -469,6 +482,9 @@ and the restarted daemon observes the same record:
 - a matching succeeded record with consistent profile and
   `/run/current-system` (for a real NixOS `switch`; profile for `boot`) is
   idempotent; a profile/current split is repaired by pinning the profile;
+  idempotent/resumed activation releases the lock and runs fresh health probes
+  with `baseline = None` (disabled -> `Unverified`, reboot marker ->
+  `PendingReboot`, else the real `Healthy`/`Degraded` verdict);
 - genuine non-zero switch failures report typed errors and rollback selects
   the previous numeric generation, preserving profile/current consistency; a
   completed rollback is idempotent;
@@ -489,17 +505,27 @@ A successful no-change GitOps reconciliation where every host is settled
 supersedes a stale terminal `failed`/`aborted` `gitops-rollout.json` with a
 fresh `completed` state for the current plan (next authority epoch, preserved
 permit sequence watermarks). Previews never write rollout state, and active
-incomplete rollouts keep their semantic-resume path.
+incomplete rollouts keep their semantic-resume path. On incomplete-rollout
+resume, every saved host freshly observed at its target closure is settled
+with target closures, cleared error and fresh health (including the
+all-hosts-matching completion path), and fresh verification is forced so
+`last_verified_rev` is set immediately once every selected host is healthy
+(ADR-087).
 
 Limits: the first upgrade performed by a daemon older than 6.0.2 still runs
 that old daemon's waiting logic; the detached flow applies once the 6.0.2
 daemon performs/reconciles activations. Detached execution requires root,
 systemd and resolvable `systemd-run`, `flock`, `sh` and `nix-env` (the NixOS
 module includes `util-linux` in the daemon path); other environments keep the
-legacy direct wrapper. Resumed/idempotent activation health is `Unverified`
-because the pre-activation baseline did not survive the restart. Activation
-records are local `/run/nod` tmpfs files per host, not a distributed
-transaction log.
+legacy direct wrapper. Resumed/idempotent activation health is a fresh probe
+with `baseline = None` (disabled -> `Unverified`, reboot -> `PendingReboot`,
+otherwise real `Healthy`/`Degraded`; no baseline attribution). Activation
+records are local `/run/nod` tmpfs files per host (preserved across daemon
+stop/restart by `RuntimeDirectoryPreserve = "yes"`, cleared on reboot), not a
+distributed transaction log. Long `store.pull` operations emit capability
+progress over `OperationProgress` and use the default Iroh keepalive derived
+from the idle timeout when `keepalive_interval_secs` is unset; an explicit
+keepalive overrides it.
 
 ## Limits
 

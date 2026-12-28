@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-28
 - **Deciders:** maintainers
-- **Refines:** ADR-003 (deployment state machine), ADR-026 (universal target activation), ADR-028 (GitOps reconciler semantics), ADR-029 (health verdicts), ADR-047 (machine interface), ADR-050 (deployment locks), ADR-067 (target lock and local activation), ADR-075 (unified runtime), ADR-078 (rollout state/resume), ADR-079 (target-side pull execution), ADR-084 (store-path distribution); refined by ADR-086 (failed `store.pull` journal retry)
+- **Refines:** ADR-003 (deployment state machine), ADR-026 (universal target activation), ADR-028 (GitOps reconciler semantics), ADR-029 (health verdicts), ADR-047 (machine interface), ADR-050 (deployment locks), ADR-067 (target lock and local activation), ADR-075 (unified runtime), ADR-078 (rollout state/resume), ADR-079 (target-side pull execution), ADR-084 (store-path distribution); refined by ADR-086 (failed `store.pull` journal retry) and ADR-087 (bounded shutdown, persistent activation record, resumed health/rollout reconciliation)
 - **Related:** [ssh-free-execution-and-routing.spec.md](../spec/ssh-free-execution-and-routing.spec.md), [gitops-rollout-state-and-authority.spec.md](../spec/gitops-rollout-state-and-authority.spec.md), [gitops-pull-permits.spec.md](../spec/gitops-pull-permits.spec.md), [deployment-pipeline.spec.md](../spec/deployment-pipeline.spec.md), [store-distribution.md](../operations/store-distribution.md)
 
 ## Context
@@ -59,6 +59,9 @@ independent transient unit:
     when the live state is consistent; a split state where
     `/run/current-system` already equals a real NixOS closure but the profile
     does not is repaired by pinning the profile;
+  - the record and lock file live in `/run/nod`, which the NixOS service
+    preserves across stop/restart with `RuntimeDirectoryPreserve = "yes"`
+    (ADR-087); the `flock` itself is released when its holder exits;
   - a matching `failed` record reports a typed activation error (or
     `host.busy` for lock contention), and is consumed so a later attempt can
     start fresh;
@@ -67,10 +70,13 @@ independent transient unit:
 - Post-activation verification for a real NixOS closure requires profile and
   `/run/current-system` consistency for `switch` (profile only for `boot`);
   generic and test/fake closures keep exit-status-based success because they
-  do not own the host system links. A resumed/idempotent activation reports
-  `Unverified` health (no pre-activation baseline survived the restart) rather
-  than punishing pre-existing failures; a normal in-process activation keeps
-  the baseline comparison.
+  do not own the host system links. A resumed/idempotent activation runs a
+  fresh health observation with `baseline = None` after releasing the
+  activation lock (ADR-087): disabled probes -> `Unverified`, reboot marker
+  -> `PendingReboot`, otherwise the real probe verdict (`Healthy` when clean,
+  `Degraded` when problems exist because no baseline survives to attribute
+  them). A normal in-process activation keeps the baseline comparison and
+  `DegradedPreExisting` attribution.
 - `exec.status` gains kind `activation`, returning the durable record state,
   closure/action, exit code, profile/current targets and consistency flag.
   This is local capability status only; no protocol feature or wire schema is
@@ -113,7 +119,7 @@ lock). Empty health observation after a converged activation becomes
 `Unverified`, never a false rollback; targets without activation records fall
 back to checking `current_closure` for `switch`/`test`.
 
-### 5. Stale terminal rollout supersession
+### 5. Stale terminal rollout supersession and resumed host reconciliation
 
 A successful no-change reconciliation where every host is settled supersedes a
 terminal `failed` or `aborted` rollout state with a fresh completed state built
@@ -124,6 +130,15 @@ revision-unchanged fast path cannot keep it forever. Incomplete rollouts keep
 their existing semantic-resume completion path and are never replaced by a
 fresh plan; active/unsettled cycles never overwrite rollout state. Previews
 still write nothing.
+
+On an incomplete-rollout resume (ADR-087), every saved host whose fresh
+inspection observes its current closure equal to the target is settled
+(`Unchanged` preserved, otherwise `Deployed`) with current/target closures,
+cleared detail and fresh health recorded in the rollout state and `SyncState`;
+this runs for the `changed_hosts`-empty completion path too so stale
+`prepared`/`failed`/old-closure entries never survive. Resume forces fresh
+health verification even when `HEALTH_REFRESH_SECS` has not elapsed, so
+`last_verified_rev` is set immediately once all selected hosts are healthy.
 
 ## Consequences
 
@@ -137,12 +152,14 @@ still write nothing.
   repaired by rollback.
 - Pull-permit targets and pushed targets converge after daemon restarts without
   duplicate activation; stale failed rollout documents clear on the next clean
-  reconciliation.
+  reconciliation, and resumed rollouts reconcile already-at-target hosts and
+  establish `last_verified_rev` immediately once healthy (ADR-087).
 - Retention/cleanup of per-attempt log files under `/run/nod` is best-effort
   (tmpfs cleared on reboot); no new configuration fields or wire messages are
   introduced. The NixOS module adds `util-linux` to the daemon path so the
-  wrapper's `flock` is available; older daemons can still resolve the NixOS
-  system profile's `flock` fallback.
+  wrapper's `flock` is available and sets `RuntimeDirectoryPreserve = "yes"`
+  (ADR-087) so activation records/logs/lock file survive daemon stop/restart;
+  older daemons can still resolve the NixOS system profile's `flock` fallback.
 
 ## Honest limits
 
@@ -155,9 +172,12 @@ still write nothing.
 - If the wrapper unit itself is killed after changing the host but before
   writing its done file, only the live profile/current-system consistency
   check can infer success; an unobservable exit status is not fabricated.
-- Health for a resumed/idempotent activation is `Unverified` because the
-  pre-activation baseline did not survive the restart; the coordinator's
-  separate verification pass still evaluates fleet health.
-- The local activation record is per-host tmpfs state, not a distributed
-  transaction log; remote callers reconcile through the target's
-  `exec.status` kind `activation`.
+- Health for a resumed/idempotent activation is a fresh probe with
+  `baseline = None`: probes disabled -> `Unverified`, reboot required ->
+  `PendingReboot`, otherwise the real verdict (`Healthy` or `Degraded` for
+  existing problems, since no pre-activation baseline survived); the
+  coordinator's verification pass still evaluates fleet health.
+- The local activation record is per-host tmpfs state (preserved across daemon
+  stop/restart by `RuntimeDirectoryPreserve = "yes"`, cleared on reboot), not
+  a distributed transaction log; remote callers reconcile through the
+  target's `exec.status` kind `activation`.
