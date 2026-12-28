@@ -698,6 +698,7 @@
         assert enabledService.serviceConfig.WorkingDirectory == "/srv/nod";
         assert enabledService.serviceConfig.RuntimeDirectory == "nod";
         assert enabledService.serviceConfig.RuntimeDirectoryMode == "0750";
+        assert enabledService.serviceConfig.RuntimeDirectoryPreserve == "yes";
         assert enabledService.serviceConfig.StateDirectory == "nod";
         assert enabledService.serviceConfig.StateDirectoryMode == "0750";
         assert enabledService.serviceConfig.UMask == "0007";
@@ -721,6 +722,7 @@
         assert defaultService.serviceConfig.User == "nod";
         assert defaultService.serviceConfig.Group == "nod";
         assert defaultService.serviceConfig.SupplementaryGroups == [ "nod" ];
+        assert defaultService.serviceConfig.RuntimeDirectoryPreserve == "yes";
         assert defaultService.serviceConfig.StateDirectoryMode == "0750";
         assert defaultService.serviceConfig.UMask == "0007";
         assert defaultService.serviceConfig.Environment == [

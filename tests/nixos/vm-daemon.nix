@@ -585,6 +585,19 @@ in
         for entry in audit["data"]["entries"]
     ), audit["data"]["entries"]
 
+    # RuntimeDirectoryPreserve keeps /run/nod (activation record, logs and
+    # lock file) across a daemon stop/restart during self-activation.
+    machine.succeed("printf preserved > /run/nod/activation-preserve-check")
+    machine.succeed("systemctl restart nod-daemon.service")
+    machine.wait_for_unit("nod-daemon.service")
+    machine.wait_until_succeeds("test -S /run/nod/daemon.sock")
+    assert machine.succeed("cat /run/nod/activation-preserve-check").strip() == "preserved"
+    wait_for_json(
+        f"{nod} --json daemon status",
+        lambda value: value["data"]["snapshot"]["lifecycle"] == "running",
+        "daemon running after restart",
+    )
+
     drain = run_json(f"{nod} --json daemon drain")
     assert drain["data"]["draining"] is True
     machine.wait_until_fails("systemctl is-active --quiet nod-daemon.service")

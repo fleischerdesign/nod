@@ -3511,6 +3511,10 @@ in
         ExecStart = "${packageBin} daemon ${lib.concatStringsSep " " flags}";
         RuntimeDirectory = "nod";
         RuntimeDirectoryMode = "0750";
+        # Keep /run/nod across daemon stop/restart so the durable activation
+        # record/logs and deployment lock file survive a self-activation; the
+        # flock itself is released when the process exits.
+        RuntimeDirectoryPreserve = "yes";
         StateDirectoryMode = "0750";
         UMask = "0007";
         Restart = "on-failure";
