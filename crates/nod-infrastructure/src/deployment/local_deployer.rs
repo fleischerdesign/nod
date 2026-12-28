@@ -768,33 +768,35 @@ impl LocalDeployer {
         // First observe an existing record without taking the deployment lock:
         // a detached wrapper from a previous daemon can still own that lock.
         if let Some(record) = store.load()? {
-            if record.matches(&closure_str, action) {
-                let status = store.status_of(&record);
-                match status.state.as_str() {
-                    "running" => {
-                        if !self.record_is_stale(&store, &record).await {
-                            tracing::info!(
-                                host = %host.name,
-                                unit = %record.unit,
-                                "Waiting for in-flight detached activation"
-                            );
-                            let done = self.wait_detached_activation(&store, &record).await?;
-                            return self
-                                .finish_detached_activation(
-                                    host,
-                                    &closure_str,
-                                    action,
-                                    &store,
-                                    &record,
-                                    done,
-                                    None,
-                                    true,
-                                    verbose,
-                                )
-                                .await;
-                        }
-                        store.clear()?;
+            let status = store.status_of(&record);
+            if status.state == "running" {
+                if !self.record_is_stale(&store, &record).await {
+                    tracing::info!(
+                        host = %host.name,
+                        unit = %record.unit,
+                        "Waiting for in-flight detached activation"
+                    );
+                    let done = self.wait_detached_activation(&store, &record).await?;
+                    if record.matches(&closure_str, action) {
+                        return self
+                            .finish_detached_activation(
+                                host,
+                                &closure_str,
+                                action,
+                                &store,
+                                &record,
+                                done,
+                                None,
+                                true,
+                                verbose,
+                            )
+                            .await;
                     }
+                } else {
+                    store.clear()?;
+                }
+            } else if record.matches(&closure_str, action) {
+                match status.state.as_str() {
                     "succeeded" => {
                         if self.record_success_is_active(&record, &closure_str, action) {
                             return Ok(self.idempotent_report(
@@ -820,16 +822,19 @@ impl LocalDeployer {
             }
         }
 
-        let activation_lock = self.acquire_activation_lock(&host.name)?;
-        // Re-read under the lock: another caller may have started or finished
-        // an activation while this process waited.
-        if let Some(record) = store.load()? {
-            if record.matches(&closure_str, action) {
-                let status = store.status_of(&record);
-                match status.state.as_str() {
-                    "running" => {
-                        drop(activation_lock);
-                        let done = self.wait_detached_activation(&store, &record).await?;
+        let activation_lock = loop {
+            let lock = self.acquire_activation_lock(&host.name)?;
+            // Re-read under the lock: another caller may have started or
+            // finished an activation while this process waited.
+            let Some(record) = store.load()? else {
+                break lock;
+            };
+            let status = store.status_of(&record);
+            if status.state == "running" {
+                if !self.record_is_stale(&store, &record).await {
+                    drop(lock);
+                    let done = self.wait_detached_activation(&store, &record).await?;
+                    if record.matches(&closure_str, action) {
                         return self
                             .finish_detached_activation(
                                 host,
@@ -844,9 +849,16 @@ impl LocalDeployer {
                             )
                             .await;
                     }
+                    continue;
+                }
+                store.clear()?;
+                break lock;
+            }
+            if record.matches(&closure_str, action) {
+                match status.state.as_str() {
                     "succeeded" => {
                         if self.record_success_is_active(&record, &closure_str, action) {
-                            drop(activation_lock);
+                            drop(lock);
                             return Ok(self.idempotent_report(
                                 host,
                                 "activation already completed for this closure",
@@ -855,7 +867,7 @@ impl LocalDeployer {
                     }
                     "failed" => {
                         store.clear()?;
-                        drop(activation_lock);
+                        drop(lock);
                         if status.lock_busy {
                             return Err(host_lock::host_busy_error(&host.name));
                         }
@@ -869,7 +881,8 @@ impl LocalDeployer {
                     _ => {}
                 }
             }
-        }
+            break lock;
+        };
         if self
             .live_state_already_active(
                 closure,
@@ -1024,23 +1037,25 @@ impl LocalDeployer {
     async fn rollback_detached(&self, host: &HostEntity) -> Result<(), NodError> {
         let store = ActivationRecordStore::for_lock(&self.lock_path);
         if let Some(record) = store.load()? {
-            if record.action == "rollback" {
-                let status = store.status_of(&record);
-                match status.state.as_str() {
-                    "running" => {
-                        if !self.record_is_stale(&store, &record).await {
-                            tracing::info!(
-                                host = %host.name,
-                                unit = %record.unit,
-                                "Waiting for in-flight detached rollback"
-                            );
-                            let done = self.wait_detached_activation(&store, &record).await?;
-                            return self
-                                .finish_detached_rollback(host, &store, &record, done)
-                                .await;
-                        }
-                        store.clear()?;
+            let status = store.status_of(&record);
+            if status.state == "running" {
+                if !self.record_is_stale(&store, &record).await {
+                    tracing::info!(
+                        host = %host.name,
+                        unit = %record.unit,
+                        "Waiting for in-flight detached rollback"
+                    );
+                    let done = self.wait_detached_activation(&store, &record).await?;
+                    if record.action == "rollback" {
+                        return self
+                            .finish_detached_rollback(host, &store, &record, done)
+                            .await;
                     }
+                } else {
+                    store.clear()?;
+                }
+            } else if record.action == "rollback" {
+                match status.state.as_str() {
                     "succeeded" => {
                         if self.activation_record_live_consistent(&record) {
                             return Ok(());
@@ -1062,27 +1077,37 @@ impl LocalDeployer {
             }
         }
 
-        let activation_lock = self.acquire_activation_lock(&host.name)?;
-        if let Some(record) = store.load()? {
-            if record.action == "rollback" {
-                let status = store.status_of(&record);
-                match status.state.as_str() {
-                    "running" => {
-                        drop(activation_lock);
-                        let done = self.wait_detached_activation(&store, &record).await?;
+        let activation_lock = loop {
+            let lock = self.acquire_activation_lock(&host.name)?;
+            let Some(record) = store.load()? else {
+                break lock;
+            };
+            let status = store.status_of(&record);
+            if status.state == "running" {
+                if !self.record_is_stale(&store, &record).await {
+                    drop(lock);
+                    let done = self.wait_detached_activation(&store, &record).await?;
+                    if record.action == "rollback" {
                         return self
                             .finish_detached_rollback(host, &store, &record, done)
                             .await;
                     }
+                    continue;
+                }
+                store.clear()?;
+                break lock;
+            }
+            if record.action == "rollback" {
+                match status.state.as_str() {
                     "succeeded" => {
                         if self.activation_record_live_consistent(&record) {
-                            drop(activation_lock);
+                            drop(lock);
                             return Ok(());
                         }
                     }
                     "failed" => {
                         store.clear()?;
-                        drop(activation_lock);
+                        drop(lock);
                         if status.lock_busy {
                             return Err(host_lock::host_busy_error(&host.name));
                         }
@@ -1095,7 +1120,8 @@ impl LocalDeployer {
                     _ => {}
                 }
             }
-        }
+            break lock;
+        };
 
         let target = crate::deployment::rollback::previous_generation(
             &self.environment.profile_path,
