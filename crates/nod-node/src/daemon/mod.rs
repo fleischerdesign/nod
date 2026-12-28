@@ -13,5 +13,8 @@ pub mod transports;
 pub use event_bus::EventBus;
 pub use event_notify::EventNotifier;
 pub use nod_domain::control::{EventSubscription, FollowCloseReason, FollowItem};
-pub use runtime::{ControlCommand, ControlResult, DaemonConfig, DaemonRuntime, RuntimeHandle};
+pub use runtime::{
+    ControlCommand, ControlResult, DaemonConfig, DaemonRuntime, RuntimeHandle,
+    SERVICE_SHUTDOWN_GRACE,
+};
 pub use transports::RuntimeTransports;

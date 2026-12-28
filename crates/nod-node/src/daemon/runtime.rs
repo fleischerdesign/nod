@@ -92,6 +92,12 @@ use nod_infrastructure::store_path::runtime::RuntimeStorePath;
 use nod_infrastructure::store_path::server::StorePathServeRouter;
 use nod_protocol::{NODE_PROTOCOL_NAME, NODE_PROTOCOL_VERSION};
 
+/// Grace period a service shutdown (SIGTERM/SIGINT) waits for the active
+/// activity before aborting it and exiting. The detached activation unit (if
+/// any) is independent and continues to completion; persisted rollout state
+/// and the durable activation record let the next daemon resume/reconcile.
+pub const SERVICE_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 /// Configuration for one daemon runtime.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -384,6 +390,12 @@ pub enum ControlCommand {
     ReloadDeferred,
     /// Drain the daemon and stop after the active activity finishes.
     Drain {
+        respond: oneshot::Sender<ControlResult<()>>,
+    },
+    /// Service shutdown: drain and wait up to `grace` for the active activity,
+    /// then abort that activity and exit cleanly.
+    Shutdown {
+        grace: Duration,
         respond: oneshot::Sender<ControlResult<()>>,
     },
 }
@@ -788,6 +800,14 @@ impl RuntimeHandle {
             .await
     }
 
+    /// Requests a bounded service shutdown: waits up to `grace` for the active
+    /// activity, then aborts it and exits without failing/rolling back the
+    /// interrupted rollout.
+    pub async fn shutdown(&self, grace: Duration) -> ControlResult<()> {
+        self.request(|respond| ControlCommand::Shutdown { grace, respond })
+            .await
+    }
+
     async fn request<T>(
         &self,
         make: impl FnOnce(oneshot::Sender<ControlResult<T>>) -> ControlCommand,
@@ -1026,7 +1046,7 @@ impl DaemonRuntime {
         let (activity_tx, mut activity_rx) = mpsc::unbounded_channel::<ActivityResult>();
         let (startup_tx, mut startup_rx) =
             oneshot::channel::<Result<Vec<ProviderEntry>, NodError>>();
-        {
+        let startup_task = {
             let startup_ctx = ctx.clone();
             let flake_path = config.flake_path.clone();
             let options = config.options.clone();
@@ -1070,11 +1090,13 @@ impl DaemonRuntime {
                 }
                 .await;
                 let _ = startup_tx.send(result);
-            });
-        }
+            })
+        };
+        let mut startup_task = Some(startup_task);
 
         let mut paused = false;
         let mut draining = false;
+        let mut shutdown_deadline: Option<Instant> = None;
         let mut reload_pending = false;
         let mut pending_trigger: Option<TriggerKind> = None;
         let mut pending_provider_trigger = false;
@@ -1093,6 +1115,7 @@ impl DaemonRuntime {
         let mut startup_pending = true;
         let mut startup_error: Option<NodError> = None;
         while startup_pending {
+            let deadline = shutdown_deadline;
             tokio::select! {
                 result = &mut startup_rx => {
                     startup_pending = false;
@@ -1110,11 +1133,26 @@ impl DaemonRuntime {
                         &mut paused,
                         &mut draining,
                         &mut reload_pending,
+                        &mut shutdown_deadline,
                     ),
                     None => control_open = false,
+                },
+                _ = wait_shutdown_deadline(deadline), if deadline.is_some() => {
+                    if let Some(task) = startup_task.take() {
+                        task.abort();
+                        let _ = task.await;
+                    }
+                    event_bus.emit(Event::DaemonStopped {});
+                    if let Err(flush_error) = event_bus.flush() {
+                        tracing::warn!(%flush_error, "cannot flush daemon journal during startup shutdown");
+                    }
+                    event_bus.shutdown();
+                    drain_event_notifications(&event_bus).await;
+                    return Ok(());
                 }
             }
         }
+        drop(startup_task.take());
         if let Some(error) = startup_error {
             event_bus.emit(Event::DaemonStopped {});
             if let Err(flush_error) = event_bus.flush() {
@@ -2133,16 +2171,20 @@ impl DaemonRuntime {
                 Control(Option<ControlCommand>),
                 Activity(Option<Box<ActivityResult>>),
                 Timer,
+                ShutdownDeadline,
             }
+            let shutdown_at = shutdown_deadline;
             let wake = if active.is_some() {
                 if control_open {
                     tokio::select! {
                         command = control_rx.recv() => Wake::Control(command),
                         done = activity_rx.recv() => Wake::Activity(done.map(Box::new)),
+                        _ = wait_shutdown_deadline(shutdown_at), if shutdown_at.is_some() => Wake::ShutdownDeadline,
                     }
                 } else {
                     tokio::select! {
                         done = activity_rx.recv() => Wake::Activity(done.map(Box::new)),
+                        _ = wait_shutdown_deadline(shutdown_at), if shutdown_at.is_some() => Wake::ShutdownDeadline,
                     }
                 }
             } else if let Some(deadline) = next_wake(
@@ -2173,6 +2215,19 @@ impl DaemonRuntime {
 
             match wake {
                 Wake::Timer => continue,
+                Wake::ShutdownDeadline => {
+                    if let Some(activity) = active.take() {
+                        tracing::warn!(
+                            activity = activity.label(),
+                            "service shutdown grace elapsed; aborting active activity"
+                        );
+                        activity.abort().await;
+                        update_snapshot_runtime(&snapshot, |current| {
+                            current.activity = Activity::Idle;
+                        });
+                    }
+                    continue;
+                }
                 Wake::Control(None) => {
                     control_open = false;
                     continue;
@@ -2195,6 +2250,7 @@ impl DaemonRuntime {
                         &mut active,
                         &mut next_sweep_trigger,
                         &policy_slot,
+                        &mut shutdown_deadline,
                     );
                     continue;
                 }
@@ -2458,10 +2514,8 @@ impl DaemonRuntime {
                             });
                         }
                         ActivityResult::Reload { result } => {
-                            let responder = match finished {
-                                Some(ActiveActivity::Reload { responder, .. }) => responder,
-                                _ => None,
-                            };
+                            let responder =
+                                finished.and_then(|activity| activity.into_reload_responder());
                             match result {
                                 Ok(loaded) => {
                                     providers = loaded.providers;
@@ -2816,7 +2870,7 @@ enum ProviderTaskResult {
     },
 }
 
-enum ActiveActivity {
+enum ActiveActivityKind {
     Sweep,
     Provider,
     Gate,
@@ -2825,14 +2879,50 @@ enum ActiveActivity {
     },
 }
 
-impl ActiveActivity {
+impl ActiveActivityKind {
     fn label(&self) -> &'static str {
         match self {
-            ActiveActivity::Sweep => "sweep",
-            ActiveActivity::Provider => "provider",
-            ActiveActivity::Gate => "gate",
-            ActiveActivity::Reload { .. } => "reload",
+            ActiveActivityKind::Sweep => "sweep",
+            ActiveActivityKind::Provider => "provider",
+            ActiveActivityKind::Gate => "gate",
+            ActiveActivityKind::Reload { .. } => "reload",
         }
+    }
+}
+
+struct ActiveActivity {
+    kind: ActiveActivityKind,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveActivity {
+    fn new(kind: ActiveActivityKind, task: tokio::task::JoinHandle<()>) -> Self {
+        Self { kind, task }
+    }
+
+    fn label(&self) -> &'static str {
+        self.kind.label()
+    }
+
+    fn into_reload_responder(self) -> Option<oneshot::Sender<ControlResult<u32>>> {
+        match self.kind {
+            ActiveActivityKind::Reload { responder } => responder,
+            _ => None,
+        }
+    }
+
+    async fn abort(self) {
+        self.task.abort();
+        // Give cancellation a bounded moment to run so cleanup/drop guards of
+        // the aborted activity settle before the runtime finishes shutdown.
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.task).await;
+    }
+}
+
+async fn wait_shutdown_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -2909,6 +2999,7 @@ fn handle_startup_control(
     paused: &mut bool,
     draining: &mut bool,
     reload_pending: &mut bool,
+    shutdown_deadline: &mut Option<Instant>,
 ) {
     match command {
         ControlCommand::Trigger { respond } => {
@@ -2954,6 +3045,21 @@ fn handle_startup_control(
             }
             let _ = respond.send(Ok(()));
         }
+        ControlCommand::Shutdown { grace, respond } => {
+            if !*draining {
+                *draining = true;
+                update_snapshot_runtime(snapshot, |current| {
+                    current.lifecycle = Lifecycle::Draining;
+                });
+                event_bus.emit(Event::DaemonDraining {});
+            }
+            let deadline = Instant::now() + grace;
+            *shutdown_deadline = Some(match *shutdown_deadline {
+                Some(current) => current.min(deadline),
+                None => deadline,
+            });
+            let _ = respond.send(Ok(()));
+        }
     }
 }
 
@@ -2975,6 +3081,7 @@ fn handle_control(
     active: &mut Option<ActiveActivity>,
     next_sweep_trigger: &mut TriggerKind,
     policy_slot: &Arc<RwLock<Option<Arc<PolicySet>>>>,
+    shutdown_deadline: &mut Option<Instant>,
 ) {
     match command {
         ControlCommand::Trigger { respond } => {
@@ -3104,6 +3211,22 @@ fn handle_control(
             }
             let _ = respond.send(Ok(()));
         }
+        ControlCommand::Shutdown { grace, respond } => {
+            if !*draining {
+                *draining = true;
+                *lifecycle = Lifecycle::Draining;
+                update_snapshot_runtime(snapshot, |current| {
+                    current.lifecycle = Lifecycle::Draining;
+                });
+                event_bus.emit(Event::DaemonDraining {});
+            }
+            let deadline = Instant::now() + grace;
+            *shutdown_deadline = Some(match *shutdown_deadline {
+                Some(current) => current.min(deadline),
+                None => deadline,
+            });
+            let _ = respond.send(Ok(()));
+        }
     }
 }
 
@@ -3132,7 +3255,7 @@ fn spawn_sweep(
     let flake_path = config.flake_path.clone();
     let options = config.options.clone();
     let cycle_for_task = cycle_id.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let result = sync_cycle::cycle(
             &ctx,
             &flake_path,
@@ -3149,7 +3272,7 @@ fn spawn_sweep(
             result: Box::new(result),
         });
     });
-    ActiveActivity::Sweep
+    ActiveActivity::new(ActiveActivityKind::Sweep, task)
 }
 
 fn spawn_gate(
@@ -3166,7 +3289,7 @@ fn spawn_gate(
     let ctx = ctx.clone();
     let flake_path = config.flake_path.clone();
     let options = config.options.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let result = async {
             ctx.git_port()?
                 .remote_head(&flake_path, &options.remote, &options.branch)
@@ -3175,7 +3298,7 @@ fn spawn_gate(
         .await;
         let _ = activity_tx.send(ActivityResult::Gate { result });
     });
-    ActiveActivity::Gate
+    ActiveActivity::new(ActiveActivityKind::Gate, task)
 }
 
 fn spawn_reload(
@@ -3198,7 +3321,7 @@ fn spawn_reload(
     let policy_loader = config.policy_loader.clone();
     let remote_security = config.remote_security.clone();
     let current_policy = read_policy(policy_slot);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let result = async {
             let providers = if reconcile_providers {
                 load_provider_entries(&ctx, &flake_path, config_path.as_deref()).await?
@@ -3230,7 +3353,7 @@ fn spawn_reload(
         .await;
         let _ = activity_tx.send(ActivityResult::Reload { result });
     });
-    ActiveActivity::Reload { responder }
+    ActiveActivity::new(ActiveActivityKind::Reload { responder }, task)
 }
 
 fn spawn_provider(
@@ -3259,14 +3382,14 @@ fn spawn_provider(
     let ctx = ctx.clone();
     let state_dir = config.options.state_dir.clone();
     let task_name = name.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let result = run_provider_task(ctx, state_dir, spec).await;
         let _ = activity_tx.send(ActivityResult::Provider {
             name: task_name,
             result,
         });
     });
-    ActiveActivity::Provider
+    ActiveActivity::new(ActiveActivityKind::Provider, task)
 }
 
 struct PortOwnershipSink {
@@ -3751,13 +3874,25 @@ mod tests {
 
     struct TestLock {
         acquire_calls: AtomicUsize,
+        release_calls: Arc<AtomicUsize>,
     }
 
     impl TestLock {
         fn new() -> Self {
             Self {
                 acquire_calls: AtomicUsize::new(0),
+                release_calls: Arc::new(AtomicUsize::new(0)),
             }
+        }
+    }
+
+    struct TestLockGuard {
+        release_calls: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TestLockGuard {
+        fn drop(&mut self) {
+            self.release_calls.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -3768,7 +3903,9 @@ mod tests {
 
         fn acquire(&self, _state_dir: &Path) -> Result<LockGuard, NodError> {
             self.acquire_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(()))
+            Ok(Box::new(TestLockGuard {
+                release_calls: self.release_calls.clone(),
+            }))
         }
     }
 
@@ -3778,7 +3915,9 @@ mod tests {
         }
 
         fn acquire(&self, _state_dir: &Path) -> Result<LockGuard, NodError> {
-            Ok(Box::new(()))
+            Ok(Box::new(TestLockGuard {
+                release_calls: self.release_calls.clone(),
+            }))
         }
     }
 
@@ -3792,6 +3931,20 @@ mod tests {
         block_remote: AtomicBool,
         remote_entered: Notify,
         remote_release: Notify,
+        remote_cancelled: AtomicBool,
+    }
+
+    struct CancelFlag<'a> {
+        flag: &'a AtomicBool,
+        armed: bool,
+    }
+
+    impl Drop for CancelFlag<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.flag.store(true, Ordering::SeqCst);
+            }
+        }
     }
 
     impl TestGit {
@@ -3806,6 +3959,7 @@ mod tests {
                 block_remote: AtomicBool::new(false),
                 remote_entered: Notify::new(),
                 remote_release: Notify::new(),
+                remote_cancelled: AtomicBool::new(false),
             }
         }
     }
@@ -3832,7 +3986,12 @@ mod tests {
             self.remote_calls.fetch_add(1, Ordering::SeqCst);
             if self.block_remote.swap(false, Ordering::SeqCst) {
                 self.remote_entered.notify_one();
+                let mut cancel = CancelFlag {
+                    flag: &self.remote_cancelled,
+                    armed: true,
+                };
                 self.remote_release.notified().await;
+                cancel.armed = false;
             }
             if self.remote_error.load(Ordering::SeqCst) {
                 return Err(NodError::deployment("network down"));
@@ -4899,6 +5058,111 @@ effect = "deny"
             .records
             .last()
             .is_some_and(|record| record.event.kind() == "daemon_stopped"));
+    }
+
+    #[tokio::test]
+    async fn service_shutdown_aborts_blocked_activity_after_grace_and_cleans_up() {
+        let ports = ports();
+        ports.git.block_remote.store(true, Ordering::SeqCst);
+        let (runtime, handle) = runtime_for(&ports, options(), false);
+        let task = tokio::spawn(runtime.run());
+
+        ports.git.remote_entered.notified().await;
+        wait_until(
+            || matches!(handle.snapshot().activity, Activity::Sweep { .. }),
+            "sweep activity",
+        )
+        .await;
+        let mut subscription = handle.events_follow(None).await.unwrap();
+        let started = std::time::Instant::now();
+        handle.shutdown(Duration::from_millis(150)).await.unwrap();
+        assert_eq!(handle.snapshot().lifecycle, Lifecycle::Draining);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !task.is_finished(),
+            "service shutdown must wait for the grace window before aborting"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("service shutdown must be bounded")
+            .unwrap();
+        assert!(result.is_ok(), "service shutdown exits cleanly: {result:?}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(130),
+            "shutdown waited about the configured grace: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            ports.git.remote_cancelled.load(Ordering::SeqCst),
+            "blocked active activity task must be aborted at the deadline"
+        );
+        assert_eq!(
+            ports.lock.release_calls.load(Ordering::SeqCst),
+            1,
+            "GitOps lock released on shutdown"
+        );
+        assert_eq!(
+            ports.runtime_lock.release_calls.load(Ordering::SeqCst),
+            1,
+            "runtime lock released on shutdown"
+        );
+        let kinds = ports.log.kinds();
+        assert!(kinds.contains(&"daemon_draining"));
+        assert!(kinds.contains(&"daemon_stopped"));
+        assert!(
+            !kinds.contains(&"cycle_finished"),
+            "aborted sweep must not be reported as finished"
+        );
+        assert_eq!(handle.snapshot().activity, Activity::Idle);
+
+        let mut followed = Vec::new();
+        loop {
+            match subscription.recv().await {
+                Some(FollowItem::Event(record)) => followed.push(record.event.kind()),
+                Some(FollowItem::Closed(reason)) => {
+                    assert_eq!(reason, FollowCloseReason::Shutdown);
+                    break;
+                }
+                None => break,
+            }
+        }
+        assert!(followed.contains(&"daemon_draining"));
+        assert!(followed.contains(&"daemon_stopped"));
+    }
+
+    #[tokio::test]
+    async fn graceful_drain_still_waits_for_blocked_activity_without_deadline() {
+        let ports = ports();
+        ports.git.block_remote.store(true, Ordering::SeqCst);
+        let (runtime, handle) = runtime_for(&ports, options(), false);
+        let task = tokio::spawn(runtime.run());
+
+        ports.git.remote_entered.notified().await;
+        wait_until(
+            || matches!(handle.snapshot().activity, Activity::Sweep { .. }),
+            "sweep activity",
+        )
+        .await;
+        handle.drain().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !task.is_finished(),
+            "graceful drain must wait for the active activity"
+        );
+        assert_eq!(ports.log.count("daemon_stopped"), 0);
+        assert!(!ports.git.remote_cancelled.load(Ordering::SeqCst));
+
+        ports.git.remote_release.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("drain should finish after release")
+            .unwrap();
+        assert!(result.is_ok());
+        let kinds = ports.log.kinds();
+        assert!(kinds.contains(&"cycle_finished"));
+        assert!(kinds.contains(&"daemon_stopped"));
+        assert_eq!(ports.lock.release_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ports.runtime_lock.release_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

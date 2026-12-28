@@ -47,7 +47,7 @@ use crate::infrastructure::state::{
     PrivateAuthorityStore, PrivatePlatformPolicyStore, PrivatePullPermitStore, TokioEventBroadcast,
     DEFAULT_BROADCAST_CAPACITY,
 };
-use crate::node::daemon::{DaemonConfig, DaemonRuntime, FollowItem};
+use crate::node::daemon::{DaemonConfig, DaemonRuntime, FollowItem, SERVICE_SHUTDOWN_GRACE};
 use crate::node::local_api::DaemonServer;
 
 /// Runs the reconciler daemon until SIGTERM/SIGINT drains it.
@@ -277,11 +277,11 @@ pub async fn execute(
                     let _ = signal_handle.request_reload();
                 }
                 _ = terminate.recv() => {
-                    let _ = signal_handle.drain().await;
+                    let _ = signal_handle.shutdown(SERVICE_SHUTDOWN_GRACE).await;
                     break;
                 }
                 _ = interrupt.recv() => {
-                    let _ = signal_handle.drain().await;
+                    let _ = signal_handle.shutdown(SERVICE_SHUTDOWN_GRACE).await;
                     break;
                 }
             }
