@@ -1,11 +1,80 @@
 # Changelog
 
 All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
-`v6.0.2` is the current release and `v4.0.0` is the first public tagged release.
+`v6.0.3` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (6.0.2):** 58 catalog operations, 57 MCP tools, 29
+> **Current machine surface (6.0.3):** 58 catalog operations, 57 MCP tools, 29
 > read-only tools, 17 streaming operations. Counts cited in older release
 > sections below are historical for those releases.
+
+## 6.0.3 — 2026-12-28
+
+Patch release making failed `store.pull` journal records retryable under the
+same deterministic idempotency key, so a transient pull failure no longer
+blocks GitOps, pull-permit or local retries for the 24-hour journal retention
+window. No configuration, protocol, wire-format, catalog or MCP changes; the
+machine surface remains 58 catalog operations, 57 MCP tools, 29 read-only
+tools and 17 streaming operations.
+
+### Fixes
+
+- **Failed `store.pull` journal retry (ADR-086)**:
+  `OperationJournal::restart_failed` (domain) transitions only
+  `Failed -> InProgress`, clears recorded result/error, refreshes
+  `recorded_at`/`expires_at` and preserves operation id, idempotency key,
+  peer and capability without creating a duplicate entry; other states return
+  typed errors. The inner pull journal
+  (`StoreDistributionService::begin_pull`) reopens a failed duplicate under
+  the existing journal lock, saves the journal, registers the active
+  operation and returns to the existing pull body (staging resume/cleanup
+  retained) instead of replaying the old error. The outer capability journal
+  (`LocalCapabilityHandler::begin_journal`) reopens a failed duplicate only
+  when both the recorded and requested capabilities are `store.pull` and then
+  proceeds through normal `execute_inner` (capability advertisement,
+  policy/authorization, trust and verification checks still run).
+  Executor-local `store.pull` capability requests derive a deterministic
+  operation id (`store_pull_local:<blake3>`) from the local request key,
+  closure, digest and ordered sources so retries under the same key are
+  journal duplicates rather than conflicting with a fresh random operation id.
+  Completed
+  `store.pull` records still replay (`idempotent_replay=true` on the pull
+  report and recorded capability result with zero duration), cancelled pulls
+  still replay `store.cancelled`/conflict, live `InProgress` remains busy and
+  stale `InProgress` resumes; failed records for every other capability still
+  replay `capability.idempotency_replay_failed`.
+- **Regression coverage**: domain transition tests for error/result clearing,
+  TTL refresh, preserved fields, no duplicates and rejection of
+  Completed/Cancelled/InProgress/unknown records; store-path integration test
+  with a deterministic `gitops-deploy:<host>:<path_token>:<digest16>:<sources>`
+  disk-preflight failure followed by fixed free space and a successful retry
+  under the same key (imports paths, no replayed error), completed replay
+  without refetch, cancelled replay without refetch, stale resume and live
+  busy behavior; infrastructure execution tests for failed `store.pull`
+  capability reopen/re-execution, policy re-enforcement, completed replay and
+  fail-closed failed replay for another capability; deployment-level tests
+  proving the same deterministic `gitops-deploy:target:...` key is reused on
+  retry after a failed pull and that executor-local retries reuse the same
+  deterministic `store_pull_local:...` operation id and `...:local-request`
+  idempotency key.
+
+### Verification
+
+Verified at the 6.0.3 release commit (2026-12-28) on Linux x86_64 (`hom-wrk-01`)
+with the Nix development shell and optimized release package build:
+
+- `nix develop --offline --command cargo fmt --all -- --check` — passed.
+- `nix develop --offline --command cargo clippy --offline --all-targets -- -D warnings` — passed.
+- Full workspace tests isolated in a mount namespace masking `/etc/nod` and
+  `/var/lib/nod` with capabilities dropped
+  (`cargo test --workspace --offline --no-fail-fast`) — **1673 passed,
+  0 failed, 14 ignored**.
+- Both contract schema snapshot suites (`tests/schema_snapshots.rs` and
+  `nod-protocol` `tests/schema_snapshots.rs`) — passed against committed files
+  with no diff.
+- `nix build --offline --no-link --print-out-paths .#default` — produced
+  `...-nod-6.0.3`; `bin/nod --version` reports `nod 6.0.3`.
+- `nix flake check --offline -L` — all 15 checks passed: `providers`,
+  `module-eval` and the 13 offline NixOS VM checks.
 
 ## 6.0.2 — 2026-12-28
 
@@ -53,7 +122,8 @@ configuration, protocol or wire-format changes; the NixOS module adds
   the single runtime lock) before workers start, so a pending pull permit can
   replay `store.pull`/`exec.activate`/`exec.rollback` after a daemon restart;
   durable activation/rollback records and the deploy lock keep replay
-  idempotent. Completed/failed journal records keep existing semantics.
+  idempotent. Completed/failed journal records keep existing semantics
+  (failed `store.pull` retry is added in 6.0.3/ADR-086).
 - **Remote activation reconciliation**: a remote `exec.activate` transport
   loss/timeout/unknown outcome is reconciled by polling `exec.status` kind
   `activation`: wait on running records, verify target consistency on success,

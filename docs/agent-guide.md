@@ -735,7 +735,13 @@ and link consistency; remote `exec.activate` transport loss/timeout is
 reconciled through it instead of being marked failed while activation
 succeeded. Orphaned `InProgress` capability journal entries are dropped when a
 new daemon starts under the runtime lock so permit replay can re-run
-idempotently.
+idempotently. Failed `store.pull` journal records (inner pull service and
+outer capability journal) are reopened for retry under the same idempotency
+key (ADR-086): only `Failed -> InProgress` is reopened with result/error
+cleared and retention refreshed; completed/cancelled replay, live busy and
+stale resume are preserved, failed records for other capabilities still
+replay `capability.idempotency_replay_failed`, and re-execution still runs
+policy/authorization and trust verification.
 
 Build placement is shared by `nod build`, `switch`/`test`/`boot`, TUI
 switch, `sync` and the daemon: `--builder` (where offered) > `.nod.toml`
@@ -828,7 +834,9 @@ executed ids 512/results 256) and runs accepted permits in sequence through the
 local capability handler with actor `node:<signer>`, plan hash and authority
 epoch. The worker checks source trust (`[store.trust].trusted_nodes`), pulls
 and verifies the expected closure through `store.pull` (policy denial fails
-immediately; other source failures fall through ordered sources), activates
+immediately; other source failures fall through ordered sources; failed
+`store.pull` journal records are reopened for retry under the same
+deterministic key per ADR-086), activates
 under `/run/nod/deploy.lock`
 (skipping activation when the current closure already matches for
 switch/boot), verifies health and records results/events/audit; a daemon
@@ -985,7 +993,15 @@ keys; reports/events/audit/metrics/logs omit them, and explicit serve/closure
 outputs or `--source` carry them only as addressing inputs.
 `--idempotency-key` is a bounded 1..=256-character control/whitespace-free
 token rejecting `/`, `\` and `|`; journal ids use
-`store_pull:<blake3(key\0digest)>`. CLI pull binds Ctrl-C cancellation
+`store_pull:<blake3(key\0digest)>`. A completed key+digest replays the
+recorded report with `idempotent_replay=true`; a cancelled record replays
+`store.cancelled`; a live duplicate returns `store.busy`; a stale in-progress
+record resumes; a failed record is reopened and retried under the same key
+(ADR-086), with only failed `store.pull` records retryable at the outer
+capability journal (other failed capabilities replay
+`capability.idempotency_replay_failed`; executor-local pull requests derive
+deterministic capability operation ids so retries are duplicates). CLI pull
+binds Ctrl-C cancellation
 between pages/chunks/paths (never mid-import); MCP pulls have no external
 cancel trigger; retries use bounded exponential backoff (100 ms base, 1 s cap),
 and serving-capacity `store.busy`/`store.rate_limited` requeues a path within

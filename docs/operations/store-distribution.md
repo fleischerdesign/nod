@@ -292,8 +292,16 @@ nod --json store pull \
 - Idempotency: a completed key+request digest returns the recorded report with
   `idempotent_replay=true`; a different request with the same key fails
   `store.conflict`; a live duplicate returns `store.busy`; a stale in-progress
-  record resumes while verified staged chunks remain; recorded failure/
-  cancellation outcomes replay typed.
+  record resumes while verified staged chunks remain; a cancelled record
+  replays `store.cancelled` typed; a failed record is reopened under the same
+  key and the pull re-executes with existing staging resume/cleanup instead of
+  replaying the error for the 24-hour retention window (ADR-086). The outer
+  `store.pull` capability journal applies the same failed-record reopen only
+  for `store.pull`; failed capability records for other capabilities still
+  replay `capability.idempotency_replay_failed`. Executor-local pull requests
+  derive deterministic capability operation ids from the request material so
+  retries under the same key are journal duplicates. Reopened pulls re-run
+  policy/authorization, trust and verification checks.
 
 GitOps, pull permits and distributed build call the same service internally;
 the target trust for GitOps pull permits is `[store.trust].trusted_nodes`,
@@ -469,7 +477,13 @@ and the restarted daemon observes the same record:
   consistency, observing health) instead of triggering a false rollback;
 - orphaned `InProgress` capability journal entries are cleared on daemon
   startup so a replayed pull permit can re-run `store.pull`/`exec.activate`
-  idempotently.
+  idempotently;
+- failed `store.pull` journal records (inner pull service and outer
+  capability journal) are reopened for retry under the same idempotency key
+  instead of replaying the recorded failure for 24 hours (ADR-086). Only
+  `Failed -> InProgress` is reopened with result/error cleared and retention
+  refreshed; completed/cancelled replay, live busy/stale resume and
+  fail-closed failed replay for other capabilities are unchanged.
 
 A successful no-change GitOps reconciliation where every host is settled
 supersedes a stale terminal `failed`/`aborted` `gitops-rollout.json` with a

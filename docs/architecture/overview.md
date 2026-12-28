@@ -7,8 +7,9 @@
 > namespace cache/peer mesh (ADRs 072–074), GitOps 2.0 (ADRs 075–079), the
 > completed Distributed Build capability D0–D4 (ADRs 080–083), core
 > store-path distribution (`store-path-v1`, ADR-084) shared with cache, GitOps
-> and build, and restart-safe activation/rollback, journal recovery and stale
-> rollout supersession (ADR-085).
+> and build, restart-safe activation/rollback, journal recovery and stale
+> rollout supersession (ADR-085), and retryable failed `store.pull` journal
+> records under the same idempotency key (ADR-086).
 
 ## Purpose
 
@@ -115,8 +116,9 @@ Test support:   crates/nod-testkit (transport conformance, loopback TLS gateway,
 - Use cases own fleet semantics: planning, deterministic GitOps plan/plan
   hash (`gitops_plan.rs`), rollout waves/canary, deployment state machine,
   builder pool placement and evaluate-once/drift-only realization, core
-  store-path distribution delta pull/serve/publication/journal (`store_path/`),
-  store-closure distribution/rollback, sync/GitOps with rollout
+  store-path distribution delta pull/serve/publication/journal (`store_path/`)
+  with failed-pull retry under the same key (ADR-086), store-closure
+  distribution/rollback, sync/GitOps with rollout
   persistence/resume (`rollout.rs`) and stale terminal-failure supersession,
   pull permits/target worker (`pull.rs`) with replay after journal recovery,
   provider reconciliation, generic artifact export/pull/import, namespace
@@ -367,4 +369,4 @@ infrastructure. No vendor or SaaS product logic lives in `domain/` or
 - [Cache comparison and limits](cache-positioning.md)
 - [Verification matrix](../verification-matrix.md)
 - [Store-path benchmark](../performance/store-path-benchmark.md), [Iroh performance baseline](../performance/iroh-baseline.md), [cache benchmark baseline](../performance/cache-benchmark.md) and [distributed build D0 spike](../performance/distributed-build-d0-spike.md)/[D4 benchmark](../performance/distributed-build-benchmark.md)
-- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084 and restart-safe activation/stale rollout recovery ADR-085) and [specifications](../spec/)
+- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084, restart-safe activation/stale rollout recovery ADR-085 and failed `store.pull` journal retry ADR-086) and [specifications](../spec/)
