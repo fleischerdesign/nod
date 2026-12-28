@@ -212,6 +212,47 @@ fn is_real_nixos_closure(closure: &Path) -> bool {
 /// launcher. It is embedded in the generated script.
 const DETACHED_LOCK_WAIT_SECS: u32 = 30;
 
+/// Launches one detached transient activation unit with the caller's search
+/// path preserved.
+///
+/// Transient systemd units do not inherit the daemon service's PATH by
+/// default, while NixOS switch scripts and activation helpers rely on it for
+/// `nix-env`/coreutils. Passing the daemon's PATH (and HOME when present)
+/// explicitly keeps activation behavior identical whether the switch runs in
+/// the daemon or in its detached unit.
+async fn launch_detached_unit(
+    systemd_run: &Path,
+    sh: &Path,
+    unit: &str,
+    script: &str,
+) -> std::io::Result<std::process::Output> {
+    let mut command = Command::new(systemd_run);
+    command.args([
+        "--quiet",
+        "--collect",
+        "--no-block",
+        "--unit",
+        unit,
+        "--property=Type=oneshot",
+        "--property=StandardOutput=journal",
+        "--property=StandardError=journal",
+    ]);
+    for key in ["PATH", "HOME"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() && !value.contains(['\n', '\r', '\0']) {
+                command.arg(format!("--setenv={key}={value}"));
+            }
+        }
+    }
+    command
+        .arg("--")
+        .arg(sh)
+        .arg("-c")
+        .arg(script)
+        .output()
+        .await
+}
+
 /// Verifies the freshly activated local system against its baseline.
 ///
 /// Returns the verdict; an `Err` means the probe itself could not run, which
@@ -951,23 +992,7 @@ impl LocalDeployer {
             .sh
             .as_ref()
             .expect("detached activation requires sh");
-        let output = Command::new(systemd_run)
-            .args([
-                "--quiet",
-                "--collect",
-                "--no-block",
-                "--unit",
-                &record.unit,
-                "--property=Type=oneshot",
-                "--property=StandardOutput=journal",
-                "--property=StandardError=journal",
-                "--",
-            ])
-            .arg(sh)
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .await;
+        let output = launch_detached_unit(systemd_run, sh, &record.unit, &script).await;
         let spawn_ok = matches!(&output, Ok(output) if output.status.success());
         if !spawn_ok {
             let detail = match output {
@@ -1183,23 +1208,7 @@ impl LocalDeployer {
             .sh
             .as_ref()
             .expect("detached rollback requires sh");
-        let output = Command::new(systemd_run)
-            .args([
-                "--quiet",
-                "--collect",
-                "--no-block",
-                "--unit",
-                &record.unit,
-                "--property=Type=oneshot",
-                "--property=StandardOutput=journal",
-                "--property=StandardError=journal",
-                "--",
-            ])
-            .arg(sh)
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .await;
+        let output = launch_detached_unit(systemd_run, sh, &record.unit, &script).await;
         let spawn_ok = matches!(&output, Ok(output) if output.status.success());
         if !spawn_ok {
             let detail = match output {
@@ -1990,11 +1999,32 @@ exit 1
     fn fake_systemd_run(dir: &Path, unit_log: &Path) -> PathBuf {
         let path = dir.join("fake-systemd-run");
         let script = format!(
-            "#!/bin/sh\nset -eu\nunit=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --unit) unit=\"$2\"; shift 2;;\n    --quiet|--collect|--no-block|--property=*) shift;;\n    --) shift; break;;\n    *) break;;\n  esac\ndone\nprintf '%s\\n' \"$unit\" >> {log}\n\"$@\" </dev/null >/dev/null 2>&1 &\nexit 0\n",
+            "#!/bin/sh\nset -eu\nunit=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --unit) unit=\"$2\"; shift 2;;\n    --quiet|--collect|--no-block|--property=*|--setenv=*) shift;;\n    --) shift; break;;\n    *) break;;\n  esac\ndone\nprintf '%s\\n' \"$unit\" >> {log}\n\"$@\" </dev/null >/dev/null 2>&1 &\nexit 0\n",
             log = host_lock::shell_quote(&unit_log.display().to_string())
         );
         write_executable(&path, &script);
         path
+    }
+
+    #[tokio::test]
+    async fn detached_unit_launch_preserves_daemon_path_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("args.log");
+        let fake = temp.path().join("fake-systemd-run");
+        write_executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> {}; done\nexit 0\n",
+                host_lock::shell_quote(&log.display().to_string())
+            ),
+        );
+        let output = launch_detached_unit(&fake, Path::new("/bin/sh"), "nod-activate-test", "true")
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert!(args.lines().any(|line| line.starts_with("--setenv=PATH=")));
+        assert!(args.contains("--unit\nnod-activate-test\n"));
     }
 
     fn test_flock(dir: &Path) -> PathBuf {

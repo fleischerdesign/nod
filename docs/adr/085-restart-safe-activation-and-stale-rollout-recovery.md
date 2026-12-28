@@ -37,7 +37,10 @@ independent transient unit:
   flag, previous profile target, start time and per-attempt started/done/stdout/
   stderr paths. Writes are atomic (temp file + sync + rename).
 - `systemd-run --no-block --collect --unit nod-activate-...` starts a POSIX
-  shell wrapper in its own transient unit. The wrapper:
+  shell wrapper in its own transient unit, forwarding the caller daemon's
+  `PATH` (and `HOME` when set) with `--setenv` so NixOS switch scripts and
+  helper commands see the same tool environment as a direct activation. The
+  wrapper:
   1. touches its started marker,
   2. opens the deployment lock (`/run/nod/deploy.lock`) and acquires it with
      `flock -w 30` (the launcher holds it during spawn handoff and releases it
