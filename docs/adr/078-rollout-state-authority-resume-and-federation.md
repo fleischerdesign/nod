@@ -6,6 +6,15 @@
 - **Refines:** ADR-025 (DAG dependency rollouts), ADR-028 (GitOps reconciler semantics), ADR-048 (daemon runtime), ADR-050 (fleet ownership and deployment locks), ADR-052 (enforceable daemon ownership), ADR-060 (private/shared state layout), ADR-068 (authority epochs and leases), ADR-076 (plan hash)
 - **Related:** ADR-075 (optional workers), ADR-077 (build/distribution), ADR-079 (pull permits), [gitops-rollout-state-and-authority.spec.md](../spec/gitops-rollout-state-and-authority.spec.md), [deployment-pipeline.spec.md](../spec/deployment-pipeline.spec.md), [daemon-ownership.spec.md](../spec/daemon-ownership.spec.md)
 
+> **Amended 2026-12-28 (ADR-085):** a successful no-change reconciliation
+> where every host is settled supersedes a stale terminal `failed`/`aborted`
+> rollout with a fresh completed state for the current plan (next authority
+> epoch, preserved permit sequence watermarks); stale terminal state forces a
+> full evaluation so the unchanged fast path cannot preserve it. Incomplete
+> rollouts continue to use semantic resume and are not replaced. Active or
+> unsettled cycles never overwrite rollout state. The document schema is
+> unchanged.
+
 ## Context
 
 GitOps cycles kept only probe memory in `shared/state.json` and an

@@ -1,7 +1,8 @@
 # nod — GitOps Rollout State, Authority Epoch, Resume and Federation Specification
 
 > Gherkin feature specification for ADR-078
-> (`../adr/078-rollout-state-authority-resume-and-federation.md`). It defines
+> (`../adr/078-rollout-state-authority-resume-and-federation.md`), amended by
+> ADR-085 for stale terminal-rollout supersession. It defines
 > the persisted rollout state document, authority epoch and permit-sequence
 > watermarks, semantic resume, changed-plan/corrupt-state handling, and
 > federated controller/cross-scope validation. Pull permit protocol/worker
@@ -141,6 +142,24 @@ Feature: An interrupted rollout resumes only when the recomputed plan matches
     Then `RolloutReset` is emitted with code `gitops.rollout_state_invalid`
     And an apply path resets the store and continues with a fresh rollout
     And a preview returns the typed error without mutating state
+
+  Scenario: stale terminal failure is superseded by a clean no-change cycle
+    Given a saved rollout in terminal `failed` or `aborted` phase
+    When a reconciliation finds every selected host reachable and already
+      matching the desired closures (no changed hosts, no failed declaration)
+    Then the stale terminal document is replaced with a valid `completed`
+      state for the current revision/plan
+    And the new state has no `last_error`, fresh completed host states with
+      the observed current closures, the next authority epoch and preserved
+      per-host permit sequence watermarks
+    And stale terminal state forces a full evaluation instead of the
+      revision-unchanged fast path
+    And an active/incomplete rollout is never overwritten this way; matching
+      incomplete rollouts still complete through the semantic-resume path
+      preserving their saved plan/hash/started_at
+    And unreachable/unsettled or failed-declaration cycles leave the stale
+      state untouched
+    And previews still write no rollout state
 ```
 
 ---

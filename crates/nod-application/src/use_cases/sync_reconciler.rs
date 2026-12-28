@@ -58,7 +58,7 @@ use nod_domain::governance::PolicyConstraints;
 use nod_domain::health::HealthVerdict;
 use nod_domain::host::HostEntity;
 use nod_domain::plan::{DeploymentAction, DeploymentOptions, DeploymentTarget, RolloutStrategy};
-use nod_domain::rollout::{GitOpsHostRolloutState, GitOpsRolloutState};
+use nod_domain::rollout::{GitOpsHostRolloutState, GitOpsRolloutPhase, GitOpsRolloutState};
 use nod_domain::sync::{
     now_secs, HostCondition, HostMemory, RetryPolicy, SyncHostReport, SyncHostResult,
     SyncPlanEntry, SyncReport, SyncState,
@@ -228,6 +228,12 @@ impl SyncReconcilerUseCase {
         let rollout_incomplete = saved_rollout
             .as_ref()
             .is_some_and(|saved| saved.is_incomplete());
+        let stale_terminal_rollout = saved_rollout.as_ref().is_some_and(|saved| {
+            matches!(
+                saved.phase,
+                GitOpsRolloutPhase::Failed | GitOpsRolloutPhase::Aborted
+            )
+        });
 
         let mut selected: Option<HostSelection> = None;
         let mut evaluated: Option<(PolicyPermit, nod_domain::time::Timestamp)> = None;
@@ -299,7 +305,7 @@ impl SyncReconcilerUseCase {
         // A cycle is a no-op only when the revision is unchanged *and* the last
         // applied revision proves the fleet was reconciled at it. A missing or
         // interrupted marker forces a drift check instead of an assumption.
-        let recovered = state.in_progress.is_some() || rollout_incomplete;
+        let recovered = state.in_progress.is_some() || rollout_incomplete || stale_terminal_rollout;
         let revision_unchanged = remote == local_before;
         let proven_applied = state.last_applied_rev.as_deref() == Some(local_before.as_str());
 
@@ -1022,7 +1028,7 @@ impl SyncReconcilerUseCase {
         .await
         .map_err(NodError::from)?;
 
-        if changed_hosts.is_empty() && resume_state.is_some() {
+        if changed_hosts.is_empty() {
             if let Some(store) = &rollout_store {
                 if let Some(mut saved) = resume_state.clone() {
                     if pre_deploy_failed {
@@ -1034,6 +1040,28 @@ impl SyncReconcilerUseCase {
                         saved.mark_completed(nod_domain::time::now());
                     }
                     store.save(&saved).await?;
+                } else if stale_terminal_rollout
+                    && !pre_deploy_failed
+                    && reports.iter().all(|host| host.result.is_settled())
+                {
+                    // A successful reconciliation where every host already
+                    // matches the desired state supersedes a stale terminal
+                    // Failed/Aborted rollout for the current revision/plan.
+                    // Incomplete rollouts were handled by `resume_state`
+                    // above and are never overwritten here.
+                    let mut completed = GitOpsRolloutState::from_plan_after(
+                        &gitops_plan,
+                        saved_rollout.as_ref(),
+                        nod_domain::time::now(),
+                    );
+                    completed.mark_completed(nod_domain::time::now());
+                    tracing::info!(
+                        revision = %completed.revision,
+                        plan_hash = %completed.plan_hash,
+                        authority_epoch = completed.authority_epoch,
+                        "superseding stale terminal rollout with completed no-change state"
+                    );
+                    store.save(&completed).await?;
                 }
             }
         }
@@ -3498,6 +3526,165 @@ effect = "deny"
         )));
         let stored = rollout_store.get().unwrap();
         assert_eq!(stored.phase, GitOpsRolloutPhase::Completed);
+    }
+
+    async fn run_stale_terminal_rollout_reconciliation(phase: GitOpsRolloutPhase) {
+        let options = two_host_options();
+        let saved_plan = compute_two_host_plan(&options).await;
+        let now = nod_domain::time::now();
+        let mut saved_state = GitOpsRolloutState::from_plan(&saved_plan, now);
+        match phase {
+            GitOpsRolloutPhase::Failed => {
+                saved_state.mark_failed("previous failed rollout", now);
+            }
+            GitOpsRolloutPhase::Aborted => {
+                saved_state.mark_aborted("gitops.plan_changed", "previous aborted rollout", now);
+            }
+            other => panic!("unexpected terminal phase {other:?}"),
+        }
+        let previous_epoch = saved_state.authority_epoch;
+        let rollout_store = MemoryRolloutStore::new(Some(saved_state));
+
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("bbb");
+        state.last_verification_at = Some(nod_domain::sync::now_secs());
+        let mut sync_store = MockState::new();
+        sync_store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        sync_store.expect_save().returning(|_| Ok(()));
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator.expect_build_toplevel().times(0);
+        evaluator.expect_realize_closures().times(0);
+
+        let mut local = MockDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/a-new"))));
+        local.expect_deploy_and_activate().times(0);
+        let mut remote = MockDeployer::new();
+        remote.expect_check_reachability().returning(|_| Ok(true));
+        remote
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/b-new"))));
+        remote.expect_deploy_and_activate().times(0);
+
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(sync_store))
+                .with_gitops_rollout(rollout_store.clone()),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async { Ok(two_hosts()) })
+            .await
+            .unwrap();
+        assert!(report.applied, "{report:?}");
+        assert_eq!(report.hosts.len(), 2);
+        assert!(report
+            .hosts
+            .iter()
+            .all(|host| host.result == SyncHostResult::Unchanged));
+        let stored = rollout_store.get().expect("completed rollout state");
+        assert_eq!(stored.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(stored.revision, "bbb");
+        assert_eq!(stored.plan_hash, report.plan_hash.clone().unwrap());
+        assert_eq!(stored.last_error, None);
+        assert_eq!(stored.authority_epoch, previous_epoch + 1);
+        assert_eq!(stored.hosts["a"].state, GitOpsHostRolloutState::Unchanged);
+        assert_eq!(stored.hosts["b"].state, GitOpsHostRolloutState::Unchanged);
+        assert_eq!(
+            stored.hosts["a"].current_closure.as_deref(),
+            Some("/nix/store/a-new")
+        );
+        stored.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_failed_rollout_is_superseded_by_a_clean_reconciliation() {
+        run_stale_terminal_rollout_reconciliation(GitOpsRolloutPhase::Failed).await;
+    }
+
+    #[tokio::test]
+    async fn stale_aborted_rollout_is_superseded_by_a_clean_reconciliation() {
+        run_stale_terminal_rollout_reconciliation(GitOpsRolloutPhase::Aborted).await;
+    }
+
+    #[tokio::test]
+    async fn incomplete_rollout_is_completed_without_being_replaced_by_a_fresh_plan() {
+        let options = two_host_options();
+        let saved_plan = compute_two_host_plan(&options).await;
+        let saved_hash = saved_plan.plan_hash.clone();
+        let mut saved_state = two_host_pull_rollout_store(&saved_plan);
+        let saved_started_at = saved_state.started_at;
+        let saved_epoch = saved_state.authority_epoch;
+        saved_state.wave_index = 1;
+        let rollout_store = MemoryRolloutStore::new(Some(saved_state));
+
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("bbb");
+        state.last_verification_at = Some(nod_domain::sync::now_secs());
+        let mut sync_store = MockState::new();
+        sync_store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        sync_store.expect_save().returning(|_| Ok(()));
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator.expect_build_toplevel().times(0);
+        evaluator.expect_realize_closures().times(0);
+
+        let mut local = MockDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/a-new"))));
+        local.expect_deploy_and_activate().times(0);
+        let mut remote = MockDeployer::new();
+        remote.expect_check_reachability().returning(|_| Ok(true));
+        remote
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/b-new"))));
+        remote.expect_deploy_and_activate().times(0);
+
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(sync_store))
+                .with_gitops_rollout(rollout_store.clone()),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async { Ok(two_hosts()) })
+            .await
+            .unwrap();
+        assert!(report.applied, "{report:?}");
+        let stored = rollout_store.get().expect("completed rollout state");
+        assert_eq!(stored.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(stored.plan_hash, saved_hash);
+        assert_eq!(stored.started_at, saved_started_at);
+        assert_eq!(stored.authority_epoch, saved_epoch);
+        assert_eq!(stored.wave_index, 1);
+        stored.validate().unwrap();
     }
 
     #[tokio::test]
