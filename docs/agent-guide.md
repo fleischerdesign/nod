@@ -979,7 +979,12 @@ delta plan within `max_plan_metadata_bytes` (batched path-info classification;
 deterministic Kosaraju SCC cycle groups run sequentially before parallel
 scheduling resumes), skip locally valid matching paths, fetch only missing
 paths, verify every signature/strict-CA/chunk/NAR/digest and register a
-persistent GC root under `shared/store/roots/`. CA fields must be canonical
+persistent GC root under `shared/store/roots/`. Final local closure
+verification compares exact requisites and each path's NAR hash/size,
+references and CA metadata; deriver remains in manifests/closure entries/digests
+as provenance and is not compared against optional local Nix DB deriver values
+(`unknown-deriver` or a different recorded deriver is accepted). Real NAR
+hash/size or reference/CA mismatches remain `store.path.conflict`. CA fields must be canonical
 `text:sha256:`, `fixed:sha256:` or `fixed:r:sha256:` bound to the store-path
 derivation; `fixed:r` must equal the NAR hash and flat/text CA paths require a
 verified raw root-file content digest. NAR validation is byte-oriented

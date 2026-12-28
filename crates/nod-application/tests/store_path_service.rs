@@ -15,6 +15,7 @@ use nod_application::operations::store::{
     StoreServeInput,
 };
 use nod_application::operations::OperationsContext;
+use nod_application::store_path::verify::verify_local_closure;
 use nod_application::store_path::{
     StoreDistributionOptions, StoreDistributionService, StorePeerGrant,
 };
@@ -45,11 +46,11 @@ use nod_domain::ports::store_path::{
 };
 use nod_domain::store_path::path::{path_hash_key, store_path_fingerprint, NixSha256};
 use nod_domain::store_path::{
-    ChunkingSpec, ExportedNar, NarChunk, PublishedRoot, StoreClosureEntry, StoreClosurePage,
-    StoreClosurePageRequest, StoreClosurePullRequest, StorePathCancellation, StorePathChunkData,
-    StorePathChunkRequest, StorePathError, StorePathGcLease, StorePathGcLeaseEntry,
-    StorePathImportOutcome, StorePathLeaseKind, StorePathLimits, StorePathLockKind,
-    StorePathManifest, StorePathManifestChunkPage, StorePathManifestHeader,
+    derive_ca_store_path, ChunkingSpec, ExportedNar, NarChunk, PublishedRoot, StoreClosureEntry,
+    StoreClosurePage, StoreClosurePageRequest, StoreClosurePullRequest, StorePathCancellation,
+    StorePathChunkData, StorePathChunkRequest, StorePathError, StorePathGcLease,
+    StorePathGcLeaseEntry, StorePathImportOutcome, StorePathLeaseKind, StorePathLimits,
+    StorePathLockKind, StorePathManifest, StorePathManifestChunkPage, StorePathManifestHeader,
     StorePathManifestRequest, StorePathMetadata, StorePathSource, StorePathStageChunkNeed,
     StorePathStageLease, StorePathStageRelease, StorePathStageStats, StorePathValidity,
     StoreTrustPolicy,
@@ -188,6 +189,12 @@ impl FakeNix {
         metadata.nar_hash = NixSha256::of_bytes(content);
         metadata.nar_size = content.len() as u64;
         inner.nars.insert(store_path.to_string(), content.to_vec());
+    }
+
+    fn edit_metadata(&self, store_path: &str, update: impl FnOnce(&mut StorePathMetadata)) {
+        let mut inner = self.inner.lock().unwrap();
+        let metadata = inner.metadata.get_mut(store_path).unwrap();
+        update(metadata);
     }
 
     fn metadata(&self, store_path: &str) -> Option<StorePathMetadata> {
@@ -3014,6 +3021,283 @@ async fn path_conflict_disk_space_staging_quota_and_bounds_fail_before_transfer(
     };
     let err = target_service.pull_closure(request).await.err().unwrap();
     assert_eq!(err.code(), "store.limit");
+}
+
+#[tokio::test]
+async fn local_closure_verification_ignores_deriver_and_rejects_content_mismatches() {
+    let source = NodeKit::new(11);
+    let target = NodeKit::new(12);
+    let base = source
+        .nix
+        .add_path("verify-base", b"verify-base-content", &[], None, None);
+    let root = source
+        .nix
+        .add_path("verify-root", b"verify-root-content", &[&base], None, None);
+    let mut expected_base = source.nix.metadata(&base).unwrap().to_closure_entry();
+    expected_base.deriver = Some(format!("{ROOT_PREFIX}verify-base.drv"));
+    let mut expected_root = source.nix.metadata(&root).unwrap().to_closure_entry();
+    expected_root.deriver = Some(format!("{ROOT_PREFIX}verify-root.drv"));
+    let expected = vec![expected_base, expected_root];
+    let limits = StorePathLimits::default();
+
+    target
+        .nix
+        .add_path("verify-base", b"verify-base-content", &[], None, None);
+    target
+        .nix
+        .add_path("verify-root", b"verify-root-content", &[&base], None, None);
+    // Local Nix store DB deriver metadata is optional provenance: an
+    // unknown-deriver local path or a different recorded deriver must not
+    // fail content verification when NAR hash/size, references and CA match.
+    target
+        .nix
+        .edit_metadata(&base, |metadata| metadata.deriver = None);
+    target.nix.edit_metadata(&root, |metadata| {
+        metadata.deriver = Some(format!("{ROOT_PREFIX}different-verify-root.drv"));
+    });
+    verify_local_closure(&target.nix, &root, &expected, &limits)
+        .await
+        .unwrap();
+
+    let root_hash = expected[1].nar_hash;
+    let root_size = expected[1].nar_size;
+    // NAR hash mismatch.
+    target.nix.edit_metadata(&root, |metadata| {
+        metadata.nar_hash = NixSha256::of_bytes(b"different-verify-root-content");
+    });
+    let err = verify_local_closure(&target.nix, &root, &expected, &limits)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "store.path.conflict");
+    target
+        .nix
+        .edit_metadata(&root, |metadata| metadata.nar_hash = root_hash);
+
+    // NAR size mismatch.
+    target
+        .nix
+        .edit_metadata(&root, |metadata| metadata.nar_size = root_size + 1);
+    let err = verify_local_closure(&target.nix, &root, &expected, &limits)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "store.path.conflict");
+    target
+        .nix
+        .edit_metadata(&root, |metadata| metadata.nar_size = root_size);
+
+    // Reference mismatch with the same requisites path set (a cycle keeps the
+    // same two paths, so only metadata comparison catches it).
+    target.nix.edit_metadata(&base, |metadata| {
+        metadata.references = vec![root.clone()];
+    });
+    let err = verify_local_closure(&target.nix, &root, &expected, &limits)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "store.path.conflict");
+    target
+        .nix
+        .edit_metadata(&base, |metadata| metadata.references.clear());
+
+    // CA mismatch: a valid CA-bearing local path differs from the expected
+    // closure entry which has no CA field.
+    let ca_content = b"verify-ca-content";
+    let ca_hash = NixSha256::of_bytes(ca_content);
+    let ca = format!("fixed:r:{}", ca_hash.to_narinfo());
+    let ca_path = derive_ca_store_path(&ca, "verify-ca", &[], ca_hash).unwrap();
+    let ca_target = NodeKit::new(13);
+    ca_target.nix.insert_conflict(
+        StorePathMetadata {
+            store_path: ca_path.clone(),
+            nar_hash: ca_hash,
+            nar_size: ca_content.len() as u64,
+            references: Vec::new(),
+            deriver: None,
+            ca: Some(ca),
+            signatures: Vec::new(),
+        },
+        ca_content.to_vec(),
+    );
+    let expected_ca = StoreClosureEntry {
+        path: ca_path.clone(),
+        references: Vec::new(),
+        deriver: None,
+        nar_hash: ca_hash,
+        nar_size: ca_content.len() as u64,
+        sigs: Vec::new(),
+        ca: None,
+        content_addressed: false,
+    };
+    let err = verify_local_closure(&ca_target.nix, &ca_path, &[expected_ca], &limits)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "store.path.conflict");
+}
+
+#[tokio::test]
+async fn pull_finalize_accepts_local_deriver_provenance_difference() {
+    let source = NodeKit::new(21);
+    let target = NodeKit::new(22);
+    let base = source.nix.add_path(
+        "pull-deriver-base",
+        b"pull-deriver-base-content",
+        &[],
+        None,
+        None,
+    );
+    let root = source.nix.add_path(
+        "pull-deriver-root",
+        b"pull-deriver-root-content",
+        &[&base],
+        None,
+        None,
+    );
+    source.nix.edit_metadata(&base, |metadata| {
+        metadata.deriver = Some(format!("{ROOT_PREFIX}pull-deriver-base.drv"));
+    });
+    source.nix.edit_metadata(&root, |metadata| {
+        metadata.deriver = Some(format!("{ROOT_PREFIX}pull-deriver-root.drv"));
+    });
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    // Seed the target with base already present and matching NAR/refs/CA but
+    // unknown-deriver; root still transfers and is imported normally.
+    let base_meta = source.nix.metadata(&base).unwrap();
+    let base_nar = source
+        .nix
+        .inner
+        .lock()
+        .unwrap()
+        .nars
+        .get(&base)
+        .unwrap()
+        .clone();
+    target.nix.insert_conflict(base_meta, base_nar);
+    target
+        .nix
+        .edit_metadata(&base, |metadata| metadata.deriver = None);
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    let target_service = target.target_service_for(&source_port);
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_total, 2);
+    assert_eq!(report.paths_already_present, 1);
+    assert_eq!(report.paths_imported, 1);
+    assert_eq!(target.nix.metadata(&base).unwrap().deriver, None);
+    assert_eq!(
+        target.nix.metadata(&root).unwrap().deriver,
+        Some(format!("{ROOT_PREFIX}pull-deriver-root.drv"))
+    );
+}
+
+#[tokio::test]
+async fn pull_finalize_rejects_local_reference_and_ca_conflicts() {
+    // Reference mismatch: the closure path set is unchanged (base <-> root
+    // cycle), so only the final metadata comparison detects it.
+    let source = NodeKit::new(23);
+    let target = NodeKit::new(24);
+    let base = source
+        .nix
+        .add_path("pull-refs-base", b"pull-refs-base-content", &[], None, None);
+    let root = source.nix.add_path(
+        "pull-refs-root",
+        b"pull-refs-root-content",
+        &[&base],
+        None,
+        None,
+    );
+    let source_service = publish_source(&source, target.node_id, &root).await;
+    let base_meta = source.nix.metadata(&base).unwrap();
+    let base_nar = source
+        .nix
+        .inner
+        .lock()
+        .unwrap()
+        .nars
+        .get(&base)
+        .unwrap()
+        .clone();
+    target.nix.insert_conflict(base_meta, base_nar);
+    target.nix.edit_metadata(&base, |metadata| {
+        metadata.references = vec![root.clone()];
+    });
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+    let target_service = target.target_service_for(&source_port);
+    let err = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                source.node_id,
+                &format!("fake-ticket-{}", source.node_id),
+            )],
+            root: root.clone(),
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "store.path.conflict");
+    assert_eq!(target.nix.import_order(), vec![root]);
+
+    // CA mismatch: the local root has the same NAR/refs and a valid CA field,
+    // while the signed closure entry has no CA field.
+    let ca_content = b"pull-ca-content";
+    let ca_hash = NixSha256::of_bytes(ca_content);
+    let ca = format!("fixed:r:{}", ca_hash.to_narinfo());
+    let ca_path = derive_ca_store_path(&ca, "pull-ca", &[], ca_hash).unwrap();
+    let ca_source = NodeKit::new(25);
+    let ca_target = NodeKit::new(26);
+    ca_source.nix.insert_conflict(
+        StorePathMetadata {
+            store_path: ca_path.clone(),
+            nar_hash: ca_hash,
+            nar_size: ca_content.len() as u64,
+            references: Vec::new(),
+            deriver: None,
+            ca: None,
+            signatures: Vec::new(),
+        },
+        ca_content.to_vec(),
+    );
+    let ca_source_service = publish_source(&ca_source, ca_target.node_id, &ca_path).await;
+    ca_target.nix.insert_conflict(
+        StorePathMetadata {
+            store_path: ca_path.clone(),
+            nar_hash: ca_hash,
+            nar_size: ca_content.len() as u64,
+            references: Vec::new(),
+            deriver: None,
+            ca: Some(ca),
+            signatures: Vec::new(),
+        },
+        ca_content.to_vec(),
+    );
+    let ca_port = Arc::new(FakeSourcePort::new(ca_target.node_id));
+    ca_port.add_server(ca_source.node_id, ca_source_service);
+    let ca_target_service = ca_target.target_service_for(&ca_port);
+    let err = ca_target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![source_option(
+                ca_source.node_id,
+                &format!("fake-ticket-{}", ca_source.node_id),
+            )],
+            root: ca_path,
+            closure_digest: None,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "store.path.conflict");
+    assert!(ca_target.nix.import_order().is_empty());
 }
 
 #[tokio::test]

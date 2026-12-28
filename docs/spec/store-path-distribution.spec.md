@@ -349,7 +349,9 @@ Feature: Pulls verify one pinned closure and import only locally missing paths
       names and targets, traversal, padding, depth, entry and symlink errors
       before import while accepting valid non-UTF-8 names/targets
     And the shared Nix adapter imports exactly one path with full manifest
-      metadata (path, references, deriver, Nix sigs, CA) into the local store
+      metadata (path, references, deriver, Nix sigs, CA) into the local store;
+      deriver metadata remains provenance and need not match optional local Nix
+      store DB deriver values
     And the imported path is revalidated and pinned with a temporary GC-root
       lease immediately
     And temp NAR/staging references are released; cancellation never
@@ -357,7 +359,11 @@ Feature: Pulls verify one pinned closure and import only locally missing paths
 
   Scenario: final closure verification and report
     Then after all paths, exact local requisites equal the expected closure
-      set and each path metadata matches the spool
+      set and each path NAR hash/size, references and CA metadata matches the
+      spool (local deriver metadata is provenance and may differ or report
+      unknown-deriver)
+    And a local path conflict in NAR hash/size, references or CA metadata
+      fails store.path.conflict; deriver-only local differences are accepted
     And a persistent GC root is registered under roots/<sha256(root)>.root
       and temporary import pins are released
     And StorePullReport contains root, closure_digest, optional last source

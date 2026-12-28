@@ -220,12 +220,9 @@ pub(crate) async fn verify_local_closure_spool(
                         actual.path
                     )));
                 }
-                if actual.references != entry.references
-                    || actual.deriver != entry.deriver
-                    || actual.ca != entry.ca
-                {
+                if actual.references != entry.references || actual.ca != entry.ca {
                     return Err(StorePathError::PathConflict(format!(
-                        "local store path `{}` metadata differs from verified closure entry",
+                        "local store path `{}` references/CA metadata differs from verified closure entry",
                         actual.path
                     )));
                 }
@@ -249,8 +246,9 @@ pub(crate) async fn verify_local_closure_spool(
 }
 
 /// Final local closure verification: exact requisites path set via
-/// `nix-store --query --requisites`, and metadata (NAR hash/size, references,
-/// deriver, CA) via the local store DB stream.
+/// `nix-store --query --requisites`, and content metadata (NAR hash/size,
+/// references, CA) via the local store DB stream. Deriver remains closure
+/// provenance and is not compared against optional local Nix DB metadata.
 pub async fn verify_local_closure(
     nix: &dyn StorePathNixPort,
     root: &str,
@@ -323,12 +321,9 @@ pub async fn verify_local_closure(
                         actual.path
                     )));
                 }
-                if actual.references != expected.references
-                    || actual.deriver != expected.deriver
-                    || actual.ca != expected.ca
-                {
+                if actual.references != expected.references || actual.ca != expected.ca {
                     return Err(StorePathError::PathConflict(format!(
-                        "local store path `{}` metadata differs from verified closure entry",
+                        "local store path `{}` references/CA metadata differs from verified closure entry",
                         actual.path
                     )));
                 }

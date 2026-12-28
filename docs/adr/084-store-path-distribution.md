@@ -82,7 +82,11 @@ disabled (the default).
   It is independent of pagination, source node, manifest timestamps,
   chunking/provenance and Nix signature rotation (Nix signatures are verified
   separately for trust/revocation). Content, references, NAR hash/size or CA
-  changes change the digest.
+  changes change the digest. Deriver remains in closure entries, manifests and
+  this digest for provenance and wire compatibility, but local Nix store DB
+  deriver metadata is optional (`unknown-deriver` or a different recorded
+  `.drv` for the same path/content, for example content-addressed outputs) and
+  is not compared during local closure equality.
 - Dependency traversal uses a visited set and deterministic topological order:
   iterative Kosaraju strongly connected components (dependency cycles) are
   ordered as sequential SCC units over the condensation DAG in deterministic
@@ -205,7 +209,10 @@ connection and retries once on a fresh connection.
 4. Build a disk-backed dependency/delta plan: locally valid paths with matching
    NAR metadata are skipped (batched Nix path-info classification); a local
    valid path with a different NAR hash fails `store.path.conflict` before
-   transfer; invalid/missing paths are scheduled in deterministic
+   transfer; local references/CA metadata mismatches also fail
+   `store.path.conflict` during final verification, while deriver-only local
+   provenance differences are accepted; invalid/missing paths are scheduled in
+   deterministic
    dependency-ready order, independent ready paths run up to
    `max_parallel_paths` clamped to `max_concurrent_transfers`, and reference
    cycles use deterministic SCC condensation with only cycle groups falling
@@ -236,8 +243,10 @@ connection and retries once on a fresh connection.
    manifest metadata through Nix under the path lock; hold a temporary import
    GC-root pin; release staging refs and temp files. `ENOSPC` maps to
    `store.disk_space` and leaves verified staged chunks for resume.
-7. Verify final local closure completeness/metadata against the spool; register
-   a persistent GC root (`roots/<sha256(root)>.root`), release temporary pins,
+7. Verify final local closure completeness and content metadata (path, NAR
+   hash/size, references, CA; local deriver provenance is not compared) against
+   the spool; register a persistent GC root (`roots/<sha256(root)>.root`),
+   release temporary pins,
    and return `StorePullReport` (root, closure digest, last source node,
    paths total/missing/imported/already present, missing/downloaded bytes,
    chunks downloaded/reused, gc root, idempotent replay). Cancellation is
@@ -395,8 +404,9 @@ published.json                           published root registrations
   or NUL entry names/targets; store-path names reject leading `.`, `.`/`..`
   whole names, slashes and NUL while allowing interior `..` inside a single
   store-path name component. Every chunk, NAR hash/size, signature,
-  closure digest and final local closure is verified before success; source
-  changes yield `store.manifest.stale`/`store.closure.stale`; source
+  closure digest and final local closure content metadata (NAR hash/size,
+  references, CA; local deriver is provenance and not compared) is verified
+  before success; source changes yield `store.manifest.stale`/`store.closure.stale`; source
   GC/TOCTOU is caught by temporary export/import GC-root leases and bounded
   retry/fallback. Metadata, spool and plan limits fail with `store.limit`;
   `ENOSPC` maps to `store.disk_space`.

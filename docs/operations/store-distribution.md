@@ -270,7 +270,9 @@ nod --json store pull \
   preflights staging quota, fetches manifest/chunk streams only for missing
   paths, verifies every chunk/NAR and strict CA proof, and imports each path
   under a temporary GC-root pin with full metadata, then verifies the complete
-  local closure and registers the persistent root under
+  local closure (exact requisites plus path NAR hash/size, references and CA
+  metadata; local `deriver` is optional provenance and is not compared against
+  Nix store DB metadata) and registers the persistent root under
   `<store-state>/roots/<sha256(root)>.root`.
 - Cancellation: CLI pull binds Ctrl-C to cooperative cancellation between
   pages/chunks/paths and never interrupts an import; MCP pulls have no
@@ -386,7 +388,7 @@ not `[artifacts].trusted_nodes`.
 | `store.denied` / `store.rate_limited` / `store.busy` | Serving peer lacks `[peers.<target>].store_serve = true`, serving/capability disabled, path not in a published root, publication expired, or peer/global concurrency/rate caps reached. Check source config, grants and published roots (`daemon status`/logs/events). |
 | `store.not_found` / `store.closure.stale` | Root is unpublished/expired/GC'd/changed since publication, or source closure digest differs. Republish the closure, ensure GC roots exist on the source, retry/fallback source. |
 | `store.manifest.stale` / `store.manifest.mismatch` / `store.closure.mismatch` | Source content changed, wrong expected digest/closure binding, or inconsistent fallback manifest (fallback must present an identically signed deterministic content map). Pin the correct `--closure-digest`, verify source path validity, retry another source. |
-| `store.path.conflict` | A locally valid path has a different NAR hash. Do not overwrite the local store; clean/inspect the conflicting path and source, or use a consistent build/source. |
+| `store.path.conflict` | A locally valid path conflicts with the verified closure: a different NAR hash/size (before transfer), or different references/CA metadata at final verification. Deriver-only differences are accepted because local Nix DB deriver metadata is optional provenance. Do not overwrite the local store; clean/inspect the conflicting path and source, or use a consistent build/source. |
 | `store.hash_mismatch` / `store.chunk` / `store.protocol` | Corrupt/truncated chunk, invalid request/page/manifest or malformed stream. Bad sources are quarantined and fallback is attempted; inspect network/source integrity and retry. |
 | `store.disk_space` / `store.staging.quota` | Insufficient free space on the Nix-store or staging/state/temp filesystem (including configured `min_free_bytes`) or staging quota before/during pull/assembly/serving. Free disk, raise `[store.staging]` budget, or reduce concurrent transfers; retry reuses verified staged chunks. |
 | `store.unavailable` / `store.timeout` / `store.unavailable.feature` | Source offline/transport failure/timeout or `store-path-v1` not negotiated (old/new mixed peer). Check Iroh connectivity/relay configuration and upgrade all nodes together. Stream writes also time out after 30 seconds. |

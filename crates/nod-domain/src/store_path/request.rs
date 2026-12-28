@@ -549,8 +549,9 @@ pub struct StreamedManifest {
     pub manifest: StorePathManifest,
 }
 
-/// Validates a manifest header pair with metadata. Used by services before
-/// signing/serving.
+/// Validates a manifest against current local store metadata. Used by
+/// services before signing/serving. Deriver is provenance metadata and is not
+/// compared against the optional local Nix store DB value.
 pub fn manifest_metadata_matches(
     manifest: &StorePathManifest,
     metadata: &StorePathMetadata,
@@ -559,7 +560,6 @@ pub fn manifest_metadata_matches(
         || manifest.nar_hash != metadata.nar_hash
         || manifest.nar_size != metadata.nar_size
         || manifest.references != metadata.references
-        || manifest.deriver != metadata.deriver
         || manifest.ca != metadata.ca
     {
         return Err(StorePathError::ManifestStale(
@@ -763,5 +763,70 @@ mod tests {
                 created_at: crate::time::from_unix_secs(1),
             },
         };
+    }
+
+    #[test]
+    fn manifest_metadata_match_ignores_deriver_provenance() {
+        let path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root";
+        let nar_hash = NixSha256::of_bytes(b"nar");
+        let mut metadata = StorePathMetadata {
+            store_path: path.into(),
+            nar_hash,
+            nar_size: 3,
+            references: Vec::new(),
+            deriver: None,
+            ca: None,
+            signatures: Vec::new(),
+        };
+        let mut manifest = StorePathManifest::from_metadata(
+            &metadata,
+            crate::store_path::ChunkingSpec::default(),
+            Vec::new(),
+            Default::default(),
+            node(1).node_id(),
+            crate::time::from_unix_secs(1),
+        );
+        manifest_metadata_matches(&manifest, &metadata).unwrap();
+
+        // Deriver is provenance only: neither an unknown local deriver nor a
+        // different recorded deriver invalidates content metadata equality.
+        metadata.deriver = Some("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-local.drv".into());
+        manifest.deriver = Some("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-manifest.drv".into());
+        manifest_metadata_matches(&manifest, &metadata).unwrap();
+        metadata.deriver = None;
+        manifest_metadata_matches(&manifest, &metadata).unwrap();
+
+        metadata.nar_hash = NixSha256::of_bytes(b"other");
+        assert_eq!(
+            manifest_metadata_matches(&manifest, &metadata)
+                .unwrap_err()
+                .code(),
+            "store.manifest.stale"
+        );
+        metadata.nar_hash = nar_hash;
+        metadata.nar_size = 4;
+        assert_eq!(
+            manifest_metadata_matches(&manifest, &metadata)
+                .unwrap_err()
+                .code(),
+            "store.manifest.stale"
+        );
+        metadata.nar_size = 3;
+        metadata.references = vec!["/nix/store/0123456789abcdfghijklmnpqrsvwxyz-other".into()];
+        assert_eq!(
+            manifest_metadata_matches(&manifest, &metadata)
+                .unwrap_err()
+                .code(),
+            "store.manifest.stale"
+        );
+        metadata.references.clear();
+        metadata.ca =
+            Some("fixed:r:sha256:1yrab2k3yya8g4vip5dz8ry61jwbmnpmy3hsfxk03j6883sy0smc".into());
+        assert_eq!(
+            manifest_metadata_matches(&manifest, &metadata)
+                .unwrap_err()
+                .code(),
+            "store.manifest.stale"
+        );
     }
 }

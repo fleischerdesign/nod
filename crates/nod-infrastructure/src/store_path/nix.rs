@@ -572,9 +572,9 @@ impl LocalStorePathNix {
                 metadata.store_path
             )));
         }
-        if local.references != metadata.references || local.deriver != metadata.deriver {
+        if local.references != metadata.references {
             return Err(StorePathError::Import(format!(
-                "imported path {} references/deriver metadata not preserved",
+                "imported path {} references metadata not preserved",
                 metadata.store_path
             )));
         }
