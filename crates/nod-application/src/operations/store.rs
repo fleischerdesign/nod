@@ -16,6 +16,7 @@ use nod_domain::artifact::ArtifactHash;
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::event::Event;
 use nod_domain::identity::NodeId;
+use nod_domain::ports::capability_executor::CapabilityProgressCallback;
 use nod_domain::store_path::{
     path_hash_key, validate_nix_store_path, ServedStoreClosure, StoreClosurePullRequest,
     StorePathProgress, StorePathSource as DomainStorePathSource,
@@ -148,11 +149,41 @@ fn safe_detail(value: &str) -> String {
     }
 }
 
+fn bounded_progress_message(message: String) -> String {
+    if message.chars().count() <= 256 {
+        return message;
+    }
+    let truncated: String = message.chars().take(255).collect();
+    format!("{truncated}…")
+}
+
+fn progress_percent(event: &StorePathProgress) -> Option<u8> {
+    let (done, total) = if event.paths_total > 0 {
+        (event.paths_done, event.paths_total)
+    } else if event.bytes_total > 0 {
+        (event.bytes_done, event.bytes_total)
+    } else {
+        return None;
+    };
+    Some((done.saturating_mul(100) / total).min(100) as u8)
+}
+
 /// Pulls, verifies and imports a pinned store closure path-by-path over
 /// `store-path-v1`, importing only locally missing paths.
 pub async fn store_pull(
     ctx: &OperationsContext,
     input: StorePullInput,
+) -> Result<StorePullReport, ApiError> {
+    store_pull_with_progress(ctx, input, None).await
+}
+
+/// Like [`store_pull`] and also forwards safe, bounded progress to a
+/// capability progress callback (used by remote capability execution so long
+/// pulls keep the coordinator's operation stream alive).
+pub async fn store_pull_with_progress(
+    ctx: &OperationsContext,
+    input: StorePullInput,
+    capability_progress: Option<CapabilityProgressCallback>,
 ) -> Result<StorePullReport, ApiError> {
     let now_ts = now();
     let permit = ctx.authorize(CapabilityId::StorePull.as_str(), &[], now_ts)?;
@@ -187,19 +218,24 @@ pub async fn store_pull(
     let events = OperationEvents::start(&app, CapabilityId::StorePull.as_str(), Vec::new());
     let progress_events = events.clone();
     let progress_root_hash = root_hash.clone();
+    let progress_capability = capability_progress.clone();
     let progress = Some(Arc::new(move |event: StorePathProgress| {
         if event.validate().is_err() {
             return;
         }
-        let message = event.message.clone().unwrap_or_else(|| {
+        let message = bounded_progress_message(event.message.clone().unwrap_or_else(|| {
             format!(
                 "paths={}/{} bytes={}/{}",
                 event.paths_done, event.paths_total, event.bytes_done, event.bytes_total
             )
-        });
-        progress_events.progress(None, event.phase.as_str(), Some(&message));
+        }));
+        let phase = event.phase.as_str();
+        progress_events.progress(None, phase, Some(&message));
+        if let Some(callback) = &progress_capability {
+            callback(phase, Some(message.as_str()), progress_percent(&event));
+        }
         progress_events.emit(Event::StorePathPullProgress {
-            phase: event.phase.as_str().to_string(),
+            phase: phase.to_string(),
             root_hash: Some(progress_root_hash.clone()),
             paths_total: event.paths_total,
             paths_done: event.paths_done,

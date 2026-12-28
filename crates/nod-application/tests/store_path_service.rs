@@ -11,8 +11,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nod_application::context::AppContext;
 use nod_application::operations::store::{
-    store_pull, store_serve, StorePathSource as InputStorePathSource, StorePullInput,
-    StoreServeInput,
+    store_pull, store_pull_with_progress, store_serve, StorePathSource as InputStorePathSource,
+    StorePullInput, StoreServeInput,
 };
 use nod_application::operations::OperationsContext;
 use nod_application::store_path::verify::verify_local_closure;
@@ -33,6 +33,7 @@ use nod_domain::ports::approval_store::{
     validate_approval, Approval, ApprovalCheck, ApprovalError, ApprovalStorePort,
 };
 use nod_domain::ports::audit_store::AuditStorePort;
+use nod_domain::ports::capability_executor::CapabilityProgressCallback;
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::evaluator::EvaluatorPort;
 use nod_domain::ports::events::EventSink;
@@ -4805,6 +4806,118 @@ async fn operations_store_serve_and_pull_map_approval_audit_and_events_without_t
         event,
         Event::StorePathServed { bytes, .. } if *bytes > 0
     )));
+}
+
+#[tokio::test]
+async fn operations_store_pull_forwards_bounded_progress_to_capability_callback() {
+    let source = NodeKit::new(23);
+    let target = NodeKit::new(24);
+    let (_base, root) = normal_fixture(&source);
+    let mut source_options = server_options(&source, &[target.node_id], Vec::new());
+    source_options
+        .peer_grants
+        .insert(target.node_id, StorePeerGrant::default());
+    let source_service = Arc::new(StoreDistributionService::new(
+        source.ports(None),
+        source_options,
+    ));
+    let source_ctx = OperationsContext::new(
+        ops_app(
+            source_service.clone(),
+            Arc::new(OpsRecordingAudit::default()),
+            Arc::new(OpsRecordingEvents::default()),
+        ),
+        ".",
+    )
+    .with_actor(ops_actor(1000, "alice"))
+    .with_policy(Some(ops_policy("version = 1\ndefault = \"allow\"\n")));
+    let served = store_serve(
+        &source_ctx,
+        StoreServeInput {
+            roots: vec![root.clone()],
+            approval_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let source_port = Arc::new(FakeSourcePort::new(target.node_id));
+    source_port.add_server(source.node_id, source_service);
+
+    let target_service = Arc::new(
+        StoreDistributionService::new(
+            target.ports(Some(source_port as Arc<dyn StorePathSourcePort>)),
+            target_options(&target, &[source.node_id]),
+        )
+        .with_journal(Arc::new(target.journal.clone())),
+    );
+    let target_ctx = OperationsContext::new(
+        ops_app(
+            target_service,
+            Arc::new(OpsRecordingAudit::default()),
+            Arc::new(OpsRecordingEvents::default()),
+        ),
+        ".",
+    )
+    .with_actor(ops_actor(1000, "bob"))
+    .with_policy(Some(ops_policy("version = 1\ndefault = \"allow\"\n")));
+
+    let observed = Arc::new(Mutex::new(
+        Vec::<(String, Option<String>, Option<u8>)>::new(),
+    ));
+    let captured = observed.clone();
+    let progress: Option<CapabilityProgressCallback> = Some(Arc::new(
+        move |step: &str, message: Option<&str>, percent: Option<u8>| {
+            captured.lock().unwrap().push((
+                step.to_string(),
+                message.map(ToOwned::to_owned),
+                percent,
+            ));
+        },
+    ));
+    let report = store_pull_with_progress(
+        &target_ctx,
+        StorePullInput {
+            sources: vec![InputStorePathSource {
+                node_id: source.node_id.to_hex(),
+                ticket: format!("fake-ticket-{}", source.node_id),
+            }],
+            root: root.clone(),
+            closure_digest: Some(served.roots[0].closure_digest.to_hex()),
+            idempotency_key: Some("ops-pull-progress-1".into()),
+            approval_id: None,
+        },
+        progress,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.root, root);
+    let observed = observed.lock().unwrap().clone();
+    assert!(
+        !observed.is_empty(),
+        "pull must forward progress to capabilities"
+    );
+    let steps: Vec<&str> = observed.iter().map(|(step, _, _)| step.as_str()).collect();
+    for expected in ["discover", "plan", "manifest", "chunk", "verify", "import"] {
+        assert!(
+            steps.contains(&expected),
+            "missing step {expected}: {steps:?}"
+        );
+    }
+    assert!(
+        observed.iter().all(|(step, message, percent)| {
+            !step.is_empty()
+                && step.len() <= 128
+                && message
+                    .as_deref()
+                    .is_some_and(|message| !message.is_empty() && message.len() <= 256)
+                && percent.is_none_or(|percent| percent <= 100)
+        }),
+        "progress fields must stay bounded: {observed:?}"
+    );
+    assert!(
+        observed.iter().any(|(_, _, percent)| percent.is_some()),
+        "derived percent must be reported when counts are known"
+    );
 }
 
 #[tokio::test]

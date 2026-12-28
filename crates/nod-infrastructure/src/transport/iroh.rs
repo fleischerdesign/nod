@@ -59,6 +59,31 @@ pub const DEFAULT_MAX_CONNECTIONS: u32 = 64;
 pub const DEFAULT_MAX_STREAMS: u32 = 128;
 /// Default idle timeout applied when the configuration leaves it unset.
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
+
+/// Default QUIC keepalive interval derived from the effective idle timeout.
+///
+/// Keeping this below the idle timeout means an established connection with
+/// no application traffic (for example a coordinator waiting on a long
+/// `store.pull` stream) is kept alive rather than idle-closed. One third of
+/// the idle timeout leaves margin for scheduling and relay latency; the
+/// interval is clamped to at least one second.
+pub fn default_keepalive_interval_secs(idle_timeout_secs: u64) -> u64 {
+    (idle_timeout_secs.max(1) / 3).max(1)
+}
+
+/// Effective keepalive interval for a transport configuration: an explicit
+/// `keepalive_interval_secs` always wins, otherwise it is derived from the
+/// effective idle timeout.
+pub fn effective_keepalive_interval_secs(config: &IrohTransportConfig) -> u64 {
+    match config.keepalive_interval_secs {
+        Some(secs) => secs.max(1),
+        None => default_keepalive_interval_secs(
+            config
+                .idle_timeout_secs
+                .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS),
+        ),
+    }
+}
 /// Timeout for establishing a connection or opening a stream.
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 /// Bound on writing one stream frame to a peer; a stalled reader times out
@@ -377,10 +402,9 @@ impl IrohTransport {
         let idle = IdleTimeout::try_from(Duration::from_secs(idle_secs))
             .map_err(|error| TransportError::Rejected(format!("invalid idle timeout: {error}")))?;
         transport_builder = transport_builder.max_idle_timeout(Some(idle));
-        if let Some(keepalive_secs) = config.keepalive_interval_secs {
-            transport_builder =
-                transport_builder.keep_alive_interval(Duration::from_secs(keepalive_secs.max(1)));
-        }
+        let keepalive_secs = effective_keepalive_interval_secs(config);
+        transport_builder =
+            transport_builder.keep_alive_interval(Duration::from_secs(keepalive_secs));
 
         let relay_mode = match config.relay_mode {
             IrohRelayMode::Disabled | IrohRelayMode::DirectOnly => RelayMode::Disabled,
@@ -1528,6 +1552,42 @@ mod tests {
         assert!(IrohEndpointTicket::parse("").is_err());
         assert!(IrohEndpointTicket::parse("nod-iroh:v1:not-base64!").is_err());
         assert!(IrohEndpointTicket::parse("{}").is_err());
+    }
+
+    #[test]
+    fn default_keepalive_is_derived_from_effective_idle_timeout_and_override_wins() {
+        let defaults = IrohTransportConfig::default();
+        assert_eq!(
+            effective_keepalive_interval_secs(&defaults),
+            default_keepalive_interval_secs(DEFAULT_IDLE_TIMEOUT_SECS)
+        );
+        assert_eq!(effective_keepalive_interval_secs(&defaults), 20);
+
+        let custom_idle = IrohTransportConfig {
+            idle_timeout_secs: Some(90),
+            ..Default::default()
+        };
+        assert_eq!(effective_keepalive_interval_secs(&custom_idle), 30);
+
+        let tiny_idle = IrohTransportConfig {
+            idle_timeout_secs: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(effective_keepalive_interval_secs(&tiny_idle), 1);
+
+        let explicit = IrohTransportConfig {
+            idle_timeout_secs: Some(90),
+            keepalive_interval_secs: Some(7),
+            ..Default::default()
+        };
+        assert_eq!(effective_keepalive_interval_secs(&explicit), 7);
+
+        let explicit_high = IrohTransportConfig {
+            idle_timeout_secs: Some(2),
+            keepalive_interval_secs: Some(60),
+            ..Default::default()
+        };
+        assert_eq!(effective_keepalive_interval_secs(&explicit_high), 60);
     }
 
     #[test]

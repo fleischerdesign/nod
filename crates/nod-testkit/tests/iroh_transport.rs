@@ -276,9 +276,12 @@ async fn iroh_maps_invalid_ticket_closed_and_unreachable_errors() {
 }
 
 #[tokio::test]
-async fn iroh_idle_timeout_closes_idle_connection() {
+async fn iroh_idle_timeout_closes_idle_connection_with_explicit_keepalive_override() {
     let mut config = direct_config();
     config.idle_timeout_secs = Some(1);
+    // Explicit override wins over the derived default: keepalive 60s does not
+    // keep the connection alive past the 1s idle timeout.
+    config.keepalive_interval_secs = Some(60);
     let server = bind_direct(96, config.clone()).await;
     let client = bind_direct(97, config).await;
     let endpoint = server.transport_endpoint().unwrap();
@@ -295,6 +298,28 @@ async fn iroh_idle_timeout_closes_idle_connection() {
     assert!(
         client_conn.is_closed() || server_conn.is_closed(),
         "idle connection must be closed by the configured timeout"
+    );
+    client.close().await.unwrap();
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn iroh_default_keepalive_prevents_idle_timeout_closure() {
+    let mut config = direct_config();
+    config.idle_timeout_secs = Some(2);
+    // No keepalive override: the transport derives 1s from the 2s idle
+    // timeout, so a quiet connection stays open past the idle timeout.
+    config.keepalive_interval_secs = None;
+    let server = bind_direct(98, config.clone()).await;
+    let client = bind_direct(99, config).await;
+    let endpoint = server.transport_endpoint().unwrap();
+    let client_conn = client.connect(&endpoint).await.unwrap();
+    let server_conn = server.accept().await.unwrap();
+    roundtrip(client_conn.as_ref(), server_conn.as_ref(), b"kept").await;
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert!(
+        !client_conn.is_closed() && !server_conn.is_closed(),
+        "default keepalive must keep a quiet connection alive past the idle timeout"
     );
     client.close().await.unwrap();
     server.close().await.unwrap();

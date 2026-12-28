@@ -25,7 +25,8 @@ use nod_application::operations::provider::{
     ProviderPlanInput, ProviderRollbackInput, ProviderStatusRequest,
 };
 use nod_application::operations::store::{
-    cache_serve, store_pull, store_serve, CacheServeInput, StorePullInput, StoreServeInput,
+    cache_serve, store_pull_with_progress, store_serve, CacheServeInput, StorePullInput,
+    StoreServeInput,
 };
 use nod_application::operations::OperationsContext;
 use nod_domain::audit::{AuditEntry, AuditOperation};
@@ -402,7 +403,9 @@ impl LocalCapabilityHandler {
                 self.authorize_request(request, builtin::STORE_PULL)?;
                 let input: StorePullInput = parse_args(args)?;
                 let ops = self.operations_context_for(request);
-                let output = store_pull(&ops, input).await.map_err(api_to_nod_error)?;
+                let output = store_pull_with_progress(&ops, input, progress)
+                    .await
+                    .map_err(api_to_nod_error)?;
                 serde_json::to_value(output).map_err(|error| NodError::internal(error.to_string()))
             }
             builtin::STORE_SERVE => {
@@ -1371,6 +1374,138 @@ mod tests {
             .by_operation_id(&request.operation_id)
             .unwrap()
             .clone()
+    }
+
+    #[tokio::test]
+    async fn store_pull_capability_forwards_progress_to_capability_callback() {
+        use nod_application::store_path::{StoreDistributionOptions, StoreDistributionService};
+        use nod_domain::identity::NodeKeypair;
+        use nod_domain::ports::store_path::{
+            StorePathChunkStream, StorePathManifestStream, StorePathSourcePort,
+        };
+        use nod_domain::store_path::{
+            StoreClosurePage, StoreClosurePageRequest, StorePathChunkRequest, StorePathError,
+            StorePathLimits, StorePathManifestRequest, StorePathSource,
+        };
+
+        struct OfflineSource;
+
+        #[async_trait]
+        impl StorePathSourcePort for OfflineSource {
+            async fn fetch_closure_page(
+                &self,
+                _source: &StorePathSource,
+                _request: &StoreClosurePageRequest,
+            ) -> Result<StoreClosurePage, StorePathError> {
+                Err(StorePathError::Unavailable("source offline".into()))
+            }
+
+            async fn open_manifest_stream(
+                &self,
+                _source: &StorePathSource,
+                _request: &StorePathManifestRequest,
+                _limits: &StorePathLimits,
+            ) -> Result<Box<dyn StorePathManifestStream>, StorePathError> {
+                Err(StorePathError::Unavailable("source offline".into()))
+            }
+
+            async fn open_chunk_stream(
+                &self,
+                _source: &StorePathSource,
+                _request: &StorePathChunkRequest,
+            ) -> Result<Box<dyn StorePathChunkStream>, StorePathError> {
+                Err(StorePathError::Unavailable("source offline".into()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let store_root = dir.path().join("store");
+        std::fs::create_dir_all(&state_root).unwrap();
+        std::fs::create_dir_all(&store_root).unwrap();
+        let infra = crate::store_path::runtime::StorePathInfrastructure::open(
+            Some(store_root),
+            &state_root,
+            &nod_domain::store_path::StoreStagingLimits {
+                min_free_bytes: 0,
+                ..Default::default()
+            },
+            Arc::new(nod_domain::time::now) as crate::store_path::staging::StagingClock,
+            0,
+        )
+        .unwrap();
+        let mut ports = infra.ports();
+        ports.source = Some(Arc::new(OfflineSource));
+        let mut options =
+            StoreDistributionOptions::new(NodeKeypair::from_secret_bytes([77; 32]).node_id());
+        let source_node_id = NodeKeypair::from_secret_bytes([78; 32]).node_id();
+        options.trust.trusted_nodes = vec![source_node_id];
+        let service = Arc::new(StoreDistributionService::new(ports, options));
+        service.initialize().await.unwrap();
+
+        let deployer = Arc::new(FakeDeployer {
+            calls: Mutex::new(Vec::new()),
+        });
+        let app = Arc::new(
+            AppContext::new(Arc::new(NoEvaluator), deployer.clone(), deployer)
+                .with_state_dir(dir.path().to_path_buf())
+                .with_store_path_service(service),
+        );
+        let mut config = NodeConfig::default();
+        config.capabilities.enabled = vec![NodeCapabilityId::parse(builtin::STORE_PULL).unwrap()];
+        let handler = LocalCapabilityHandler::new(
+            app,
+            dir.path(),
+            dir.path(),
+            config,
+            descriptor(&[builtin::STORE_PULL]),
+        )
+        .with_enforce_capabilities(true)
+        .with_enforce_policy(false)
+        .with_journal(false);
+
+        let observed = Arc::new(Mutex::new(
+            Vec::<(String, Option<String>, Option<u8>)>::new(),
+        ));
+        let captured = observed.clone();
+        let progress: Option<CapabilityProgressCallback> = Some(Arc::new(
+            move |step: &str, message: Option<&str>, percent: Option<u8>| {
+                captured.lock().unwrap().push((
+                    step.to_string(),
+                    message.map(ToOwned::to_owned),
+                    percent,
+                ));
+            },
+        ));
+        let request = CapabilityRequest::new(
+            NodeCapabilityId::parse(builtin::STORE_PULL).unwrap(),
+            "local",
+            json!({
+                "sources": [{
+                    "node_id": source_node_id.to_hex(),
+                    "ticket": "nod-iroh:v1:test"
+                }],
+                "root": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target"
+            }),
+        );
+        let error = handler
+            .execute_capability(request, progress)
+            .await
+            .unwrap_err();
+        assert!(
+            !error.to_string().is_empty(),
+            "expected the offline source to fail the pull: {error:?}"
+        );
+        let observed = observed.lock().unwrap().clone();
+        assert!(
+            observed.iter().any(|(step, message, _)| {
+                step == "discover"
+                    && message
+                        .as_deref()
+                        .is_some_and(|message| !message.is_empty() && message.len() <= 256)
+            }),
+            "store.pull must forward store-path progress through the capability callback: {observed:?} (error: {error:?})"
+        );
     }
 
     #[tokio::test]
