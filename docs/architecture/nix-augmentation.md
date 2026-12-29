@@ -3,8 +3,8 @@
 > **Status:** Proposed — planning only; no implementation claimed.
 > **Date:** 2026-12-29
 > **Scope:** Long-term vision for `nod` as a distributed, trusted operations
-> and augmentation layer for Nix/NixOS, and the umbrella for eight proposed
-> feature directions.
+> and augmentation layer for Nix/NixOS, and the umbrella for the proposed
+> direction specifications.
 > **Related:** [roadmap](roadmap.md), [architecture overview](overview.md),
 > [cache positioning](cache-positioning.md),
 > [ADR-063](../adr/063-capability-model-runtime-and-open-taxonomies.md),
@@ -68,6 +68,8 @@ The current tree implements a substantial foundation (see
 | Catalog-driven CLI/MCP, envelopes/exit codes, schema snapshots | ADR-047–049, ADR-062, [MCP spec](../spec/mcp-server.spec.md), [CLI/MCP surface spec](../spec/cli-policy-and-mcp-surface.spec.md) | Single catalog is the only machine interface; no shell/exec/SSH/repl tools in MCP. |
 | Flake/lockfile inspection and remote closure diff preview | [flake spec](../spec/flake-and-lockfile-management.spec.md), [closure diff spec](../spec/remote-closure-diff-preview.spec.md) | Inputs for provenance source revisions, SBOM/impact analysis and agent explanations. |
 | Observability events/metrics/conditions and verification matrix | [observability spec](../spec/observability-audit.spec.md), [metrics spec](../spec/observability-metrics.spec.md), [verification matrix](../verification-matrix.md) | Every new feature must emit bounded events/metrics and record proof honestly. |
+| Flake evaluation/discovery and lockfile inputs | [ADR-011](../adr/011-parallel-flake-discovery-and-timeout-resilience.md), [ADR-014](../adr/014-flake-and-lockfile-management.md), [ADR-024](../adr/024-single-batch-flake-evaluation.md), [single-batch eval](../spec/single-batch-flake-evaluation.spec.md), [parallel discovery](../spec/parallel-flake-discovery.spec.md), [flake/lockfile spec](../spec/flake-and-lockfile-management.spec.md) | Input snapshot/lock digests, batch evaluation and purity/IFD classification reused by evaluation cache, input mirror, static analysis and update automation. |
+| VM verification, health verdicts, rollout gates, DAG waves and integrations | [ADR-025](../adr/025-dag-dependency-rollouts.md), [ADR-029](../adr/029-post-activation-health-verdicts.md), [ADR-054](../adr/054-rollout-gates-maintenance-windows-and-canary.md), [ADR-057](../adr/057-real-nixos-vm-verification.md), [ADR-088](../adr/088-integrations-and-provider-protocol-v2.md), [health spec](../spec/health-verdicts.spec.md), [rollout gates spec](../spec/rollout-gates-canary.spec.md), [DAG spec](../spec/dag-dependency-rollouts.spec.md) | Pre-/post-activation verification, service-aware cohorts, attribution and policy gates without a second scheduler or vendor integration model. |
 
 ### Deferred and explicitly limited items the proposals must respect
 
@@ -111,11 +113,17 @@ and [cache positioning § Explicit limits](cache-positioning.md#explicit-limits-
   rechunk/repack, no transparency log beyond signed manifests/evidence/audit,
   and no legacy schema migration layer (one current schema with explicit
   versioned refusal).
+- **No shell, PTY, SSH, general proxy or offline merge engine.** Remote
+  actions stay typed capabilities over the node protocol; `nod exec` stays
+  argv-only/no-PTY/not MCP-exposed. Any proposed access streams use declared
+  service descriptors over existing Iroh with loopback-only client forwarding,
+  and offline operations refuse conflicts instead of claiming CRDT/multi-writer
+  reconciliation.
 
 ## Non-negotiable design guardrails
 
-All eight proposed specifications inherit these rules; they are stated here
-once and referenced rather than repeated.
+All proposed specifications inherit these rules; they are stated here once and
+referenced rather than repeated.
 
 - **G1 — Hexagonal boundaries and pure domain.** Domain code stays free of
   I/O, subprocess, network and presentation dependencies; application
@@ -208,22 +216,85 @@ changed by this document.
 | [Nix SBOM and impact analysis](../spec/nix-sbom-and-impact-analysis.spec.md) | Read-only SBOM export, vulnerability query, impact/blast-radius preview | Nix derivation/closure graph extractor, SBOM/vulnerability source and format adapters, topology impact adapter | Closure graphs/diff preview, fleet graph/topology, GitOps plan/rollout waves, inventory, audit |
 | [Elastic federated builders](../spec/elastic-federated-builders.spec.md) | Extends `build.*` with provisioning/attestation/capacity/metering descriptors | Ephemeral builder provisioner, builder attestation, capacity/cost-event sink adapters | Build adapter SPI/plans/leases/fencing, quotas/fairness, `RebuildVerify`, federation, store-path distribution |
 | [Nix evolution adoption](../spec/nix-evolution-adoption.spec.md) | Runtime Nix flavour/feature descriptors on capabilities/adapters; feature-gated capability surfaces | Nix CLI/flavor probe, feature fixtures, build-system adapters for external build systems | Build adapter contract, store-path CA parsing, capability feature labels, flake/lockfile tools, verification matrix |
+| [Distributed evaluation cache](../spec/distributed-eval-cache.spec.md) | `eval.cache` lookup/store/status/serve/purge (working names) | Content-addressed evaluation entry store, key/profile normalization, evaluator-profile adapter, serving/eviction adapter | Single-batch/parallel evaluation, flake/lockfile, build adapter purity/IFD classification, Nix evolution feature profile, node protocol, cache mechanics, provenance/audit |
+| [Flake-input mirror and registry](../spec/flake-input-mirror-and-registry.spec.md) | `inputs.mirror` fetch/serve/verify/status; signed source bundles and private registry (working names) | Open source-format/transport adapters, signed content-addressed bundle store, registry descriptor/allowlist/revocation | Flake/lockfile pinning, evaluation source snapshots, generic artifacts and store-path transport, node protocol/Iroh, trust/revocation, policy/audit |
+| [Pre-rollout verification environments](../spec/pre-rollout-verification-environments.spec.md) | `verification` scenario/run/status/evidence and gate (working names) | Verification scenario/check descriptors; shared ephemeral runtime/provisioner port, check/evidence adapters | Elastic federated builders provisioner lifecycle, rollout gates/canary, health verdicts, VM verification, GitOps plan/authority, store-path distribution, provenance/attestation, audit |
+| [Fleet static analysis](../spec/fleet-static-analysis.spec.md) | `analysis` run/check/explain/report (working names; preflight input to plan/check/CI) | Fact-extractor and rule-pack descriptors/adapters; open fact/rule/diagnostic model | Fleet graph/topology, evaluator/single-batch evaluation, DAG/`dependsOn`, integrations declarations, GitOps plan/preflight, policy/audit |
+| [Service-aware rolling upgrades](../spec/service-aware-rolling-upgrades.spec.md) | Service/workload graph and cohort planning; extends rollout operations | Workload/systemd graph adapter, open drain/traffic-controller adapters, typed workload-control adapter | Rollout waves/canary/gates/health verdicts, deployment locks, GitOps plan/state/pull permits, DAG rollouts, integration dependencies (Phase B boundary), audit |
+| [Fleet bisect and change attribution](../spec/fleet-bisect-and-change-attribution.spec.md) | `attribution`/`bisect` explain/search/plan/sandboxed run (working names) | Read-only history/evidence readers, regression-oracle adapter, pre-rollout environment oracle, report store | Generation/rollout/audit/health history, closure diff, flake/lock updates, SBOM/impact, pre-rollout verification, provenance, offline bundles |
+| [Capability zero-trust access](../spec/capability-zero-trust-access.spec.md) | `access` service descriptors, ephemeral leases, status/revoke (no shell/PTY) | Service/protocol/connector descriptors, access authorizer/evaluator, client loopback forwarder, optional recording adapter | Node protocol/Iroh identity, policy/approvals/agent credentials/signed audit, workload identity, `nod exec` argv-only boundary, no new listener |
+| [Hardware and node attestation](../spec/hardware-node-attestation.spec.md) | `attestation` challenge/verify/status/quarantine and consumer gates (working names) | Open attestor/verifier descriptors and adapters (TPM 2.0/UEFI/Secure Boot/etc.), trust-anchor/endorsement/revocation store, evidence store | Node identity/trust/revocation, supply-chain provenance, attested secrets, elastic builder admission, rollout/pull gates, recovery, offline bundles |
+| [Offline and air-gapped operations](../spec/offline-airgap-operations.spec.md) | `offline` bundle export/import/inspect/status, spool sync, existing pull-permit alignment | Bundle porter adapters (directory/removable/Iroh explicit tickets), entry validators, audit/evidence spool, authority/lease expiry | GitOps pull permits/authority/desired-state queue, store-path distribution, flake input mirror, recovery checkpoints, signed audit forwarding, trust/delegation |
+| [Nix-aware update automation](../spec/nix-update-automation.spec.md) | `updates` discover/propose/verify/submit/status (working names) | Update discovery/advisory adapters, open proposal-sink port (forge adapters non-core), verification/plan/impact ports, bounded scheduler | Flake/lockfile management, input mirror, evaluation cache, SBOM/impact/advisory sources, pre-rollout verification, static analysis, GitOps plan, provenance, policy/approvals/audit |
+| [Trust domains and delegation](../spec/trust-domains-and-delegation.spec.md) | Trust-domain/tenant scopes; delegation create/revoke/status, scoped agents, audit export (working names) | Domain descriptors/anchors, delegation evaluator, domain-scoped state/key/evidence adapters, audit export port | Existing tenant/trust-domain binding, node identity/trust, policy composition/approvals/agent credentials/audit, coordinator authority/leases, federation/cache peers, provenance, secrets, offline |
 
-The only new cross-cutting capability concept is the *evidence and policy
-layer* shared by provenance, SBOM/impact, recovery, secret release and
-provenance-gated distribution. It must be one set of ports/models extended by
-adapters, not five parallel verification stacks.
+The only new cross-cutting capability concept is the *evidence, attestation and
+policy layer* shared by provenance, SBOM/impact, recovery, secret release,
+hardware/node attestation and provenance-gated distribution. It must be one set
+of ports/models extended by adapters, not parallel verification stacks.
+
+### Shared extension boundaries for the additional directions
+
+To avoid duplicating primitives across the proposed directions, these shared
+contracts are owned once and consumed elsewhere:
+
+- **Evidence, attestation and policy:** hardware/node attestation defines the
+  shared attestation gate/claims contract; secret release, builder acceptance/
+  provenance, verification environments, rollout gates and recovery consume it
+  and keep their own lease/statement/gate logic. Provenance remains the
+  statement/log/policy layer; verification evidence remains scenario/gate
+  evidence; none of them copies another's trust stack.
+- **Access, identity and agents:** capability zero-trust access uses node
+  identity/Iroh, existing policy/approvals/agent credentials and optional
+  workload identity/domain delegation. It adds no SSH/shell/PTY/new listener;
+  streams are declared service descriptors over existing Iroh with
+  loopback-only client forwarding.
+- **Pinned inputs, evaluation and updates:** flake-input mirror and
+  distributed evaluation cache share lockfile/source-snapshot digests with
+  flake/lockfile and GitOps source pinning; update automation composes those
+  with SBOM/impact, static analysis, pre-rollout verification and GitOps plan
+  preview. Git/GitHub/forge/GitLab specifics stay in non-core adapters.
+- **Provisioning, facts and traffic:** pre-rollout verification reuses the
+  elastic-builder runtime/provisioner descriptor and lifecycle; fleet static
+  analysis feeds service graphs, preflight gates and update summaries; service-
+  aware upgrades reuse health verdicts/probes and use open traffic/ingress
+  adapter descriptors. No vendor provisioner/ingress/service-mesh enums in core.
+- **Offline, domains and authority:** offline bundles compose signed input
+  mirrors, store closures, GitOps pull permits/authority/desired state,
+  checkpoints, trust/revocation updates and evidence; trust domains scope
+  existing grants/policies/leases/audit and delegation for caches/builders/
+  coordinator/peers. Neither introduces consensus/CRDT/multi-writer state.
+- **No duplication of guardrails:** each proposed spec references G1–G14 here;
+  shared schema/version, state layout, audit, observability and out-of-band
+  boundary rules apply to every new descriptor, protocol feature and state
+  document.
 
 ## Dependency graph and sequencing
 
 ```text
-(a) Supply-chain provenance ──┬──> (f) SBOM and impact analysis
+Core trust and evidence chain:
+(a) Supply-chain provenance ──┬──> (f) SBOM and impact analysis ──> (n) attribution
                               ├──> (g) Elastic federated builders (emit provenance)
                               ├──> (c) Store over Iroh / remote environments (policy gate)
                               └──> (d) Attested secrets and workload identity
 (a) / (f) / (d) ─────────────────> (e) Generation checkpoints and disaster recovery
-(h) Nix evolution adoption ──────> feature detection/gating for (a), (c), (f), (g)
-(b) Agent operations ────────────> policy/approval/audit facade over all mutating capabilities
+
+Input, evaluation and analysis:
+(h) Nix evolution adoption ──────> feature profiles for (i), (a), (c), (f), (g)
+(j) Flake input mirror/registry ─> pinned sources for (i), (r), (q)
+(i) Distributed evaluation cache ─> deterministic evaluation data for (r), (n)
+(l) Fleet static analysis ───────> facts for (m), preflight for (k), (r)
+
+Verification, operations and trust:
+(k) Pre-rollout verification ────> gates/tests for (m), (r), (n) sandbox oracle
+(p) Hardware/node attestation ───> evidence for (d), (a), (g), (k), recovery
+(s) Trust domains and delegation ─> scoped policy/grants for (o), (q), (g), (c)
+(o) Capability zero-trust access ─> consumes (d), (s), policy/approvals
+(q) Offline/air-gap operations ──> composes (j), (c), (e), (s) and pull permits
+(m) Service-aware upgrades ──────> consumes (k), (l), health/rollout primitives
+(r) Nix-aware update automation ─> composes (j), (i), (f), (l), (k), plan preview
+(n) Fleet bisect/attribution ────> reads rollout/health/audit + (f), (k) optional
+(b) Agent operations ────────────> policy/approval/audit facade over mutating capabilities
 ```
 
 | Dependency | Meaning |
@@ -234,6 +305,17 @@ adapters, not five parallel verification stacks.
 | (a) → (d) | Secret release can bind leases to attested closure/generation identity and provenance policy checks. |
 | (a)/(f)/(d) → (e) | Recovery checkpoints bind verified closures, advisories/impact metadata and secret references; secrets are restored through the secret path, not copied into checkpoints. |
 | (h) → (a)/(c)/(f)/(g) | Feature detection/gating lets plans and adapters reject or adapt CA/dynamic/lazy-tree/external-build behaviours fail-closed. |
+| (h)/(j) → (i) | Evaluation cache keys use the validated evaluator feature profile and pinned source/lock digests; no cache reuse across incompatible profiles or unpinned inputs. |
+| (j) → (i)/(r)/(q) | Input mirror supplies lock-pinned source bundles consumed by the evaluation cache, update discovery and offline bundles; it does not replace lockfile parsing. |
+| (f)/(l)/(k) → (m) | Service-aware planning consumes impact/static facts and optional pre-rollout verification evidence; it adds no second health or rule engine. |
+| (l) → (k)/(m)/(r) | Static analysis facts/preflight findings feed scenario selection, workload graph inputs and update proposal summaries; static reporting is not runtime proof. |
+| (k) → (m)/(r)/(n) | Pre-rollout environments provide verification evidence/gates for service-aware upgrades and updates, and the sandbox oracle for automated bisect; they never mutate live hosts. |
+| (p) → (a)/(d)/(g)/(k) | Hardware/node attestation supplies a shared verified-evidence/gate contract consumed by provenance, secret release, builder admission, verification and rollout gates; each consumer keeps its policy. |
+| (s) → (c)/(g)/(o)/(q) | Trust domains/delegation scope existing policies, grants, leases and audit for cross-domain caches, builders, coordinator/peers, access and offline updates; no shared multi-writer authority. |
+| (o) → (d)/(s) | Access streams bind actor/workload identity/approval and domain delegation; no shell/PTY/SSH/new listener is introduced. |
+| (q) → (j)/(c)/(e)/(s) | Offline bundles compose input mirror/store-path/checkpoints/permits/trust updates and refuse conflicts; no CRDT/multi-writer merge. |
+| (r) → (i)/(j)/(f)/(l)/(k) | Update automation composes evaluation/source/SBOM/static/verification evidence and GitOps plan preview; proposals never auto-write/merge/deploy. |
+| (n) → (f)/(k)/(q)/(c) | Attribution/bisect reads existing history/impact/closure/input data and uses isolated verification environments only for sandboxed bisect. |
 | (b) → all mutating capabilities | Agent plans are a policy/approval/audit facade over existing typed operations; they add no second execution path. |
 
 ### Recommended first bets
@@ -273,6 +355,28 @@ effort and release targets are deliberately omitted.
    blast radius and approval requirements are the highest. Their descriptor and
    port designs can be reviewed earlier, but implementation starts after the
    identity/evidence primitives are proven.
+7. **Input and evaluation foundations (j) flake-input mirror and (i)
+   evaluation cache** can be planned after (h) gives validated evaluator
+   profiles and lock/source digests exist; both are read-mostly, self-hosted
+   and reusable by updates/offline work. Start with local verification/export
+   and bounded stores before shared serving.
+8. **Read-only fleet analysis and attribution (l) static analysis and (n)
+   read-only attribution**, then **pre-rollout verification (k)**. These reuse
+   plan/facts/health/audit/closure data, produce reviewable findings/evidence
+   and provide the verification/oracle boundary needed before **service-aware
+   upgrades (m)** and **update automation (r)** execute anything.
+9. **Higher-blast-radius trust and access directions later:** **(p) hardware/
+   node attestation**, **(s) trust domains/delegation**, **(o) capability
+   zero-trust access** and **(q) offline/air-gapped operations**, sequenced by
+   demand and trust maturity. (q) can start early for air-gapped users once
+   input mirror/store distribution/pull permits/trust-domain primitives exist;
+   (p) feeds policy-required gates in (d)/(g)/(k)/(a); (s) must precede
+   cross-organisation federation/access/offline delegation; (o) stays
+   no-shell/no-SSH/no-new-listener and follows workload identity/domain policy.
+10. **Operational automation (m) service-aware upgrades and (r) update
+   automation** follow once (k)/(l) graphs/evidence, (f) impact and existing
+   GitOps plan/rollout primitives are stable; both remain review/gate-driven
+   and add no consensus/vendor scheduler/forge logic in core.
 
 Rationale: first bets are read-mostly, reuse implemented foundations, produce
 verifiable evidence and tighten fail-closed boundaries without changing
@@ -342,6 +446,11 @@ claims.
 | Cross-org confidentiality in federated builders/secrets | Explicit grants/quotas, data classification in descriptors, policy-gated inputs, provenance without private source leakage, no default sharing. |
 | Migration/state breakage | Schema/version bumps, plan-hash binding, typed refusals, migration notes and rollout ordering in every implementation spec; no silent compatibility layer. |
 | Out-of-band bootstrap assumed solved | Recovery/DR specs state the boundary; drills test what nod can do and document external steps for unreachable hardware/key loss. |
+| Offline divergence mistaken for sync | Single authority/epoch/pull-permit semantics remain; conflicts are refused typed, never merged; no CRDT/consensus claim; expired authority fails closed. |
+| Access proxy drifting into shell/SSH/proxy | Declared service descriptors only, no shell/PTY/SSH/arbitrary target, no new inbound listener, loopback-only client forward; `nod exec` stays argv-only/no-PTY/MCP-excluded. |
+| Attestation or static analysis overclaim | Open adapter descriptors, explicit TCB/coverage/TOCTOU/unknown-data limits, observe/off defaults, live-tested adapter claims only in verification matrix. |
+| Update/analysis automation noise or auto-writes | Off by default, draft/proposal-only core, approvals/plan/verification evidence gates, open sink adapters, bounded rate/attempts/retention; no automatic merge/deploy. |
+| Cross-domain trust leakage | Explicit domain descriptors/grants/revocation/epoch, fail-closed default deny, per-domain state/keys/evidence/audit isolation, one domain per node baseline and documented shared-host limits. |
 
 ## Proposed direction specifications (document index)
 
@@ -355,6 +464,17 @@ All are **Proposed — planning only; no implementation claimed** (2026-12-29):
 6. [Nix SBOM and impact analysis](../spec/nix-sbom-and-impact-analysis.spec.md)
 7. [Elastic federated builders](../spec/elastic-federated-builders.spec.md)
 8. [Nix evolution adoption](../spec/nix-evolution-adoption.spec.md)
+9. [Deterministic shared evaluation cache](../spec/distributed-eval-cache.spec.md)
+10. [Signed flake-input mirror and private registry](../spec/flake-input-mirror-and-registry.spec.md)
+11. [Pre-rollout verification environments](../spec/pre-rollout-verification-environments.spec.md)
+12. [Fleet static analysis](../spec/fleet-static-analysis.spec.md)
+13. [Service-aware rolling upgrades](../spec/service-aware-rolling-upgrades.spec.md)
+14. [Fleet bisect and change attribution](../spec/fleet-bisect-and-change-attribution.spec.md)
+15. [Capability-based zero-trust access](../spec/capability-zero-trust-access.spec.md)
+16. [Hardware and node attestation](../spec/hardware-node-attestation.spec.md)
+17. [Offline and air-gapped operations](../spec/offline-airgap-operations.spec.md)
+18. [Nix-aware update and security automation](../spec/nix-update-automation.spec.md)
+19. [Trust domains and delegation](../spec/trust-domains-and-delegation.spec.md)
 
 ## Open questions
 
@@ -367,8 +487,11 @@ All are **Proposed — planning only; no implementation claimed** (2026-12-29):
    confirm the trade-off before ADRs are written.
 3. **Proposed naming.** Capability namespaces (`provenance.*`, `agent.*`,
    `store.lazy`, `secrets.*`, `checkpoint.*`/`recovery.*`, `sbom.*`/`impact.*`,
-   `build.provision`, `nix.*`) are working labels; final ids must be checked
-   against existing ids and catalog naming in each ADR.
+   `build.provision`, `nix.*`, `eval.cache`, `inputs.mirror`, `verification.*`,
+   `analysis.*`, `service_rollout.*`, `attribution.*`/`bisect.*`, `access.*`,
+   `attestation.*`, `offline.*`, `updates.*`, `domain.*`/`delegation.*`) are
+   working labels; final ids must be checked against existing ids and catalog
+   naming in each ADR.
 4. **Default enforcement posture.** Whether provenance/SBOM become
    default-required policy gates later or remain explicit policy switches;
    recommended default for all first slices is off/observe-only with fail-closed
@@ -381,3 +504,29 @@ All are **Proposed — planning only; no implementation claimed** (2026-12-29):
    Whether they ship in this repository as non-core adapters/binaries or
    separate crates/projects must be decided before design freeze; the core
    boundary (no Nix remote-store dependency in core) is fixed.
+7. **Evaluation-cache trust and evaluator equivalence.** Recommended default:
+   local recompute on miss, node/cache signer allowlists, validated evaluator
+   profile in the key, no cross-flavour/version reuse without live-tested
+   equivalence; decide whether optional cache-node serving reuses cache-node
+   storage/eviction accounting only.
+8. **Flake-input bundle/transport ownership.** Recommended default: reuse
+   generic artifact/input-mirror content-addressed data + node protocol/Iroh
+   with optional opt-in read-only HTTP adapter, lock-pinned snapshots only, no
+   public registry; decide first source-format fixtures and retention.
+9. **Verification environment runtime boundary.** Recommended default: reuse
+   the elastic-builder provisioner/runtime descriptor and lifecycle port; the
+   in-repo test adapter proves the boundary, real microVM/container adapters
+   stay non-core; default isolated network/no production secrets.
+10. **Static-analysis rule-pack execution model.** Recommended default:
+    deterministic declarative rules over validated facts in domain plus
+    policy-gated non-core rule-pack adapters with conformance fixtures—no
+    scripting/arbitrary code; observe-only default, deny explicit.
+11. **Trust-domain baseline.** Recommended default: flat explicit domains with
+    explicit non-transitive grants, one domain per node/state root; cross-domain
+    secret release not granted by the primitive; decide whether shared-host
+    multi-domain coordinators need a separate later ADR.
+12. **Access recording and forge/update adapter defaults.** Recommended default:
+    metadata-only access audit and no content recording unless explicitly
+    configured with bounded encrypted adapter/redaction limits; update
+    automation produces local proposals and never auto-writes/merges/deploys,
+    with forge adapters non-core.

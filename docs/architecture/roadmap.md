@@ -462,7 +462,7 @@
 The [Nix augmentation architecture and planning](nix-augmentation.md) document
 (Status: Proposed — planning only; no implementation claimed, 2026-12-29)
 captures the long-term vision of `nod` as a distributed, trusted
-operations/augmentation layer for Nix/NixOS and a backlog of eight proposed
+operations/augmentation layer for Nix/NixOS and a backlog of proposed
 directions. None of these are active work, committed roadmap items or
 implementation claims; existing status and limits above are unchanged. Each
 direction links its alignment with implemented capabilities, guardrails,
@@ -476,3 +476,14 @@ proposed phases/proof and open decisions:
 - [Nix SBOM and impact analysis](../spec/nix-sbom-and-impact-analysis.spec.md)
 - [Elastic federated builders](../spec/elastic-federated-builders.spec.md)
 - [Nix evolution adoption](../spec/nix-evolution-adoption.spec.md)
+- [Deterministic shared evaluation cache](../spec/distributed-eval-cache.spec.md)
+- [Signed flake-input mirror and private registry](../spec/flake-input-mirror-and-registry.spec.md)
+- [Pre-rollout verification environments](../spec/pre-rollout-verification-environments.spec.md)
+- [Fleet static analysis](../spec/fleet-static-analysis.spec.md)
+- [Service-aware rolling upgrades](../spec/service-aware-rolling-upgrades.spec.md)
+- [Fleet bisect and change attribution](../spec/fleet-bisect-and-change-attribution.spec.md)
+- [Capability-based zero-trust access](../spec/capability-zero-trust-access.spec.md)
+- [Hardware and node attestation](../spec/hardware-node-attestation.spec.md)
+- [Offline and air-gapped operations](../spec/offline-airgap-operations.spec.md)
+- [Nix-aware update and security automation](../spec/nix-update-automation.spec.md)
+- [Trust domains and delegation](../spec/trust-domains-and-delegation.spec.md)
