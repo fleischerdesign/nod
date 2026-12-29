@@ -210,7 +210,7 @@ Feature: Policy reload is atomic and fail-closed
 
   Scenario: unattended daemon activities defer under live policy
     Given the live policy denies, closes a window, or requires approval/plan
-      for `sync_apply` or `provider_apply`
+      for `sync_apply` or `integration_apply`
     When a sweep or provider run is due
     Then it does not start
     And `cycle_deferred` carries the reason and optional until/next open

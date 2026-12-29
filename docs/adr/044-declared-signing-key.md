@@ -50,7 +50,7 @@ newline. Single-line credentials keep travelling as variables (`token_env`,
 `client_secret_env`) because that is what they are.
 
 The observation reports what the API exposes and the declaration never sets:
-`key_type` and `fingerprint_sha256`. Those are facts for `provider status`, not
+`key_type` and `fingerprint_sha256`. Those are facts for `integration status`, not
 inputs.
 
 ### 2. Key material is immutable

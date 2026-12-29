@@ -1,5 +1,10 @@
 # ADR-035: The provider owns Authentik
 
+> **Amended by ADR-088 (2026-12-29):** kinds are declared as protocol v2
+> `KindDescriptor` entries with attribute schemas; the Authentik manifest now
+> matches the handshake's eight kinds and full required permission set. The
+> provider/blueprint ownership split is unchanged.
+
 - **Status:** Accepted
 - **Date:** 2026-10-24
 - **Deciders:** maintainers

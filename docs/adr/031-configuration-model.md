@@ -66,16 +66,16 @@ nod = {
 The same structure, hand-written:
 
 ```toml
-[providers.cloudflare]
+[integrations.cloudflare]
 command = "/run/current-system/sw/bin/nod-provider-cloudflare"
 desired = "./desired/cloudflare.json"
 apply = false
 
-[providers.cloudflare.settings]
+[integrations.cloudflare.settings]
 zone = "example.com"
 token_env = "CLOUDFLARE_API_TOKEN"
 
-[providers.cloudflare.policy]
+[integrations.cloudflare.policy]
 protect = ["*:example.com", "MX:*", "NS:*"]
 max_deletions = 0
 ```
@@ -83,7 +83,7 @@ max_deletions = 0
 Relative paths resolve against the file's directory, never the process cwd.
 `policy` is optional; absent means `max_deletions = 0` and no protect patterns,
 so a provider that declares nothing deletes nothing. `--protect` and
-`--max-deletions` on `nod reconcile` **narrow** the declared values instead of
+`--max-deletions` on `nod integration plan`/`apply` **narrow** the declared values instead of
 replacing them: patterns are added and the cap can only be lowered. A guard is
 a declaration, and no one-off flag may disarm it — releasing a name or raising
 the cap is an edit with a diff, reviewed like any other.
@@ -120,7 +120,7 @@ and a build artifact for something the flake already says.
 Provider settings carry references, never values:
 
 ```toml
-[providers.cloudflare.settings]
+[integrations.cloudflare.settings]
 token_env = "CLOUDFLARE_API_TOKEN"
 ```
 

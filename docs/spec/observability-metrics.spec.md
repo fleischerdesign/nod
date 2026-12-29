@@ -59,8 +59,8 @@ Feature: Long-running operations emit operation events and stream them over --js
       | fleet_plan     |
       | fleet_diff     |
       | fleet_drift    |
-      | provider_plan  |
-      | provider_apply |
+      | integration_plan  |
+      | integration_apply |
 
   Scenario: fleet operations report hosts and steps
     Given `fleet_plan` targets two hosts
@@ -69,7 +69,7 @@ Feature: Long-running operations emit operation events and stream them over --js
     And progress events carry the host and steps such as `build` and `plan`
 
   Scenario: provider operations have no hosts
-    Given `provider_plan` or `provider_apply` runs
+    Given `integration_plan` or `integration_apply` runs
     Then `operation_started.hosts` is an empty array
     And progress events have `host: null`
     And progress steps include `observe`, `plan`, `apply` or `verify` as applicable
@@ -87,8 +87,8 @@ Feature: Long-running operations emit operation events and stream them over --js
       | rollback_apply |
       | sync_plan      |
       | sync_apply     |
-      | provider_plan  |
-      | provider_apply |
+      | integration_plan  |
+      | integration_apply |
       | store_pull     |
       | store_serve    |
       | cache_push     |
@@ -122,7 +122,7 @@ Feature: Long-running operations emit operation events and stream them over --js
 Feature: MCP progress tokens receive notifications while a tool runs
 
   Scenario: progress notifications are forwarded for operation events
-    Given an MCP client calls `provider_plan` with a progress token
+    Given an MCP client calls `integration_plan` with a progress token
     When the operation emits events
     Then the client receives `notifications/progress` messages with that token
     And progress values are finite and strictly increase
@@ -160,7 +160,7 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
     When `status` is read
     Then `metrics` has cycles_started, cycles_finished, cycles_failed,
       hosts_deployed, hosts_rolled_back, hosts_failed, hosts_unreachable,
-      provider_runs, provider_failures, gate_checks, gate_failures,
+      integration_runs, integration_failures, gate_checks, gate_failures,
       events_emitted, last_cycle_duration_ms, permits_sent,
       permits_accepted, permits_rejected, permits_executed, permits_failed,
       rollout_resumes, rollout_resets, build_campaigns_planned/started/
@@ -177,7 +177,7 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
     Given the event bus emits events
     Then events_emitted increments for every record
     And cycle/deployment events update cycle and host counters
-    And provider_finished updates provider_runs and failed outcomes update provider_failures
+    And integration_finished updates integration_runs and failed outcomes update integration_failures
     And gate_evaluated updates gate_checks and failed gates update gate_failures
     And last_cycle_duration_ms records the last completed cycle duration when known
     And gitops_permit_sent/accepted/rejected/executed update
@@ -209,7 +209,7 @@ Feature: Daemon runtime counters and gauges are exposed through status and metri
     And it prints gauge `nod_uptime_seconds`
     And metric names include `nod_cycles_started_total`,
       `nod_events_emitted_total`, `nod_gate_checks_total` and
-      `nod_provider_failures_total`
+      `nod_integration_failures_total`
     And it renders the daemon/cycle/provider/permit/rollout/build counter sets,
       including `nod_permits_sent_total`, `nod_permits_accepted_total`,
       `nod_permits_rejected_total`, `nod_permits_executed_total`,

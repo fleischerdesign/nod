@@ -35,8 +35,9 @@ case's private type. `derive` stays an expansion in the application layer.
 
 ### 3. The fleet is a typed NixOS module
 
-`nixosModules.fleet` declares `services.nod.providers.<name>`: command,
-settings, desired, apply, interval, timeout, order, env and policy.
+`nixosModules.fleet` declares `services.nod.integrations.<name>`: provider,
+settings, desired, apply, interval, timeout, order, env, environmentFiles,
+policy and dependsOn.
 `services.nod.fleet` projects them onto the protocol names in exactly one
 place. The flake output is `nod = config.services.nod.fleet`.
 

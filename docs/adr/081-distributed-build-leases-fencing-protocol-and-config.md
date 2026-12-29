@@ -191,7 +191,7 @@ hardening and benchmarks are recorded in ADR-080/082/083, the four specs and
   `build_cancel`, `build_builders`, `build_queue` and `build_leases` are
   registered with typed DTOs, policy/approval metadata and schema snapshots
   for both suites (`docs/reference/schemas/build_*.json`). Current surface
-  after distributed build: 58 catalog operations, 57 MCP tools, 29 read-only
+  after distributed build: 59 catalog operations, 58 MCP tools, 30 read-only
   tools, 17 streaming operations (`build_plan` added).
 - Audit uses the open `AuditOperation` id with `AuditOperation::build()`
   records for plan/approval binding, lease/completion verification and final

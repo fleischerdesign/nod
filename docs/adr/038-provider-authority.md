@@ -1,5 +1,11 @@
 # ADR-038: Provider authority
 
+> **Amended by ADR-088 (2026-12-29):** provider protocol v2 requires manifest
+> and handshake equality including kind descriptors, and the core validates
+> desired resources against handshake attribute schemas before observe. The
+> provider remains the API authority; integration identity is the declaration
+> name.
+
 - **Status:** Accepted
 - **Date:** 2026-10-24
 - **Deciders:** maintainers
@@ -47,7 +53,7 @@ Degrading to a condition would be wrong: a condition leaves the plan running
 against a partial observation.
 
 A missing permission remains a condition where the provider can still do useful
-work (`view_user`, `view_application`), so `nod provider status` shows the gap
+work (`view_user`, `view_application`), so `nod integration status` shows the gap
 before the first write. A *filtered* list is never degraded.
 
 ### 3. The contract lives with the provider

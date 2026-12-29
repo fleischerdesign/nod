@@ -60,7 +60,7 @@ A GitOps worker runs an ownership preflight during startup, after the runtime
 lock (and, for a GitOps worker, the sync lock) are acquired and the control
 socket is bound and served with lifecycle `starting`, and before the local
 self-check, provider loading, transports and transition to `running`. The
-preflight is skipped entirely for runtime-only, pull-only and provider-only
+preflight is skipped entirely for runtime-only, pull-only and integration-only
 daemons (ADR-075). It discovers hosts with `discover_hosts_strict` (fail closed
 on discovery failure with a configuration error naming the ownership preflight)
 and determines the self host from the discovered `is_self` host, falling back

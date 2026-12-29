@@ -267,7 +267,7 @@ mode `0600`, `<name>:<base64>` Nix secret key). Public-only lifecycle state is
 stored per namespace at `<cache>/keys/<namespace>.json` (`0660`, version 1,
 atomic replace) and is reloaded per request. Editing node config or adding key
 files requires restarting the daemon (the cache runtime is constructed at
-startup; `nod daemon reload` reloads providers/policy only).
+startup; `nod daemon reload` reloads integrations/policy only).
 
 Rotation (planned, no downtime for clients that trust both keys):
 

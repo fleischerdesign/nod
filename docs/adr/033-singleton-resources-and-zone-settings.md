@@ -1,5 +1,9 @@
 # ADR-033: Singleton resources and zone settings
 
+> **Amended by ADR-088 (2026-12-29):** the core is now named integration, and
+> kind descriptors carry an `attributes_schema` used to validate declared
+> singleton attributes before observe/plan. The singleton rules are unchanged.
+
 - **Status:** Accepted
 - **Date:** 2026-10-22
 - **Deciders:** maintainers

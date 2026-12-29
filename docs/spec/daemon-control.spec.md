@@ -25,8 +25,8 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     And it binds the UDS and serves control with lifecycle `starting`
     And for a GitOps worker it runs the ownership preflight before the local
       self-check
-    And it runs the local self-check before loading providers
-    And it loads providers only when the provider reconciliation loop is
+    And it runs the local self-check before loading integrations
+    And it loads integrations only when the integration reconciliation loop is
       enabled
     And it requires the node identity/optional enrollment/revocation config
       to initialize security and transports before serving
@@ -41,14 +41,14 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     And a runtime-only daemon needs no flake path and skips GitOps lock,
       ownership preflight, self-check, gate and sweep scheduling
 
-  Scenario: provider-only daemon runs without GitOps
-    Given `[providers].reconcile = true` or `--reconcile-providers` with a
+  Scenario: integration-only daemon runs without GitOps
+    Given `[integrations].reconcile = true` or `--reconcile-integrations` with a
       flake/config path
     And no GitOps scope
     When the daemon starts
     Then no GitOps lock/ownership preflight/self-check runs
-    And provider entries are loaded and scheduled
-    And control `trigger` starts a provider pass
+    And integration entries are loaded and scheduled
+    And control `trigger` starts an integration pass
     And control `trigger` with no worker returns `invalid_input`
 
   Scenario: a refused ownership preflight aborts startup cleanly
@@ -67,11 +67,11 @@ Feature: The daemon runtime starts in order and exposes a snapshot
     And `paused` is false
     And `activity` is `idle`
     And `schedule` has `interval_secs` and `gate_interval_secs`
-    And `providers` lists each configured provider with `name`, `order`,
-      `apply`, `interval_secs`, `next_run_at` and `failures`
+    And `integrations` lists each configured integration with `integration`, `order`,
+      `apply`, `interval_secs`, `next_run_at`, `failures` and `last_outcome`
     And `scope` has `targets`, `all`, `tag` and `role`
-    And `workers` reports `gitops`, `providers`, `pull` and `build` booleans
-    And `metrics` has cycle, host, provider, gate, event, permit, rollout and
+    And `workers` reports `gitops`, `integrations`, `pull` and `build` booleans
+    And `metrics` has cycle, host, integration, gate, event, permit, rollout and
       build counters, `store_distribution` pull/serve/staging/export
       counters/gauges and uptime
     And it has `repo`, `branch`, `flake_path`, optional `rollout` summary,
@@ -333,7 +333,7 @@ Feature: Manual triggers start or queue exactly one sweep
 @daemon @pause @resume @adr-048
 Feature: Pause stops new work without interrupting the active activity
 
-  Scenario: pause while idle prevents new sweeps and provider runs
+  Scenario: pause while idle prevents new sweeps and integration runs
     Given the daemon is idle
     When `pause` is called
     Then the result is `{ "paused": true }`
@@ -364,7 +364,7 @@ Feature: Pause stops new work without interrupting the active activity
     Then the result is `{ "paused": false }`
     And `daemon_resumed` is emitted
     And the due sweep starts
-    And a due provider run starts
+    And a due integration run starts
 
   Scenario: resume respects backoff
     Given the daemon is paused and a sweep backoff is still active
@@ -389,14 +389,14 @@ Feature: Pause stops new work without interrupting the active activity
 
 ```gherkin
 @daemon @reload @sighup @adr-048
-Feature: Reload applies provider and declaration changes, deferred on SIGHUP
+Feature: Reload applies integration and declaration changes, deferred on SIGHUP
 
   Scenario: control reload while idle succeeds
     Given the daemon is idle
     When `reload` is called
-    Then providers and the fleet declaration are reloaded
-    And the result is `{ "providers": N }`
-    And `daemon_reloaded` is emitted with the provider count
+    Then integrations and the fleet declaration are reloaded
+    And the result is `{ "integrations": N }`
+    And `daemon_reloaded` is emitted with the integration count
 
   Scenario: control reload while busy fails
     Given an activity is running
@@ -557,7 +557,7 @@ Feature: The UDS speaks newline-delimited JSON-RPC 2.0
     And `S/audit.pub` is `0644`
     And `S/shared` is `2770` with `0660` files (`state.json`,
       `gitops-rollout.json` schema v2, `sync.lock`, `runtime.lock`,
-      `events.jsonl`, `providers/`, `coordinator-state.json`, generic
+      `events.jsonl`, `integrations/` (legacy `shared/providers/` read/migrated), `coordinator-state.json`, generic
       `artifacts/`, core `store/{staging,tmp,leases,roots,locks,published.json}`
       (staging includes `.lock` and owner/pid/expiry/needs/touched operation
       records; locks include `root-*`/`path-*`/`published.lock`; leases are
@@ -825,13 +825,13 @@ Feature: options.nod.daemon renders the runtime unit and node.gitops config
     Given `options.nod.daemon.enable` is true
     When `options.nod.daemon.package` is null
     Then evaluation fails with an assertion naming `package`
-    And a runtime-only daemon needs no flake path, GitOps scope or providers
+    And a runtime-only daemon needs no flake path, GitOps scope or declarations
 
-  Scenario: GitOps scope and provider loop validate their paths
+  Scenario: GitOps scope and integration loop validate their paths
     Given `options.nod.node.gitops` declares a scope
     When neither `node.gitops.flakePath` nor `daemon.flakePath` is set
     Then evaluation fails with an assertion naming the missing flake path
-    Given `options.nod.node.providers.reconcile` is true
+    Given `options.nod.node.integrations.reconcile` is true
     When neither `daemon.flakePath` nor `daemon.configFile` is set
     Then evaluation fails with an assertion
     Given `gitops.pull.enabled` is true without `node.authority`

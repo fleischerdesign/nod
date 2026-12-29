@@ -36,7 +36,7 @@ are not accepted.
 | `[defaults]` | optional `flake` and `policy` paths (relative to the config file directory) |
 | `[fleet]` | optional `description`, `build`, `rollout`, `health_checks`, `hooks` defaults |
 | `[hosts.<name>]` | optional `peer_endpoint`, `node_id`, `expected_capabilities`, `description`, `roles`, `tags`, `build`, `rollout`, `health_checks`, `hooks` |
-| `[providers.<name>]` | required `command`; optional `settings`, `desired`, `apply`, `interval_secs`, `timeout_secs`, `order`, `env`, `policy` |
+| `[integrations.<name>]` | required `command` (provider adapter executable); optional `settings`, `desired`, `apply`, `interval_secs`, `timeout_secs`, `order`, `env`, `env_files`, `policy`, `depends_on`; retired `[providers.<name>]` is rejected naming `integrations` |
 | `[secrets.backends.<id>]` | optional `detection_paths`, `secret_globs`, `check_command`, `rekey_command`, `env`, `settings` |
 | `[runtime]` | optional `flake`, `state_dir`, `log`, `json` |
 
@@ -54,9 +54,9 @@ adapter, without aliases.
 
 `nod daemon` always starts the node runtime; GitOps is an optional worker
 enabled by a non-empty `[gitops]` scope (node config or CLI sync scope).
-`[providers].reconcile = true` (or `--reconcile-providers`) enables the
-independent provider loop and `[gitops.pull].enabled = true` enables the
-target pull executor. Runtime-only, pull-only, builder and provider-only nodes
+`[integrations].reconcile = true` (or `--reconcile-integrations`) enables the
+independent integration loop and `[gitops.pull].enabled = true` enables the
+target pull executor. Runtime-only, pull-only, builder and integration-only nodes
 need no GitOps scope, flake path, ownership preflight or GitOps writer lock
 (`shared/sync.lock` is GitOps-only; `shared/runtime.lock` is held by every
 daemon runtime). CLI sync flags override `[gitops]` defaults per invocation;
@@ -188,7 +188,8 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[transport.tls_fallback]` | optional `enabled` (default false), `endpoint` (`https://...`, required when enabled), optional `server_name`, `trust_anchor` (CA file path), `timeout_secs` (>0) |
 | `[state]` | `root` (absolute, default `/var/lib/nod`), optional absolute `private_dir`, `shared_dir` |
 | `[policy]` | `trust_anchors` (unique 64-hex anchors permitted to sign platform policy layers); policy file paths are not node configuration |
-| `[providers]` | optional `reconcile` (bool, default false), `config_dir`, `enabled` entries `{name, command?, settings_file?, capabilities, capability_descriptors}` (unique names/capabilities/descriptors) |
+| `[integrations]` | optional `reconcile` (bool, default false): daemon integration reconciliation loop; old `providers.reconcile` is rejected |
+| `[providers]` | provider adapter plugin runners: optional `config_dir`, `enabled` entries `{name, command?, settings_file?, capabilities, capability_descriptors}` (unique names/capabilities/descriptors) |
 | `[gitops]` | optional coordinator/pull worker: `remote`/`branch` (`origin`/`main`), `flake_path` (absolute), `interval_secs` (>=15, default 60), `gate_interval_secs` (0 or >=5, default 15), `offline_backoff_secs` (>=1, default 60), `offline_backoff_max_secs` (>=backoff, default 1800), `gone_after_secs` (default 86400; 0 disables), `jitter_percent` (0..=50, default 10), normalized scope `targets`/`all`/`tag`/`role` (`targets=["all"]` → `all=true`; `all`+`targets` and mixed `"all"` rejected; `tag`/`role` alone valid), `strategy` (`all`\|`canary`\|`batch`, default `batch`), `batch_size` (>=1, default 1), `concurrency` (>=1, default 4), `fail_fast` (false), `auto_rollback` (true), `canary_hold_secs` (0), `require_canary_healthy` (false), `allow_downgrade` (false), `require_signature` (false), `last_hosts`, `build` (`[gitops.build]`), `pull` (`[gitops.pull]`). A scope or enabled pull requires `desired.gitops` in `[capabilities].enabled`; pull requires `[authority]`, Iroh/identity, `store.pull` and local action capabilities (artifacts are not required); an empty `[gitops]` is invalid. Detailed validation below. |
 | `[coordinator]` | optional `enabled`, `node_id` (required when enabled), `addresses`, `trust_anchor` |
 | `[authority]` | optional `kind` (`platform`\|`coordinator`\|`local_gitops`), `coordinator_node_id` (required for coordinator), `tenant` |
@@ -273,8 +274,9 @@ list `desired.gitops`; the NixOS module appends it automatically when
 
 GitOps/build/pull files and state:
 
-- `[providers].reconcile` (bool, default false) runs provider reconciliation
-  independently of GitOps (CLI `--reconcile-providers` overrides); it requires
+- `[integrations].reconcile` (bool, default false) runs integration
+  reconciliation independently of GitOps (CLI `--reconcile-integrations`
+  overrides); it requires
   a flake path for flake `nod` output or a `--config` file.
 - Coordinator rollout state: `<state>/shared/gitops-rollout.json` (`0660`,
   schema version 2, atomic); target private pull-permit state:
@@ -403,6 +405,18 @@ configuration table above. Additional validation and behavior:
 Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
 `expectedCapabilities`, `roles`, `tags`, `dependsOn`, `description`, `build`,
 `rollout`, `healthChecks`, `hooks`, `daemon`, `node`).
+The separate fleet module (`nixosModules.fleet`) exposes
+`services.nod.integrations.<name>` with `provider` (a Nix package derivation
+resolved through `lib.getExe`, or a string path), `settings`, `desired`
+(inline document or path), `apply`, `interval`, `timeout`, `order`, `env`,
+`environmentFiles` (projected as `env_files`), `policy` and `dependsOn`
+(projected as `depends_on`; unknown names and cycles fail evaluation). The
+`nod` output projects `integrations.<name>.command` and the module adds
+provider derivation packages to `nod-daemon`'s PATH and checks
+`environmentFiles` and file-backed `desired` paths in its `preStart`. The
+retired `[providers.<name>]` / `providers` keys are rejected naming
+`integrations`.
+
 `options.nod.daemon` holds runtime service/process options only (`enable`,
 `socket`, `package`, optional `flakePath`, `configFile`, `policyFile`,
 `eventNotify`, `stateDir`, `environmentFiles`, `user`/`group`,
@@ -414,11 +428,11 @@ Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
 `build {pool, allowSelfBuild, allowLocalFallback, maxParallel, distributed,
 verification}` and `pull {enabled, actions}`), distributed builder config under
 `options.nod.node.build` (camelCase mirror of `[build]`; options and defaults
-listed in the distributed build subsection above), and provider loop
-reconciliation under `options.nod.node.providers.reconcile`; the module appends
+listed in the distributed build subsection above), and integration loop
+reconciliation under `options.nod.node.integrations.reconcile`; the module appends
 `desired.gitops` to rendered node capabilities when `node.gitops` is set,
 appends `build.execute`/`store.serve`/`store.pull` when `node.build` is set and
-never puts GitOps sync/selection flags or `--reconcile-providers` on the unit
+never puts GitOps sync/selection flags or `--reconcile-integrations` on the unit
 ExecStart. Core store-path distribution is rendered under `nod.node.store.*`:
 `nixStoreRoot`, `stateDir`, `serve {enabled, servePaths,
 maxConcurrentExports, maxRequestsPerSec, maxBandwidthBytesPerSec,
@@ -434,7 +448,7 @@ or enabled pull, pull → `node.authority`, `node.build` → non-empty adapters 
 capability, `store.pull`/target pulls/builders/`build.execute` nodes →
 identity + Iroh (and `store.pull` where applicable), GitOps distributed →
 `node.build`/configured adapter and verification → distributed non-off,
-provider loop → `daemon.flakePath` or `daemon.configFile`, and the cache/S3/
+integration loop → `daemon.flakePath` or `daemon.configFile`, and the cache/S3/
 namespace invariants. It installs:
 
 - `/etc/nod/node.toml` from `options.nod.node` (strict schema), passed with
@@ -507,8 +521,9 @@ Root `<state-dir>` (default `NOD_STATE_DIR` or `/var/lib/nod`) has mode
 `audit.pub` (`0644`), and
 `shared/` `2770` setgid with `0660` files (`state.json`,
 `gitops-rollout.json`, `sync.lock` for GitOps writers, `runtime.lock` for any
-daemon runtime, `events.jsonl` plus `.1..3` rotated at 8 MiB, `providers/`,
-`coordinator-state.json`, generic artifact cache `artifacts/`, build graph/blob
+daemon runtime, `events.jsonl` plus `.1..3` rotated at 8 MiB,
+`integrations/` (integration state keyed by declaration name; legacy
+`shared/providers/` is read and migrated on save), `coordinator-state.json`, generic artifact cache `artifacts/`, build graph/blob
 store `build-artifacts/{graphs,blobs}`, campaign documents/locks
 `build-campaigns/<campaign-id>.{json,lock}`, core store-path state
 `store/{staging,tmp,leases,roots,locks,published.json}` and default namespace
@@ -535,7 +550,8 @@ local state keeps index, staging/temp and keys. Private signing key files refere
 remain `0600` and are never copied into shared state. Legacy root-level
 `state.json`, `sync.lock`, `events.jsonl`, `approvals.json`,
 `approvals.lock`, `providers/`, `shared/approvals.json` and
-`shared/approvals.lock` are rejected; no legacy migration is performed.
+`shared/approvals.lock` are rejected; legacy `shared/providers/` integration
+state is read with fallback and migrated to `shared/integrations/` on save.
 
 ## Governance policy
 
@@ -565,9 +581,9 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
 
 ## Operation surface
 
-- 58 catalog operations, documented and described by `nod capabilities --json`
-  and `docs/reference/schemas/`. MCP exposes 57 tools (all except
-  `capabilities_list`), 29 read-only tools under `--read-only`; no shell/exec/
+- 59 catalog operations, documented and described by `nod capabilities --json`
+  and `docs/reference/schemas/`. MCP exposes 58 tools (all except
+  `capabilities_list`), 30 read-only tools under `--read-only`; no shell/exec/
   SSH/repl/dashboard tools, no MCP Tasks, no HTTP/SSE transport. GitOps
   operations include `sync_status`, `pull_status` (local target pull queue/
   latest result; CLI `nod sync pull-status`), `sync_plan`/`sync_apply`
@@ -605,7 +621,7 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
   (`cli_build`, `cli_check`, `cli_exec`, `cli_dashboard`, `cli_inputs`,
   `cli_metadata`, `cli_update`, `cli_generations`, `cli_gc`, `cli_copy`,
   `cli_eval`, `cli_info`, `cli_reboot`, `cli_secret`, `cli_provider`,
-  `cli_config`, `cli_store` (`store push|optimize`; `store pull|serve` are
+  `cli_integration`, `cli_config`, `cli_store` (`store push|optimize`; `store pull|serve` are
   catalog operations), `cli_graph`, `cli_export`,
   `cli_init`, `cli_iso`, `cli_watch`) and never appear as MCP tools or catalog
   operations; already-enforced CLI commands are delegated to their catalog/

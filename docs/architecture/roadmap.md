@@ -47,7 +47,7 @@
   flake/scope/ownership/GitOps lock; separate `runtime.lock`/`sync.lock`;
   strict `[gitops]` config with normalized scopes/build pool/pull
   validation; module split (`nod.daemon` runtime-only, `node.gitops`,
-  `node.providers.reconcile`); ownership derived from `node.gitops`;
+  `node.integrations.reconcile`); ownership derived from `node.gitops`;
   updated daemon status/control/metrics/events.
 - Deterministic `GitOpsPlan` schema v2 and canonical `plan_hash` with immutable
   source snapshot resolution/pinning, approval binding and build-free previews;
@@ -117,7 +117,7 @@
   --campaign/--verification/--adapter/--pool/--node-config/--approval-id/
   --reason`, six catalog/MCP operations (`build_plan`, `build_status`,
   `build_cancel`, `build_builders`, `build_queue`, `build_leases`; catalog
-  total 58, MCP 57 tools, 29 read-only, 17 streaming), NixOS `nod.node.build`/
+  total 58, MCP 58 tools, 30 read-only, 17 streaming), NixOS `nod.node.build`/
   `nod.node.gitops.build.distributed|verification`, events/audit/usage/
   Prometheus `nod_build_*` metrics and daemon build snapshot fields.
 - D4 hardening/proof/benchmarks: failure-injection/crash-consistency matrices,
@@ -287,7 +287,7 @@
 - Exhaustive CLI leaf policy classification from one metadata registry;
   CLI-only `cli_*` capabilities (host-agnostic evaluation, approval refusal,
   mutating CLI audit) and catalog/control already-enforced mapping.
-- Catalog-driven MCP: 58 catalog operations, 57 tools, 29 read-only tools
+- Catalog-driven MCP: 59 catalog operations, 58 tools, 30 read-only tools
   (including `pull_status` and read-only build inspection), schema/annotation
   derivation, resources `nod://guide` and `nod://capabilities`, progress
   tokens, per-call policy reload and agent token resolution; no shell/exec/SSH/
@@ -305,7 +305,7 @@
   observation CLI.
 
 ### Machine interface and operations
-- One catalog of 58 operations exposed through CLI and MCP (57 MCP tools, 29
+- One catalog of 59 operations exposed through CLI and MCP (58 MCP tools, 29
   read-only, 17 streaming), standard envelopes, deterministic exit codes 0–4
   and committed JSON Schema snapshots (main and protocol suites, including
   `build_*` operations, store-path and `store_pull`/`store_serve` schemas, and

@@ -1,5 +1,10 @@
 # ADR-032: Adoption of existing resources
 
+> **Amended by ADR-088 (2026-12-29):** the CLI is `nod integration adopt`;
+> adoption and ownership records are keyed by integration declaration name,
+> protocol v2 requires `kind` on adopted entries and validates desired state
+> before adoption. Historical `provider adopt` wording is superseded.
+
 - **Status:** Accepted
 - **Date:** 2026-10-22
 - **Deciders:** maintainers
@@ -26,7 +31,7 @@ enforced by the core.
 
 ### 1. Adoption is a first-class operation
 
-`nod provider adopt` stamps the provider's ownership marker on existing
+`nod integration adopt` stamps the provider's ownership marker on existing
 resources that already belong to the declaration. It is the only path that
 changes ownership, and it is explicit: a normal reconcile never adopts, even
 when every attribute matches.

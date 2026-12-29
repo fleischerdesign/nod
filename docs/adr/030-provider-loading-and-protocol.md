@@ -1,5 +1,17 @@
 # ADR-030: Provider Loading and Protocol
 
+> **Amended by ADR-088 (2026-12-29):** declared fleet instances are now called
+> **integrations** while provider means the executable adapter. Protocol v2
+> replaces `capabilities: Vec<String>` with `kinds: Vec<KindDescriptor>`
+> (`id`, optional `description`, optional `attributes_schema`), adds desired
+> schema validation with path errors, `Change.expected` conflicts,
+> `AppliedChange.kind`, strict manifest/handshake equality (including kinds),
+> integration-keyed state under `shared/integrations/` with legacy
+> `shared/providers/` fallback/migration, and `env_files` credential isolation.
+> The CLI is `nod integration status|plan|apply|rollback|adopt|check`; `.nod.toml`
+> and flake declarations use `integrations` and reject `[providers.<name>]`.
+> Historical wording below describes the v1 model.
+
 - **Status:** Proposed
 - **Date:** 2026-10-22
 - **Deciders:** maintainers

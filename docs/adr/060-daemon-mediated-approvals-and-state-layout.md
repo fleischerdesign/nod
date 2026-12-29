@@ -46,8 +46,8 @@ authority; the persistence adapter owns the atomic document. It supports:
   hash equality, approver pattern in active policy, approver distinct from
   requester (same identity includes agent identity, ADR-058).
 - Capability and plan-hash rules derive from catalog descriptor metadata
-  (`ApprovalTargetPolicy`): `deploy_apply`, `sync_apply` and `provider_apply`
-  require a plan hash; `rollback_apply` and `provider_rollback` forbid one;
+  (`ApprovalTargetPolicy`): `deploy_apply`, `sync_apply` and `integration_apply`
+  require a plan hash; `rollback_apply` and `integration_rollback` forbid one;
   open/plugin operation ids accept an optional plan hash and reject empty
   values. Operations that do not accept approvals are refused with
   `unsupported_capability`.
@@ -104,14 +104,14 @@ One current on-disk layout is supported:
 | `<state-dir>/shared/sync.lock` | `0660` | GitOps writer PID lock |
 | `<state-dir>/shared/runtime.lock` | `0660` | daemon runtime-instance PID lock |
 | `<state-dir>/shared/events.jsonl` (+ `.1..3`) | `0660` | event journal, rotated at 8 MiB |
-| `<state-dir>/shared/providers/` | `2770` | provider state/ownership/lock files (`0660`) |
+| `<state-dir>/shared/integrations/` | `2770` | provider state/ownership/lock files (`0660`) |
 | `<state-dir>/shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
 | `<state-dir>/shared/artifacts/` | group-writable | content-addressed artifact cache (default under `shared`) |
 
 Atomic writes use a unique temporary file in the same directory followed by
 rename; shared files always get `0660` regardless of umask and private files
 `0600`. Old pre-layout files at the state root (`state.json`, `sync.lock`,
-`events.jsonl`, `approvals.json`, `approvals.lock`, `providers/`,
+`events.jsonl`, `approvals.json`, `approvals.lock`, `providers/` (legacy root)
 `shared/approvals.json`) are detected and rejected; operators must migrate out
 of band.
 

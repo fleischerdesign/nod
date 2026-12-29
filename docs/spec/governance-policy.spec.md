@@ -178,7 +178,7 @@ Feature: Destructive operations can be bound to the reviewed plan digest
     And the hash starts with `sha256:` and has 64 hex digits
 
   Scenario: changing a plan changes its hash
-    Given a deploy, sync or provider plan digest
+    Given a deploy, sync or integration plan digest
     When a closure, option, attribute or destructive flag changes
     Then the hash changes
 
@@ -193,15 +193,15 @@ Feature: Destructive operations can be bound to the reviewed plan digest
     And `sync_apply` recomputes it after fetch and drift evaluation
     And verifies a supplied hash before activation
 
-  Scenario: provider_plan returns the provider plan hash
-    When `provider_plan` runs
+  Scenario: integration_plan returns the integration plan hash
+    When `integration_plan` runs
     Then its output includes `plan_hash`
-    And `provider_apply` computes the digest from observe and plan before any
+    And `integration_apply` computes the digest from observe and plan before any
       write
     And verifies a supplied hash before writing
 
-  Scenario: provider_rollback cannot be bound to a plan hash
-    Then `provider_rollback` accepts an approval_id but no plan hash
+  Scenario: integration_rollback cannot be bound to a plan hash
+    Then `integration_rollback` accepts an approval_id but no plan hash
     And a plan hash is refused as `plan.unsupported`
 
   Scenario: missing required plan is refused
@@ -363,8 +363,8 @@ Feature: Unattended daemon activities defer when policy forbids them
     And `until` is the window's next opening time
     And the snapshot's `next_sweep_at` reflects the deferral
 
-  Scenario: provider runs defer under provider_apply policy
-    Given a due provider and a policy that denies or closes `provider_apply`
+  Scenario: integration runs defer under integration_apply policy
+    Given a due integration and a policy that denies or closes `integration_apply`
     When the provider is due
     Then the run is deferred
     And `cycle_deferred` is emitted

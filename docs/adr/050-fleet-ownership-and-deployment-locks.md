@@ -96,8 +96,8 @@ same convention as the rest of `options.nod`):
 | `extraArgs` | listOf str | `[]` | Appended to `ExecStart` |
 
 GitOps worker settings moved to `options.nod.node.gitops` (1:1 with
-`NodeConfig.gitops`) and provider loop reconciliation to
-`options.nod.node.providers.reconcile`; no GitOps sync flags are emitted on the
+`NodeConfig.gitops`) and integration loop reconciliation to
+`options.nod.node.integrations.reconcile`; no GitOps sync flags are emitted on the
 unit ExecStart.
 
 When `enable` is true the module renders `systemd.services.nod-daemon`:
@@ -122,7 +122,7 @@ When `enable` is true the module renders `systemd.services.nod-daemon`:
 
 Only `package` is required when the daemon is enabled; `flakePath` is optional
 for runtime-only nodes. The module asserts `package`, `node.state.root ==
-daemon.stateDir`, a flake path for a GitOps scope or provider loop (where
+daemon.stateDir`, a flake path for a GitOps scope or integration loop (where
 required), a scope or enabled pull for `node.gitops`, `node.authority` for
 enabled pull and the cache/S3 invariants. GitOps scope/selection options are
 not passed to `nod daemon` as flags: they are rendered in `/etc/nod/node.toml`

@@ -34,9 +34,9 @@ Feature: Approvals are policy-authorized, capability/plan-bound and expiring
     Then it fails with `invalid_ttl`
 
   Scenario: capability metadata decides plan binding
-    Given `deploy_apply`, `sync_apply` or `provider_apply`
+    Given `deploy_apply`, `sync_apply` or `integration_apply`
     Then a non-empty plan hash is required (`plan_required` otherwise)
-    Given `rollback_apply` or `provider_rollback`
+    Given `rollback_apply` or `integration_rollback`
     Then a supplied plan hash is rejected (`plan_unsupported`)
     Given an open/plugin operation id
     Then a plan hash is optional but blank is invalid
@@ -209,7 +209,7 @@ Feature: The state directory has one enforced private/shared layout
       GitOps rollout state, schema v2, including host
       `current_closure_digest`/`current_store_sources` provenance),
       `sync.lock` (GitOps writer),
-      `runtime.lock` (daemon runtime), `events.jsonl` (rotated), `providers/`,
+      `runtime.lock` (daemon runtime), `events.jsonl` (rotated), `integrations/` (legacy `shared/providers/` migrated),
       `coordinator-state.json`, the generic opaque artifact cache (`artifacts/`),
       the core store-path distribution state under `store/` (`staging/` with
       `chunks/<scope>/<2 hex>/<blake3>`, `ops/` owner/pid/expiry/needs/touched

@@ -1,5 +1,10 @@
 # ADR-040: Adoption by assertion
 
+> **Amended by ADR-088 (2026-12-29):** adoption is `nod integration adopt`,
+> records are keyed by integration declaration name under
+> `shared/integrations/` with legacy fallback, and protocol v2 adopted entries
+> carry `kind`. Assertion semantics are unchanged.
+
 - **Status:** Accepted
 - **Date:** 2026-10-24
 - **Deciders:** maintainers
@@ -23,7 +28,7 @@ recorded.
 
 ### 1. Adoption records evidence
 
-`nod provider adopt --apply` writes an `adopted` entry into the provider's
+`nod integration adopt --apply` writes an `adopted` entry into the provider's
 ownership record (`providers/<provider>.ownership.json`) for every resource the
 provider confirmed. The marker, where the kind has one, is still stamped; the
 record makes the two forms one model.

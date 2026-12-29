@@ -1,6 +1,6 @@
 # ADR-049: MCP Adapter (`nod mcp`)
 
-> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. MCP now exposes 57 tools from the 58-operation catalog (29 read-only including `pull_status` and read-only build inspection) and resolves policy/agent tokens per call (ADR-058, 059, 062, 075–083).
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. MCP now exposes 58 tools from the 58-operation catalog (30 read-only including `pull_status` and read-only build inspection) and resolves policy/agent tokens per call (ADR-058, 059, 062, 075–083).
 
 - **Status:** Accepted
 - **Date:** 2026-12-21
@@ -117,11 +117,11 @@ There are no resource subscriptions in v1 and no prompts in v1.
 
 - Read-only by default where possible: `--read-only` is available for
   clients that only need observation; plan operations (`fleet_plan`,
-  `sync_plan`, `provider_plan`) are separate from apply operations.
+  `sync_plan`, `integration_plan`) are separate from apply operations.
 - Mutating agent operations require explicit scope; required-scope operations
   never guess a fleet default.
 - Destructive tools (`deploy_apply`, `rollback_apply`, `sync_apply`,
-  `provider_apply`, `daemon_trigger`) carry `destructiveHint` and describe
+  `integration_apply`, `daemon_trigger`) carry `destructiveHint` and describe
   their side effects.
 - No generic shell/exec/ssh/repl/dashboard tool is exposed.
 - No secrets appear in outputs, logs or envelopes.

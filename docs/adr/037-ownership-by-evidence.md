@@ -1,5 +1,11 @@
 # ADR-037: Ownership by evidence
 
+> **Amended by ADR-088 (2026-12-29):** ownership records are keyed by
+> integration declaration name, stored under `<state>/shared/integrations/`
+> (legacy `shared/providers/` files are read and migrated on save), and the
+> record field is `integration` with a serde alias for `provider`. Duplicate
+> resource ownership across integrations is rejected at declaration validation.
+
 - **Status:** Accepted
 - **Date:** 2026-10-24
 - **Deciders:** maintainers

@@ -124,7 +124,7 @@ Test support:   crates/nod-testkit (transport conformance, loopback TLS gateway,
   rollout persistence/resume (`rollout.rs`), stale terminal-failure
   supersession and resumed host reconciliation/fresh verification (ADR-087),
   pull permits/target worker (`pull.rs`) with replay after journal recovery,
-  provider reconciliation, generic artifact export/pull/import, namespace
+  integration reconciliation, generic artifact export/pull/import, namespace
   cache engine and tier/peer orchestration (`cache.rs`, `cache_peer/`),
   distributed build planning/fallback (`build.rs`), campaign coordination
   (`build_campaign.rs`), builder worker and protocol handlers

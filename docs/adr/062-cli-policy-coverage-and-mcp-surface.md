@@ -6,7 +6,7 @@
 - **Refines:** ADR-047 (machine interface contract), ADR-049 (MCP adapter), ADR-051 (governance policy)
 - **Related:** ADR-058 (agent credentials), ADR-059 (policy composition), [cli-policy-and-mcp-surface.spec.md](../spec/cli-policy-and-mcp-surface.spec.md), [mcp-server.spec.md](../spec/mcp-server.spec.md)
 
-> Historical count note: this ADR recorded 33 operations, 32 MCP tools and 18 read-only tools at its decision time; later I10 cache, GitOps 2.0 and Distributed Build additions (including `pull_status` and the six `build_*` operations) bring the current catalog to 58 operations, 57 MCP tools, 29 read-only tools and 17 streaming operations. `sync --node-config` defaults/overrides, `sync pull-status`, `nod build --plan/--status/--cancel` (building on catalog `build_plan`/`build_status`/`build_cancel`) and `nod daemon` runtime-only/worker options are classified through the same exhaustive mapping.
+> Historical count note: this ADR recorded 33 operations, 32 MCP tools and 18 read-only tools at its decision time; later I10 cache, GitOps 2.0 and Distributed Build additions (including `pull_status` and the six `build_*` operations) bring the current catalog to 59 operations, 58 MCP tools, 30 read-only tools and 17 streaming operations. `sync --node-config` defaults/overrides, `sync pull-status`, `nod build --plan/--status/--cancel` (building on catalog `build_plan`/`build_status`/`build_cancel`) and `nod daemon` runtime-only/worker options are classified through the same exhaustive mapping.
 >
 > Historical I10 note: all current `nod cache` CLI leaves delegate to catalog operations (`cache_*`) as already-enforced commands; the `cli_cache` policy capability and `cache push --dry-run` leaf from the original decision are no longer present. `cache_keys` and its rotate/retire/revoke actions map to `cache_keys`/`cache_key_rotate`/`cache_key_retire`/`cache_key_revoke`.
 
@@ -57,7 +57,7 @@ compiling a classification. Every leaf is either:
   `cli_store`, `cli_cache`, `cli_graph`, `cli_export`, `cli_init`,
   `cli_iso`, `cli_watch`). The effect class can be narrowed for preview modes:
   `gc --dry-run`, `secrets rekey --dry-run`, `cache push --dry-run` are
-  read-only; `provider test --write` and `provider adopt --apply` are
+  read-only; `provider test --write` and `integration adopt --apply` are
   state-changing.
 
 Before dispatch, every CLI command is classified; a CLI-only command is

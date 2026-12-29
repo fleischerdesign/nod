@@ -1,5 +1,9 @@
 # ADR-039: Applications declare their audience
 
+> **Amended by ADR-088 (2026-12-29):** terminology is integration/provider as
+> defined there and Authentik kind descriptors now carry attribute schemas;
+> the audience semantics in this ADR are unchanged.
+
 - **Status:** Accepted
 - **Date:** 2026-10-24
 - **Deciders:** maintainers

@@ -42,7 +42,7 @@ Feature: Tools are derived from the capability catalog
 
   Scenario: the server exposes all catalog tools except capabilities_list
     When the client calls `tools/list`
-    Then there are 57 tools
+    Then there are 58 tools
     And no tool is named `capabilities_list`
 
   Scenario: tool order is deterministic
@@ -78,8 +78,8 @@ Feature: Tools are derived from the capability catalog
       | daemon_trigger      | false     | true        | false      | true       |
       | daemon_pause        | false     | false       | true       | true       |
       | daemon_events       | true      | false       | true       | true       |
-      | provider_status     | true      | false       | true       | true       |
-      | provider_plan       | true      | false       | true       | true       |
+      | integration_status     | true      | false       | true       | true       |
+      | integration_plan       | true      | false       | true       | true       |
       | audit_list          | true      | false       | true       | false      |
       | coordinator_status  | true      | false       | true       | false      |
       | coordinator_nodes   | true      | false       | true       | false      |
@@ -87,7 +87,8 @@ Feature: Tools are derived from the capability catalog
       | coordinator_leases  | true      | false       | true       | false      |
       | store_serve         | false     | false       | true       | true       |
       | cache_serve         | false     | false       | true       | true       |
-      | provider_rollback   | false     | true        | false      | true       |
+      | integration_rollback   | false     | true        | false      | true       |
+      | integration_check      | false     | false       | false      | true       |
       | approval_request    | false     | false       | false      | false      |
 
   Scenario: no shell or interactive tools exist
@@ -176,8 +177,8 @@ Feature: --read-only restricts the server to observation tools
     When the client calls `tools/list`
     Then only tools with effect `read_only` are listed
     And there are 29 tools
-    And `deploy_apply`, `rollback_apply`, `sync_apply`, `provider_apply`,
-      `provider_rollback`, `approval_request`, `store_pull`, `store_serve`,
+    And `deploy_apply`, `rollback_apply`, `sync_apply`, `integration_apply`,
+      `integration_rollback`, `approval_request`, `store_pull`, `store_serve`,
       `cache_serve`, `cache_push`, `cache_gc`, `cache_pin`, `cache_unpin`,
       `cache_export`, `cache_delete`, `cache_rebuild_index`, `cache_fetch`,
       `cache_prefetch`, `cache_key_rotate`, `cache_key_retire`,
@@ -189,7 +190,7 @@ Feature: --read-only restricts the server to observation tools
     And `fleet_status`, `fleet_plan`, `fleet_diff`, `fleet_drift`,
       `sync_status`, `pull_status`, `sync_plan`, `daemon_status`, `daemon_metrics`,
       `daemon_fleet_status`, `daemon_ownership`, `daemon_events`,
-      `provider_status`, `provider_plan`, `audit_list`, `coordinator_status`,
+      `integration_status`, `integration_plan`, `audit_list`, `coordinator_status`,
       `coordinator_nodes`, `coordinator_queue`, `coordinator_leases`,
       `cache_status`, `cache_verify`, `cache_peers`, `cache_keys` and
       `cache_scrub` are present
@@ -227,7 +228,7 @@ Feature: The server exposes guide and capabilities resources
   Scenario: the capabilities resource returns the catalog JSON
     When the client reads resource `nod://capabilities`
     Then the content is JSON containing the capability catalog
-    And it lists the 58 catalog operations in deterministic order
+    And it lists the 59 catalog operations in deterministic order
 
   Scenario: no resource subscriptions or prompts exist in v1
     When the client lists resource templates and prompts

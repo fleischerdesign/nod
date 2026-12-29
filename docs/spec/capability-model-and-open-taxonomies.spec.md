@@ -281,7 +281,7 @@ Feature: Strict current schemas reject legacy names and fields
     And `[fleet]` has build/rollout/health_checks/hooks
     And `[hosts.<name>]` has peer_endpoint, node_id, expected_capabilities,
       roles, tags, build/rollout/health_checks/hooks
-    And `[providers.<name>]` has command/settings/desired/apply/interval/
+    And `[integrations.<name>]` has command/settings/desired/apply/interval/
       timeout/order/env/policy
     And `[secrets.backends.<id>]` has detection_paths/secret_globs/
       check_command/rekey_command/env/settings

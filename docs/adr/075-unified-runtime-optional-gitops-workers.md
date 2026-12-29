@@ -60,7 +60,7 @@ Workers are optional and each is independently enabled by node config or CLI:
 | Worker | Enabled by | Needs |
 |---|---|---|
 | GitOps coordinator (`workers.gitops`) | `[gitops]` with a non-empty scope (`targets`/`all`/`tag`/`role`), or a CLI sync scope | flake path, git checkout, declared matching GitOps scope, `desired.gitops` capability |
-| Provider reconciliation loop (`workers.providers`) | `[providers].reconcile = true` or `nod daemon --reconcile-providers` | flake path or `--config` file declarations |
+| Integration reconciliation loop (`workers.integrations`) | `[integrations].reconcile = true` or `nod daemon --reconcile-integrations` | flake path or `--config` file declarations |
 | Pull permit executor (`workers.pull`) | `[gitops.pull].enabled = true` | `[authority]`, `desired.gitops`, `store.pull`/store trust and the local capabilities a permit action needs (no artifacts requirement) |
 | Existing autonomous workers | cache scrub, audit forwarding, provider runners, future coordinator worker | their own node-config sections |
 
@@ -133,23 +133,23 @@ NixOS module appends it when `node.gitops` is set.
 - Without a GitOps worker, startup skips ownership preflight, local
   self-check, gate/sweep scheduling and the GitOps lock; it still initializes
   security/transports/store-path/artifacts/cache/protocol, starts the pull worker or
-  provider loop when configured, sets lifecycle `running` and emits
+  integration loop when configured, sets lifecycle `running` and emits
   `daemon_started`. `nod daemon` starts without a flake path when no worker
-  needs one; GitOps or provider workers fail closed with a typed configuration
+  needs one; GitOps or integration workers fail closed with a typed configuration
   error when their required flake/config path is absent.
 - `RuntimeSnapshot` makes GitOps fields optional (`schedule`, `scope`, `repo`,
   `branch`, `flake_path`, `last_cycle`, `last_gate`) and adds
-  `workers { gitops, providers, pull, build }`, an optional `rollout` summary,
+  `workers { gitops, integrations, pull, build }`, an optional `rollout` summary,
   optional `pull`/`build` snapshots and `metrics.store_distribution` (JSON).
   `RuntimeMetrics` adds pull-permit, rollout and build counters (see
   ADR-078/079 and ADR-084).
 - `daemon_trigger`: starts a sweep when GitOps is enabled (or queues it behind
-  the active activity); when only provider reconciliation is enabled, starts a
-  provider pass (or returns a configuration error if no providers are
+  the active activity); when only integration reconciliation is enabled, starts an
+  integration pass (or returns a configuration error if no integrations are
   declared); with no worker it returns `invalid_input`.
-- `daemon_reload` reloads providers/policy fail-closed; runtime, GitOps scope,
+- `daemon_reload` reloads integrations/policy fail-closed; runtime, GitOps scope,
   identity and transport changes require a restart (SIGHUP keeps deferred
-  reload semantics). `pause`/`resume` govern GitOps sweeps and provider
+  reload semantics). `pause`/`resume` govern GitOps sweeps and integration
   schedules; pull permits keep their own authority/expiry/policy. `drain` and
   SIGTERM/SIGINT finish the active activity, flush the journal, shut workers
   down, remove the socket and release locks.
@@ -157,16 +157,16 @@ NixOS module appends it when `node.gitops` is set.
   `gitops_permit_rejected`, `gitops_permit_executed`, `rollout_resumed` and
   `rollout_reset` (ADR-078/079), with matching metrics counters.
 
-### 5. Provider reconciliation loop
+### 5. Integration reconciliation loop
 
-`[providers].reconcile` (default false) plus the CLI override
-`--reconcile-providers` starts the provider loop independently of GitOps. It
-loads provider declarations from flake `nod` output or a `--config` file,
+`[integrations].reconcile` (default false) plus the CLI override
+`--reconcile-integrations` starts the integration loop independently of GitOps. It
+loads integration declarations from flake `nod` output or a `--config` file,
 fails closed when neither path is available, and keeps its schedules, reload,
-pause, event/audit and status semantics. The first-time provider ownership
-bug is fixed: default/loaded ownership records carry the declared provider
+pause, event/audit and status semantics. The first-time integration ownership
+bug is fixed: default/loaded ownership records carry the declared integration
 name before the first persist, instead of the empty-name default that failed
-with `invalid provider name`. Provider-only hosts therefore run without a
+with `invalid integration name`. Integration-only hosts therefore run without a
 GitOps scope or worker.
 
 ### 6. NixOS module split and ownership derivation
@@ -175,12 +175,12 @@ GitOps scope or worker.
 `package`, `socket`, `stateDir`, optional `flakePath`, `configFile`,
 `policyFile`, `eventNotify`, `environmentFiles`, `user`, `group`,
 `timeoutStopSec`, `extraArgs`). GitOps settings move to
-`options.nod.node.gitops` (1:1 with `NodeConfig.gitops`) and provider loop
-reconciliation to `options.nod.node.providers.reconcile`. Assertions require
+`options.nod.node.gitops` (1:1 with `NodeConfig.gitops`) and integration loop
+reconciliation to `options.nod.node.integrations.reconcile`. Assertions require
 `package` when enabled, `node.state.root == daemon.stateDir`, a flake path for
 a GitOps scope (from `node.gitops.flakePath` or `daemon.flakePath`), a scope
 or enabled pull whenever `node.gitops` is set, `node.authority` for enabled
-pull and a flake/config path for the provider loop. The unit ExecStart is
+pull and a flake/config path for the integration loop. The unit ExecStart is
 `nod daemon --node-config /etc/nod/node.toml [--socket ... --state-dir ... --flake ... --config ... --policy ... --event-notify ...]`
 plus `extraArgs`; no GitOps sync/selection flags are emitted. The module
 appends `desired.gitops` to rendered capabilities when `node.gitops` is set
@@ -202,10 +202,10 @@ up socket/journal/locks.
 
 ## Consequences
 
-- Runtime-only, builder, cache, pull-target and provider-only nodes run the
+- Runtime-only, builder, cache, pull-target and integration-only nodes run the
   same `nod daemon` binary without a flake checkout, GitOps scope or writer
   lock; GitOps is an explicit optional worker.
-- Node configuration is the single runtime source for GitOps/provider
+- Node configuration is the single runtime source for GitOps/integration
   settings; CLI flags are scoped per invocation and override without masking
   config defaults. The module no longer duplicates GitOps configuration in
   unit arguments.
@@ -214,7 +214,7 @@ up socket/journal/locks.
   undeclared self GitOps worker fails closed.
 - Status/control remain truthful on nodes without GitOps: fields are optional,
   workers are explicit, and trigger/reload/pause/drain have defined behavior.
-- The provider loop is usable without GitOps and fresh provider creation works
+- The integration loop is usable without GitOps and fresh integration creation works
   without a preexisting ownership file.
 
 ## Rejected alternatives
@@ -231,8 +231,8 @@ up socket/journal/locks.
 - **Treat every daemon as a GitOps owner** — runtime-only and pull-only nodes
   have no writer scope and must not fail ownership preflight or appear as
   conflicts.
-- **Couple provider reconciliation to the GitOps loop** — provider-only hosts
-  need provider runners without a GitOps scope or checkout.
+- **Couple integration reconciliation to the GitOps loop** — integration-only hosts
+  need integration runners without a GitOps scope or checkout.
 - **Allow a `[gitops]` section with no scope and no pull** — a silently inert
   section hides a configuration mistake; strict validation fails closed.
 

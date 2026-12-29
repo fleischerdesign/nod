@@ -19,7 +19,7 @@ No product code was changed; fixtures, scripts and raw JSON results stayed
 under `/tmp/opencode/d0-spike/` and temporary stores/processes were cleaned
 up. This spike preserves the D0 measurements and historical observations
 (including catalog/MCP counts at commit `c9c6e31`; the current catalog after
-Distributed Build is 58 operations, 57 MCP tools, 29 read-only tools and 17
+Distributed Build is 59 operations, 58 MCP tools, 30 read-only tools and 17
 streaming operations).
 
 ## Environment

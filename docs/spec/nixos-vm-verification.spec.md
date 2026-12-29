@@ -29,14 +29,14 @@
 - `module-eval`: evaluates the NixOS module and asserts rendered `nod-daemon`
   unit flags (`--node-config /etc/nod/node.toml`, `--socket`, `--state-dir`,
   optional `--flake`/`--config`/`--policy`/`--event-notify`/extraArgs; no
-  GitOps sync/selection flags or `--reconcile-providers`), permissions,
+  GitOps sync/selection flags or `--reconcile-integrations`), permissions,
   generated `node.toml` (including `transport.iroh`, `transport.tls_fallback`,
   core `[store]`/`[store.serve]`/`[store.trust]`/limits (including
   `max_closure_spool_bytes`/`max_plan_metadata_bytes` and aligned max_chunks)/
   transfer/staging/cleanup with no retired namespace/allowlist fields,
   generic-only `[artifacts]` with retired Nix fields absent, `cache` including
   storage/scrub options, `audit.forward`, relay TLS roots,
-  `providers.reconcile` and the complete `[gitops]`/build/pull rendering),
+  `integrations.reconcile` and the complete `[gitops]`/build/pull rendering),
   runtime-only/pull/provider-loop configurations, builder-node
   `nod.node.build` mirror and appended
   `build.execute`/`store.serve`/`store.pull` capabilities (artifacts not

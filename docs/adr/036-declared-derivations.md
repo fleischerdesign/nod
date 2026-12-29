@@ -1,5 +1,10 @@
 # ADR-036: Declared derivations
 
+> **Amended by ADR-088 (2026-12-29):** derivation source and template kinds
+> are checked against declared handshake kinds statically, and expanded derived
+> resources are validated against kind attribute schemas post-placeholder. The
+> CLI surface is `nod integration ...`.
+
 - **Status:** Accepted
 - **Date:** 2026-10-24
 - **Deciders:** maintainers

@@ -67,8 +67,8 @@ Feature: Every CLI leaf is classified for policy before dispatch
       | build --cancel --campaign c1 | catalog_operation  |
       | reconcile           | catalog_operation  |
       | reconcile --apply   | catalog_operation  |
-      | reconcile --rollback| catalog_operation  |
-      | provider status     | catalog_operation  |
+      | integration rollback <name> | catalog_operation |
+      | integration status  | catalog_operation  |
       | coordinator status  | catalog_operation  |
       | audit               | catalog_operation  |
       | daemon status       | catalog_operation  |
@@ -114,8 +114,8 @@ Feature: Every CLI leaf is classified for policy before dispatch
       | provider schema /bin/true     | cli_provider  | read_only      |
       | provider test /bin/true       | cli_provider  | read_only      |
       | provider test --write         | cli_provider  | state_changing |
-      | provider adopt                | cli_provider  | read_only      |
-      | provider adopt --apply        | cli_provider  | state_changing |
+      | integration adopt             | cli_integration | read_only    |
+      | integration adopt --apply     | cli_integration | state_changing |
       | config                        | cli_config    | read_only      |
       | store optimize                | cli_store     | state_changing |
       | store push                    | cli_store     | state_changing |
@@ -164,14 +164,14 @@ Feature: MCP tools, schemas and annotations derive from the catalog
 
   Scenario: tool list exposes all mcp-exposed catalog operations
     When the MCP client calls `tools/list`
-    Then there are 57 tools in deterministic catalog order
+    Then there are 58 tools in deterministic catalog order
     And every catalog operation except `capabilities_list` is present
     And `capabilities_list` and unknown names are invalid-params errors
 
   Scenario: read-only mode filters to read-only tools
     Given `nod mcp --read-only`
     When the client lists tools
-    Then 29 read-only tools remain
+    Then 30 read-only tools remain
     And mutating tools (`build_cancel` included) are absent
     When the client calls a mutating tool
     Then the result has `isError: true` and an error envelope with kind

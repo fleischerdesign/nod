@@ -1,6 +1,8 @@
 # ADR-047: Machine Interface Contract
 
-> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The v1 catalog was subsequently extended (currently 58 operations after agent/approval/coordinator/store/cache/GitOps/build additions, including `pull_status` and `build_plan`/`build_status`/`build_cancel`/`build_builders`/`build_queue`/`build_leases`; 57 MCP tools and 29 read-only; 17 streaming), audit moved to signed v5 and errors added `capability`/`transport`/`conflict`/`timeout`, GitOps refusal codes and `build.*` codes (ADR-058–062, 075–083).
+> **Amended by ADR-088 (2026-12-29):** catalog operations `provider_*` are renamed `integration_*`, `integration_check` is added, and integration inputs use the `integration` field; `daemon_reload` returns `{ "integrations": N }`. The historical 24-operation snapshot below is superseded in names by the current 59-operation catalog.
+
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The v1 catalog was subsequently extended (currently 59 operations after agent/approval/coordinator/store/cache/GitOps/build additions, including `pull_status` and `build_plan`/`build_status`/`build_cancel`/`build_builders`/`build_queue`/`build_leases`; 58 MCP tools and 30 read-only; 17 streaming), audit moved to signed v5 and errors added `capability`/`transport`/`conflict`/`timeout`, GitOps refusal codes and `build.*` codes (ADR-058–062, 075–083).
 
 - **Status:** Accepted
 - **Date:** 2026-12-21
@@ -102,14 +104,14 @@ control codes `scope.required` and `scope.unknown_host`.
 > existing sync/fleet/daemon operations; `fleet_plan`/`sync_plan` return
 > `gitops_plan` plus `plan_hash`. The table below records the 24-operation
 > state and is historical. `daemon_metrics` (ADR-053) and `daemon_ownership` (ADR-052) were
-> added; `fleet_plan`, `fleet_diff`, `fleet_drift`, `provider_plan` and
-> `provider_apply` now stream operation events; destructive inputs gained
+> added; `fleet_plan`, `fleet_diff`, `fleet_drift`, `integration_plan` and
+> `integration_apply` now stream operation events; destructive inputs gained
 > plan/approval/canary fields (ADR-051, ADR-054); and error codes gained
 > `policy.*`, `plan.*` and `ownership.*`. The table and details below reflect
 > the extended catalog.
 >
 > **Amended 2026-12-25 (ADRs 080–083, Distributed Build):** the catalog now
-> contains 58 operations (57 MCP tools, 29 read-only, 17 streaming), adding
+> contains 59 operations (58 MCP tools, 30 read-only, 17 streaming), adding
 > `build_plan` (read-only preview, streaming), `build_status`, `build_cancel`
 > (destructive/open approval), `build_builders`, `build_queue` and
 > `build_leases`; `build_plan` requires `exec.eval`+`exec.build`,
@@ -140,9 +142,9 @@ control codes `scope.required` and `scope.unknown_host`.
 | 18 | `daemon_resume` | state_changing | none | idempotent | yes | no | no | yes |
 | 19 | `daemon_reload` | state_changing | none | idempotent | yes | no | no | yes |
 | 20 | `daemon_drain` | state_changing | none | idempotent | yes | no | no | yes |
-| 21 | `provider_status` | read_only | none | pure | yes | no | no | yes |
-| 22 | `provider_plan` | read_only | none | pure | yes | yes | yes | yes |
-| 23 | `provider_apply` | destructive | none | idempotent | yes | yes | yes | yes |
+| 21 | `integration_status` | read_only | none | pure | yes | no | no | yes |
+| 22 | `integration_plan` | read_only | none | pure | yes | yes | yes | yes |
+| 23 | `integration_apply` | destructive | none | idempotent | yes | yes | yes | yes |
 | 24 | `audit_list` | read_only | none | pure | no | no | no | yes |
 
 `open_world` is true for every operation that reaches hosts, builds closures,
@@ -167,8 +169,8 @@ Operation details:
 - `daemon_fleet_status` takes `{}` and returns `{ daemons: Vec<DaemonEndpointStatus { host, socket, result: DaemonStatusResult }>, warnings: Vec<String> }`; it queries all inventory hosts whose host `nod_config` has `daemon.enable == true` concurrently and connects to each host's configured `daemon.socket`. A per-host error is data and the command exits 0 if the query ran; warnings report overlapping scope ownership.
 - `daemon_events` takes `{ target?: DaemonTarget, after?: EventCursor, tail?: u32, limit?: u32 }`; omitted `target` defaults to the local `DaemonTarget` (local default socket); `after` and `tail` are mutually exclusive, `tail` defaults to 100, `limit` defaults to 100 with a maximum of 1000; it returns `EventsPage { records: Vec<EventRecord>, next_cursor: Option<EventCursor>, latest_cursor: Option<EventCursor>, truncated: bool }`. The catalog entry has `streaming_events: false`; `--follow` is a CLI-only mode and is not exposed in MCP.
 - `daemon_trigger` takes `DaemonTarget` and returns `{ outcome: "started" | "queued" }`; it can fail with `daemon.paused`, `daemon.draining` or `daemon.starting`.
-- `daemon_pause` returns `{ paused: true }`; `daemon_resume` returns `{ paused: false }`; `daemon_reload` returns `{ providers: u32 }` and fails with `daemon.busy` while an activity is active; `daemon_drain` returns `{ draining: true }`.
-- `provider_status` returns the existing provider status rows; `provider_plan` takes `{ provider: String }` and returns the reconcile report from observe + plan without apply (including `plan_hash`); `provider_apply` takes `{ provider: String, plan_hash?, approval_id? }` and returns the reconcile report from apply.
+- `daemon_pause` returns `{ paused: true }`; `daemon_resume` returns `{ paused: false }`; `daemon_reload` returns `{ integrations: u32 }` and fails with `daemon.busy` while an activity is active; `daemon_drain` returns `{ draining: true }`.
+- `integration_status` returns the existing integration status rows; `integration_plan` takes `{ integration: String }` and returns the reconcile report from observe + plan without apply (including `plan_hash`); `integration_apply` takes `{ integration: String, plan_hash?, approval_id? }` and returns the reconcile report from apply.
 - `audit_list` takes `{ host?: String, limit?: u32 }` and returns `{ entries: Vec<AuditEntry> }`.
 
 CLI mapping:
@@ -195,9 +197,9 @@ CLI mapping:
 | `daemon_resume` | `nod daemon resume` |
 | `daemon_reload` | `nod daemon reload` |
 | `daemon_drain` | `nod daemon drain` |
-| `provider_status` | `nod provider status` |
-| `provider_plan` | `nod reconcile <provider>` |
-| `provider_apply` | `nod reconcile <provider> --apply` |
+| `integration_status` | `nod integration status` |
+| `integration_plan` | `nod integration plan <name>` |
+| `integration_apply` | `nod integration apply <name>` |
 | `audit_list` | `nod audit` |
 
 Deliberately outside the catalog and never exposed to agents: `exec`, `ssh`,

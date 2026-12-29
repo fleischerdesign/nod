@@ -3,9 +3,54 @@
 All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
 `v6.0.4` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (6.0.4):** 58 catalog operations, 57 MCP tools, 29
-> read-only tools, 17 streaming operations. Counts cited in older release
-> sections below are historical for those releases.
+> **Current machine surface (Unreleased):** 59 catalog operations, 58 MCP
+> tools, 30 read-only tools, 17 streaming operations. Release 6.0.4 had 58
+> catalog operations, 57 MCP tools and 29 read-only tools; counts cited in
+> older release sections below are historical for those releases.
+
+## Unreleased
+
+### Breaking changes — Integrations and Provider Protocol v2 (ADR-088)
+
+- **Integration and provider terminology**: the declared fleet instance is now
+  an **integration**; **provider** means the executable adapter/plugin.
+  `.nod.toml` and the flake `nod` output use `integrations` and reject the old
+  `[providers.<name>]`/`providers` keys with an error naming `integrations`.
+  The NixOS fleet module exposes `services.nod.integrations.<name>` with
+  `provider` (package or path), `dependsOn` cycle/unknown validation at Nix
+  eval and Rust loading, `environmentFiles`/`env_files`, automatic provider
+  package PATH wiring and `preStart` file checks. Node config splits
+  `[integrations] reconcile` from provider adapter plugin runners under
+  `[providers]`; `providers.reconcile` is rejected. CLI is
+  `nod integration status|plan|apply|rollback|adopt|check` (adapter commands
+  stay `nod provider list|inspect|schema|test`); catalog/MCP operations are
+  `integration_status|plan|apply|rollback|check` (59 catalog operations,
+  58 MCP tools, 30 read-only, 17 streaming). Declaration/state/use-case types
+  use `Integration*`.
+- **Provider protocol v2**: `PROTOCOL_VERSION = 2`; `capabilities` is replaced
+  by `kinds: Vec<KindDescriptor>` (`id`, `description`, `attributes_schema`,
+  defaults empty/`{}`; empty kinds means an open provider). `nod provider test`
+  enforces strict manifest/handshake equality (name, protocol, kinds with
+  canonical schema, operations, required permissions, ownership); the
+  capability-equality exception is removed and Authentik/Cloudflare/example/HTTP
+  providers implement v2 with kind schemas and `kind` in applied/adopted
+  entries. Core validates desired documents before observe/plan (duplicates,
+  resources/absent contradictions, declared kinds, path-qualified attribute
+  schema errors, derived resources after `{member}` expansion). `Change` gains
+  `expected`, annotated by the core for update/delete; providers check current
+  state and report per-change `conflict` errors before mutating. Apply results
+  are matched by `(kind, id)`. `nod integration check` validates
+  declarations/handshake/settings/desired/env offline without observe or API
+  writes.
+- **Identity, state and credentials**: ownership records, rollback plans and
+  locks are keyed by integration declaration name under
+  `shared/integrations/` (legacy `shared/providers/` read and migrated on
+  save; `provider` fields deserialize through aliases). Duplicate resource
+  ownership across integrations is rejected naming both. Integrations support
+  `env_files` with robust KEY=VALUE parsing for allowlisted child env names;
+  missing declared variables fail before spawn naming the variable, and values
+  are never logged. Existing plan/apply/rollback approval hashes change because
+  the plan digest is integration-named.
 
 ## 6.0.4 — 2026-12-28
 

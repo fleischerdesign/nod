@@ -1,5 +1,15 @@
 # ADR-055: Provider Settings Validation and Generic HTTP Provider
 
+> **Amended by ADR-088 (2026-12-29):** protocol v2 replaces `capabilities`
+> with `kinds` descriptors and **removes the manifest capability-equality
+> exception**: name, protocol, kinds (id, description, canonical schema),
+> operations, required permissions and ownership must match strictly. The
+> generic HTTP provider is protocol 2 with `kinds: []` (open). The core also
+> validates desired documents/derived resources against kind attribute schemas,
+> annotates expected state and providers report per-change `conflict` errors
+> (HTTP refetches before each mutation), and integrations support `env_files`
+> allowlisted child environments. Historical v1 wording below is superseded.
+
 - **Status:** Accepted
 - **Date:** 2026-12-22
 - **Deciders:** maintainers

@@ -3,7 +3,7 @@
 > Gherkin feature specification for ADR-075 and ADR-076
 > (`../adr/075-unified-runtime-optional-gitops-workers.md`,
 > `../adr/076-deterministic-gitops-plan-and-hash.md`). It defines the unified
-> node runtime with optional GitOps/provider/pull workers, strict `[gitops]`
+> node runtime with optional GitOps/integration/pull workers, strict `[gitops]`
 > configuration and module split, ownership derivation, status/control
 > semantics, and the deterministic `GitOpsPlan`/source pinning/plan hash.
 > Builder placement/distribution is in
@@ -26,7 +26,7 @@ Feature: `nod daemon` runs the node runtime and optional workers independently
 
   Scenario: runtime-only daemon needs no GitOps config or flake
     Given a strict node config with no `[gitops]` scope, no pull and no
-      provider reconciliation
+      integration reconciliation
     When `nod daemon` starts with no flake path
     Then it prepares the state layout and control socket
     And it does not acquire the GitOps writer lock (`shared/sync.lock`)
@@ -36,7 +36,7 @@ Feature: `nod daemon` runs the node runtime and optional workers independently
       enabled, artifacts, cache and node protocol
     And it sets lifecycle `running`, emits `daemon_started` and serves
       status/metrics/events/control
-    And `workers.gitops`, `workers.providers` and `workers.pull` are false
+    And `workers.gitops`, `workers.integrations` and `workers.pull` are false
 
   Scenario: GitOps worker is enabled by a node-config or CLI scope
     Given `[gitops]` declares a non-empty scope (`targets`, `all`, `tag` or
@@ -59,19 +59,19 @@ Feature: `nod daemon` runs the node runtime and optional workers independently
     And the pull worker drains queued permits through the local capability
       handler
 
-  Scenario: provider-only daemon starts without GitOps
-    Given `[providers].reconcile = true` or `--reconcile-providers`
+  Scenario: integration-only daemon starts without GitOps
+    Given `[integrations].reconcile = true` or `--reconcile-integrations`
     And a flake path or `--config` declaration file
     And no GitOps scope
     When the daemon starts
     Then no GitOps worker/lock/ownership preflight runs
-    And provider entries are loaded and scheduled
-    And `workers.providers` is true
-    And a control `trigger` starts a provider pass
-    And a `reload` reloads providers/policy
+    And integration entries are loaded and scheduled
+    And `workers.integrations` is true
+    And a control `trigger` starts an integration pass
+    And a `reload` reloads integrations/policy
 
-  Scenario: providers or GitOps without a required path fail closed
-    Given provider reconciliation is enabled with neither flake path nor
+  Scenario: integrations or GitOps without a required path fail closed
+    Given integration reconciliation is enabled with neither flake path nor
       `--config`
     When the daemon starts
     Then startup fails with a configuration error naming the missing path
@@ -102,7 +102,7 @@ Feature: `nod daemon` runs the node runtime and optional workers independently
     And pause/resume do not revoke pull permits (their own authority/expiry/
       policy applies)
     When `reload` runs while idle
-    Then providers/policy reload fail-closed and the result reports the
+    Then integrations/policy reload fail-closed and the result reports the
       provider count
     When `reload` runs while an activity is active
     Then it fails `daemon.busy`
@@ -217,7 +217,7 @@ Feature: The module renders runtime options in `nod.daemon` and GitOps config in
       --node-config /etc/nod/node.toml`, `--socket`, `--state-dir` and optional
       `--flake`/`--config`/`--policy`/`--event-notify`/extraArgs
     And ExecStart contains no GitOps sync/selection flags or
-      `--reconcile-providers`
+      `--reconcile-integrations`
     And WorkingDirectory is omitted when `daemon.flakePath` is null
     And the unit path contains bash, coreutils, gawk, git and nix (no SSH)
 
@@ -230,8 +230,8 @@ Feature: The module renders runtime options in `nod.daemon` and GitOps config in
     And a GitOps scope requires `node.gitops.flakePath` or `daemon.flakePath`
     And the unit ExecStart still carries no GitOps flags
 
-  Scenario: provider loop and pull target
-    Given `options.nod.node.providers.reconcile = true`
+  Scenario: integration loop and pull target
+    Given `options.nod.node.integrations.reconcile = true`
     When neither `daemon.flakePath` nor `daemon.configFile` is set
     Then module evaluation fails an assertion
     Given `options.nod.node.gitops.pull.enabled = true` without
@@ -272,7 +272,7 @@ Feature: Only declared GitOps scopes participate in ownership
       declarations only
 
   Scenario: preflight only for a GitOps worker
-    Given a runtime-only, pull-only or provider-only daemon
+    Given a runtime-only, pull-only or integration-only daemon
     When it starts
     Then ownership preflight is skipped
 
@@ -390,7 +390,7 @@ Feature: GitOps 2.0 state is discoverable through CLI, control and MCP
 
   Scenario: node and daemon options
     Then `nod daemon` accepts `--node-config`, optional `--flake`,
-      `--reconcile-providers`, `--config`, sync flags, `--socket` and
+      `--reconcile-integrations`, `--config`, sync flags, `--socket` and
       `--event-notify`
     And `nod sync` accepts `--node-config`, `--plan`, `--dry-run`, `--once`,
       `--builder` and sync/scope/rollout flags

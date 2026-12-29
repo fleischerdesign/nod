@@ -88,11 +88,11 @@ the authenticated actor and `PolicyConstraints { plan_required, max_hosts,
 canary_hold_secs, require_canary_healthy }`.
 
 Destructive operations accept optional plan binding and approval inputs:
-`deploy_apply`, `sync_apply` and `provider_apply` take `plan_hash` and
+`deploy_apply`, `sync_apply` and `integration_apply` take `plan_hash` and
 `approval_id`; `rollback_apply` takes only `approval_id` because a rollback
 cannot be bound to a forward plan. Plan operations return the digest:
 `fleet_plan` returns `plan_hash`, `sync_plan` returns `plan_hash` on the
-report, and `provider_plan` returns `plan_hash`.
+report, and `integration_plan` returns `plan_hash`.
 
 Digests are `sha256:<hex>` over canonical JSON with sorted object keys and
 deterministically sorted hosts/changes:
@@ -165,7 +165,7 @@ outcome and revision; `audit_list` exposes the same fields in JSON.
 
 The daemon evaluates policy for unattended activities before starting a sweep
 or provider run, using its bound service actor and capability `sync_apply` or
-`provider_apply` with an empty host list (so host-scoped rules do not match).
+`integration_apply` with an empty host list (so host-scoped rules do not match).
 A deny, closed window, `require_approval` or `require_plan` does not start the
 activity. The runtime emits `cycle_deferred { reason, until }`, reschedules the
 sweep/provider to `next_open` when the policy provided one or to the normal

@@ -1,6 +1,6 @@
 # ADR-053: Observability, Streaming, Metrics, Dashboard and Event Notify
 
-> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The catalog/MCP counts in this ADR were superseded by ADR-062 and later I10/GitOps/build additions (currently 58 operations, 57 tools, 29 read-only, 17 streaming including `build_plan`). GitOps 2.0 adds `gitops_permit_sent|accepted|rejected|executed` and `rollout_resumed|reset` events plus permit/rollout metrics (ADR-078/079); Distributed Build adds build lifecycle events, audit operation `build`, build usage and `nod_build_*` metrics (ADR-081/082/083).
+> **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. The catalog/MCP counts in this ADR were superseded by ADR-062 and later I10/GitOps/build additions (currently 59 operations, 58 tools, 30 read-only, 17 streaming including `build_plan`). GitOps 2.0 adds `gitops_permit_sent|accepted|rejected|executed` and `rollout_resumed|reset` events plus permit/rollout metrics (ADR-078/079); Distributed Build adds build lifecycle events, audit operation `build`, build usage and `nod_build_*` metrics (ADR-081/082/083). ADR-088 renames the provider-loop metrics/events to `integration_runs`/`integration_failures`, `integration_started`/`integration_finished` and `nod_integration_*`; the historical names below are superseded.
 
 - **Status:** Accepted
 - **Date:** 2026-12-22
@@ -11,8 +11,8 @@
 ## Context
 
 Long-running operations already emitted deployment and reconciliation events,
-but `fleet_plan`, `fleet_diff`, `fleet_drift`, `provider_plan` and
-`provider_apply` were opaque until they returned, MCP clients received no
+but `fleet_plan`, `fleet_diff`, `fleet_drift`, `integration_plan` and
+`integration_apply` were opaque until they returned, MCP clients received no
 progress, the daemon exposed no counters, the dashboard had no runtime view
 and external integrations had to tail the journal file. Operators and agents
 need one event vocabulary shared by CLI streams, MCP progress, the daemon
@@ -46,7 +46,7 @@ gate continues to emit `gate_head_changed`; it does not emit
 `application/observability.rs` provides `OperationEvents`, which emits
 `operation_started`, `operation_progress` and `operation_finished` through the
 `EventSink` bound in `AppContext`. `fleet_plan`, `fleet_diff`, `fleet_drift`,
-`provider_plan` and `provider_apply` emit operation events. Provider operations
+`integration_plan` and `integration_apply` emit operation events. Integration operations
 have no host list (`operation_started.hosts: []`) and report progress with
 `host: None` and step names such as `observe`, `plan`, `apply` and `verify`.
 Fleet query operations report the targeted host list and per-host steps.
@@ -61,7 +61,7 @@ internal `rollback` action.
 At the original decision nine catalog operations declared
 `streaming_events: true`: `fleet_plan`,
 `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`, `sync_plan`,
-`sync_apply`, `provider_plan` and `provider_apply`; later I10/GitOps/build
+`sync_apply`, `integration_plan` and `integration_apply`; later I10/GitOps/build
 additions bring the current total to 17 (including `store_pull`,
 `store_serve`, cache push/verify/gc/fetch/prefetch and `build_plan`).
 `RuntimeMetrics.store_distribution` adds core store-path pull/serve counters and

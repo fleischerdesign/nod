@@ -10,8 +10,8 @@ than the API it wraps.
 ## The conversation
 
 ```
-core → {"protocol": 1}
-prov ← {"provider": "example", "version": "0.1.0", "protocol": 1, ...}
+core → {"protocol": 2}
+prov ← {"provider": "example", "version": "0.1.0", "protocol": 2, "kinds": [...], ...}
 
 core → {"op": "observe", "config": {...}}
 prov ← {"resources": [...], "conditions": [...]}
@@ -49,8 +49,19 @@ The first exchange, before anything is observed:
 {
   "provider": "cloudflare",
   "version": "0.1.0",
-  "protocol": 1,
-  "capabilities": ["dns.record", "zone.settings"],
+  "protocol": 2,
+  "kinds": [
+    {
+      "id": "dns.record",
+      "description": "A DNS record in the zone",
+      "attributes_schema": {"type": "object", "properties": {"type": {"type": "string"}}}
+    },
+    {
+      "id": "zone.settings",
+      "description": "Zone edge settings singleton",
+      "attributes_schema": {"type": "object"}
+    }
+  ],
   "operations": ["adopt"],
   "ownership": "marker",
   "settings_schema": {
@@ -66,9 +77,12 @@ The first exchange, before anything is observed:
 
 - `protocol` is the major version. A provider that speaks another major is
   rejected before it starts.
-- `capabilities` lists the resource kinds the provider manages. When the list
-  is non-empty, any observed resource or proposed change of another kind is a
-  protocol violation.
+- `kinds` lists the resource kinds the provider manages, each with an `id`,
+  an optional `description` (default empty) and an optional
+  `attributes_schema` JSON Schema (default `{}` = any attributes allowed). When
+  the list is non-empty, any observed resource, proposed change or declared
+  kind of another kind is a protocol violation; an empty list is an open
+  provider (like the HTTP provider).
 - `operations` lists optional operations beyond observe/plan/apply, for
   example `adopt`. It is additive; the core only invokes advertised operations
   through the generic operation exchange.
@@ -94,8 +108,19 @@ handshake.
 {
   "name": "cloudflare",
   "version": "0.1.0",
-  "protocol": 1,
-  "capabilities": ["dns.record", "zone.settings"],
+  "protocol": 2,
+  "kinds": [
+    {
+      "id": "dns.record",
+      "description": "A DNS record in the zone",
+      "attributes_schema": {"type": "object", "properties": {"type": {"type": "string"}}}
+    },
+    {
+      "id": "zone.settings",
+      "description": "Zone edge settings singleton",
+      "attributes_schema": {"type": "object"}
+    }
+  ],
   "operations": ["adopt"],
   "ownership": "marker",
   "description": "Cloudflare DNS records and edge settings",
@@ -111,13 +136,12 @@ handshake.
 }
 ```
 
-A manifest that names an operation the handshake does not offer is an error.
-`nod provider test` also compares name, protocol, required permissions and
-ownership mode. Capability equality between `provider.json` and the handshake
-is **not** enforced: `providers/authentik/provider.json` lists only
-`authentik.group` and `authentik.user` while its handshake lists eight kinds,
-and that observed discrepancy is left unenforced. Runtime capability
-enforcement still uses the handshake. `nod provider list` must work without a
+`nod provider test` enforces strict manifest/handshake equality: name,
+protocol, kinds (id, description and canonical `attributes_schema`),
+operations, required permissions and ownership mode must match exactly. There
+is no capability-equality exception; every shipped `provider.json` matches its
+handshake, including Authentik's eight kinds and full permission set. Runtime
+kind enforcement uses the handshake. `nod provider list` must work without a
 token or a network.
 
 A manifest may also ship node-extension data that the core loads:
@@ -144,6 +168,13 @@ A manifest may also ship node-extension data that the core loads:
 - `id` is stable within the provider instance. For DNS records, `TYPE:name`.
 - `attributes` is provider-specific. Only the keys a declaration controls are
   compared; bookkeeping fields (record ids, markers) are not desired state.
+  When the handshake declares `kinds`, the core validates each desired
+  resource's `attributes` against its kind's `attributes_schema` before
+  observe/plan, with path errors such as
+  `desired.resources[0] (dns.record/A:www).attributes/ttl`. Derived resources
+  are validated again after `{member}` expansion. Duplicate `(kind, id)` keys
+  within `resources`/`absent`, a key in both lists, and a kind absent from a
+  non-empty handshake kind list are configuration errors.
 - `owned` is the provider's answer to "did this fleet create this?". When in
   doubt, `false`: foreign is the safe default.
 
@@ -215,27 +246,41 @@ Ownership must be reported honestly: the core refuses every change with
 `owned=false`, and a destructive change on an unowned resource is rejected by
 `nod provider test`.
 
+Before calling `apply`, the core annotates every approved `update`/`delete`
+change with `expected`, the `ObservedResource` it saw during observe (`create`
+has `expected: null`). Providers must check the current state before mutating
+an update/delete and return a per-change failure with `error.kind: "conflict"`
+if the resource vanished or changed. Refetch immediately before the write where
+the API allows it; where only an apply-start snapshot or non-atomic write is
+available, document that limitation honestly.
+
 ### `apply`
 
 Receives only the changes the core approved. Answer per change:
 
 ```json
 {"applied": [
-  {"id": "A:www.example.com", "ok": true},
-  {"id": "TXT:old.example.com", "ok": false,
-   "error": {"kind": "auth", "message": "token expired"}}
+  {"kind": "dns.record", "id": "A:www.example.com", "ok": true},
+  {"kind": "dns.record", "id": "TXT:old.example.com", "ok": false,
+   "error": {"kind": "auth", "message": "token expired"}},
+  {"kind": "dns.record", "id": "A:changed.example.com", "ok": false,
+   "error": {"kind": "conflict", "message": "resource changed since observation"}}
 ], "conditions": []}
 ```
 
+- Every entry carries `kind` and `id`; the core matches results by
+  `(kind, id)`, never by id alone.
 - `ok` is a statement, not a hope. A change that did not happen is `ok:false`.
 - A missing result for an approved change is treated as a failure.
 - Partial success is allowed; the core records the undo only for `ok` changes.
+- A stale-resource refusal uses `error.kind: "conflict"` and counts as a failed
+  change, not a condition.
 
 ### `adopt`
 
 Optional. Stamps the provider's own marker on the resources the core lists.
 Writes only the marker — not content, TTL, proxy state or tags. Per-resource
-results use the same `{id, ok, message?, error?}` shape.
+results use the same `{kind, id, ok, message?, error?}` shape.
 
 ## Errors
 
@@ -251,6 +296,7 @@ An operation may fail, and a failure is its own answer:
 | `rate-limited` | slow down; optional `retry_after_secs` | backoff |
 | `config` | settings are wrong | fail the run |
 | `transient` | 5xx, transport, timeout | retry with backoff |
+| `conflict` | per-change current state differs from `expected` | fail that change, do not write |
 | `protocol` | the provider or the core broke the contract | fail loudly |
 
 Never answer an error with an empty result: `resources: []` reads as an empty
@@ -276,17 +322,24 @@ Secrets travel by **name**, never by value in argv or logs:
 {"zone": "example.com", "token_env": "CLOUDFLARE_API_TOKEN"}
 ```
 
-The core forwards the declared environment variables from its own environment.
-A provider never writes a token to stdout, stderr, a plan or a resource.
+The core builds the child environment only from the integration's allowlisted
+`env` names. Values come from the integration's `env_files` (KEY=VALUE files
+with comments/quotes) first, then from the core's inherited environment; every
+other variable is cleared. A declared name missing from both is a config error
+naming the variable before the provider starts. The daemon's own systemd
+environment need not carry the secret. A provider never writes a token to
+stdout, stderr, a plan or a resource.
 
 ## Generic HTTP provider
 
 `providers/http/` is a manifest-driven REST CRUD provider written in Python 3
 (standard library only, no nod imports). The flake package `nod-provider-http`
 installs the executable and its `provider.json` (name `http`, version `0.1.0`,
-protocol `1`, capabilities `[]`, ownership `marker`, sandbox fixture
-`http.item` `conformance`). Capabilities `[]` means any resource kind is
-accepted.
+protocol `2`, kinds `[]`, ownership `marker`, sandbox fixture
+`http.item` `conformance`). Kinds `[]` is an open provider: any resource kind
+is accepted. Update/delete apply changes refetch the list endpoint and report a
+per-change `conflict` (instead of writing) when the item vanished or its
+attributes differ from `expected`.
 
 Settings require `baseUrl` and `resources`, with optional `tokenEnv` (bearer
 token read from that environment variable) and `headers` (literal string
@@ -364,16 +417,19 @@ means "do not change", never "reset to defaults". See ADR-033.
 nod provider schema /path/to/provider
 nod provider test /path/to/provider [--settings settings.json] [--env NAME]
 nod provider test /path/to/provider --write
+nod integration check [NAME]
 ```
 
-The suite proves: the handshake, the manifest agreement (name, protocol,
-operations, required permissions and ownership; capability equality is not
-enforced), JSON Schema validation of settings, a valid observe, a plan that
-obeys ownership, a declared `adopt` that answers an empty request, that no
-declared secret env value appears in any response, and — with `--write` —
-create, idempotency and cleanup in a **sandbox**. After apply the fixture must
-be visible in the next observe: a provider that reports `ok` without writing
-anything fails there, not only at the next plan.
+The suite proves: the handshake, strict manifest agreement (name, protocol,
+kinds including canonical attribute schemas, operations, required permissions
+and ownership), JSON Schema validation of settings, a valid observe, a plan
+that obeys ownership, a declared `adopt` that answers an empty request with
+`kind` in every entry, that no declared secret env value appears in any
+response, and — with `--write` — create, idempotency and cleanup in a
+**sandbox**. After apply the fixture must be visible in the next observe: a
+provider that reports `ok` without writing anything fails there, not only at
+the next plan. `nod integration check` validates declarations, handshake,
+settings, desired schemas and env presence offline without observing.
 
 `--write` requires a `sandbox` fixture in the manifest: a namespace the test is
 allowed to destroy. Cleanup deletes exactly the fixture ids, never the whole
@@ -397,7 +453,9 @@ gain an HTTP client because one provider needs one.
 
 ## Checklist
 
-- [ ] Handshake matches `provider.json`; both declare the same protocol.
+- [ ] Handshake matches `provider.json` strictly; both declare protocol 2 and the same `kinds` (id, description, canonical schema), operations, required permissions and ownership.
+- [ ] Kind `attributes_schema` describes desired `attributes`; apply results and adopted entries carry `kind`.
+- [ ] Update/delete checks current state against `change.expected` and returns `conflict` when stale.
 - [ ] `settings_schema` describes `config`; invalid settings fail with a path.
 - [ ] `observe` returns the complete world or an error.
 - [ ] `plan` is pure and reports `owned` honestly; the core refuses unowned changes.
@@ -421,5 +479,4 @@ gain an HTTP client because one provider needs one.
   `zone.settings` singleton.
 - `providers/authentik` — an Authentik directory adapter with marker ownership,
   `adopt`, groups/users/applications/providers/outposts and scope mappings;
-  its manifest lists fewer capabilities than its handshake (observed, not
-  enforced by the manifest check).
+  its manifest matches its eight handshake kinds and full permission set.

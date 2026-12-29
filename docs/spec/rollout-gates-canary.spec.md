@@ -46,7 +46,7 @@ Feature: Maintenance windows gate operations and daemon scheduling
     And the snapshot's `next_sweep_at` reflects the deferral
 
   Scenario: the daemon defers a closed-window provider run
-    Given a due provider and a policy window closed for `provider_apply`
+    Given a due integration and a policy window closed for `integration_apply`
     When the provider run is due
     Then the run is deferred
     And `cycle_deferred` is emitted

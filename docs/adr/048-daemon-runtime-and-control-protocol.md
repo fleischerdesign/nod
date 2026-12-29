@@ -4,6 +4,8 @@
 >
 > **Amended by GitOps 2.0 (ADRs 075–079):** `nod daemon` always starts the node runtime and GitOps/provider/pull workers are optional. The startup order now acquires `shared/runtime.lock` for every daemon and `shared/sync.lock` only for a GitOps worker, runs ownership preflight/self-check only for a GitOps worker, loads providers only for the provider loop, and starts transports/artifacts/cache/protocol before `daemon_started`. `RuntimeSnapshot` makes GitOps fields optional and adds `workers`, `rollout` and `pull`; new GitOps permit/rollout events and metrics exist; the NixOS module moved GitOps options to `options.nod.node.gitops`. Details below are updated where practical; see ADR-075 for the contract.
 
+> **Amended by ADR-088 (2026-12-29):** the provider reconciliation loop and its runtime/control surface are integration-named: `RuntimeSnapshot.integrations` (`IntegrationRuntimeSnapshot.integration`), `workers.integrations`, `integration_runs`/`integration_failures`, `integration_started`/`integration_finished`, `Activity::Integration`, and `daemon_reload` returns `{ "integrations": N }`. The provider adapter plugin runner configuration remains `[providers]` in node config. The historical names in the snapshot and event tables below are superseded.
+
 - **Status:** Accepted
 - **Date:** 2026-12-21
 - **Deciders:** maintainers

@@ -167,6 +167,12 @@ Feature: HTTP failures map to provider errors and conditions
     And the core maps a top-level rate-limited error to NodError::RateLimited with the retry hint
     And a non-numeric Retry-After omits the hint
 
+  Scenario: stale update/delete reports a per-change conflict
+    Given the remote item changed after the core observation
+    When apply receives an update or delete with stale `expected` state
+    Then the provider refetches the list, writes nothing and returns ok false with error kind `conflict`
+    And the core reports the change as failed, not applied and not a condition
+
   Scenario: apply reports per-change failures and conditions
     Given an apply change fails with auth or rate-limited
     Then its applied entry has ok false, message and an error object
@@ -195,17 +201,17 @@ Feature: The HTTP provider ships as a package and passes conformance
 
   Scenario: the manifest declares protocol and sandbox
     Given `providers/http/provider.json`
-    Then name is `http`, version is `0.1.0`, protocol is 1
-    And capabilities is an empty list (any kind)
+    Then name is `http`, version is `0.1.0`, protocol is 2
+    And kinds is an empty list (open provider, any kind)
     And ownership is `marker`
     And it has a sandbox fixture for `http.item` `conformance`
 
-  Scenario: provider test checks manifest agreement
+  Scenario: provider test checks strict manifest agreement
     Given a manifest next to the provider
     When `nod provider test` runs
-    Then it checks name, protocol, operations, required permissions and ownership
-    And capability equality between manifest and handshake is not enforced
-    And the observed authentik manifest capability mismatch remains unenforced
+    Then it checks name, protocol, kinds (id, description, canonical schema), operations, required permissions and ownership
+    And a differing kind descriptor or schema fails the test
+    And there is no capability-equality exception
 
   Scenario: contract tests exercise CRUD and rollback
     Given a local Python stdlib HTTP test server

@@ -290,7 +290,7 @@ Feature: Global output flags replace per-command JSON flags
   Scenario: streaming operations include query, provider, store, cache and build operations
     Given the catalog entries `fleet_plan`, `fleet_diff`, `fleet_drift`,
       `deploy_apply`, `rollback_apply`, `sync_plan`, `sync_apply`,
-      `provider_plan`, `provider_apply`, `store_pull`, `store_serve`,
+      `integration_plan`, `integration_apply`, `store_pull`, `store_serve`,
       `cache_push`, `cache_verify`, `cache_gc`, `cache_fetch`,
       `cache_prefetch` and `build_plan`
     Then all seventeen declare `streaming_events: true`
@@ -317,7 +317,7 @@ Feature: The catalog is the single source for operations, schemas and annotation
   Scenario: nod capabilities lists the v1 catalog
     When `nod capabilities --json` runs
     Then the envelope operation is `capabilities_list`
-    And the data contains 58 operations
+    And the data contains 59 operations
     And the operations are in deterministic catalog order
 
   Scenario Outline: catalog entries carry their contract flags
@@ -351,10 +351,11 @@ Feature: The catalog is the single source for operations, schemas and annotation
       | daemon_resume      | state_changing | none        | idempotent      | true       | false     |
       | daemon_reload      | state_changing | none        | idempotent      | true       | false     |
       | daemon_drain       | state_changing | none        | idempotent      | true       | false     |
-      | provider_status    | read_only      | none        | pure            | true       | false     |
-      | provider_plan      | read_only      | none        | pure            | true       | true      |
-      | provider_apply     | destructive    | none        | idempotent      | true       | true      |
-      | provider_rollback  | destructive    | none        | non_idempotent  | true       | false     |
+      | integration_status    | read_only      | none        | pure            | true       | false     |
+      | integration_plan      | read_only      | none        | pure            | true       | true      |
+      | integration_apply     | destructive    | none        | idempotent      | true       | true      |
+      | integration_rollback  | destructive    | none        | non_idempotent  | true       | false     |
+      | integration_check     | read_only      | none        | pure            | false      | false     |
       | audit_list         | read_only      | none        | pure            | false      | false     |
       | approval_request   | state_changing | none        | non_idempotent  | false      | false     |
       | coordinator_status | read_only      | none        | pure            | false      | false     |

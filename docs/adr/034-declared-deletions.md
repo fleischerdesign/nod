@@ -1,5 +1,10 @@
 # ADR-034: Declared deletions
 
+> **Amended by ADR-088 (2026-12-29):** declared deletions remain unchanged;
+> the status surface is `nod integration status` / `integration_status` and
+> desired validation now checks duplicate/contradictory entries and kind
+> schemas before observe. Historical CLI names are superseded.
+
 - **Status:** Accepted
 - **Date:** 2026-10-23
 - **Deciders:** maintainers
@@ -72,7 +77,7 @@ conditional on the declaration would invert its purpose.
   `max_deletions = 0`.
 - A retirement works without touching the cap.
 - A declaration bug that drops resources still refuses the whole plan.
-- `nod provider status --json` reports `declared_deletions` and
+- `nod integration status --json` reports `declared_deletions` and
   `implicit_deletions` for the proposed plan, so the split is visible before
   approval.
 - Providers are unchanged. The desired-state file format gains an optional
