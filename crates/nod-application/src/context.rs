@@ -717,6 +717,11 @@ impl AppContext {
         self
     }
 
+    /// Optional provider declaration adapter accessor.
+    pub fn integration_declarations_opt(&self) -> Option<Arc<dyn IntegrationDeclarationPort>> {
+        self.integration_declarations.clone()
+    }
+
     /// Resolves the provider declaration adapter, or raises a config error when missing.
     pub fn integration_declarations(
         &self,

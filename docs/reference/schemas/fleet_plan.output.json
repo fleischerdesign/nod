@@ -1033,6 +1033,61 @@
         }
       ]
     },
+    "GitOpsIntegrationNode": {
+      "description": "One rollout-coupled integration node in a GitOps plan.",
+      "properties": {
+        "declaration_digest": {
+          "description": "Canonical digest of the declaration.",
+          "type": "string"
+        },
+        "depends_on": {
+          "description": "Other integration nodes that must complete first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "failure_policy": {
+          "$ref": "#/$defs/IntegrationFailurePolicy",
+          "default": "abort",
+          "description": "Failure policy for this node."
+        },
+        "name": {
+          "description": "Integration declaration name.",
+          "type": "string"
+        },
+        "phase": {
+          "$ref": "#/$defs/GitOpsIntegrationPhase",
+          "description": "Rollout phase."
+        },
+        "revision": {
+          "description": "Pinned revision of the declaration snapshot.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "phase",
+        "revision",
+        "declaration_digest"
+      ],
+      "type": "object"
+    },
+    "GitOpsIntegrationPhase": {
+      "description": "Rollout phase of one integration node.",
+      "oneOf": [
+        {
+          "const": "before_hosts",
+          "description": "Run before host deployment.",
+          "type": "string"
+        },
+        {
+          "const": "after_hosts",
+          "description": "Run after host deployment succeeds.",
+          "type": "string"
+        }
+      ]
+    },
     "GitOpsPlan": {
       "description": "Complete deterministic GitOps plan.",
       "properties": {
@@ -1068,6 +1123,13 @@
           "description": "Ordered distribution plan per target.",
           "items": {
             "$ref": "#/$defs/GitOpsDistribution"
+          },
+          "type": "array"
+        },
+        "integrations": {
+          "description": "Rollout-coupled integration nodes, sorted by name. Omitted when empty\nso existing plans with no integrations keep identical plan hashes.",
+          "items": {
+            "$ref": "#/$defs/GitOpsIntegrationNode"
           },
           "type": "array"
         },
@@ -1413,6 +1475,21 @@
         "changed"
       ],
       "type": "object"
+    },
+    "IntegrationFailurePolicy": {
+      "description": "What a rollout-coupled integration node does when it fails.",
+      "oneOf": [
+        {
+          "const": "abort",
+          "description": "Fail the rollout and stop host activation (before-hosts) or mark the\nrollout failed (after-hosts).",
+          "type": "string"
+        },
+        {
+          "const": "continue",
+          "description": "Record the node failure visibly and let the host rollout continue.",
+          "type": "string"
+        }
+      ]
     },
     "IsolationPolicy": {
       "description": "Semantic isolation requirement.",

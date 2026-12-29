@@ -136,6 +136,7 @@ impl NodeConfig {
         self.transport.validate()?;
         self.state.validate()?;
         self.policy.validate()?;
+        self.integrations.validate()?;
         self.providers.validate()?;
         if let Some(gitops) = &self.gitops {
             gitops.validate()?;
@@ -1349,12 +1350,39 @@ impl PolicyConfig {
 ///
 /// This switch schedules the declared integrations in the daemon and is
 /// separate from the provider adapter plugin runners under `[providers]`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IntegrationsConfig {
     /// Reconcile integration declarations from the flake/config in the daemon.
     #[serde(default)]
     pub reconcile: bool,
+    /// Maximum concurrent integration workers spawned by the daemon.
+    #[serde(default = "default_integrations_max_parallel")]
+    pub max_parallel: u32,
+}
+
+fn default_integrations_max_parallel() -> u32 {
+    2
+}
+
+impl Default for IntegrationsConfig {
+    fn default() -> Self {
+        Self {
+            reconcile: false,
+            max_parallel: default_integrations_max_parallel(),
+        }
+    }
+}
+
+impl IntegrationsConfig {
+    fn validate(&self) -> Result<(), NodError> {
+        if !(1..=16).contains(&self.max_parallel) {
+            return Err(NodError::config(
+                "integrations.max_parallel must be between 1 and 16",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Provider adapter plugin runner configuration (`[providers]`).
@@ -3187,8 +3215,18 @@ actions = ["switch", "rollback"]
     #[test]
     fn integrations_reconcile_parses_and_defaults_false() {
         assert!(!NodeConfig::default().integrations.reconcile);
+        assert_eq!(NodeConfig::default().integrations.max_parallel, 2);
         let config = NodeConfig::parse("[integrations]\nreconcile = true\n").unwrap();
         assert!(config.integrations.reconcile);
+        assert_eq!(config.integrations.max_parallel, 2);
+        let config = NodeConfig::parse("[integrations]\nmax_parallel = 16\n").unwrap();
+        assert_eq!(config.integrations.max_parallel, 16);
+        for invalid in [0, 17] {
+            assert!(
+                NodeConfig::parse(&format!("[integrations]\nmax_parallel = {invalid}\n")).is_err(),
+                "max_parallel {invalid} must be rejected"
+            );
+        }
         assert!(
             NodeConfig::parse("[providers]\nreconcile = true\n").is_err(),
             "the old ambiguous providers.reconcile key is rejected"

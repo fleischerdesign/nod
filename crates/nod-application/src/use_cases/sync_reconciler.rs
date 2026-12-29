@@ -43,6 +43,9 @@ use crate::pipeline::state_machine::DeploymentState;
 use crate::rollout::{RolloutPermitContext, RolloutRecorder};
 use crate::selection::HostSelection;
 use crate::use_cases::deploy_fleet::{DeployFleetUseCase, HostOutcome};
+use crate::use_cases::integration_execution::{
+    execute_integration, load_integration_snapshot, ResolvedIntegration,
+};
 use crate::use_cases::sync_cycle::SyncAuthorization;
 use crate::use_cases::sync_inspect::{inspect_hosts, Reachability};
 use crate::use_cases::verify_fleet::VerifyFleetUseCase;
@@ -51,14 +54,17 @@ use nod_domain::control::TriggerKind;
 use nod_domain::errors::NodError;
 use nod_domain::event::{CycleId, Event, RunId};
 use nod_domain::gitops::{
-    GitOpsDeclaredClosure, GitOpsExecutionKind, GitOpsPlan, GitOpsTargetPlan, GitOpsTargetStatus,
-    GITOPS_PLAN_SCHEMA_VERSION,
+    GitOpsDeclaredClosure, GitOpsExecutionKind, GitOpsIntegrationNode, GitOpsIntegrationPhase,
+    GitOpsPlan, GitOpsTargetPlan, GitOpsTargetStatus, GITOPS_PLAN_SCHEMA_VERSION,
 };
 use nod_domain::governance::PolicyConstraints;
 use nod_domain::health::HealthVerdict;
 use nod_domain::host::HostEntity;
 use nod_domain::plan::{DeploymentAction, DeploymentOptions, DeploymentTarget, RolloutStrategy};
-use nod_domain::rollout::{GitOpsHostRolloutState, GitOpsRolloutPhase, GitOpsRolloutState};
+use nod_domain::provider::IntegrationOrder;
+use nod_domain::rollout::{
+    GitOpsHostRolloutState, GitOpsIntegrationRolloutState, GitOpsRolloutPhase, GitOpsRolloutState,
+};
 use nod_domain::sync::{
     now_secs, HostCondition, HostMemory, RetryPolicy, SyncHostReport, SyncHostResult,
     SyncPlanEntry, SyncReport, SyncState,
@@ -358,6 +364,7 @@ impl SyncReconcilerUseCase {
                         plan: Vec::new(),
                         plan_hash: None,
                         gitops_plan: None,
+                        integrations: Default::default(),
                         fetch_ms,
                         evaluate_ms: None,
                         deploy_ms: None,
@@ -381,6 +388,7 @@ impl SyncReconcilerUseCase {
                     plan: Vec::new(),
                     plan_hash: None,
                     gitops_plan: None,
+                    integrations: Default::default(),
                     fetch_ms,
                     evaluate_ms: None,
                     deploy_ms: None,
@@ -475,6 +483,7 @@ impl SyncReconcilerUseCase {
                     plan: Vec::new(),
                     plan_hash: None,
                     gitops_plan: None,
+                    integrations: Default::default(),
                     fetch_ms,
                     evaluate_ms: None,
                     deploy_ms: None,
@@ -633,6 +642,48 @@ impl SyncReconcilerUseCase {
             &plan_scope,
         );
         let build_source = source_snapshot.source_path.clone();
+        let local_hostname = self.ctx.system().hostname();
+        let mut integration_nodes: Vec<GitOpsIntegrationNode> = Vec::new();
+        let mut integration_specs: std::collections::BTreeMap<String, ResolvedIntegration> =
+            std::collections::BTreeMap::new();
+        if let Some(port) = self.ctx.integration_declarations_opt() {
+            let snapshot = load_integration_snapshot(
+                port.as_ref(),
+                &source_snapshot.source_path,
+                None,
+                Some(head.as_str()),
+            )
+            .await?;
+            for entry in snapshot.entries {
+                if !entry.matches_hostname(&local_hostname) {
+                    continue;
+                }
+                let phase = match entry.order {
+                    IntegrationOrder::BeforeHosts => GitOpsIntegrationPhase::BeforeHosts,
+                    IntegrationOrder::AfterHosts => GitOpsIntegrationPhase::AfterHosts,
+                    IntegrationOrder::Independent => continue,
+                };
+                if entry.desired.is_none() {
+                    tracing::warn!(
+                        integration = %entry.name,
+                        "no desired state declared in pinned snapshot; integration is not a rollout node"
+                    );
+                    continue;
+                }
+                let node = GitOpsIntegrationNode {
+                    name: entry.name.clone(),
+                    phase,
+                    depends_on: entry.depends_on.clone(),
+                    failure_policy: entry.failure_policy,
+                    revision: head.clone(),
+                    declaration_digest: entry.digest(),
+                };
+                integration_specs.insert(entry.name.clone(), entry);
+                integration_nodes.push(node);
+            }
+        }
+        integration_nodes.sort_by(|left, right| left.name.cmp(&right.name));
+        let has_integration_nodes = !integration_nodes.is_empty();
         let evaluate_started = Instant::now();
         let inspections = inspect_hosts(
             &self.ctx,
@@ -906,6 +957,7 @@ impl SyncReconcilerUseCase {
             waves,
             authority: authority_for_epoch(self.ctx.node_config(), Some(authority_epoch)),
             distributed_build: distributed.summary.clone(),
+            integrations: integration_nodes,
             plan_hash: String::new(),
         }
         .with_hash();
@@ -1050,6 +1102,7 @@ impl SyncReconcilerUseCase {
                     SyncHostResult::Skipped,
                 ));
             }
+            let integrations = preview_integration_states(&gitops_plan);
             let report = SyncReport {
                 revision: head.clone(),
                 previous_revision: Some(local_before.clone()),
@@ -1062,6 +1115,7 @@ impl SyncReconcilerUseCase {
                 plan,
                 plan_hash: Some(computed_plan_hash),
                 gitops_plan: Some(Box::new(gitops_plan)),
+                integrations,
                 fetch_ms,
                 evaluate_ms,
                 deploy_ms: None,
@@ -1093,27 +1147,42 @@ impl SyncReconcilerUseCase {
         .await
         .map_err(NodError::from)?;
 
-        if changed_hosts.is_empty() {
+        if changed_hosts.is_empty() && pre_deploy_failed {
             if let Some(store) = &rollout_store {
                 if let Some(mut saved) = resume_state.clone() {
-                    if pre_deploy_failed {
-                        saved.mark_failed(
-                            "pre-deployment evaluation failed during resumed rollout",
-                            nod_domain::time::now(),
-                        );
-                    } else {
-                        saved.mark_completed(nod_domain::time::now());
-                    }
+                    saved.mark_failed(
+                        "pre-deployment evaluation failed during resumed rollout",
+                        nod_domain::time::now(),
+                    );
+                    store.save(&saved).await?;
+                }
+            }
+            let report = Self::pre_deployment_failure(
+                &mut state,
+                reports,
+                head,
+                Some(local_before),
+                Some(computed_plan_hash),
+                Some(gitops_plan.clone()),
+                fetch_ms,
+                evaluate_ms,
+            );
+            state_store.save(&state).await?;
+            self.notify(&report, options).await;
+            return Ok(report);
+        }
+
+        // A no-change cycle without integration nodes keeps the historical
+        // stale-terminal cleanup path and does not create a rollout state.
+        if changed_hosts.is_empty() && !has_integration_nodes {
+            if let Some(store) = &rollout_store {
+                if let Some(mut saved) = resume_state.clone() {
+                    saved.mark_completed(nod_domain::time::now());
                     store.save(&saved).await?;
                 } else if stale_terminal_rollout
                     && !pre_deploy_failed
                     && reports.iter().all(|host| host.result.is_settled())
                 {
-                    // A successful reconciliation where every host already
-                    // matches the desired state supersedes a stale terminal
-                    // Failed/Aborted rollout for the current revision/plan.
-                    // Incomplete rollouts were handled by `resume_state`
-                    // above and are never overwritten here.
                     let mut completed = GitOpsRolloutState::from_plan_after(
                         &gitops_plan,
                         saved_rollout.as_ref(),
@@ -1129,72 +1198,6 @@ impl SyncReconcilerUseCase {
                     store.save(&completed).await?;
                 }
             }
-        }
-        if changed_hosts.is_empty() {
-            if pre_deploy_failed {
-                // A declaration that cannot be evaluated is a failed cycle:
-                // the revision was not applied to every host that answered,
-                // and nothing was activated. Back off instead of claiming a
-                // fleet that was never reconciled.
-                let report = Self::pre_deployment_failure(
-                    &mut state,
-                    reports,
-                    head,
-                    Some(local_before),
-                    Some(computed_plan_hash),
-                    Some(gitops_plan.clone()),
-                    fetch_ms,
-                    evaluate_ms,
-                );
-                state_store.save(&state).await?;
-                self.notify(&report, options).await;
-                return Ok(report);
-            }
-            let settled = reports.iter().all(|host| host.result.is_settled());
-
-            // Discovery already happened, so refreshing stale verdicts costs a
-            // probe round, not another evaluation. The marker is created only
-            // from a complete, fresh observation.
-            let mut problems = Vec::new();
-            if !options.dry_run && (resume_state.is_some() || state.verification_is_due(now)) {
-                problems = VerifyFleetUseCase::new(self.ctx.clone())
-                    .observe_stale(&hosts, &mut state, now)
-                    .await?;
-                state.last_verification_at = Some(now);
-            }
-
-            state.last_attempt_rev = Some(head.clone());
-            state.record_deployed(head.clone());
-            // The marker has its own rule: every host that is not gone must be
-            // reachable and freshly healthy. `settled` counts a gone host as
-            // unreachable and would veto the marker forever.
-            let verified =
-                state.mark_verified_when_all_healthy(&head, &hosts, now, retry.gone_after_secs);
-            if verified {
-                state.record_success(head.clone());
-            }
-
-            let mut report = SyncReport {
-                revision: head,
-                previous_revision: Some(local_before),
-                applied: settled,
-                verified,
-                hosts: reports,
-                refused: None,
-                error: None,
-                backoff_secs: 0,
-                plan: Vec::new(),
-                plan_hash: Some(computed_plan_hash),
-                gitops_plan: Some(Box::new(gitops_plan.clone())),
-                fetch_ms,
-                evaluate_ms,
-                deploy_ms: None,
-                total_ms: Some(elapsed_ms(cycle_started)),
-            };
-            report.hosts.append(&mut problems);
-            state_store.save(&state).await?;
-            self.notify(&report, options).await;
-            return Ok(report);
         }
 
         if options.fail_fast && pre_deploy_failed {
@@ -1231,12 +1234,16 @@ impl SyncReconcilerUseCase {
             return Ok(report);
         }
 
-        state.begin_progress(
-            head.clone(),
-            changed_hosts.iter().map(|host| host.name.clone()).collect(),
-            now,
-        );
-        state_store.save(&state).await?;
+        if !changed_hosts.is_empty() {
+            state.begin_progress(
+                head.clone(),
+                changed_hosts.iter().map(|host| host.name.clone()).collect(),
+                now,
+            );
+            state_store.save(&state).await?;
+        } else {
+            state.last_attempt_rev = Some(head.clone());
+        }
 
         let rollout_state = resume_state.clone().unwrap_or_else(|| {
             GitOpsRolloutState::from_plan_after(
@@ -1245,14 +1252,22 @@ impl SyncReconcilerUseCase {
                 nod_domain::time::now(),
             )
         });
-        let rollout_recorder = rollout_store
-            .as_ref()
-            .map(|store| RolloutRecorder::new(rollout_state.clone(), Some(store.clone())));
-        if let Some(recorder) = &rollout_recorder {
+        let rollout_recorder = if (rollout_store.is_some() && !changed_hosts.is_empty())
+            || has_integration_nodes
+            || resume_state.is_some()
+        {
+            let recorder = RolloutRecorder::new(rollout_state, rollout_store.clone());
             if resume_state.is_none() {
                 recorder.save().await?;
             }
-        }
+            Some(recorder)
+        } else {
+            None
+        };
+        let integration_state_dir = self
+            .ctx
+            .state_dir()
+            .unwrap_or_else(|| self.ctx.system().state_dir());
         let permit_authority_epoch = gitops_plan
             .authority
             .authority_epoch
@@ -1271,76 +1286,170 @@ impl SyncReconcilerUseCase {
                 ),
             });
 
-        verify_distributed_summary(gitops_plan.distributed_build.as_ref(), &distributed)?;
-        let deployment = Self::deployment_options(options, cycle_id, &policy_constraints)?;
+        // Before-hosts integration nodes run before any host activation.
+        if let Some(recorder) = &rollout_recorder {
+            if let Some((name, detail)) = self
+                .execute_integration_phase(
+                    GitOpsIntegrationPhase::BeforeHosts,
+                    &gitops_plan,
+                    &integration_specs,
+                    recorder,
+                    &integration_state_dir,
+                )
+                .await?
+            {
+                let message = format!("integration `{name}` failed: {detail}");
+                recorder
+                    .skip_pending_integrations("not applied: rollout aborted")
+                    .await?;
+                if !changed_hosts.is_empty() {
+                    let timestamp = nod_domain::time::now();
+                    recorder
+                        .update(|saved| {
+                            for host in &changed_hosts {
+                                saved.set_host_state(
+                                    &host.name,
+                                    GitOpsHostRolloutState::Skipped,
+                                    None,
+                                    None,
+                                    Some(format!("not activated: {message}")),
+                                    None,
+                                    timestamp,
+                                );
+                            }
+                        })
+                        .await?;
+                }
+                for host in &changed_hosts {
+                    reports.push(
+                        SyncHostReport::new(host.name.clone(), SyncHostResult::Skipped)
+                            .with_detail(format!("not activated: {message}")),
+                    );
+                }
+                let integrations = recorder.snapshot().await.integrations;
+                recorder.mark_failed(message.clone()).await?;
+                let report = SyncReport {
+                    revision: head.clone(),
+                    previous_revision: Some(local_before),
+                    applied: false,
+                    verified: false,
+                    hosts: reports,
+                    refused: None,
+                    error: Some(message),
+                    backoff_secs: state.record_failure(now_secs(), head.clone()),
+                    plan: Vec::new(),
+                    plan_hash: Some(computed_plan_hash),
+                    gitops_plan: Some(Box::new(gitops_plan)),
+                    integrations,
+                    fetch_ms,
+                    evaluate_ms,
+                    deploy_ms: None,
+                    total_ms: Some(elapsed_ms(cycle_started)),
+                };
+                state_store.save(&state).await?;
+                self.notify(&report, options).await;
+                return Ok(report);
+            }
+        }
+
         let changed_names: Vec<String> =
             changed_hosts.iter().map(|host| host.name.clone()).collect();
-        let mut targets = Vec::with_capacity(changed_hosts.len());
-        for host in changed_hosts {
-            let declared = closures
-                .get(&host.name)
-                .cloned()
-                .expect("a changed host has a declared closure");
-            let resolved = resolved_by_target.remove(&host.name);
-            let placement = resolved
-                .as_ref()
-                .map(TargetBuildCandidates::primary_placement)
-                .unwrap_or(BuildPlacement::Local);
-            let candidates = resolved
-                .map(|resolved| resolved.candidates)
-                .unwrap_or_default();
-            let mut target = DeploymentTarget::new(host.clone(), Some(declared.clone()), placement)
-                .with_candidates(candidates);
-            if let Some(prepared) = distributed.target(&host.name) {
-                if prepared.status == nod_domain::gitops::GitOpsDistributedBuildStatus::Distributed
-                {
-                    let result = execute_gitops_distributed_target(
-                        &self.ctx,
-                        prepared,
-                        Some(&declared.out_path.display().to_string()),
-                    )
-                    .await;
-                    target = target.with_prebuilt(result);
-                }
-            }
-            targets.push(target);
-        }
-        let deploy_started = Instant::now();
-        let summary = DeployFleetUseCase::new(self.ctx.clone())
-            .execute_targets_with_rollout(targets, deployment, &build_source, rollout_ctx)
-            .await?;
-        let deploy_ms = Some(elapsed_ms(deploy_started));
-
         let mut failed = pre_deploy_failed;
         let mut gate_failure: Option<String> = None;
-        for outcome in &summary.outcomes {
-            let mapped = Self::map_outcome(outcome);
-            if mapped.result.is_failure() {
-                failed = true;
+        let mut integration_failure: Option<String> = None;
+        let mut deploy_ms = None;
+        if !changed_hosts.is_empty() {
+            verify_distributed_summary(gitops_plan.distributed_build.as_ref(), &distributed)?;
+            let deployment = Self::deployment_options(options, cycle_id, &policy_constraints)?;
+            let mut targets = Vec::with_capacity(changed_hosts.len());
+            for host in changed_hosts {
+                let declared = closures
+                    .get(&host.name)
+                    .cloned()
+                    .expect("a changed host has a declared closure");
+                let resolved = resolved_by_target.remove(&host.name);
+                let placement = resolved
+                    .as_ref()
+                    .map(TargetBuildCandidates::primary_placement)
+                    .unwrap_or(BuildPlacement::Local);
+                let candidates = resolved
+                    .map(|resolved| resolved.candidates)
+                    .unwrap_or_default();
+                let mut target =
+                    DeploymentTarget::new(host.clone(), Some(declared.clone()), placement)
+                        .with_candidates(candidates);
+                if let Some(prepared) = distributed.target(&host.name) {
+                    if prepared.status
+                        == nod_domain::gitops::GitOpsDistributedBuildStatus::Distributed
+                    {
+                        let result = execute_gitops_distributed_target(
+                            &self.ctx,
+                            prepared,
+                            Some(&declared.out_path.display().to_string()),
+                        )
+                        .await;
+                        target = target.with_prebuilt(result);
+                    }
+                }
+                targets.push(target);
             }
-            reports.push(mapped);
-        }
-        // A failed canary gate aborts promotion: the canary outcome stays
-        // reported as deployed (it is deliberately not rolled back), while
-        // every remaining changed host is reported as skipped.
-        if let Some(reason) = &summary.abort_reason {
-            failed = true;
-            gate_failure = Some(reason.clone());
-            for host in &changed_names {
-                if !summary
-                    .outcomes
-                    .iter()
-                    .any(|outcome| outcome.host_name == *host)
-                {
-                    reports.push(
-                        SyncHostReport::new(host.clone(), SyncHostResult::Skipped)
-                            .with_detail(format!("not promoted: {reason}")),
-                    );
+            let deploy_started = Instant::now();
+            let summary = DeployFleetUseCase::new(self.ctx.clone())
+                .execute_targets_with_rollout(targets, deployment, &build_source, rollout_ctx)
+                .await?;
+            deploy_ms = Some(elapsed_ms(deploy_started));
+
+            for outcome in &summary.outcomes {
+                let mapped = Self::map_outcome(outcome);
+                if mapped.result.is_failure() {
+                    failed = true;
+                }
+                reports.push(mapped);
+            }
+            if let Some(reason) = &summary.abort_reason {
+                failed = true;
+                gate_failure = Some(reason.clone());
+                for host in &changed_names {
+                    if !summary
+                        .outcomes
+                        .iter()
+                        .any(|outcome| outcome.host_name == *host)
+                    {
+                        reports.push(
+                            SyncHostReport::new(host.clone(), SyncHostResult::Skipped)
+                                .with_detail(format!("not promoted: {reason}")),
+                        );
+                    }
                 }
             }
         }
 
         let settled = reports.iter().all(|host| host.result.is_settled());
+        if let Some(recorder) = &rollout_recorder {
+            if !failed && settled {
+                if let Some((name, detail)) = self
+                    .execute_integration_phase(
+                        GitOpsIntegrationPhase::AfterHosts,
+                        &gitops_plan,
+                        &integration_specs,
+                        recorder,
+                        &integration_state_dir,
+                    )
+                    .await?
+                {
+                    let message = format!("integration `{name}` failed: {detail}");
+                    integration_failure = Some(message.clone());
+                    recorder
+                        .skip_pending_integrations("not applied: rollout aborted")
+                        .await?;
+                    failed = true;
+                }
+            } else if has_integration_nodes {
+                recorder
+                    .skip_pending_integrations("not applied: host rollout did not succeed")
+                    .await?;
+            }
+        }
         let applied = settled && !failed;
         for report in &reports {
             if let Some(verdict) = &report.health {
@@ -1358,6 +1467,10 @@ impl SyncReconcilerUseCase {
             state.last_verification_at = Some(now);
         }
 
+        let integrations = match &rollout_recorder {
+            Some(recorder) => recorder.snapshot().await.integrations,
+            None => preview_integration_states(&gitops_plan),
+        };
         let mut report = SyncReport {
             revision: head.clone(),
             previous_revision: Some(local_before),
@@ -1370,6 +1483,7 @@ impl SyncReconcilerUseCase {
             plan: Vec::new(),
             plan_hash: Some(computed_plan_hash),
             gitops_plan: Some(Box::new(gitops_plan)),
+            integrations,
             fetch_ms,
             evaluate_ms,
             deploy_ms,
@@ -1378,7 +1492,7 @@ impl SyncReconcilerUseCase {
 
         if failed {
             report.backoff_secs = state.record_failure(now_secs(), head.clone());
-            report.error = Some(gate_failure.unwrap_or_else(|| {
+            report.error = Some(integration_failure.or(gate_failure).unwrap_or_else(|| {
                 format!(
                     "{} host(s) failed",
                     report
@@ -1419,6 +1533,117 @@ impl SyncReconcilerUseCase {
         self.notify(&report, options).await;
 
         Ok(report)
+    }
+
+    /// Runs one phase of rollout-coupled integration nodes in dependency order.
+    ///
+    /// Returns `Some((name, detail))` when an `abort`-policy node failed and the
+    /// rollout must stop before the next phase or host activation.
+    async fn execute_integration_phase(
+        &self,
+        phase: GitOpsIntegrationPhase,
+        plan: &GitOpsPlan,
+        specs: &std::collections::BTreeMap<String, ResolvedIntegration>,
+        recorder: &RolloutRecorder,
+        state_dir: &Path,
+    ) -> Result<Option<(String, String)>, NodError> {
+        let ordered = ordered_integration_nodes(plan, phase)?;
+        let state = recorder.snapshot().await;
+        for name in ordered {
+            if state.integrations.get(&name).is_some_and(|entry| {
+                matches!(
+                    entry.state,
+                    GitOpsIntegrationRolloutState::Succeeded
+                        | GitOpsIntegrationRolloutState::Skipped
+                )
+            }) {
+                continue;
+            }
+            let Some(node) = plan.integrations.iter().find(|node| node.name == name) else {
+                continue;
+            };
+            recorder.start_integration(&name).await?;
+            if let Some(sink) = self.ctx.event_sink() {
+                sink.emit(Event::IntegrationStarted {
+                    integration: name.clone(),
+                    revision: Some(plan.revision.clone()),
+                });
+            }
+            let Some(spec) = specs.get(&name) else {
+                let detail = "declaration missing from the pinned rollout snapshot".to_string();
+                recorder
+                    .finish_integration(
+                        &name,
+                        GitOpsIntegrationRolloutState::Failed,
+                        None,
+                        Some(detail.clone()),
+                        0,
+                        0,
+                    )
+                    .await?;
+                if let Some(sink) = self.ctx.event_sink() {
+                    sink.emit(Event::IntegrationFinished {
+                        integration: name.clone(),
+                        outcome: nod_domain::control::IntegrationRunOutcome::Failed,
+                        detail: Some(detail.clone()),
+                        revision: Some(plan.revision.clone()),
+                        plan_hash: None,
+                    });
+                }
+                if node.failure_policy == nod_domain::provider::IntegrationFailurePolicy::Abort {
+                    return Ok(Some((name, detail)));
+                }
+                continue;
+            };
+            let result = execute_integration(&self.ctx, spec, state_dir, &plan.revision).await;
+            let apply_false_changes = !spec.apply && result.planned > 0;
+            let failed = matches!(
+                result.outcome,
+                nod_domain::control::IntegrationRunOutcome::Failed
+                    | nod_domain::control::IntegrationRunOutcome::Refused
+                    | nod_domain::control::IntegrationRunOutcome::Deferred
+            ) || result.error.is_some()
+                || apply_false_changes;
+            let detail = if apply_false_changes {
+                Some(format!("apply=false: {} change(s) planned", result.planned))
+            } else {
+                result.error.clone().or_else(|| result.detail.clone())
+            };
+            let node_state = if failed {
+                GitOpsIntegrationRolloutState::Failed
+            } else {
+                GitOpsIntegrationRolloutState::Succeeded
+            };
+            let plan_hash = (!result.plan_hash.is_empty()).then(|| result.plan_hash.clone());
+            recorder
+                .finish_integration(
+                    &name,
+                    node_state,
+                    plan_hash.clone(),
+                    detail.clone(),
+                    result.applied,
+                    result.planned,
+                )
+                .await?;
+            if let Some(sink) = self.ctx.event_sink() {
+                sink.emit(Event::IntegrationFinished {
+                    integration: name.clone(),
+                    outcome: result.outcome,
+                    detail: detail.clone(),
+                    revision: Some(plan.revision.clone()),
+                    plan_hash: plan_hash.clone(),
+                });
+            }
+            if failed
+                && node.failure_policy == nod_domain::provider::IntegrationFailurePolicy::Abort
+            {
+                return Ok(Some((
+                    name,
+                    detail.unwrap_or_else(|| "integration node failed".to_string()),
+                )));
+            }
+        }
+        Ok(None)
     }
 
     /// Builds the deployment policy from the sync options and policy
@@ -1485,6 +1710,7 @@ impl SyncReconcilerUseCase {
             plan: Vec::new(),
             plan_hash,
             gitops_plan: gitops_plan.map(Box::new),
+            integrations: Default::default(),
             fetch_ms,
             evaluate_ms,
             deploy_ms: None,
@@ -1630,6 +1856,73 @@ impl SyncReconcilerUseCase {
             }
         }
     }
+}
+
+fn preview_integration_states(
+    plan: &GitOpsPlan,
+) -> std::collections::BTreeMap<String, nod_domain::rollout::GitOpsIntegrationRollout> {
+    let timestamp = nod_domain::time::now();
+    plan.integrations
+        .iter()
+        .map(|node| {
+            (
+                node.name.clone(),
+                nod_domain::rollout::GitOpsIntegrationRollout {
+                    name: node.name.clone(),
+                    phase: node.phase,
+                    state: GitOpsIntegrationRolloutState::Skipped,
+                    revision: node.revision.clone(),
+                    plan_hash: None,
+                    failure_policy: node.failure_policy,
+                    detail: Some("not applied during preview".to_string()),
+                    started_at: None,
+                    finished_at: None,
+                    updated_at: Some(timestamp),
+                    applied: 0,
+                    planned: 0,
+                },
+            )
+        })
+        .collect()
+}
+
+fn ordered_integration_nodes(
+    plan: &GitOpsPlan,
+    phase: GitOpsIntegrationPhase,
+) -> Result<Vec<String>, NodError> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let nodes: BTreeMap<&str, &GitOpsIntegrationNode> = plan
+        .integrations
+        .iter()
+        .map(|node| (node.name.as_str(), node))
+        .collect();
+    let mut remaining: BTreeSet<&str> = nodes
+        .values()
+        .filter(|node| node.phase == phase)
+        .map(|node| node.name.as_str())
+        .collect();
+    let mut done: BTreeSet<&str> = BTreeSet::new();
+    let mut ordered = Vec::new();
+    while !remaining.is_empty() {
+        let next = remaining.iter().copied().find(|name| {
+            nodes[*name].depends_on.iter().all(|dep| {
+                let Some(dependency) = nodes.get(dep.as_str()) else {
+                    return true;
+                };
+                dependency.phase != phase || done.contains(dep.as_str())
+            })
+        });
+        let Some(next) = next else {
+            return Err(NodError::gitops(
+                "gitops.plan_invalid",
+                format!("integration dependency cycle in the {phase:?} phase"),
+            ));
+        };
+        remaining.remove(next);
+        done.insert(next);
+        ordered.push(next.to_string());
+    }
+    Ok(ordered)
 }
 
 #[cfg(test)]
@@ -4102,5 +4395,794 @@ effect = "deny"
             matches!(error, NodError::GitOps { ref code, .. } if code == "gitops.cross_scope_dependency"),
             "{error:?}"
         );
+    }
+
+    use nod_domain::desired::{Desired, DesiredSource};
+    use nod_domain::ownership::Ownership;
+    use nod_domain::ports::integration_runtime::{
+        IntegrationDeclaration, IntegrationDeclarationPort, IntegrationStatePort,
+        ProviderFactoryPort, ProviderSessionPort,
+    };
+    use nod_domain::ports::sync_lock::LockGuard;
+    use nod_domain::ports::system::SystemPort;
+    use nod_domain::provider::{
+        AppliedChange, ApplyResponse, Change, DesiredResource, Handshake, IntegrationFailurePolicy,
+        IntegrationOrder, ObserveResponse, ObservedResource, OwnershipMode, PlanResponse,
+        RollbackPlan,
+    };
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+
+    fn inline_declaration(
+        name: &str,
+        order: IntegrationOrder,
+        apply: bool,
+        failure_policy: IntegrationFailurePolicy,
+        runs_on: Option<&str>,
+        depends_on: &[&str],
+    ) -> IntegrationDeclaration {
+        IntegrationDeclaration {
+            name: name.to_string(),
+            command: PathBuf::from(format!("/fake/{name}")),
+            settings: serde_json::json!({}),
+            desired: Some(DesiredSource::Inline(Desired {
+                resources: vec![DesiredResource {
+                    kind: "test.record".into(),
+                    id: format!("item-{name}"),
+                    attributes: serde_json::json!({"value": name}),
+                }],
+                absent: Vec::new(),
+                derive: Vec::new(),
+            })),
+            apply,
+            interval_secs: 300,
+            timeout_secs: 5,
+            order,
+            env: Vec::new(),
+            env_files: Vec::new(),
+            policy: nod_domain::policy::Policy::default(),
+            depends_on: depends_on.iter().map(|value| value.to_string()).collect(),
+            failure_policy,
+            runs_on: runs_on.map(str::to_string),
+        }
+    }
+
+    struct FixedSystem {
+        hostname: String,
+    }
+
+    impl SystemPort for FixedSystem {
+        fn hostname(&self) -> String {
+            self.hostname.clone()
+        }
+        fn state_dir(&self) -> PathBuf {
+            PathBuf::from("/tmp/nod-test-state")
+        }
+        fn daemon_socket(&self) -> String {
+            "/tmp/nod-test.sock".to_string()
+        }
+    }
+
+    struct PinnedDeclarations {
+        declarations: StdMutex<Vec<IntegrationDeclaration>>,
+        paths: StdMutex<Vec<PathBuf>>,
+    }
+
+    impl PinnedDeclarations {
+        fn new(declarations: Vec<IntegrationDeclaration>) -> Arc<Self> {
+            Arc::new(Self {
+                declarations: StdMutex::new(declarations),
+                paths: StdMutex::new(Vec::new()),
+            })
+        }
+        fn paths(&self) -> Vec<PathBuf> {
+            self.paths.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl IntegrationDeclarationPort for PinnedDeclarations {
+        async fn declarations(
+            &self,
+            flake_path: &Path,
+            _config: Option<&Path>,
+        ) -> Result<Vec<IntegrationDeclaration>, NodError> {
+            self.paths.lock().unwrap().push(flake_path.to_path_buf());
+            Ok(self.declarations.lock().unwrap().clone())
+        }
+        fn resolve_desired(&self, source: &DesiredSource) -> Result<Desired, NodError> {
+            match source {
+                DesiredSource::Inline(desired) => Ok(desired.clone()),
+                DesiredSource::Path(path) => {
+                    let raw = std::fs::read_to_string(path).map_err(|error| {
+                        NodError::config(format!("cannot read {}: {error}", path.display()))
+                    })?;
+                    nod_domain::desired::parse(&raw)
+                }
+            }
+        }
+    }
+
+    struct RecordingIntegrationState {
+        plans: StdMutex<Vec<RollbackPlan>>,
+    }
+
+    impl RecordingIntegrationState {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                plans: StdMutex::new(Vec::new()),
+            })
+        }
+        fn plans(&self) -> Vec<RollbackPlan> {
+            self.plans.lock().unwrap().clone()
+        }
+    }
+
+    impl IntegrationStatePort for RecordingIntegrationState {
+        fn load_ownership(&self, _: &Path, integration: &str) -> Result<Ownership, NodError> {
+            Ok(Ownership {
+                integration: integration.to_string(),
+                ..Default::default()
+            })
+        }
+        fn save_ownership(&self, _: &Path, _: &Ownership) -> Result<(), NodError> {
+            Ok(())
+        }
+        fn save_plan(&self, _: &Path, plan: &RollbackPlan) -> Result<(), NodError> {
+            self.plans.lock().unwrap().push(plan.clone());
+            Ok(())
+        }
+        fn load_plan(&self, _: &Path, _: &str) -> Result<Option<RollbackPlan>, NodError> {
+            Ok(None)
+        }
+        fn clear_plan(&self, _: &Path, _: &str) -> Result<(), NodError> {
+            Ok(())
+        }
+        fn acquire_lock(&self, _: &Path, _: &str) -> Result<LockGuard, NodError> {
+            Ok(Box::new(()))
+        }
+    }
+
+    struct ScriptedProvider {
+        log: Arc<StdMutex<Vec<String>>>,
+        fail_names: Vec<String>,
+        state: Arc<StdMutex<HashMap<String, HashMap<String, DesiredResource>>>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(log: Arc<StdMutex<Vec<String>>>) -> Arc<Self> {
+            Arc::new(Self {
+                log,
+                fail_names: Vec::new(),
+                state: Arc::new(StdMutex::new(HashMap::new())),
+            })
+        }
+        fn failing(log: Arc<StdMutex<Vec<String>>>, names: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                log,
+                fail_names: names.iter().map(|value| value.to_string()).collect(),
+                state: Arc::new(StdMutex::new(HashMap::new())),
+            })
+        }
+    }
+
+    struct ScriptedSession {
+        name: String,
+        handshake: Handshake,
+        state: Arc<StdMutex<HashMap<String, HashMap<String, DesiredResource>>>>,
+    }
+
+    #[async_trait]
+    impl ProviderFactoryPort for ScriptedProvider {
+        async fn open(
+            &self,
+            command: &Path,
+            _timeout: std::time::Duration,
+            _env: &[String],
+            _env_files: &[PathBuf],
+        ) -> Result<Box<dyn ProviderSessionPort>, NodError> {
+            let name = command
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            self.log.lock().unwrap().push(format!("open:{name}"));
+            if self.fail_names.contains(&name) {
+                return Err(NodError::provider(format!(
+                    "scripted provider failure for `{name}`"
+                )));
+            }
+            Ok(Box::new(ScriptedSession {
+                name,
+                handshake: Handshake {
+                    provider: "fake".into(),
+                    version: "0.1.0".into(),
+                    protocol: nod_domain::provider::PROTOCOL_VERSION,
+                    kinds: Vec::new(),
+                    operations: Vec::new(),
+                    required_permissions: Vec::new(),
+                    ownership: OwnershipMode::Marker,
+                    settings_schema: serde_json::json!({}),
+                },
+                state: self.state.clone(),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl ProviderSessionPort for ScriptedSession {
+        fn handshake(&self) -> &Handshake {
+            &self.handshake
+        }
+        async fn observe(
+            &mut self,
+            _settings: &serde_json::Value,
+        ) -> Result<ObserveResponse, NodError> {
+            let resources = self
+                .state
+                .lock()
+                .unwrap()
+                .get(&self.name)
+                .map(|entries| {
+                    entries
+                        .values()
+                        .map(|resource| ObservedResource {
+                            kind: resource.kind.clone(),
+                            id: resource.id.clone(),
+                            attributes: resource.attributes.clone(),
+                            owned: true,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(ObserveResponse {
+                resources,
+                conditions: Vec::new(),
+            })
+        }
+        async fn plan(
+            &mut self,
+            _settings: &serde_json::Value,
+            desired: &[DesiredResource],
+            observed: &[ObservedResource],
+        ) -> Result<PlanResponse, NodError> {
+            let mut changes = Vec::new();
+            let mut wanted_ids = std::collections::BTreeSet::new();
+            for want in desired {
+                wanted_ids.insert((want.kind.clone(), want.id.clone()));
+                match observed
+                    .iter()
+                    .find(|entry| entry.kind == want.kind && entry.id == want.id)
+                {
+                    None => changes.push(Change {
+                        kind: nod_domain::provider::ChangeKind::Create,
+                        owned: true,
+                        destructive: false,
+                        resource: want.clone(),
+                        expected: None,
+                    }),
+                    Some(current) if current.attributes != want.attributes => {
+                        changes.push(Change {
+                            kind: nod_domain::provider::ChangeKind::Update,
+                            owned: true,
+                            destructive: false,
+                            resource: want.clone(),
+                            expected: None,
+                        })
+                    }
+                    Some(_) => {}
+                }
+            }
+            for current in observed {
+                if !wanted_ids.contains(&(current.kind.clone(), current.id.clone())) {
+                    changes.push(Change {
+                        kind: nod_domain::provider::ChangeKind::Delete,
+                        owned: current.owned,
+                        destructive: true,
+                        resource: DesiredResource {
+                            kind: current.kind.clone(),
+                            id: current.id.clone(),
+                            attributes: current.attributes.clone(),
+                        },
+                        expected: None,
+                    });
+                }
+            }
+            Ok(PlanResponse {
+                changes,
+                conditions: Vec::new(),
+            })
+        }
+        async fn apply(
+            &mut self,
+            _settings: &serde_json::Value,
+            changes: &[Change],
+        ) -> Result<ApplyResponse, NodError> {
+            let mut applied = Vec::new();
+            for change in changes {
+                let mut state = self.state.lock().unwrap();
+                let entries = state.entry(self.name.clone()).or_default();
+                match change.kind {
+                    nod_domain::provider::ChangeKind::Create
+                    | nod_domain::provider::ChangeKind::Update => {
+                        entries.insert(change.resource.id.clone(), change.resource.clone());
+                    }
+                    nod_domain::provider::ChangeKind::Delete => {
+                        entries.remove(&change.resource.id);
+                    }
+                }
+                applied.push(AppliedChange {
+                    kind: change.resource.kind.clone(),
+                    id: change.resource.id.clone(),
+                    ok: true,
+                    message: String::new(),
+                    error: None,
+                });
+            }
+            Ok(ApplyResponse {
+                applied,
+                conditions: Vec::new(),
+            })
+        }
+        async fn invoke_operation(
+            &mut self,
+            _operation: &str,
+            _settings: &serde_json::Value,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, NodError> {
+            Err(NodError::provider("unsupported"))
+        }
+    }
+
+    struct RolloutEvaluator {
+        hosts: Vec<HostEntity>,
+    }
+
+    #[async_trait]
+    impl EvaluatorPort for RolloutEvaluator {
+        async fn discover_hosts(&self, _: &Path, _: bool) -> Result<Vec<HostEntity>, NodError> {
+            Ok(self.hosts.clone())
+        }
+        async fn build_toplevel<'a>(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<String>,
+            _: Option<&'a BuilderHost>,
+            _: bool,
+        ) -> Result<PathBuf, NodError> {
+            Ok(PathBuf::from("/nix/store/new"))
+        }
+        async fn resolve_source_snapshot(
+            &self,
+            _: &Path,
+            fallback_revision: &str,
+        ) -> Result<nod_domain::gitops::SourceSnapshot, NodError> {
+            Ok(nod_domain::gitops::SourceSnapshot {
+                revision: fallback_revision.to_string(),
+                source_path: PathBuf::from("/nix/store/pinned-source"),
+                digest: Some("sha256:pinned".into()),
+                pinned: true,
+            })
+        }
+        async fn resolve_closures(
+            &self,
+            _: &Path,
+            requests: &[ClosureRequest],
+            _: bool,
+        ) -> Result<Vec<TargetResult<DeclaredClosure>>, NodError> {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/new.drv"),
+                        out_path: PathBuf::from("/nix/store/new"),
+                    }),
+                })
+                .collect())
+        }
+        async fn realize_closures<'a>(
+            &self,
+            _: &Path,
+            requests: &[ClosureRequest],
+            _: Option<&'a BuilderHost>,
+            _: bool,
+        ) -> Result<Vec<TargetResult<RealizedClosure>>, NodError> {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(RealizedClosure {
+                        target: request.target.clone(),
+                        path: PathBuf::from("/nix/store/new"),
+                        provenance: None,
+                    }),
+                })
+                .collect())
+        }
+    }
+
+    struct OrderDeployer {
+        log: Arc<StdMutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl DeployerPort for OrderDeployer {
+        async fn check_reachability(&self, _: &HostEntity) -> Result<bool, NodError> {
+            Ok(true)
+        }
+        async fn current_closure(&self, _: &HostEntity) -> Result<Option<PathBuf>, NodError> {
+            Ok(Some(PathBuf::from("/nix/store/old")))
+        }
+        async fn deploy_and_activate(
+            &self,
+            host: &HostEntity,
+            _: &Path,
+            _: &str,
+            _: bool,
+        ) -> Result<DeploymentReport, NodError> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("deploy:{}", host.name));
+            Ok(DeploymentReport::healthy())
+        }
+        async fn rollback(&self, _: &HostEntity) -> Result<(), NodError> {
+            Ok(())
+        }
+    }
+
+    struct IntegrationRolloutHarness {
+        report: SyncReport,
+        rollout: Option<GitOpsRolloutState>,
+        log: Arc<StdMutex<Vec<String>>>,
+        declarations: Arc<PinnedDeclarations>,
+        provider: Arc<ScriptedProvider>,
+        integration_state: Arc<RecordingIntegrationState>,
+    }
+
+    async fn run_integration_rollout(
+        declarations: Vec<IntegrationDeclaration>,
+        hostname: &str,
+        dry_run: bool,
+        fail_names: &[&str],
+    ) -> IntegrationRolloutHarness {
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let declarations_port = PinnedDeclarations::new(declarations);
+        let provider = if fail_names.is_empty() {
+            ScriptedProvider::new(log.clone())
+        } else {
+            ScriptedProvider::failing(log.clone(), fail_names)
+        };
+        let integration_state = RecordingIntegrationState::new();
+        let rollout_store = MemoryRolloutStore::new(None);
+
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("aaa".into()));
+        let state = SyncState::new("origin/main", "main");
+        let mut sync_store = MockState::new();
+        sync_store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        sync_store.expect_save().returning(|_| Ok(()));
+        let evaluator = Arc::new(RolloutEvaluator {
+            hosts: vec![HostEntity::new("self", "self", true)],
+        });
+        let deployer = Arc::new(OrderDeployer { log: log.clone() });
+        let ctx = Arc::new(
+            AppContext::new(evaluator, deployer.clone(), deployer)
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(sync_store))
+                .with_integration_declarations(declarations_port.clone())
+                .with_integration_state(integration_state.clone())
+                .with_provider_factory(provider.clone())
+                .with_gitops_rollout(rollout_store.clone())
+                .with_system(Arc::new(FixedSystem {
+                    hostname: hostname.to_string(),
+                })),
+        );
+        let options = SyncOptions {
+            targets: vec!["self".into()],
+            strategy: RolloutStrategy::All,
+            dry_run,
+            ..Default::default()
+        };
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async {
+                Ok(vec![HostEntity::new("self", "self", true)])
+            })
+            .await
+            .unwrap();
+        let rollout = rollout_store.get();
+        IntegrationRolloutHarness {
+            report,
+            rollout,
+            log,
+            declarations: declarations_port,
+            provider,
+            integration_state,
+        }
+    }
+
+    #[tokio::test]
+    async fn rollout_plan_uses_pinned_snapshot_filters_hosts_and_hashes_graph() {
+        let decl_a = inline_declaration(
+            "before-a",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            Some("node-a"),
+            &["before-z"],
+        );
+        let decl_z = inline_declaration(
+            "before-z",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let decl_independent = inline_declaration(
+            "indep",
+            IntegrationOrder::Independent,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let decl_other = inline_declaration(
+            "other",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            Some("other-host"),
+            &[],
+        );
+        let run = run_integration_rollout(
+            vec![decl_a.clone(), decl_z.clone(), decl_independent, decl_other],
+            "node-a",
+            true,
+            &[],
+        )
+        .await;
+        assert_eq!(
+            run.declarations.paths(),
+            vec![PathBuf::from("/nix/store/pinned-source")]
+        );
+        let plan = run.report.gitops_plan.as_ref().unwrap();
+        let names: Vec<&str> = plan
+            .integrations
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["before-a", "before-z"]);
+        assert_eq!(plan.integrations[0].revision, "aaa");
+        assert!(plan.integrations[0]
+            .declaration_digest
+            .starts_with("sha256:"));
+        assert_eq!(
+            plan.integrations[0].depends_on,
+            vec!["before-z".to_string()]
+        );
+        assert_eq!(
+            plan.integrations[0].phase,
+            GitOpsIntegrationPhase::BeforeHosts
+        );
+        assert!(run.provider.log.lock().unwrap().is_empty());
+        let preview = run.report.integrations.get("before-a").unwrap();
+        assert_eq!(preview.state, GitOpsIntegrationRolloutState::Skipped);
+        assert!(preview.detail.as_deref().unwrap().contains("preview"));
+        assert!(run.rollout.is_none());
+        assert!(run.report.plan_hash.is_some());
+
+        let changed = inline_declaration(
+            "before-a",
+            IntegrationOrder::BeforeHosts,
+            false,
+            IntegrationFailurePolicy::Abort,
+            Some("node-a"),
+            &["before-z"],
+        );
+        let run_changed =
+            run_integration_rollout(vec![changed, decl_z.clone()], "node-a", true, &[]).await;
+        let plan_changed = run_changed.report.gitops_plan.as_ref().unwrap();
+        assert_ne!(plan.plan_hash, plan_changed.plan_hash);
+    }
+
+    #[tokio::test]
+    async fn rollout_runs_before_then_hosts_then_after_in_dependency_order() {
+        let before_z = inline_declaration(
+            "before-z",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let before_a = inline_declaration(
+            "before-a",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &["before-z"],
+        );
+        let after = inline_declaration(
+            "after",
+            IntegrationOrder::AfterHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let run =
+            run_integration_rollout(vec![after, before_a, before_z], "node-a", false, &[]).await;
+        assert!(run.report.applied, "{:?}", run.report);
+        let log = run.log.lock().unwrap().clone();
+        let position = |entry: &str| log.iter().position(|value| value == entry).unwrap();
+        assert!(position("open:before-z") < position("open:before-a"));
+        assert!(position("open:before-a") < position("deploy:self"));
+        assert!(position("deploy:self") < position("open:after"));
+        let rollout = run.rollout.expect("rollout state");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(
+            rollout.integrations["after"].state,
+            GitOpsIntegrationRolloutState::Succeeded
+        );
+        assert_eq!(rollout.integrations["after"].revision, "aaa");
+        assert!(rollout.integrations["after"].plan_hash.is_some());
+        let plans = run.integration_state.plans();
+        assert!(!plans.is_empty());
+        assert!(plans
+            .iter()
+            .all(|plan| plan.revision.as_deref() == Some("aaa")));
+    }
+
+    #[tokio::test]
+    async fn before_hosts_abort_skips_host_activation_and_fails_rollout() {
+        let declaration = inline_declaration(
+            "fail-before",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let run =
+            run_integration_rollout(vec![declaration], "node-a", false, &["fail-before"]).await;
+        assert!(!run.report.applied);
+        assert!(!run.report.verified);
+        assert!(run
+            .report
+            .error
+            .as_deref()
+            .is_some_and(|detail| detail.contains("fail-before")));
+        assert!(!run
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.starts_with("deploy:")));
+        assert!(run
+            .report
+            .hosts
+            .iter()
+            .any(|host| host.result == SyncHostResult::Skipped));
+        let rollout = run.rollout.expect("failed rollout state");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Failed);
+        assert_eq!(
+            rollout.integrations["fail-before"].state,
+            GitOpsIntegrationRolloutState::Failed
+        );
+        assert_eq!(rollout.hosts["self"].state, GitOpsHostRolloutState::Skipped);
+        assert!(rollout
+            .last_error
+            .as_deref()
+            .is_some_and(|detail| detail.contains("fail-before")));
+    }
+
+    #[tokio::test]
+    async fn before_hosts_continue_records_failure_and_deploys_hosts() {
+        let declaration = inline_declaration(
+            "fail-before",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Continue,
+            None,
+            &[],
+        );
+        let run =
+            run_integration_rollout(vec![declaration], "node-a", false, &["fail-before"]).await;
+        assert!(run.report.applied, "{:?}", run.report);
+        assert!(run
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == "deploy:self"));
+        assert_eq!(
+            run.report.integrations["fail-before"].state,
+            GitOpsIntegrationRolloutState::Failed
+        );
+        let rollout = run.rollout.expect("rollout state");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(
+            rollout.integrations["fail-before"].state,
+            GitOpsIntegrationRolloutState::Failed
+        );
+        assert!(rollout.integrations["fail-before"]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("fail-before")));
+    }
+
+    #[tokio::test]
+    async fn after_hosts_abort_fails_rollout_after_host_deployment() {
+        let declaration = inline_declaration(
+            "fail-after",
+            IntegrationOrder::AfterHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let run =
+            run_integration_rollout(vec![declaration], "node-a", false, &["fail-after"]).await;
+        assert!(!run.report.applied);
+        assert!(run
+            .report
+            .error
+            .as_deref()
+            .is_some_and(|detail| detail.contains("fail-after")));
+        assert!(run
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == "deploy:self"));
+        let rollout = run.rollout.expect("rollout state");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Failed);
+        assert_eq!(
+            rollout.integrations["fail-after"].state,
+            GitOpsIntegrationRolloutState::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_false_node_with_planned_changes_fails_before_host_activation() {
+        let declaration = inline_declaration(
+            "plan-only",
+            IntegrationOrder::BeforeHosts,
+            false,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let run = run_integration_rollout(vec![declaration], "node-a", false, &[]).await;
+        assert!(!run.report.applied);
+        assert!(run
+            .report
+            .error
+            .as_deref()
+            .is_some_and(|detail| detail.contains("apply=false")));
+        assert!(!run
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.starts_with("deploy:")));
+        let rollout = run.rollout.expect("rollout state");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Failed);
+        assert_eq!(
+            rollout.integrations["plan-only"].state,
+            GitOpsIntegrationRolloutState::Failed
+        );
+        assert_eq!(rollout.integrations["plan-only"].planned, 1);
+        assert_eq!(rollout.integrations["plan-only"].applied, 0);
     }
 }

@@ -157,6 +157,7 @@ mod tests {
                 },
                 expected: None,
             }],
+            revision: None,
         }
     }
 

@@ -262,6 +262,12 @@ pub struct TomlIntegration {
     /// Other integrations that must reconcile before this one (ADR-088).
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// What a rollout-coupled integration failure does to the rollout.
+    #[serde(default)]
+    pub failure_policy: Option<nod_domain::provider::IntegrationFailurePolicy>,
+    /// Explicit host placement; absent schedules on every host.
+    #[serde(default)]
+    pub runs_on: Option<String>,
 }
 
 /// Config store backed by a local `.nod.toml` discovered bottom-up from the
@@ -657,12 +663,17 @@ mod tests {
         let dir = tempdir().unwrap();
         write_toml(
             dir.path(),
-            "[integrations.example]\ncommand = \"/bin/true\"\nenv_files = [\"secrets.env\"]\ndepends_on = [\"base\"]\n",
+            "[integrations.base]\ncommand = \"/bin/true\"\norder = \"before-hosts\"\n\n[integrations.example]\ncommand = \"/bin/true\"\norder = \"after-hosts\"\nfailure_policy = \"continue\"\nruns_on = \"node-a\"\nenv_files = [\"secrets.env\"]\ndepends_on = [\"base\"]\n",
         );
         let config = store(dir.path());
         let integration = config.integration("example").expect("declared integration");
         assert_eq!(integration.env_files, vec![PathBuf::from("secrets.env")]);
         assert_eq!(integration.depends_on, vec!["base".to_string()]);
+        assert_eq!(
+            integration.failure_policy,
+            Some(nod_domain::provider::IntegrationFailurePolicy::Continue)
+        );
+        assert_eq!(integration.runs_on.as_deref(), Some("node-a"));
     }
 
     #[test]

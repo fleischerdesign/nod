@@ -52,6 +52,8 @@ impl IntegrationDeclarationPort for FleetIntegrationDeclarations {
                 env_files: integration.env_files,
                 policy: integration.policy.unwrap_or_default(),
                 depends_on: integration.depends_on,
+                failure_policy: integration.failure_policy.unwrap_or_default(),
+                runs_on: integration.runs_on,
             })
             .collect();
         declarations.sort_by(|left, right| left.name.cmp(&right.name));
@@ -175,10 +177,14 @@ desired = "missing.json"
             r#"
 [integrations.zeta]
 command = "/bin/true"
+order = "before-hosts"
 
 [integrations.alpha]
 command = "/bin/true"
+order = "after-hosts"
 depends_on = ["zeta"]
+failure_policy = "continue"
+runs_on = "self-host"
 "#,
         )
         .unwrap();
@@ -193,12 +199,18 @@ depends_on = ["zeta"]
             .collect();
         assert_eq!(names, vec!["alpha", "zeta"]);
         assert_eq!(declarations[0].depends_on, vec!["zeta".to_string()]);
+        assert_eq!(
+            declarations[0].failure_policy,
+            nod_domain::provider::IntegrationFailurePolicy::Continue
+        );
+        assert_eq!(declarations[0].runs_on.as_deref(), Some("self-host"));
 
         std::fs::write(
             &config,
             r#"
 [integrations.alpha]
 command = "/bin/true"
+order = "before-hosts"
 depends_on = ["missing"]
 "#,
         )

@@ -223,6 +223,21 @@ fn render(status: &SyncStatus) {
                     .dimmed()
             );
         }
+        for node in rollout.integrations.values() {
+            println!(
+                "    integration {} {:?} {:?} rev {} plan {}{}",
+                node.name.bold(),
+                node.phase,
+                node.state,
+                short(&node.revision),
+                node.plan_hash.as_deref().map(short).unwrap_or("-"),
+                node.detail
+                    .as_ref()
+                    .map(|detail| format!(" — {detail}"))
+                    .unwrap_or_default()
+                    .dimmed()
+            );
+        }
     }
     if let Some(pull) = &status.pull {
         println!(

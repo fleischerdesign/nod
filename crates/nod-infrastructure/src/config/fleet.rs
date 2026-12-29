@@ -13,6 +13,7 @@ use tokio::process::Command;
 use crate::config::toml_config::{TomlConfigStore, TomlIntegration};
 use nod_domain::desired::{self, Desired, DesiredSource};
 use nod_domain::errors::NodError;
+use nod_domain::provider::IntegrationOrder;
 
 /// The schema version this binary understands for the `nod` flake output.
 const SCHEMA: u32 = 2;
@@ -78,14 +79,43 @@ pub async fn load(flake_path: &Path, store: &TomlConfigStore) -> Result<Fleet, N
     Ok(fleet)
 }
 
-/// Rejects unknown `depends_on` names and dependency cycles.
+/// Rejects unknown `depends_on` names, dependency cycles and phase violations.
 fn validate_dependencies(integrations: &BTreeMap<String, TomlIntegration>) -> Result<(), NodError> {
+    fn phase_rank(order: IntegrationOrder) -> Option<u8> {
+        match order {
+            IntegrationOrder::BeforeHosts => Some(0),
+            IntegrationOrder::AfterHosts => Some(1),
+            IntegrationOrder::Independent => None,
+        }
+    }
+
     for (name, integration) in integrations {
+        let order = integration.order.unwrap_or_default();
+        if order == IntegrationOrder::Independent && !integration.depends_on.is_empty() {
+            return Err(NodError::config(format!(
+                "independent integration `{name}` cannot declare depends_on"
+            )));
+        }
         for dependency in &integration.depends_on {
-            if !integrations.contains_key(dependency) {
+            let Some(target) = integrations.get(dependency) else {
                 return Err(NodError::config(format!(
                     "integration `{name}` depends on unknown integration `{dependency}`"
                 )));
+            };
+            let target_order = target.order.unwrap_or_default();
+            if target_order == IntegrationOrder::Independent {
+                return Err(NodError::config(format!(
+                    "integration `{name}` cannot depend on independent integration `{dependency}`"
+                )));
+            }
+            if let (Some(dependent_phase), Some(dependency_phase)) =
+                (phase_rank(order), phase_rank(target_order))
+            {
+                if dependency_phase > dependent_phase {
+                    return Err(NodError::config(format!(
+                        "integration `{name}` (order {order:?}) depends on `{dependency}` (order {target_order:?}), which is in a later phase"
+                    )));
+                }
             }
         }
     }
@@ -272,7 +302,9 @@ mod tests {
                     "interval_secs": 300,
                     "order": "before-hosts",
                     "env_files": ["/etc/nod/cloudflare.env"],
-                    "depends_on": ["base"]
+                    "depends_on": ["base"],
+                    "failure_policy": "continue",
+                    "runs_on": "node-a"
                 }
             }
         }"#;
@@ -290,6 +322,11 @@ mod tests {
             vec![PathBuf::from("/etc/nod/cloudflare.env")]
         );
         assert_eq!(integration.depends_on, vec!["base".to_string()]);
+        assert_eq!(
+            integration.failure_policy,
+            Some(nod_domain::provider::IntegrationFailurePolicy::Continue)
+        );
+        assert_eq!(integration.runs_on.as_deref(), Some("node-a"));
     }
 
     #[test]
@@ -335,6 +372,8 @@ mod tests {
             env_files: vec![PathBuf::from("secrets.env")],
             depends_on: Vec::new(),
             timeout_secs: None,
+            failure_policy: None,
+            runs_on: None,
         }
     }
 
@@ -389,6 +428,7 @@ mod tests {
     fn unknown_and_cyclic_dependencies_are_rejected() {
         let mut integrations = BTreeMap::new();
         let mut entry = integration();
+        entry.order = Some(IntegrationOrder::BeforeHosts);
         entry.depends_on = vec!["missing".to_string()];
         integrations.insert("a".to_string(), entry);
         let error = validate_dependencies(&integrations).unwrap_err();
@@ -399,8 +439,10 @@ mod tests {
 
         let mut integrations = BTreeMap::new();
         let mut a = integration();
+        a.order = Some(IntegrationOrder::BeforeHosts);
         a.depends_on = vec!["b".to_string()];
         let mut b = integration();
+        b.order = Some(IntegrationOrder::BeforeHosts);
         b.depends_on = vec!["a".to_string()];
         integrations.insert("a".to_string(), a);
         integrations.insert("b".to_string(), b);
@@ -408,5 +450,68 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("cycle"), "{message}");
         assert!(message.contains("a") && message.contains("b"), "{message}");
+    }
+
+    #[test]
+    fn dependency_phase_rules_reject_independent_and_backward_edges() {
+        let mut integrations = BTreeMap::new();
+        let mut base = integration();
+        base.order = Some(IntegrationOrder::BeforeHosts);
+        integrations.insert("base".to_string(), base);
+        let mut dependent = integration();
+        dependent.order = Some(IntegrationOrder::Independent);
+        dependent.depends_on = vec!["base".to_string()];
+        integrations.insert("dependent".to_string(), dependent);
+        let error = validate_dependencies(&integrations).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("independent integration `dependent`"),
+            "{error}"
+        );
+
+        let mut integrations = BTreeMap::new();
+        let mut base = integration();
+        base.order = Some(IntegrationOrder::Independent);
+        integrations.insert("base".to_string(), base);
+        let mut dependent = integration();
+        dependent.order = Some(IntegrationOrder::BeforeHosts);
+        dependent.depends_on = vec!["base".to_string()];
+        integrations.insert("dependent".to_string(), dependent);
+        let error = validate_dependencies(&integrations).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot depend on independent integration `base`"),
+            "{error}"
+        );
+
+        let mut integrations = BTreeMap::new();
+        let mut early = integration();
+        early.order = Some(IntegrationOrder::BeforeHosts);
+        early.depends_on = vec!["late".to_string()];
+        integrations.insert("early".to_string(), early);
+        let mut late = integration();
+        late.order = Some(IntegrationOrder::AfterHosts);
+        integrations.insert("late".to_string(), late);
+        let error = validate_dependencies(&integrations).unwrap_err();
+        assert!(error.to_string().contains("later phase"), "{error}");
+
+        let mut integrations = BTreeMap::new();
+        let mut before = integration();
+        before.order = Some(IntegrationOrder::BeforeHosts);
+        integrations.insert("before".to_string(), before);
+        let mut after = integration();
+        after.order = Some(IntegrationOrder::AfterHosts);
+        after.depends_on = vec!["before".to_string()];
+        integrations.insert("after".to_string(), after);
+        validate_dependencies(&integrations).unwrap();
+
+        let mut same_phase = integrations.clone();
+        same_phase.get_mut("before").unwrap().depends_on = vec!["same".to_string()];
+        let mut same = integration();
+        same.order = Some(IntegrationOrder::BeforeHosts);
+        same_phase.insert("same".to_string(), same);
+        validate_dependencies(&same_phase).unwrap();
     }
 }

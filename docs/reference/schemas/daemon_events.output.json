@@ -1276,6 +1276,13 @@
                 "integration": {
                   "description": "Integration name.",
                   "type": "string"
+                },
+                "revision": {
+                  "description": "Snapshot revision label the run is bound to.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -1313,6 +1320,20 @@
                 "outcome": {
                   "$ref": "#/$defs/IntegrationRunOutcome",
                   "description": "Terminal outcome."
+                },
+                "plan_hash": {
+                  "description": "Deterministic plan digest produced by the run, when any.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "revision": {
+                  "description": "Snapshot revision label the run was bound to.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -4455,6 +4476,186 @@
         }
       ]
     },
+    "GitOpsIntegrationNode": {
+      "description": "One rollout-coupled integration node in a GitOps plan.",
+      "properties": {
+        "declaration_digest": {
+          "description": "Canonical digest of the declaration.",
+          "type": "string"
+        },
+        "depends_on": {
+          "description": "Other integration nodes that must complete first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "failure_policy": {
+          "$ref": "#/$defs/IntegrationFailurePolicy",
+          "default": "abort",
+          "description": "Failure policy for this node."
+        },
+        "name": {
+          "description": "Integration declaration name.",
+          "type": "string"
+        },
+        "phase": {
+          "$ref": "#/$defs/GitOpsIntegrationPhase",
+          "description": "Rollout phase."
+        },
+        "revision": {
+          "description": "Pinned revision of the declaration snapshot.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "phase",
+        "revision",
+        "declaration_digest"
+      ],
+      "type": "object"
+    },
+    "GitOpsIntegrationPhase": {
+      "description": "Rollout phase of one integration node.",
+      "oneOf": [
+        {
+          "const": "before_hosts",
+          "description": "Run before host deployment.",
+          "type": "string"
+        },
+        {
+          "const": "after_hosts",
+          "description": "Run after host deployment succeeds.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsIntegrationRollout": {
+      "description": "Persisted rollout state of one integration node.",
+      "properties": {
+        "applied": {
+          "default": 0,
+          "description": "Changes applied by the last run.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "detail": {
+          "default": null,
+          "description": "Operator-facing detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure_policy": {
+          "$ref": "#/$defs/IntegrationFailurePolicy",
+          "default": "abort",
+          "description": "Failure policy for this node."
+        },
+        "finished_at": {
+          "default": null,
+          "description": "When the node reached a terminal state.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Integration name.",
+          "type": "string"
+        },
+        "phase": {
+          "$ref": "#/$defs/GitOpsIntegrationPhase",
+          "description": "Rollout phase."
+        },
+        "plan_hash": {
+          "default": null,
+          "description": "Integration plan hash produced by the last run, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "planned": {
+          "default": 0,
+          "description": "Changes planned by the last run.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "description": "Pinned revision the node ran against.",
+          "type": "string"
+        },
+        "started_at": {
+          "default": null,
+          "description": "When the node started running.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/GitOpsIntegrationRolloutState",
+          "description": "Current node state."
+        },
+        "updated_at": {
+          "default": null,
+          "description": "Last transition time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "phase",
+        "state",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "GitOpsIntegrationRolloutState": {
+      "description": "State of one rollout-coupled integration node.",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Not started yet.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "Reconcile run in progress.",
+          "type": "string"
+        },
+        {
+          "const": "succeeded",
+          "description": "Reconciled successfully.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Failed visibly (abort failed the rollout, continue kept it visible).",
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "Skipped (preview, abort, or host rollout failure).",
+          "type": "string"
+        },
+        {
+          "const": "rolled_back",
+          "description": "Rolled back by a later rollback.",
+          "type": "string"
+        }
+      ]
+    },
     "GitOpsPlan": {
       "description": "Complete deterministic GitOps plan.",
       "properties": {
@@ -4490,6 +4691,13 @@
           "description": "Ordered distribution plan per target.",
           "items": {
             "$ref": "#/$defs/GitOpsDistribution"
+          },
+          "type": "array"
+        },
+        "integrations": {
+          "description": "Rollout-coupled integration nodes, sorted by name. Omitted when empty\nso existing plans with no integrations keep identical plan hashes.",
+          "items": {
+            "$ref": "#/$defs/GitOpsIntegrationNode"
           },
           "type": "array"
         },
@@ -4946,6 +5154,21 @@
       ],
       "type": "object"
     },
+    "IntegrationFailurePolicy": {
+      "description": "What a rollout-coupled integration node does when it fails.",
+      "oneOf": [
+        {
+          "const": "abort",
+          "description": "Fail the rollout and stop host activation (before-hosts) or mark the\nrollout failed (after-hosts).",
+          "type": "string"
+        },
+        {
+          "const": "continue",
+          "description": "Record the node failure visibly and let the host rollout continue.",
+          "type": "string"
+        }
+      ]
+    },
     "IntegrationRunOutcome": {
       "description": "Outcome of one integration run.",
       "oneOf": [
@@ -5341,6 +5564,13 @@
             "$ref": "#/$defs/SyncHostReport"
           },
           "type": "array"
+        },
+        "integrations": {
+          "additionalProperties": {
+            "$ref": "#/$defs/GitOpsIntegrationRollout"
+          },
+          "description": "Rollout-coupled integration node states for this cycle, when any.",
+          "type": "object"
         },
         "plan": {
           "default": [],

@@ -1153,6 +1153,7 @@ mod tests {
             plan: Vec::new(),
             plan_hash: None,
             gitops_plan: None,
+            integrations: Default::default(),
             fetch_ms: Some(10),
             evaluate_ms: Some(20),
             deploy_ms: Some(30),
@@ -1170,11 +1171,15 @@ mod tests {
             integration: "fake".to_string(),
             outcome: nod_domain::control::IntegrationRunOutcome::Failed,
             detail: Some("failed".to_string()),
+            revision: None,
+            plan_hash: None,
         });
         bus.emit(Event::IntegrationFinished {
             integration: "fake".to_string(),
             outcome: nod_domain::control::IntegrationRunOutcome::Applied,
             detail: None,
+            revision: None,
+            plan_hash: None,
         });
         bus.emit(Event::GateEvaluated {
             run_id: RunId("run-gate".to_string()),
@@ -1255,6 +1260,7 @@ mod tests {
             plan: Vec::new(),
             plan_hash: None,
             gitops_plan: None,
+            integrations: Default::default(),
             fetch_ms: Some(10),
             evaluate_ms: Some(20),
             deploy_ms: Some(30),

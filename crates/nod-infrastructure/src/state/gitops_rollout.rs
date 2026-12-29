@@ -60,7 +60,7 @@ impl GitOpsRolloutStatePort for JsonGitOpsRolloutStore {
                 ))
             }
         };
-        let state = serde_json::from_slice::<GitOpsRolloutState>(&bytes).map_err(|error| {
+        let mut state = serde_json::from_slice::<GitOpsRolloutState>(&bytes).map_err(|error| {
             NodError::gitops(
                 "gitops.rollout_state_invalid",
                 format!(
@@ -70,6 +70,9 @@ impl GitOpsRolloutStatePort for JsonGitOpsRolloutStore {
             )
         })?;
         state.validate()?;
+        if state.schema_version < GITOPS_ROLLOUT_SCHEMA_VERSION {
+            state.schema_version = GITOPS_ROLLOUT_SCHEMA_VERSION;
+        }
         Ok(Some(state))
     }
 
@@ -163,6 +166,7 @@ mod tests {
                     last_permit_sequence: 0,
                 },
             )]),
+            integrations: Default::default(),
             pending_permits: Default::default(),
             waves: vec![vec!["a".into()]],
             plan: None,
@@ -222,5 +226,30 @@ mod tests {
         store.reset().await.unwrap();
         assert!(store.load().await.unwrap().is_none());
         store.reset().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rollout_state_schema_two_loads_and_migrates_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonGitOpsRolloutStore::new(dir.path());
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let mut value = serde_json::to_value(sample()).unwrap();
+        value["schema_version"] = serde_json::json!(2);
+        value.as_object_mut().unwrap().remove("integrations");
+        std::fs::write(store.path(), serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let loaded = store.load().await.unwrap().expect("schema 2 loads");
+        assert_eq!(loaded.schema_version, GITOPS_ROLLOUT_SCHEMA_VERSION);
+        assert!(loaded.integrations.is_empty());
+        loaded.validate().unwrap();
+
+        store.save(&loaded).await.unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(
+            saved["schema_version"],
+            serde_json::json!(GITOPS_ROLLOUT_SCHEMA_VERSION)
+        );
+        assert_eq!(saved["integrations"], serde_json::json!({}));
     }
 }

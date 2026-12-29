@@ -869,7 +869,7 @@ pub struct ResultStreamLine<T> {
 #[serde(untagged)]
 pub enum StreamLine<T> {
     /// Event line.
-    Event(EventStreamLine),
+    Event(Box<EventStreamLine>),
     /// Final result line.
     Result(ResultStreamLine<T>),
 }
@@ -877,10 +877,10 @@ pub enum StreamLine<T> {
 impl<T> StreamLine<T> {
     /// Builds an event line.
     pub fn event(record: EventRecord) -> Self {
-        StreamLine::Event(EventStreamLine {
+        StreamLine::Event(Box::new(EventStreamLine {
             line_type: StreamEventType::Event,
             record,
-        })
+        }))
     }
 
     /// Builds a final result line from an envelope.

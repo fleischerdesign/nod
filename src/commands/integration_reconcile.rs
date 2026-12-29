@@ -116,6 +116,9 @@ pub async fn execute(
 
 fn render_reconcile(report: &IntegrationReconcileOutput, apply: bool) {
     println!("integration {} {}", report.integration, report.version);
+    if !report.revision.is_empty() {
+        println!("revision    {}", report.revision);
+    }
     if !report.plan_hash.is_empty() {
         println!("plan hash   {}", report.plan_hash);
     }

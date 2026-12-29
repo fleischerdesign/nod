@@ -15,6 +15,7 @@ pub mod generate_iso;
 pub mod generate_plan;
 pub mod health_check;
 pub mod inspect_metadata;
+pub mod integration_execution;
 pub mod integration_schedule;
 pub mod list_generations;
 pub mod list_inputs;

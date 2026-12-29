@@ -1215,6 +1215,7 @@ platforms = ["linux"]
             },
             authority: nod_domain::gitops::GitOpsAuthority::default(),
             distributed_build: distributed,
+            integrations: Vec::new(),
             plan_hash: String::new(),
         }
         .with_hash()

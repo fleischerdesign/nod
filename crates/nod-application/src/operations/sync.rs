@@ -383,7 +383,8 @@ mod operation_tests {
     use nod_domain::ports::pull_permit::PullPermitStatePort;
     use nod_domain::ports::sync_state::SyncStatePort;
     use nod_domain::rollout::{
-        GitOpsHostRollout, GitOpsHostRolloutState, GitOpsRolloutPhase, GitOpsRolloutState,
+        GitOpsHostRollout, GitOpsHostRolloutState, GitOpsIntegrationRollout,
+        GitOpsIntegrationRolloutState, GitOpsRolloutPhase, GitOpsRolloutState,
     };
     use nod_domain::sync::{HostCondition, HostMemory, SyncHostReport, SyncHostResult, SyncState};
     use nod_domain::time::{from_unix_secs, now};
@@ -599,6 +600,7 @@ mod operation_tests {
             plan: Vec::new(),
             plan_hash: None,
             gitops_plan: None,
+            integrations: Default::default(),
             fetch_ms: None,
             evaluate_ms: None,
             deploy_ms: None,
@@ -710,7 +712,7 @@ mod operation_tests {
     fn rollout_status_fixture() -> GitOpsRolloutState {
         let stamp = now();
         GitOpsRolloutState {
-            schema_version: 1,
+            schema_version: nod_domain::rollout::GITOPS_ROLLOUT_SCHEMA_VERSION,
             revision: "abc".into(),
             plan_hash: format!("sha256:{}", "a".repeat(64)),
             scope: ScopeSummary {
@@ -736,6 +738,23 @@ mod operation_tests {
                     detail: None,
                     health: None,
                     last_permit_sequence: 2,
+                },
+            )]),
+            integrations: std::collections::BTreeMap::from([(
+                "cloudflare".into(),
+                GitOpsIntegrationRollout {
+                    name: "cloudflare".into(),
+                    phase: nod_domain::gitops::GitOpsIntegrationPhase::BeforeHosts,
+                    state: GitOpsIntegrationRolloutState::Succeeded,
+                    revision: "abc".into(),
+                    plan_hash: Some("sha256:plan".into()),
+                    failure_policy: nod_domain::provider::IntegrationFailurePolicy::Abort,
+                    detail: None,
+                    started_at: Some(stamp),
+                    finished_at: Some(stamp),
+                    updated_at: Some(stamp),
+                    applied: 1,
+                    planned: 1,
                 },
             )]),
             pending_permits: Default::default(),
@@ -822,6 +841,14 @@ mod operation_tests {
         assert_eq!(rollout.wave_index, 1);
         assert_eq!(rollout.authority_epoch, 3);
         assert_eq!(rollout.hosts["atlas"].last_permit_sequence, 2);
+        assert_eq!(
+            rollout.integrations["cloudflare"].state,
+            GitOpsIntegrationRolloutState::Succeeded
+        );
+        assert_eq!(
+            rollout.integrations["cloudflare"].plan_hash.as_deref(),
+            Some("sha256:plan")
+        );
         let pull = status.pull.as_ref().expect("pull status");
         assert!(pull.enabled);
         assert_eq!(pull.target_host.as_deref(), Some("atlas"));
@@ -834,6 +861,10 @@ mod operation_tests {
         );
         let json = serde_json::to_value(&status).unwrap();
         assert_eq!(json["rollout"]["phase"], "activating");
+        assert_eq!(
+            json["rollout"]["integrations"]["cloudflare"]["state"],
+            "succeeded"
+        );
         assert_eq!(json["pull"]["executed_count"], 1);
     }
 

@@ -105,6 +105,18 @@ pub enum IntegrationOrder {
     AfterHosts,
 }
 
+/// What a rollout-coupled integration node does when it fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrationFailurePolicy {
+    /// Fail the rollout and stop host activation (before-hosts) or mark the
+    /// rollout failed (after-hosts).
+    #[default]
+    Abort,
+    /// Record the node failure visibly and let the host rollout continue.
+    Continue,
+}
+
 /// Static metadata shipped next to a provider binary.
 ///
 /// `nod provider list` reads this instead of executing the provider: listing
@@ -366,6 +378,9 @@ pub struct RollbackPlan {
     pub applied_at: u64,
     /// Inverse operations, newest last.
     pub changes: Vec<InverseChange>,
+    /// Revision whose declaration produced the plan, when known.
+    #[serde(default)]
+    pub revision: Option<String>,
 }
 
 /// One inverse operation and the state it expects to find.

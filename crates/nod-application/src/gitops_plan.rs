@@ -484,6 +484,7 @@ mod tests {
             },
             authority: GitOpsAuthority::default(),
             distributed_build: None,
+            integrations: Vec::new(),
             plan_hash: String::new(),
         }
         .with_hash()

@@ -234,6 +234,9 @@ pub enum Event {
     IntegrationStarted {
         /// Integration name.
         integration: String,
+        /// Snapshot revision label the run is bound to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
     },
     /// Integration run finished.
     IntegrationFinished {
@@ -243,6 +246,12 @@ pub enum Event {
         outcome: IntegrationRunOutcome,
         /// Optional detail.
         detail: Option<String>,
+        /// Snapshot revision label the run was bound to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+        /// Deterministic plan digest produced by the run, when any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_hash: Option<String>,
     },
     /// Cache upload committed (ids only; no paths or secrets).
     CacheUploadCommitted {

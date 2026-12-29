@@ -11,14 +11,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::control::ScopeSummary;
 use crate::errors::NodError;
-use crate::gitops::{GitOpsBuildGroup, GitOpsPlan, GitOpsTargetStatus};
+use crate::gitops::{GitOpsBuildGroup, GitOpsIntegrationPhase, GitOpsPlan, GitOpsTargetStatus};
 use crate::health::HealthVerdict;
 use crate::permit::{GitOpsPermit, GitOpsPermitAck, StoreClosureSource};
+use crate::provider::IntegrationFailurePolicy;
 use crate::store_path::StoreClosureRef;
 use crate::time::Timestamp;
 
 /// Schema version of the shared rollout state document.
-pub const GITOPS_ROLLOUT_SCHEMA_VERSION: u32 = 2;
+pub const GITOPS_ROLLOUT_SCHEMA_VERSION: u32 = 3;
+/// Oldest rollout state schema accepted on load (migrated on save to the
+/// current schema).
+pub const GITOPS_ROLLOUT_MIN_LOAD_SCHEMA_VERSION: u32 = 2;
 
 /// Lifecycle phase of one persisted rollout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -209,6 +213,81 @@ pub struct GitOpsPendingPermit {
     pub ack: Option<GitOpsPermitAck>,
 }
 
+/// State of one rollout-coupled integration node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOpsIntegrationRolloutState {
+    /// Not started yet.
+    Pending,
+    /// Reconcile run in progress.
+    Running,
+    /// Reconciled successfully.
+    Succeeded,
+    /// Failed visibly (abort failed the rollout, continue kept it visible).
+    Failed,
+    /// Skipped (preview, abort, or host rollout failure).
+    Skipped,
+    /// Rolled back by a later rollback.
+    RolledBack,
+}
+
+/// Persisted rollout state of one integration node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitOpsIntegrationRollout {
+    /// Integration name.
+    pub name: String,
+    /// Rollout phase.
+    pub phase: GitOpsIntegrationPhase,
+    /// Current node state.
+    pub state: GitOpsIntegrationRolloutState,
+    /// Pinned revision the node ran against.
+    pub revision: String,
+    /// Integration plan hash produced by the last run, when any.
+    #[serde(default)]
+    pub plan_hash: Option<String>,
+    /// Failure policy for this node.
+    #[serde(default)]
+    pub failure_policy: IntegrationFailurePolicy,
+    /// Operator-facing detail.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// When the node started running.
+    #[serde(default)]
+    pub started_at: Option<Timestamp>,
+    /// When the node reached a terminal state.
+    #[serde(default)]
+    pub finished_at: Option<Timestamp>,
+    /// Last transition time.
+    #[serde(default)]
+    pub updated_at: Option<Timestamp>,
+    /// Changes applied by the last run.
+    #[serde(default)]
+    pub applied: usize,
+    /// Changes planned by the last run.
+    #[serde(default)]
+    pub planned: usize,
+}
+
+impl GitOpsIntegrationRollout {
+    /// Creates a pending node from a plan node.
+    pub fn pending(node: &crate::gitops::GitOpsIntegrationNode) -> Self {
+        Self {
+            name: node.name.clone(),
+            phase: node.phase,
+            state: GitOpsIntegrationRolloutState::Pending,
+            revision: node.revision.clone(),
+            plan_hash: None,
+            failure_policy: node.failure_policy,
+            detail: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+            applied: 0,
+            planned: 0,
+        }
+    }
+}
+
 /// Shared rollout state document (`<state-dir>/shared/gitops-rollout.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -237,6 +316,9 @@ pub struct GitOpsRolloutState {
     /// Per-host rollout state keyed by host.
     #[serde(default)]
     pub hosts: BTreeMap<String, GitOpsHostRollout>,
+    /// Rollout-coupled integration node states keyed by integration name.
+    #[serde(default)]
+    pub integrations: BTreeMap<String, GitOpsIntegrationRollout>,
     /// Pending pull permits keyed by target host.
     #[serde(default)]
     pub pending_permits: BTreeMap<String, GitOpsPendingPermit>,
@@ -305,6 +387,11 @@ impl GitOpsRolloutState {
             build_groups: plan.build_groups.clone(),
             build_results,
             hosts,
+            integrations: plan
+                .integrations
+                .iter()
+                .map(|node| (node.name.clone(), GitOpsIntegrationRollout::pending(node)))
+                .collect(),
             pending_permits: BTreeMap::new(),
             waves: plan.waves.waves.clone(),
             plan: Some(Box::new(plan.clone())),
@@ -350,7 +437,9 @@ impl GitOpsRolloutState {
 
     /// Validates structural consistency; corrupt/inconsistent state fails closed.
     pub fn validate(&self) -> Result<(), NodError> {
-        if self.schema_version != GITOPS_ROLLOUT_SCHEMA_VERSION {
+        if !(GITOPS_ROLLOUT_MIN_LOAD_SCHEMA_VERSION..=GITOPS_ROLLOUT_SCHEMA_VERSION)
+            .contains(&self.schema_version)
+        {
             return Err(NodError::gitops(
                 "gitops.rollout_state_invalid",
                 format!(
@@ -425,6 +514,53 @@ impl GitOpsRolloutState {
                         result.target
                     ),
                 ));
+            }
+        }
+        for (name, entry) in &self.integrations {
+            if name != &entry.name {
+                return Err(NodError::gitops(
+                    "gitops.rollout_state_invalid",
+                    format!(
+                        "integration rollout key `{name}` does not match `{}`",
+                        entry.name
+                    ),
+                ));
+            }
+            if entry.revision != self.revision {
+                return Err(NodError::gitops(
+                    "gitops.rollout_state_invalid",
+                    format!(
+                        "integration `{name}` revision `{}` does not match rollout revision `{}`",
+                        entry.revision, self.revision
+                    ),
+                ));
+            }
+        }
+        if let Some(plan) = &self.plan {
+            let plan_names: BTreeMap<&str, &crate::gitops::GitOpsIntegrationNode> = plan
+                .integrations
+                .iter()
+                .map(|node| (node.name.as_str(), node))
+                .collect();
+            if plan_names.len() != self.integrations.len() {
+                return Err(NodError::gitops(
+                    "gitops.rollout_state_invalid",
+                    "rollout integration entries do not match the persisted plan",
+                ));
+            }
+            for (name, node) in &plan_names {
+                let Some(entry) = self.integrations.get(*name) else {
+                    return Err(NodError::gitops(
+                        "gitops.rollout_state_invalid",
+                        format!("rollout state is missing integration `{name}`"),
+                    ));
+                };
+                if entry.phase != node.phase {
+                    return Err(NodError::gitops(
+                        "gitops.rollout_state_invalid",
+                        format!("integration `{name}` phase does not match the persisted plan"),
+                    ));
+                }
             }
         }
         for (host, pending) in &self.pending_permits {
@@ -522,6 +658,21 @@ impl GitOpsRolloutState {
             || saved.waves.require_canary_healthy != recomputed.waves.require_canary_healthy
             || saved.waves.last_hosts != recomputed.waves.last_hosts
         {
+            return false;
+        }
+        let mut saved_integrations = saved.integrations.clone();
+        saved_integrations.sort_by(|left, right| left.name.cmp(&right.name));
+        for integration in &mut saved_integrations {
+            integration.depends_on.sort();
+            integration.depends_on.dedup();
+        }
+        let mut recomputed_integrations = recomputed.integrations.clone();
+        recomputed_integrations.sort_by(|left, right| left.name.cmp(&right.name));
+        for integration in &mut recomputed_integrations {
+            integration.depends_on.sort();
+            integration.depends_on.dedup();
+        }
+        if saved_integrations != recomputed_integrations {
             return false;
         }
         let recomputed_by_host: BTreeMap<&str, &crate::gitops::GitOpsTargetPlan> = recomputed
@@ -679,6 +830,93 @@ impl GitOpsRolloutState {
         self.updated_at = now;
     }
 
+    /// Marks an integration node as running.
+    pub fn start_integration(&mut self, name: &str, now: Timestamp) {
+        let entry = self
+            .integrations
+            .entry(name.to_string())
+            .or_insert_with(|| GitOpsIntegrationRollout {
+                name: name.to_string(),
+                phase: GitOpsIntegrationPhase::BeforeHosts,
+                state: GitOpsIntegrationRolloutState::Pending,
+                revision: self.revision.clone(),
+                plan_hash: None,
+                failure_policy: IntegrationFailurePolicy::default(),
+                detail: None,
+                started_at: None,
+                finished_at: None,
+                updated_at: None,
+                applied: 0,
+                planned: 0,
+            });
+        entry.state = GitOpsIntegrationRolloutState::Running;
+        entry.started_at = Some(now);
+        entry.finished_at = None;
+        entry.detail = None;
+        entry.updated_at = Some(now);
+        entry.revision = self.revision.clone();
+        self.updated_at = now;
+    }
+
+    /// Records an integration node result and terminal state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_integration(
+        &mut self,
+        name: &str,
+        state: GitOpsIntegrationRolloutState,
+        plan_hash: Option<String>,
+        detail: Option<String>,
+        applied: usize,
+        planned: usize,
+        now: Timestamp,
+    ) {
+        let entry = self
+            .integrations
+            .entry(name.to_string())
+            .or_insert_with(|| GitOpsIntegrationRollout {
+                name: name.to_string(),
+                phase: GitOpsIntegrationPhase::BeforeHosts,
+                state: GitOpsIntegrationRolloutState::Pending,
+                revision: self.revision.clone(),
+                plan_hash: None,
+                failure_policy: IntegrationFailurePolicy::default(),
+                detail: None,
+                started_at: None,
+                finished_at: None,
+                updated_at: None,
+                applied: 0,
+                planned: 0,
+            });
+        entry.state = state;
+        if plan_hash.is_some() {
+            entry.plan_hash = plan_hash;
+        }
+        entry.detail = detail;
+        entry.applied = applied;
+        entry.planned = planned;
+        entry.finished_at = Some(now);
+        entry.updated_at = Some(now);
+        entry.revision = self.revision.clone();
+        self.updated_at = now;
+    }
+
+    /// Marks all non-terminal integration nodes skipped with `detail`.
+    pub fn skip_pending_integrations(&mut self, detail: impl Into<String>, now: Timestamp) {
+        let detail = detail.into();
+        for entry in self.integrations.values_mut() {
+            if matches!(
+                entry.state,
+                GitOpsIntegrationRolloutState::Pending | GitOpsIntegrationRolloutState::Running
+            ) {
+                entry.state = GitOpsIntegrationRolloutState::Skipped;
+                entry.detail = Some(detail.clone());
+                entry.finished_at = Some(now);
+                entry.updated_at = Some(now);
+            }
+        }
+        self.updated_at = now;
+    }
+
     /// Marks the rollout completed.
     pub fn mark_completed(&mut self, now: Timestamp) {
         self.phase = GitOpsRolloutPhase::Completed;
@@ -822,6 +1060,7 @@ mod tests {
                 waves: vec![vec!["a".into()]],
             },
             distributed_build: None,
+            integrations: Vec::new(),
             authority: GitOpsAuthority {
                 kind: Some("local_gitops".into()),
                 authority_epoch: Some(2),
@@ -953,5 +1192,87 @@ mod tests {
             .peer_endpoint
             .is_none());
         assert!(restored.resumes_plan(&plan));
+    }
+
+    fn plan_with_integration(digest: &str) -> GitOpsPlan {
+        let mut plan = plan();
+        plan.integrations = vec![crate::gitops::GitOpsIntegrationNode {
+            name: "cloudflare".into(),
+            phase: crate::gitops::GitOpsIntegrationPhase::BeforeHosts,
+            depends_on: Vec::new(),
+            failure_policy: crate::provider::IntegrationFailurePolicy::Abort,
+            revision: "abc".into(),
+            declaration_digest: digest.to_string(),
+        }];
+        plan.with_hash()
+    }
+
+    #[test]
+    fn integration_nodes_initialize_pending_and_validate_transitions() {
+        let now = from_unix_secs(1_700_000_000);
+        let plan = plan_with_integration("sha256:one");
+        let mut state = GitOpsRolloutState::from_plan(&plan, now);
+        state.validate().unwrap();
+        let node = state.integrations.get("cloudflare").unwrap();
+        assert_eq!(node.state, GitOpsIntegrationRolloutState::Pending);
+        assert_eq!(
+            node.phase,
+            crate::gitops::GitOpsIntegrationPhase::BeforeHosts
+        );
+        assert_eq!(node.revision, "abc");
+        assert_eq!(node.plan_hash, None);
+        state.start_integration("cloudflare", now);
+        assert_eq!(
+            state.integrations["cloudflare"].state,
+            GitOpsIntegrationRolloutState::Running
+        );
+        assert!(state.integrations["cloudflare"].started_at.is_some());
+        state.finish_integration(
+            "cloudflare",
+            GitOpsIntegrationRolloutState::Failed,
+            Some("sha256:plan".into()),
+            Some("failed visibly".into()),
+            1,
+            2,
+            now,
+        );
+        assert_eq!(
+            state.integrations["cloudflare"].state,
+            GitOpsIntegrationRolloutState::Failed
+        );
+        assert_eq!(
+            state.integrations["cloudflare"].plan_hash.as_deref(),
+            Some("sha256:plan")
+        );
+        assert_eq!(state.integrations["cloudflare"].applied, 1);
+        assert_eq!(state.integrations["cloudflare"].planned, 2);
+        assert!(state.integrations["cloudflare"].finished_at.is_some());
+        state.validate().unwrap();
+    }
+
+    #[test]
+    fn integration_state_validation_and_resume_detect_changes() {
+        let now = from_unix_secs(1_700_000_000);
+        let plan = plan_with_integration("sha256:one");
+        let state = GitOpsRolloutState::from_plan(&plan, now);
+        // Schema 2 remains readable for the domain validator.
+        let mut v2 = GitOpsRolloutState::from_plan(&plan_with_integration_empty(), now);
+        v2.schema_version = 2;
+        v2.validate().unwrap();
+
+        let mut bad = state.clone();
+        bad.integrations.get_mut("cloudflare").unwrap().phase =
+            crate::gitops::GitOpsIntegrationPhase::AfterHosts;
+        assert!(bad.validate().is_err());
+
+        let mut changed = plan.clone();
+        changed.integrations[0].declaration_digest = "sha256:two".into();
+        let recomputed = changed.with_hash();
+        assert!(!state.resumes_plan(&recomputed));
+        assert!(state.resumes_plan(&plan));
+    }
+
+    fn plan_with_integration_empty() -> GitOpsPlan {
+        plan()
     }
 }

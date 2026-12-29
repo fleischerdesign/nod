@@ -270,6 +270,9 @@ state = "{}"
         assert_eq!(envelope["operation"], "integration_apply");
         assert_eq!(envelope["data"]["integration"], name);
         assert_eq!(envelope["data"]["applied"], 1);
+        assert!(envelope["data"]["revision"]
+            .as_str()
+            .is_some_and(|revision| revision.starts_with("local:")));
     }
 
     for name in ["alpha", "beta"] {
@@ -298,6 +301,12 @@ state = "{}"
         )
         .unwrap();
         assert_eq!(plan["integration"], name, "plan keyed by declaration name");
+        assert!(
+            plan["revision"]
+                .as_str()
+                .is_some_and(|revision| revision.starts_with("local:")),
+            "rollback plan binds the declaration snapshot revision: {plan}"
+        );
     }
     assert!(
         !state_dir.join("shared/integrations/example.json").exists(),

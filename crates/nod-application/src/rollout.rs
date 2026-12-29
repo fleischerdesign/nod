@@ -15,7 +15,7 @@ use nod_domain::permit::StoreClosureSource;
 use nod_domain::ports::gitops_rollout::GitOpsRolloutStatePort;
 use nod_domain::rollout::{
     GitOpsBuildProvenance, GitOpsBuildResult, GitOpsBuildResultState, GitOpsHostRolloutState,
-    GitOpsPendingPermit, GitOpsRolloutPhase, GitOpsRolloutState,
+    GitOpsIntegrationRolloutState, GitOpsPendingPermit, GitOpsRolloutPhase, GitOpsRolloutState,
 };
 use nod_domain::time::{now, Timestamp};
 
@@ -218,6 +218,39 @@ impl RolloutRecorder {
             state.set_host_closure_provenance(host, closure_digest, store_sources, now())
         })
         .await
+    }
+
+    /// Marks one integration node as running and persists it.
+    pub async fn start_integration(&self, name: &str) -> Result<(), NodError> {
+        self.update(|state| state.start_integration(name, now()))
+            .await
+    }
+
+    /// Records one integration node result and persists it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_integration(
+        &self,
+        name: &str,
+        state: GitOpsIntegrationRolloutState,
+        plan_hash: Option<String>,
+        detail: Option<String>,
+        applied: usize,
+        planned: usize,
+    ) -> Result<(), NodError> {
+        self.update(|snapshot| {
+            snapshot.finish_integration(name, state, plan_hash, detail, applied, planned, now())
+        })
+        .await
+    }
+
+    /// Marks all pending/running integration nodes skipped with `detail`.
+    pub async fn skip_pending_integrations(
+        &self,
+        detail: impl Into<String>,
+    ) -> Result<(), NodError> {
+        let detail = detail.into();
+        self.update(|state| state.skip_pending_integrations(detail, now()))
+            .await
     }
 
     /// Sets the persisted rollout phase.

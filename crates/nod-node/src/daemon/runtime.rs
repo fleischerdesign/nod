@@ -34,8 +34,11 @@ use nod_application::pull::{PullPermitRuntime, PullPermitWorker};
 use nod_application::remote_security::{
     run_audit_forward_loop, AuditForwardService, AuditForwarder, RemoteSecurityService,
 };
+use nod_application::use_cases::integration_execution::{
+    execute_integration, load_integration_snapshot, IntegrationRunResult, IntegrationSnapshot,
+    ResolvedIntegration,
+};
 use nod_application::use_cases::integration_schedule::IntegrationSchedule;
-use nod_application::use_cases::reconcile::{self, Desired, ReconcileOptions};
 use nod_application::use_cases::self_check;
 use nod_application::use_cases::sync_cycle;
 use nod_domain::actor::Actor;
@@ -49,13 +52,13 @@ use nod_domain::control::{
     RuntimeWorkersSnapshot, ScheduleSnapshot, ScopeSummary, TriggerKind, TriggerOutcome,
     SNAPSHOT_SCHEMA_VERSION,
 };
+use nod_domain::desired::Desired;
 use nod_domain::errors::NodError;
-use nod_domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage, RunId};
+use nod_domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage};
 use nod_domain::governance::PolicySet;
 use nod_domain::host::NodePeer;
 use nod_domain::identity::{NodeId, NodeKeypair};
 use nod_domain::node_config::NodeConfig;
-use nod_domain::ownership::{Ownership, OwnershipSink};
 use nod_domain::policy::Policy;
 use nod_domain::ports::approval_store::{
     Approval, ApprovalError, ApprovalRequest, ApprovalSnapshot,
@@ -71,12 +74,11 @@ use nod_domain::ports::capability_executor::{
 };
 use nod_domain::ports::daemon_control::DaemonControlError;
 use nod_domain::ports::events::{EventBroadcastPort, EventLogPort, EventSink};
-use nod_domain::ports::integration_runtime::IntegrationStatePort;
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
 use nod_domain::ports::store_path::{StorePathDistributionPort, StorePathServePort};
 use nod_domain::ports::sync_lock::LockGuard;
-use nod_domain::provider::{IntegrationOrder, RollbackPlan};
-use nod_domain::sync::{now_secs, SyncReport};
+use nod_domain::provider::{IntegrationFailurePolicy, IntegrationOrder};
+use nod_domain::sync::SyncReport;
 use nod_domain::time::{now, Timestamp};
 use nod_domain::watch::SyncOptions;
 use nod_infrastructure::artifacts::RuntimeArtifacts;
@@ -1044,8 +1046,9 @@ impl DaemonRuntime {
         let config = DaemonConfig { options, ..config };
 
         let (activity_tx, mut activity_rx) = mpsc::unbounded_channel::<ActivityResult>();
+        let (integration_tx, mut integration_rx) = mpsc::unbounded_channel::<IntegrationEvent>();
         let (startup_tx, mut startup_rx) =
-            oneshot::channel::<Result<Vec<IntegrationEntry>, NodError>>();
+            oneshot::channel::<Result<LoadedIntegrations, NodError>>();
         let startup_task = {
             let startup_ctx = ctx.clone();
             let flake_path = config.flake_path.clone();
@@ -1082,10 +1085,46 @@ impl DaemonRuntime {
                                 "integration reconciliation requires a flake path or --config for declarations",
                             ));
                         }
-                        load_integration_entries(&startup_ctx, &flake_path, config_path.as_deref())
-                            .await
+                        Ok(if gitops_enabled {
+                            let verified = latest_verified_revision(&startup_ctx).await?;
+                            match verified {
+                                Some(revision) => {
+                                    let git = startup_ctx.git_port()?;
+                                    let head = git.local_head(&flake_path).await?;
+                                    if head == revision {
+                                        load_snapshot_at_revision(
+                                            &startup_ctx,
+                                            &flake_path,
+                                            config_path.as_deref(),
+                                            Some(&revision),
+                                        )
+                                        .await?
+                                    } else {
+                                        tracing::info!(
+                                            checkout = %head,
+                                            verified = %revision,
+                                            "integration snapshot waits for the verified checkout"
+                                        );
+                                        LoadedIntegrations::default()
+                                    }
+                                }
+                                None => {
+                                    tracing::info!(
+                                        "no verified revision yet; integration snapshot waits for a verified rollout"
+                                    );
+                                    LoadedIntegrations::default()
+                                }
+                            }
+                        } else {
+                            load_local_integrations(
+                                &startup_ctx,
+                                &flake_path,
+                                config_path.as_deref(),
+                            )
+                            .await?
+                        })
                     } else {
-                        Ok(Vec::new())
+                        Ok(LoadedIntegrations::default())
                     }
                 }
                 .await;
@@ -1101,7 +1140,7 @@ impl DaemonRuntime {
         let mut pending_trigger: Option<TriggerKind> = None;
         let mut pending_provider_trigger = false;
         let mut observed_head: Option<String> = None;
-        let mut providers: Vec<IntegrationEntry> = Vec::new();
+        let mut supervisor = IntegrationSupervisor::new();
         let mut next_sweep_trigger = TriggerKind::Schedule;
         let mut after_hosts_pending = !gitops_enabled;
         let mut backoff_until_wall: Option<Timestamp> = None;
@@ -1120,7 +1159,7 @@ impl DaemonRuntime {
                 result = &mut startup_rx => {
                     startup_pending = false;
                     match result {
-                        Ok(Ok(loaded)) => providers = loaded,
+                        Ok(Ok(loaded)) => supervisor.install(loaded),
                         Ok(Err(error)) => startup_error = Some(error),
                         Err(_) => startup_error = Some(NodError::internal("startup task cancelled")),
                     }
@@ -1428,7 +1467,7 @@ impl DaemonRuntime {
             } else {
                 current.schedule = None;
             }
-            current.integrations = integration_snapshots(&providers);
+            current.integrations = supervisor.snapshots();
             current.node_descriptor.transports = transport_descriptors;
         });
         let runtime_descriptor = snapshot
@@ -1906,38 +1945,82 @@ impl DaemonRuntime {
         }
 
         loop {
-            if draining && active.is_none() {
-                event_bus.emit(Event::DaemonStopped {});
-                let flush_result = event_bus.flush();
-                if let Some(task) = build_worker_task.take() {
-                    task.shutdown().await;
+            if draining {
+                if shutdown_deadline.is_none() && supervisor.has_running() {
+                    abort_integration_runs(&mut supervisor, &snapshot, &event_bus).await;
                 }
-                if let Some(task) = build_claim_task.take() {
-                    task.shutdown().await;
+                if active.is_none() && !supervisor.has_running() {
+                    if let Some(handle) = supervisor.snapshot_handle.take() {
+                        handle.abort();
+                        let _ = handle.await;
+                    }
+                    supervisor.snapshot_loading = false;
+                    event_bus.emit(Event::DaemonStopped {});
+                    let flush_result = event_bus.flush();
+                    if let Some(task) = build_worker_task.take() {
+                        task.shutdown().await;
+                    }
+                    if let Some(task) = build_claim_task.take() {
+                        task.shutdown().await;
+                    }
+                    if let Some(task) = pull_worker_task.take() {
+                        task.shutdown().await;
+                    }
+                    if let Some(task) = audit_forward_task.take() {
+                        task.shutdown().await;
+                    }
+                    if let Some(server) = protocol_server {
+                        server.shutdown().await;
+                    }
+                    if let Some(artifacts) = &artifacts {
+                        artifacts.shutdown().await;
+                    }
+                    if let Some(cache) = &cache_runtime {
+                        cache.shutdown().await;
+                    }
+                    if let Some(store_path) = &store_path_runtime {
+                        store_path.shutdown().await;
+                    }
+                    transports.shutdown().await;
+                    event_bus.shutdown();
+                    drain_event_notifications(&event_bus).await;
+                    flush_result?;
+                    return Ok(());
                 }
-                if let Some(task) = pull_worker_task.take() {
-                    task.shutdown().await;
+            }
+
+            if lifecycle == Lifecycle::Running && !draining {
+                if !paused {
+                    let manual = pending_provider_trigger;
+                    start_due_integrations(
+                        &ctx,
+                        &config,
+                        &snapshot,
+                        &event_bus,
+                        &integration_tx,
+                        &mut supervisor,
+                        paused,
+                        &mut after_hosts_pending,
+                        gitops_enabled,
+                        manual,
+                        &policy_slot,
+                    );
+                    if manual {
+                        let max_parallel =
+                            usize::try_from(config.node_config.integrations.max_parallel.max(1))
+                                .unwrap_or(2)
+                                .max(1);
+                        let all_running = !supervisor.entries.is_empty()
+                            && supervisor
+                                .entries
+                                .iter()
+                                .all(|entry| supervisor.running.contains_key(&entry.name));
+                        if supervisor.running.len() < max_parallel || all_running {
+                            pending_provider_trigger = false;
+                        }
+                    }
                 }
-                if let Some(task) = audit_forward_task.take() {
-                    task.shutdown().await;
-                }
-                if let Some(server) = protocol_server {
-                    server.shutdown().await;
-                }
-                if let Some(artifacts) = &artifacts {
-                    artifacts.shutdown().await;
-                }
-                if let Some(cache) = &cache_runtime {
-                    cache.shutdown().await;
-                }
-                if let Some(store_path) = &store_path_runtime {
-                    store_path.shutdown().await;
-                }
-                transports.shutdown().await;
-                event_bus.shutdown();
-                drain_event_notifications(&event_bus).await;
-                flush_result?;
-                return Ok(());
+                start_pending_snapshot_load(&ctx, &config, &mut supervisor, &integration_tx);
             }
 
             if active.is_none() && lifecycle == Lifecycle::Running && !draining {
@@ -1954,22 +2037,6 @@ impl DaemonRuntime {
                     continue;
                 }
                 if !paused {
-                    if pending_provider_trigger
-                        && !providers.is_empty()
-                        && (active.is_none() || active.is_some())
-                    {
-                        pending_provider_trigger = false;
-                        let provider = providers[0].clone();
-                        active = Some(spawn_integration(
-                            &ctx,
-                            &config,
-                            &snapshot,
-                            &event_bus,
-                            &activity_tx,
-                            provider,
-                        ));
-                        continue;
-                    }
                     if let Some(trigger) = pending_trigger.take() {
                         pending_trigger = None;
                         update_snapshot_runtime(&snapshot, |current| {
@@ -2010,79 +2077,6 @@ impl DaemonRuntime {
                         ));
                         continue;
                     }
-                    if after_hosts_pending {
-                        let now_instant = Instant::now();
-                        if let Some(index) = providers.iter().position(|entry| {
-                            entry.order == IntegrationOrder::AfterHosts
-                                && entry.schedule.due(now_instant)
-                        }) {
-                            if let Some(deferral) = daemon_policy_deferral_current(
-                                &ctx,
-                                &config,
-                                &policy_slot,
-                                CapabilityId::IntegrationApply.as_str(),
-                                providers[index].interval_secs,
-                            ) {
-                                providers[index]
-                                    .schedule
-                                    .defer_for(now_instant, deferral.delay);
-                                update_snapshot_runtime(&snapshot, |current| {
-                                    current.integrations = integration_snapshots(&providers);
-                                });
-                                event_bus.emit(Event::CycleDeferred {
-                                    reason: deferral.reason,
-                                    until: Some(deferral.until),
-                                });
-                                continue;
-                            }
-                            let provider = providers[index].clone();
-                            active = Some(spawn_integration(
-                                &ctx,
-                                &config,
-                                &snapshot,
-                                &event_bus,
-                                &activity_tx,
-                                provider,
-                            ));
-                            continue;
-                        }
-                        after_hosts_pending = false;
-                    }
-                    let now_instant = Instant::now();
-                    if let Some(index) = providers.iter().position(|entry| {
-                        entry.order == IntegrationOrder::Independent
-                            && entry.schedule.due(now_instant)
-                    }) {
-                        if let Some(deferral) = daemon_policy_deferral_current(
-                            &ctx,
-                            &config,
-                            &policy_slot,
-                            CapabilityId::IntegrationApply.as_str(),
-                            providers[index].interval_secs,
-                        ) {
-                            providers[index]
-                                .schedule
-                                .defer_for(now_instant, deferral.delay);
-                            update_snapshot_runtime(&snapshot, |current| {
-                                current.integrations = integration_snapshots(&providers);
-                            });
-                            event_bus.emit(Event::CycleDeferred {
-                                reason: deferral.reason,
-                                until: Some(deferral.until),
-                            });
-                            continue;
-                        }
-                        let provider = providers[index].clone();
-                        active = Some(spawn_integration(
-                            &ctx,
-                            &config,
-                            &snapshot,
-                            &event_bus,
-                            &activity_tx,
-                            provider,
-                        ));
-                        continue;
-                    }
                 }
 
                 let now_instant = Instant::now();
@@ -2093,126 +2087,83 @@ impl DaemonRuntime {
                     }
                 }
 
-                if !paused {
-                    let now_instant = Instant::now();
-                    if let Some(index) = providers.iter().position(|entry| {
-                        entry.order == IntegrationOrder::BeforeHosts
-                            && entry.schedule.due(now_instant)
-                    }) {
-                        if let Some(deferral) = daemon_policy_deferral_current(
-                            &ctx,
-                            &config,
-                            &policy_slot,
-                            CapabilityId::IntegrationApply.as_str(),
-                            providers[index].interval_secs,
-                        ) {
-                            providers[index]
-                                .schedule
-                                .defer_for(now_instant, deferral.delay);
-                            update_snapshot_runtime(&snapshot, |current| {
-                                current.integrations = integration_snapshots(&providers);
-                            });
-                            event_bus.emit(Event::CycleDeferred {
-                                reason: deferral.reason,
-                                until: Some(deferral.until),
-                            });
-                            continue;
-                        }
-                        let provider = providers[index].clone();
-                        active = Some(spawn_integration(
-                            &ctx,
-                            &config,
-                            &snapshot,
-                            &event_bus,
-                            &activity_tx,
-                            provider,
-                        ));
-                        continue;
-                    }
-                    if gitops_enabled && next_sweep <= now_instant {
-                        if let Some(deferral) = daemon_policy_deferral_current(
-                            &ctx,
-                            &config,
-                            &policy_slot,
-                            CapabilityId::SyncApply.as_str(),
-                            config.options.interval_secs,
-                        ) {
-                            next_sweep = Instant::now() + deferral.delay;
-                            next_sweep_trigger = TriggerKind::Schedule;
-                            update_snapshot_runtime(&snapshot, |current| {
-                                current.schedule = Some(schedule_snapshot(
-                                    &config.options,
-                                    next_sweep,
-                                    next_gate,
-                                    backoff_until_wall,
-                                    backoff_rev.clone(),
-                                ));
-                            });
-                            event_bus.emit(Event::CycleDeferred {
-                                reason: deferral.reason,
-                                until: Some(deferral.until),
-                            });
-                            continue;
-                        }
-                        let trigger = next_sweep_trigger;
+                if !paused && gitops_enabled && next_sweep <= now_instant {
+                    if let Some(deferral) = daemon_policy_deferral_current(
+                        &ctx,
+                        &config,
+                        &policy_slot,
+                        CapabilityId::SyncApply.as_str(),
+                        config.options.interval_secs,
+                    ) {
+                        next_sweep = Instant::now() + deferral.delay;
                         next_sweep_trigger = TriggerKind::Schedule;
-                        active = Some(spawn_sweep(
-                            &ctx,
-                            &config,
-                            &snapshot,
-                            &activity_tx,
-                            trigger,
-                            read_policy(&policy_slot),
-                        ));
+                        update_snapshot_runtime(&snapshot, |current| {
+                            current.schedule = Some(schedule_snapshot(
+                                &config.options,
+                                next_sweep,
+                                next_gate,
+                                backoff_until_wall,
+                                backoff_rev.clone(),
+                            ));
+                        });
+                        event_bus.emit(Event::CycleDeferred {
+                            reason: deferral.reason,
+                            until: Some(deferral.until),
+                        });
                         continue;
                     }
+                    let trigger = next_sweep_trigger;
+                    next_sweep_trigger = TriggerKind::Schedule;
+                    active = Some(spawn_sweep(
+                        &ctx,
+                        &config,
+                        &snapshot,
+                        &activity_tx,
+                        trigger,
+                        read_policy(&policy_slot),
+                    ));
+                    continue;
                 }
             }
 
             enum Wake {
                 Control(Option<ControlCommand>),
                 Activity(Option<Box<ActivityResult>>),
+                Integration(Option<Box<IntegrationEvent>>),
                 Timer,
                 ShutdownDeadline,
             }
             let shutdown_at = shutdown_deadline;
-            let wake = if active.is_some() {
-                if control_open {
-                    tokio::select! {
-                        command = control_rx.recv() => Wake::Control(command),
-                        done = activity_rx.recv() => Wake::Activity(done.map(Box::new)),
-                        _ = wait_shutdown_deadline(shutdown_at), if shutdown_at.is_some() => Wake::ShutdownDeadline,
-                    }
-                } else {
-                    tokio::select! {
-                        done = activity_rx.recv() => Wake::Activity(done.map(Box::new)),
-                        _ = wait_shutdown_deadline(shutdown_at), if shutdown_at.is_some() => Wake::ShutdownDeadline,
-                    }
-                }
-            } else if let Some(deadline) = next_wake(
-                next_sweep,
-                next_gate,
-                &providers,
-                paused,
-                after_hosts_pending,
-                gitops_enabled,
-            ) {
-                if control_open {
-                    tokio::select! {
-                        command = control_rx.recv() => Wake::Control(command),
-                        _ = tokio::time::sleep_until(deadline) => Wake::Timer,
-                    }
-                } else {
-                    tokio::select! {
-                        _ = tokio::time::sleep_until(deadline) => Wake::Timer,
-                    }
-                }
-            } else if control_open {
-                tokio::select! {
-                    command = control_rx.recv() => Wake::Control(command),
-                }
+            let max_parallel = usize::try_from(config.node_config.integrations.max_parallel.max(1))
+                .unwrap_or(2)
+                .max(1);
+            let deadline = if active.is_none() {
+                next_wake(
+                    next_sweep,
+                    next_gate,
+                    &supervisor,
+                    paused,
+                    after_hosts_pending,
+                    gitops_enabled,
+                    max_parallel,
+                )
             } else {
+                None
+            };
+            if !control_open
+                && active.is_none()
+                && !supervisor.has_running()
+                && deadline.is_none()
+                && shutdown_at.is_none()
+            {
                 break;
+            }
+            let wake = tokio::select! {
+                command = control_rx.recv(), if control_open => Wake::Control(command),
+                event = integration_rx.recv() => Wake::Integration(event.map(Box::new)),
+                done = activity_rx.recv(), if active.is_some() => Wake::Activity(done.map(Box::new)),
+                _ = wait_shutdown_deadline(shutdown_at), if shutdown_at.is_some() => Wake::ShutdownDeadline,
+                _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => Wake::Timer,
             };
 
             match wake {
@@ -2227,6 +2178,133 @@ impl DaemonRuntime {
                         update_snapshot_runtime(&snapshot, |current| {
                             current.activity = Activity::Idle;
                         });
+                    }
+                    if supervisor.has_running() {
+                        tracing::warn!(
+                            "service shutdown grace elapsed; aborting integration workers"
+                        );
+                        abort_integration_runs(&mut supervisor, &snapshot, &event_bus).await;
+                    }
+                    continue;
+                }
+                Wake::Integration(None) => continue,
+                Wake::Integration(Some(event)) => {
+                    match *event {
+                        IntegrationEvent::Finished {
+                            name,
+                            generation,
+                            revision,
+                            result,
+                        } => {
+                            let now_wall = now();
+                            let now_instant = Instant::now();
+                            if supervisor
+                                .running
+                                .get(&name)
+                                .is_some_and(|run| run.generation == generation)
+                            {
+                                supervisor.running.remove(&name);
+                            }
+                            if let Some(entry) = supervisor
+                                .entries
+                                .iter_mut()
+                                .find(|entry| entry.name == name && entry.generation == generation)
+                            {
+                                entry.last_run_at = Some(now_wall);
+                                if !result.plan_hash.is_empty() {
+                                    entry.last_plan_hash = Some(result.plan_hash.clone());
+                                }
+                                if result.outcome == IntegrationRunOutcome::Deferred {
+                                    entry.schedule.deferred(now_instant);
+                                } else if result.task_failed {
+                                    let (delay, changed) = entry.schedule.failed(
+                                        now_instant,
+                                        result.condition.as_deref(),
+                                        result.retry_after,
+                                    );
+                                    if changed {
+                                        tracing::warn!(
+                                            integration = %name,
+                                            detail = %result.detail.clone().unwrap_or_default(),
+                                            delay_secs = delay.as_secs(),
+                                            "integration reconcile failed; backing off"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            integration = %name,
+                                            detail = %result.detail.clone().unwrap_or_default(),
+                                            "integration reconcile failed again"
+                                        );
+                                    }
+                                } else {
+                                    entry.schedule.succeeded(now_instant);
+                                }
+                                entry.last_outcome = Some(result.outcome);
+                            }
+                            update_snapshot_runtime(&snapshot, |current| {
+                                current.integrations = supervisor.snapshots();
+                            });
+                            let plan_hash =
+                                (!result.plan_hash.is_empty()).then_some(result.plan_hash.clone());
+                            let detail = result.detail.clone();
+                            event_bus.emit(Event::IntegrationFinished {
+                                integration: name,
+                                outcome: result.outcome,
+                                detail,
+                                revision: Some(revision),
+                                plan_hash,
+                            });
+                        }
+                        IntegrationEvent::SnapshotLoaded { result } => {
+                            supervisor.snapshot_handle = None;
+                            supervisor.snapshot_loading = false;
+                            match result {
+                                Ok(loaded) => {
+                                    let revision = loaded.revision.clone();
+                                    if let Some(revision) = &revision {
+                                        if supervisor.revision.as_deref() == Some(revision.as_str())
+                                        {
+                                            if supervisor.pending_verified_revision.as_deref()
+                                                == Some(revision.as_str())
+                                            {
+                                                supervisor.pending_verified_revision = None;
+                                            }
+                                            supervisor.snapshot_retry_at = None;
+                                            continue;
+                                        }
+                                    }
+                                    supervisor.install(loaded);
+                                    supervisor.snapshot_retry_at = None;
+                                    update_snapshot_runtime(&snapshot, |current| {
+                                        current.integrations = supervisor.snapshots();
+                                    });
+                                    if let Some(revision) = revision {
+                                        tracing::info!(
+                                            revision = %revision,
+                                            integrations = supervisor.entries.len(),
+                                            "installed verified integration snapshot"
+                                        );
+                                    }
+                                }
+                                Err(failure) => {
+                                    if failure.retryable {
+                                        tracing::info!(
+                                            error = %failure.error,
+                                            "verified integration snapshot not ready; retrying"
+                                        );
+                                        supervisor.snapshot_retry_at =
+                                            Some(Instant::now() + Duration::from_millis(250));
+                                    } else {
+                                        tracing::warn!(
+                                            error = %failure.error,
+                                            "cannot load verified integration snapshot"
+                                        );
+                                        supervisor.pending_verified_revision = None;
+                                        supervisor.snapshot_retry_at = None;
+                                    }
+                                }
+                            }
+                        }
                     }
                     continue;
                 }
@@ -2248,7 +2326,7 @@ impl DaemonRuntime {
                         &mut reload_pending,
                         &mut pending_trigger,
                         &mut pending_provider_trigger,
-                        &providers,
+                        &supervisor,
                         &mut active,
                         &mut next_sweep_trigger,
                         &policy_slot,
@@ -2310,6 +2388,16 @@ impl DaemonRuntime {
                                         backoff_rev = None;
                                     }
                                     after_hosts_pending = true;
+                                    if gitops_enabled
+                                        && config.integrations_enabled()
+                                        && report.verified
+                                        && supervisor.revision.as_deref()
+                                            != Some(report.revision.as_str())
+                                    {
+                                        supervisor.pending_verified_revision =
+                                            Some(report.revision.clone());
+                                        supervisor.snapshot_retry_at = None;
+                                    }
                                     let finished_at = now();
                                     let persisted_rollout = match ctx.gitops_rollout() {
                                         Some(store) => store.load().await.ok().flatten(),
@@ -2360,6 +2448,12 @@ impl DaemonRuntime {
                                                 .map(|state| state.pending_permits.len() as u32)
                                                 .unwrap_or(0),
                                             finished_at: Some(finished_at),
+                                            integrations: persisted_rollout
+                                                .as_ref()
+                                                .map(|state| {
+                                                    state.integrations.values().cloned().collect()
+                                                })
+                                                .unwrap_or_default(),
                                         });
                                         current.schedule = Some(schedule_snapshot(
                                             &config.options,
@@ -2368,7 +2462,7 @@ impl DaemonRuntime {
                                             backoff_until_wall,
                                             backoff_rev.clone(),
                                         ));
-                                        current.integrations = integration_snapshots(&providers);
+                                        current.integrations = supervisor.snapshots();
                                         current.metrics.last_cycle_duration_ms = Some(duration_ms);
                                     });
                                 }
@@ -2385,6 +2479,7 @@ impl DaemonRuntime {
                                     backoff_rev = None;
                                     update_snapshot_runtime(&snapshot, |current| {
                                         current.activity = Activity::Idle;
+                                        current.integrations = supervisor.snapshots();
                                         current.schedule = Some(schedule_snapshot(
                                             &config.options,
                                             next_sweep,
@@ -2396,69 +2491,6 @@ impl DaemonRuntime {
                                     });
                                 }
                             }
-                        }
-                        ActivityResult::Integration { name, result } => {
-                            let now_wall = now();
-                            let now_instant = Instant::now();
-                            let mut finished_outcome = IntegrationRunOutcome::Failed;
-                            let mut finished_detail = None;
-                            if let Some(entry) = providers.iter_mut().find(|e| e.name == name) {
-                                entry.last_run_at = Some(now_wall);
-                                match result {
-                                    IntegrationTaskResult::Finished {
-                                        outcome, detail, ..
-                                    } => {
-                                        entry.schedule.succeeded(now_instant);
-                                        entry.last_outcome = Some(outcome);
-                                        finished_outcome = outcome;
-                                        finished_detail = detail;
-                                    }
-                                    IntegrationTaskResult::Deferred { detail } => {
-                                        entry.schedule.deferred(now_instant);
-                                        entry.last_outcome = Some(IntegrationRunOutcome::Deferred);
-                                        finished_outcome = IntegrationRunOutcome::Deferred;
-                                        finished_detail = Some(detail);
-                                    }
-                                    IntegrationTaskResult::Failed {
-                                        detail,
-                                        condition,
-                                        retry_after,
-                                        ..
-                                    } => {
-                                        let (delay, changed) = entry.schedule.failed(
-                                            now_instant,
-                                            condition.as_deref(),
-                                            retry_after,
-                                        );
-                                        entry.last_outcome = Some(IntegrationRunOutcome::Failed);
-                                        finished_outcome = IntegrationRunOutcome::Failed;
-                                        if changed {
-                                            tracing::warn!(
-                                                integration = %name,
-                                                detail = %detail,
-                                                delay_secs = delay.as_secs(),
-                                                "integration reconcile failed; backing off"
-                                            );
-                                        } else {
-                                            tracing::debug!(
-                                                integration = %name,
-                                                detail = %detail,
-                                                "integration reconcile failed again"
-                                            );
-                                        }
-                                        finished_detail = Some(detail);
-                                    }
-                                }
-                            }
-                            update_snapshot_runtime(&snapshot, |current| {
-                                current.activity = Activity::Idle;
-                                current.integrations = integration_snapshots(&providers);
-                            });
-                            event_bus.emit(Event::IntegrationFinished {
-                                integration: name,
-                                outcome: finished_outcome,
-                                detail: finished_detail,
-                            });
                         }
                         ActivityResult::Gate { result } => {
                             let observed_at = now();
@@ -2520,14 +2552,15 @@ impl DaemonRuntime {
                                 finished.and_then(|activity| activity.into_reload_responder());
                             match result {
                                 Ok(loaded) => {
-                                    providers = loaded.integrations;
+                                    supervisor.install(loaded.integrations);
                                     if let Ok(mut slot) = policy_slot.write() {
                                         *slot = loaded.policy;
                                     }
-                                    let count = u32::try_from(providers.len()).unwrap_or(u32::MAX);
+                                    let count =
+                                        u32::try_from(supervisor.entries.len()).unwrap_or(u32::MAX);
                                     update_snapshot_runtime(&snapshot, |current| {
                                         current.activity = Activity::Idle;
-                                        current.integrations = integration_snapshots(&providers);
+                                        current.integrations = supervisor.snapshots();
                                     });
                                     event_bus.emit(Event::DaemonReloaded {
                                         integrations: count,
@@ -2570,6 +2603,10 @@ impl DaemonRuntime {
         }
         if let Some(task) = audit_forward_task.take() {
             task.shutdown().await;
+        }
+        if let Some(handle) = supervisor.snapshot_handle.take() {
+            handle.abort();
+            let _ = handle.await;
         }
         if let Some(artifacts) = &artifacts {
             artifacts.shutdown().await;
@@ -2810,9 +2847,15 @@ impl PullWorkerTask {
     }
 }
 
+#[derive(Clone, Default)]
+struct LoadedIntegrations {
+    entries: Vec<IntegrationEntry>,
+    revision: Option<String>,
+}
+
 #[derive(Clone)]
 struct ReloadOutcome {
-    integrations: Vec<IntegrationEntry>,
+    integrations: LoadedIntegrations,
     policy: Option<Arc<PolicySet>>,
 }
 
@@ -2830,56 +2873,139 @@ struct IntegrationEntry {
     env: Vec<String>,
     env_files: Vec<PathBuf>,
     timeout: Duration,
+    failure_policy: IntegrationFailurePolicy,
+    runs_on: Option<String>,
+    depends_on: Vec<String>,
+    revision: String,
+    generation: u64,
     last_run_at: Option<Timestamp>,
     last_outcome: Option<IntegrationRunOutcome>,
+    last_plan_hash: Option<String>,
 }
 
 impl IntegrationEntry {
-    fn spec(&self) -> IntegrationRunSpec {
-        IntegrationRunSpec {
+    fn resolved(&self) -> ResolvedIntegration {
+        ResolvedIntegration {
             name: self.name.clone(),
             command: self.command.clone(),
             settings: self.settings.clone(),
-            desired: self.desired.clone(),
+            desired: Some(self.desired.clone()),
             apply: self.apply,
-            policy: self.policy.clone(),
+            interval_secs: self.interval_secs,
+            timeout_secs: self.timeout.as_secs(),
+            order: self.order,
             env: self.env.clone(),
             env_files: self.env_files.clone(),
-            timeout: self.timeout,
+            policy: self.policy.clone(),
+            depends_on: self.depends_on.clone(),
+            failure_policy: self.failure_policy,
+            runs_on: self.runs_on.clone(),
         }
     }
 }
 
-struct IntegrationRunSpec {
-    name: String,
-    command: PathBuf,
-    settings: serde_json::Value,
-    desired: Desired,
-    apply: bool,
-    policy: Policy,
-    env: Vec<String>,
-    env_files: Vec<PathBuf>,
-    timeout: Duration,
+struct RunningIntegration {
+    generation: u64,
+    #[allow(dead_code)]
+    revision: String,
+    #[allow(dead_code)]
+    order: IntegrationOrder,
+    started_at: Timestamp,
+    handle: tokio::task::JoinHandle<()>,
 }
 
-enum IntegrationTaskResult {
+enum IntegrationEvent {
     Finished {
-        outcome: IntegrationRunOutcome,
-        detail: Option<String>,
+        name: String,
+        generation: u64,
+        revision: String,
+        result: Box<IntegrationRunResult>,
     },
-    Deferred {
-        detail: String,
+    SnapshotLoaded {
+        result: Result<LoadedIntegrations, SnapshotLoadFailure>,
     },
-    Failed {
-        detail: String,
-        condition: Option<String>,
-        retry_after: Option<Duration>,
-    },
+}
+
+struct SnapshotLoadFailure {
+    error: NodError,
+    retryable: bool,
+}
+
+struct IntegrationSupervisor {
+    entries: Vec<IntegrationEntry>,
+    running: std::collections::BTreeMap<String, RunningIntegration>,
+    generation: u64,
+    revision: Option<String>,
+    pending_verified_revision: Option<String>,
+    snapshot_loading: bool,
+    snapshot_retry_at: Option<Instant>,
+    snapshot_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl IntegrationSupervisor {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            running: std::collections::BTreeMap::new(),
+            generation: 0,
+            revision: None,
+            pending_verified_revision: None,
+            snapshot_loading: false,
+            snapshot_retry_at: None,
+            snapshot_handle: None,
+        }
+    }
+
+    fn install(&mut self, loaded: LoadedIntegrations) {
+        self.generation = self.generation.saturating_add(1);
+        let generation = self.generation;
+        let mut entries = loaded.entries;
+        for entry in &mut entries {
+            entry.generation = generation;
+        }
+        self.entries = entries;
+        self.revision = loaded.revision;
+        if let Some(revision) = &self.revision {
+            if self.pending_verified_revision.as_deref() == Some(revision.as_str()) {
+                self.pending_verified_revision = None;
+                self.snapshot_retry_at = None;
+            }
+        }
+    }
+
+    fn has_running(&self) -> bool {
+        !self.running.is_empty()
+    }
+
+    fn snapshots(&self) -> Vec<IntegrationRuntimeSnapshot> {
+        let now_instant = Instant::now();
+        let now_wall = now();
+        self.entries
+            .iter()
+            .map(|entry| {
+                let running = self.running.get(&entry.name);
+                IntegrationRuntimeSnapshot {
+                    integration: entry.name.clone(),
+                    order: entry.order,
+                    apply: entry.apply,
+                    interval_secs: entry.interval_secs,
+                    next_run_at: wall_deadline(entry.schedule.next_run(), now_instant, now_wall),
+                    failures: entry.schedule.failures(),
+                    condition: entry.schedule.condition().map(str::to_string),
+                    last_run_at: entry.last_run_at,
+                    last_outcome: entry.last_outcome,
+                    revision: entry.revision.clone(),
+                    running: running.is_some(),
+                    running_since: running.map(|run| run.started_at),
+                    plan_hash: entry.last_plan_hash.clone(),
+                }
+            })
+            .collect()
+    }
 }
 
 enum ActiveActivityKind {
     Sweep,
-    Integration,
     Gate,
     Reload {
         responder: Option<oneshot::Sender<ControlResult<u32>>>,
@@ -2890,7 +3016,6 @@ impl ActiveActivityKind {
     fn label(&self) -> &'static str {
         match self {
             ActiveActivityKind::Sweep => "sweep",
-            ActiveActivityKind::Integration => "integration",
             ActiveActivityKind::Gate => "gate",
             ActiveActivityKind::Reload { .. } => "reload",
         }
@@ -2941,10 +3066,6 @@ enum ActivityResult {
         started_instant: Instant,
         result: Box<Result<SyncReport, NodError>>,
     },
-    Integration {
-        name: String,
-        result: IntegrationTaskResult,
-    },
     Gate {
         result: Result<String, NodError>,
     },
@@ -2953,51 +3074,348 @@ enum ActivityResult {
     },
 }
 
-async fn load_integration_entries(
-    ctx: &Arc<AppContext>,
+async fn latest_verified_revision(ctx: &AppContext) -> Result<Option<String>, NodError> {
+    let Ok(store) = ctx.sync_state() else {
+        return Ok(None);
+    };
+    Ok(store
+        .load()
+        .await?
+        .and_then(|state| state.last_verified_rev))
+}
+
+async fn load_snapshot_at_revision(
+    ctx: &AppContext,
     flake_path: &Path,
     config_path: Option<&Path>,
-) -> Result<Vec<IntegrationEntry>, NodError> {
-    let declarations_port = ctx.integration_declarations()?;
-    let declarations = declarations_port
-        .declarations(flake_path, config_path)
-        .await?;
-    let now_instant = Instant::now();
+    revision: Option<&str>,
+) -> Result<LoadedIntegrations, NodError> {
+    let port = ctx.integration_declarations()?;
+    let snapshot =
+        load_integration_snapshot(port.as_ref(), flake_path, config_path, revision).await?;
+    let hostname = ctx.system().hostname();
+    Ok(build_loaded_integrations(
+        snapshot,
+        &hostname,
+        0,
+        Instant::now(),
+    ))
+}
+
+async fn load_local_integrations(
+    ctx: &AppContext,
+    flake_path: &Path,
+    config_path: Option<&Path>,
+) -> Result<LoadedIntegrations, NodError> {
+    load_snapshot_at_revision(ctx, flake_path, config_path, None).await
+}
+
+async fn load_verified_integrations(
+    ctx: &AppContext,
+    flake_path: &Path,
+    config_path: Option<&Path>,
+    verified_revision: &str,
+) -> Result<LoadedIntegrations, NodError> {
+    let git = ctx.git_port()?;
+    let head = git.local_head(flake_path).await?;
+    if head != verified_revision {
+        return Err(NodError::config(format!(
+            "checkout revision `{head}` does not match verified revision `{verified_revision}`"
+        )));
+    }
+    load_snapshot_at_revision(ctx, flake_path, config_path, Some(verified_revision)).await
+}
+
+fn build_loaded_integrations(
+    snapshot: IntegrationSnapshot,
+    hostname: &str,
+    generation: u64,
+    now_instant: Instant,
+) -> LoadedIntegrations {
+    let revision = snapshot.revision;
     let mut entries = Vec::new();
-    for declaration in declarations {
-        let Some(source) = &declaration.desired else {
+    for resolved in snapshot.entries {
+        if !resolved.matches_hostname(hostname) {
+            continue;
+        }
+        let Some(desired) = resolved.desired.clone() else {
             tracing::warn!(
-                integration = %declaration.name,
+                integration = %resolved.name,
                 "no desired state declared; integration is not scheduled"
             );
             continue;
         };
-        let desired = declarations_port.resolve_desired(source).map_err(|error| {
-            NodError::config(format!("{error} (integration {})", declaration.name))
-        })?;
-        let settings = declaration.settings_or_empty();
         entries.push(IntegrationEntry {
-            name: declaration.name,
-            command: declaration.command,
-            settings,
+            name: resolved.name,
+            command: resolved.command,
+            settings: resolved.settings,
             desired,
-            apply: declaration.apply,
-            interval_secs: declaration.interval_secs,
-            order: declaration.order,
+            apply: resolved.apply,
+            interval_secs: resolved.interval_secs,
+            order: resolved.order,
             schedule: IntegrationSchedule::new(
-                Duration::from_secs(declaration.interval_secs),
+                Duration::from_secs(resolved.interval_secs),
                 now_instant,
             ),
-            policy: declaration.policy,
-            env: declaration.env,
-            env_files: declaration.env_files,
-            timeout: Duration::from_secs(declaration.timeout_secs),
+            policy: resolved.policy,
+            env: resolved.env,
+            env_files: resolved.env_files,
+            timeout: Duration::from_secs(resolved.timeout_secs),
+            failure_policy: resolved.failure_policy,
+            runs_on: resolved.runs_on,
+            depends_on: resolved.depends_on,
+            revision: revision.clone(),
+            generation,
             last_run_at: None,
             last_outcome: None,
+            last_plan_hash: None,
         });
     }
     entries.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok(entries)
+    LoadedIntegrations {
+        entries,
+        revision: Some(revision),
+    }
+}
+
+fn start_pending_snapshot_load(
+    ctx: &Arc<AppContext>,
+    config: &DaemonConfig,
+    supervisor: &mut IntegrationSupervisor,
+    integration_tx: &mpsc::UnboundedSender<IntegrationEvent>,
+) {
+    let Some(revision) = supervisor.pending_verified_revision.clone() else {
+        return;
+    };
+    if supervisor.revision.as_deref() == Some(revision.as_str()) {
+        supervisor.pending_verified_revision = None;
+        supervisor.snapshot_retry_at = None;
+        return;
+    }
+    if supervisor.snapshot_loading {
+        return;
+    }
+    if let Some(retry) = supervisor.snapshot_retry_at {
+        if retry > Instant::now() {
+            return;
+        }
+    }
+    supervisor.snapshot_loading = true;
+    supervisor.snapshot_retry_at = None;
+    supervisor.snapshot_handle = Some(spawn_integration_snapshot_load(
+        ctx.clone(),
+        config.flake_path.clone(),
+        config.config_path.clone(),
+        revision,
+        integration_tx.clone(),
+    ));
+}
+
+fn spawn_integration_snapshot_load(
+    ctx: Arc<AppContext>,
+    flake_path: PathBuf,
+    config_path: Option<PathBuf>,
+    verified_revision: String,
+    integration_tx: mpsc::UnboundedSender<IntegrationEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let result: Result<LoadedIntegrations, SnapshotLoadFailure> = async {
+            let git = ctx.git_port().map_err(|error| SnapshotLoadFailure {
+                error,
+                retryable: true,
+            })?;
+            let head = git
+                .local_head(&flake_path)
+                .await
+                .map_err(|error| SnapshotLoadFailure {
+                    error,
+                    retryable: true,
+                })?;
+            if head != verified_revision {
+                return Err(SnapshotLoadFailure {
+                    error: NodError::config(format!(
+                        "checkout revision `{head}` does not match verified revision `{verified_revision}`"
+                    )),
+                    retryable: true,
+                });
+            }
+            let port = ctx
+                .integration_declarations()
+                .map_err(|error| SnapshotLoadFailure {
+                    error,
+                    retryable: false,
+                })?;
+            let snapshot = load_integration_snapshot(
+                port.as_ref(),
+                &flake_path,
+                config_path.as_deref(),
+                Some(&verified_revision),
+            )
+            .await
+            .map_err(|error| SnapshotLoadFailure {
+                error,
+                retryable: false,
+            })?;
+            let hostname = ctx.system().hostname();
+            Ok(build_loaded_integrations(
+                snapshot,
+                &hostname,
+                0,
+                Instant::now(),
+            ))
+        }
+        .await;
+        let _ = integration_tx.send(IntegrationEvent::SnapshotLoaded { result });
+    })
+}
+
+async fn abort_integration_runs(
+    supervisor: &mut IntegrationSupervisor,
+    snapshot: &Arc<RwLock<RuntimeSnapshot>>,
+    event_bus: &Arc<EventBus>,
+) {
+    let running = std::mem::take(&mut supervisor.running);
+    let mut handles = Vec::new();
+    for (name, run) in running {
+        run.handle.abort();
+        handles.push(run.handle);
+        event_bus.emit(Event::IntegrationFinished {
+            integration: name,
+            outcome: IntegrationRunOutcome::Failed,
+            detail: Some("cancelled during daemon shutdown".to_string()),
+            revision: Some(run.revision),
+            plan_hash: None,
+        });
+    }
+    if !handles.is_empty() {
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
+    }
+    if let Some(handle) = supervisor.snapshot_handle.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
+    supervisor.snapshot_loading = false;
+    update_snapshot_runtime(snapshot, |current| {
+        current.integrations = supervisor.snapshots();
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_due_integrations(
+    ctx: &Arc<AppContext>,
+    config: &DaemonConfig,
+    snapshot: &Arc<RwLock<RuntimeSnapshot>>,
+    event_bus: &Arc<EventBus>,
+    integration_tx: &mpsc::UnboundedSender<IntegrationEvent>,
+    supervisor: &mut IntegrationSupervisor,
+    paused: bool,
+    after_hosts_pending: &mut bool,
+    gitops_enabled: bool,
+    manual: bool,
+    policy_slot: &Arc<RwLock<Option<Arc<PolicySet>>>>,
+) -> bool {
+    if paused {
+        return false;
+    }
+    let max_parallel = usize::try_from(config.node_config.integrations.max_parallel.max(1))
+        .unwrap_or(2)
+        .max(1);
+    let mut changed = false;
+    while supervisor.running.len() < max_parallel {
+        let now_instant = Instant::now();
+        let after_ok = !gitops_enabled || *after_hosts_pending;
+        let candidate = supervisor.entries.iter().position(|entry| {
+            if supervisor.running.contains_key(&entry.name) {
+                return false;
+            }
+            if manual {
+                return true;
+            }
+            let order_ok = entry.order != IntegrationOrder::AfterHosts || after_ok;
+            order_ok && entry.schedule.due(now_instant)
+        });
+        let Some(index) = candidate else {
+            break;
+        };
+        if !manual {
+            let interval = supervisor.entries[index].interval_secs;
+            if let Some(deferral) = daemon_policy_deferral_current(
+                ctx,
+                config,
+                policy_slot,
+                CapabilityId::IntegrationApply.as_str(),
+                interval,
+            ) {
+                supervisor.entries[index]
+                    .schedule
+                    .defer_for(now_instant, deferral.delay);
+                event_bus.emit(Event::CycleDeferred {
+                    reason: deferral.reason,
+                    until: Some(deferral.until),
+                });
+                changed = true;
+                continue;
+            }
+        }
+        let entry = supervisor.entries[index].clone();
+        let name = entry.name.clone();
+        let generation = entry.generation;
+        let revision = entry.revision.clone();
+        let order = entry.order;
+        let started_at = now();
+        let spec = entry.resolved();
+        event_bus.emit(Event::IntegrationStarted {
+            integration: name.clone(),
+            revision: Some(revision.clone()),
+        });
+        let task_tx = integration_tx.clone();
+        let task_ctx = ctx.clone();
+        let state_dir = config.options.state_dir.clone();
+        let task_name = name.clone();
+        let task_revision = revision.clone();
+        let handle = tokio::spawn(async move {
+            let result = execute_integration(&task_ctx, &spec, &state_dir, &task_revision).await;
+            let _ = task_tx.send(IntegrationEvent::Finished {
+                name: task_name,
+                generation,
+                revision: task_revision,
+                result: Box::new(result),
+            });
+        });
+        supervisor.running.insert(
+            name,
+            RunningIntegration {
+                generation,
+                revision,
+                order,
+                started_at,
+                handle,
+            },
+        );
+        changed = true;
+    }
+    if gitops_enabled && *after_hosts_pending {
+        let now_instant = Instant::now();
+        let due_after = supervisor.entries.iter().any(|entry| {
+            entry.order == IntegrationOrder::AfterHosts
+                && !supervisor.running.contains_key(&entry.name)
+                && entry.schedule.due(now_instant)
+        });
+        if !due_after {
+            *after_hosts_pending = false;
+        }
+    }
+    if changed {
+        update_snapshot_runtime(snapshot, |current| {
+            current.integrations = supervisor.snapshots();
+        });
+    }
+    changed
 }
 
 fn handle_startup_control(
@@ -3085,7 +3503,7 @@ fn handle_control(
     reload_pending: &mut bool,
     pending_trigger: &mut Option<TriggerKind>,
     pending_provider_trigger: &mut bool,
-    providers: &[IntegrationEntry],
+    supervisor: &IntegrationSupervisor,
     active: &mut Option<ActiveActivity>,
     next_sweep_trigger: &mut TriggerKind,
     policy_slot: &Arc<RwLock<Option<Arc<PolicySet>>>>,
@@ -3103,47 +3521,94 @@ fn handle_control(
                 let _ = respond.send(Err(DaemonControlError::InvalidInput(
                     "daemon has no GitOps or integration worker configured".to_string(),
                 )));
-            } else if active.is_some() {
-                if config.gitops_enabled() {
-                    *pending_trigger = Some(TriggerKind::Manual);
-                    update_snapshot_runtime(snapshot, |current| {
-                        current.pending_trigger = Some(TriggerKind::Manual);
-                    });
-                }
-                if config.integrations_enabled() {
-                    *pending_provider_trigger = true;
-                }
-                let _ = respond.send(Ok(TriggerOutcome::Queued));
-            } else if config.gitops_enabled() {
-                *pending_trigger = None;
-                update_snapshot_runtime(snapshot, |current| {
-                    current.pending_trigger = None;
-                });
-                *next_sweep_trigger = TriggerKind::Schedule;
-                *active = Some(spawn_sweep(
-                    ctx,
-                    config,
-                    snapshot,
-                    activity_tx,
-                    TriggerKind::Manual,
-                    read_policy(policy_slot),
-                ));
-                let _ = respond.send(Ok(TriggerOutcome::Started));
-            } else if let Some(provider) = providers.first().cloned() {
-                *pending_provider_trigger = false;
-                *active = Some(spawn_integration(
-                    ctx,
-                    config,
-                    snapshot,
-                    event_bus,
-                    activity_tx,
-                    provider,
-                ));
-                let _ = respond.send(Ok(TriggerOutcome::Started));
             } else {
-                let _ = respond.send(Err(DaemonControlError::Config(
-                    "daemon has no integration declarations to reconcile".to_string(),
-                )));
+                let integrations_enabled = config.integrations_enabled();
+                let has_entries = !supervisor.entries.is_empty();
+                let max_parallel =
+                    usize::try_from(config.node_config.integrations.max_parallel.max(1))
+                        .unwrap_or(2)
+                        .max(1);
+                let has_unrunning_entry = supervisor
+                    .entries
+                    .iter()
+                    .any(|entry| !supervisor.running.contains_key(&entry.name));
+                let can_start_integration = integrations_enabled
+                    && has_entries
+                    && has_unrunning_entry
+                    && supervisor.running.len() < max_parallel;
+                if !config.gitops_enabled() && integrations_enabled && !has_entries {
+                    let _ = respond.send(Err(DaemonControlError::Config(
+                        "daemon has no integration declarations to reconcile".to_string(),
+                    )));
+                    return;
+                }
+                if integrations_enabled && has_entries {
+                    *pending_provider_trigger = can_start_integration;
+                    if config.gitops_enabled() {
+                        let sweep_started = if active.is_some() {
+                            *pending_trigger = Some(TriggerKind::Manual);
+                            update_snapshot_runtime(snapshot, |current| {
+                                current.pending_trigger = Some(TriggerKind::Manual);
+                            });
+                            false
+                        } else {
+                            *pending_trigger = None;
+                            update_snapshot_runtime(snapshot, |current| {
+                                current.pending_trigger = None;
+                            });
+                            *next_sweep_trigger = TriggerKind::Schedule;
+                            *active = Some(spawn_sweep(
+                                ctx,
+                                config,
+                                snapshot,
+                                activity_tx,
+                                TriggerKind::Manual,
+                                read_policy(policy_slot),
+                            ));
+                            true
+                        };
+                        let outcome = if can_start_integration || sweep_started {
+                            TriggerOutcome::Started
+                        } else {
+                            TriggerOutcome::Queued
+                        };
+                        let _ = respond.send(Ok(outcome));
+                    } else {
+                        let outcome = if can_start_integration {
+                            TriggerOutcome::Started
+                        } else {
+                            TriggerOutcome::Queued
+                        };
+                        let _ = respond.send(Ok(outcome));
+                    }
+                } else if config.gitops_enabled() {
+                    if active.is_some() {
+                        *pending_trigger = Some(TriggerKind::Manual);
+                        update_snapshot_runtime(snapshot, |current| {
+                            current.pending_trigger = Some(TriggerKind::Manual);
+                        });
+                        let _ = respond.send(Ok(TriggerOutcome::Queued));
+                    } else {
+                        *pending_trigger = None;
+                        update_snapshot_runtime(snapshot, |current| {
+                            current.pending_trigger = None;
+                        });
+                        *next_sweep_trigger = TriggerKind::Schedule;
+                        *active = Some(spawn_sweep(
+                            ctx,
+                            config,
+                            snapshot,
+                            activity_tx,
+                            TriggerKind::Manual,
+                            read_policy(policy_slot),
+                        ));
+                        let _ = respond.send(Ok(TriggerOutcome::Started));
+                    }
+                } else {
+                    let _ = respond.send(Err(DaemonControlError::Config(
+                        "daemon has no integration declarations to reconcile".to_string(),
+                    )));
+                }
             }
         }
         ControlCommand::Pause { respond } => {
@@ -3326,15 +3791,26 @@ fn spawn_reload(
     let flake_path = config.flake_path.clone();
     let config_path = config.config_path.clone();
     let reconcile_integrations = config.integrations_enabled();
+    let gitops_enabled = config.gitops_enabled();
     let policy_loader = config.policy_loader.clone();
     let remote_security = config.remote_security.clone();
     let current_policy = read_policy(policy_slot);
     let task = tokio::spawn(async move {
         let result = async {
             let integrations = if reconcile_integrations {
-                load_integration_entries(&ctx, &flake_path, config_path.as_deref()).await?
+                if gitops_enabled {
+                    let verified = latest_verified_revision(&ctx).await?.ok_or_else(|| {
+                        NodError::config(
+                            "integration snapshot requires a verified checkout revision",
+                        )
+                    })?;
+                    load_verified_integrations(&ctx, &flake_path, config_path.as_deref(), &verified)
+                        .await?
+                } else {
+                    load_local_integrations(&ctx, &flake_path, config_path.as_deref()).await?
+                }
             } else {
-                Vec::new()
+                LoadedIntegrations::default()
             };
             let mut policy = match policy_loader {
                 Some(loader) => {
@@ -3365,242 +3841,6 @@ fn spawn_reload(
         let _ = activity_tx.send(ActivityResult::Reload { result });
     });
     ActiveActivity::new(ActiveActivityKind::Reload { responder }, task)
-}
-
-fn spawn_integration(
-    ctx: &Arc<AppContext>,
-    config: &DaemonConfig,
-    snapshot: &Arc<RwLock<RuntimeSnapshot>>,
-    event_bus: &Arc<EventBus>,
-    activity_tx: &mpsc::UnboundedSender<ActivityResult>,
-    entry: IntegrationEntry,
-) -> ActiveActivity {
-    let started_at = now();
-    let name = entry.name.clone();
-    let order = entry.order;
-    update_snapshot_runtime(snapshot, |current| {
-        current.activity = Activity::Integration {
-            integration: name.clone(),
-            order,
-            started_at,
-        };
-    });
-    event_bus.emit(Event::IntegrationStarted {
-        integration: name.clone(),
-    });
-    let spec = entry.spec();
-    let activity_tx = activity_tx.clone();
-    let ctx = ctx.clone();
-    let state_dir = config.options.state_dir.clone();
-    let task_name = name.clone();
-    let task = tokio::spawn(async move {
-        let result = run_integration_task(ctx, state_dir, spec).await;
-        let _ = activity_tx.send(ActivityResult::Integration {
-            name: task_name,
-            result,
-        });
-    });
-    ActiveActivity::new(ActiveActivityKind::Integration, task)
-}
-
-struct PortOwnershipSink {
-    state: Arc<dyn IntegrationStatePort>,
-    state_dir: PathBuf,
-}
-
-impl OwnershipSink for PortOwnershipSink {
-    fn persist(&self, record: &Ownership) -> Result<(), NodError> {
-        self.state.save_ownership(&self.state_dir, record)
-    }
-}
-
-async fn run_integration_task(
-    ctx: Arc<AppContext>,
-    state_dir: PathBuf,
-    spec: IntegrationRunSpec,
-) -> IntegrationTaskResult {
-    let state_port = match ctx.integration_state() {
-        Ok(port) => port,
-        Err(error) => {
-            return IntegrationTaskResult::Failed {
-                detail: error.to_string(),
-                condition: None,
-                retry_after: None,
-            }
-        }
-    };
-    let _lock = match state_port.acquire_lock(&state_dir, &spec.name) {
-        Ok(lock) => lock,
-        Err(error) => {
-            tracing::debug!(
-                integration = %spec.name,
-                %error,
-                "another run holds the integration lock; deferring"
-            );
-            return IntegrationTaskResult::Deferred {
-                detail: format!("integration lock busy: {error}"),
-            };
-        }
-    };
-    let mut record = match state_port.load_ownership(&state_dir, &spec.name) {
-        Ok(record) => record,
-        Err(error) => {
-            tracing::warn!(
-                integration = %spec.name,
-                %error,
-                "cannot read ownership record; using an empty record"
-            );
-            Ownership::default()
-        }
-    };
-    record.integration = spec.name.clone();
-    let sink = PortOwnershipSink {
-        state: state_port.clone(),
-        state_dir: state_dir.clone(),
-    };
-    let provider_factory = match ctx.provider_factory() {
-        Ok(factory) => factory,
-        Err(error) => {
-            return IntegrationTaskResult::Failed {
-                detail: error.to_string(),
-                condition: None,
-                retry_after: None,
-            }
-        }
-    };
-    let started = Instant::now();
-    let result = reconcile::execute_with_env_files(
-        provider_factory.as_ref(),
-        &spec.command,
-        &spec.settings,
-        &spec.desired,
-        &record,
-        &sink,
-        ReconcileOptions { apply: spec.apply },
-        &spec.policy,
-        &spec.env,
-        &spec.env_files,
-        spec.timeout,
-    )
-    .await;
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-    match result {
-        Ok(report) => {
-            let outcome = if !report.refused.is_empty() {
-                IntegrationRunOutcome::Refused
-            } else if !report.failed.is_empty() {
-                IntegrationRunOutcome::Failed
-            } else if report.applied > 0 {
-                IntegrationRunOutcome::Applied
-            } else if report.planned > 0 {
-                IntegrationRunOutcome::Planned
-            } else {
-                IntegrationRunOutcome::Unchanged
-            };
-            let audit_outcome = match outcome {
-                IntegrationRunOutcome::Refused => "refused",
-                IntegrationRunOutcome::Failed => "failed",
-                IntegrationRunOutcome::Applied => "applied",
-                IntegrationRunOutcome::Planned => "planned",
-                IntegrationRunOutcome::Unchanged => "unchanged",
-                IntegrationRunOutcome::Deferred => "deferred",
-            };
-            let detail = if !report.failed.is_empty() {
-                Some(report.failed.join("; "))
-            } else if !report.refused.is_empty() {
-                Some(report.refused.join("; "))
-            } else {
-                None
-            };
-            tracing::info!(
-                integration = %spec.name,
-                observed = report.observed,
-                unowned = report.unowned,
-                planned = report.planned,
-                derived = report.derived,
-                approved = report.approved.len(),
-                refused = report.refused.len(),
-                applied = report.applied,
-                failed = report.failed.len(),
-                apply = spec.apply,
-                "integration reconcile"
-            );
-            let run_id = RunId::generate();
-            let mut entry = AuditEntry::new(&spec.name, AuditOperation::reconcile(), audit_outcome)
-                .with_duration_ms(duration_ms)
-                .with_actor(ctx.actor())
-                .with_run_id(Some(run_id));
-            if let Some(detail) = &detail {
-                entry = entry.with_detail(detail.clone());
-            }
-            record_audit(&ctx, entry).await;
-
-            if let Err(error) = {
-                let mut ownership = report.ownership.clone();
-                ownership.integration = spec.name.clone();
-                state_port.save_ownership(&state_dir, &ownership)
-            } {
-                tracing::warn!(
-                    integration = %spec.name,
-                    %error,
-                    "cannot record the derived set"
-                );
-            }
-            if spec.apply && !report.inverse.is_empty() {
-                let plan = RollbackPlan {
-                    integration: spec.name.clone(),
-                    applied_at: now_secs(),
-                    changes: report.inverse.clone(),
-                };
-                if let Err(error) = state_port.save_plan(&state_dir, &plan) {
-                    tracing::warn!(
-                        integration = %spec.name,
-                        %error,
-                        "cannot record the rollback plan"
-                    );
-                }
-            }
-            IntegrationTaskResult::Finished { outcome, detail }
-        }
-        Err(error) => {
-            let detail = error.to_string();
-            let entry = AuditEntry::new(&spec.name, AuditOperation::reconcile(), "failed")
-                .with_duration_ms(duration_ms)
-                .with_detail(detail.clone())
-                .with_actor(ctx.actor())
-                .with_run_id(Some(RunId::generate()));
-            record_audit(&ctx, entry).await;
-            let (condition, retry_after) = match &error {
-                NodError::Auth { .. } => (Some("auth".to_string()), None),
-                NodError::RateLimited {
-                    retry_after_secs, ..
-                } => (
-                    Some("rate-limited".to_string()),
-                    retry_after_secs.map(Duration::from_secs),
-                ),
-                _ => (None, None),
-            };
-            IntegrationTaskResult::Failed {
-                detail,
-                condition,
-                retry_after,
-            }
-        }
-    }
-}
-
-async fn record_audit(ctx: &AppContext, mut entry: AuditEntry) {
-    let Ok(store) = ctx.audit_store() else {
-        return;
-    };
-    if entry.actor.is_none() {
-        entry.actor = ctx.actor();
-    }
-    let host = entry.host.clone();
-    if let Err(error) = store.record(entry).await {
-        tracing::warn!(%error, %host, "failed to record audit entry");
-    }
 }
 
 /// Gives an event notify hook a short moment to deliver queued records on
@@ -3653,32 +3893,14 @@ fn schedule_snapshot(
     }
 }
 
-fn integration_snapshots(entries: &[IntegrationEntry]) -> Vec<IntegrationRuntimeSnapshot> {
-    let now_instant = Instant::now();
-    let now_wall = now();
-    entries
-        .iter()
-        .map(|entry| IntegrationRuntimeSnapshot {
-            integration: entry.name.clone(),
-            order: entry.order,
-            apply: entry.apply,
-            interval_secs: entry.interval_secs,
-            next_run_at: wall_deadline(entry.schedule.next_run(), now_instant, now_wall),
-            failures: entry.schedule.failures(),
-            condition: entry.schedule.condition().map(str::to_string),
-            last_run_at: entry.last_run_at,
-            last_outcome: entry.last_outcome,
-        })
-        .collect()
-}
-
 fn next_wake(
     next_sweep: Instant,
     next_gate: Option<Instant>,
-    providers: &[IntegrationEntry],
+    supervisor: &IntegrationSupervisor,
     paused: bool,
     after_hosts_pending: bool,
     gitops_enabled: bool,
+    max_parallel: usize,
 ) -> Option<Instant> {
     let mut wake: Option<Instant> = None;
     let mut consider = |instant: Instant| {
@@ -3694,15 +3916,23 @@ fn next_wake(
         if gitops_enabled {
             consider(next_sweep);
         }
-        for entry in providers {
-            let include = match entry.order {
-                IntegrationOrder::AfterHosts => after_hosts_pending,
-                IntegrationOrder::Independent | IntegrationOrder::BeforeHosts => true,
-            };
-            if include {
-                consider(entry.schedule.next_run());
+        if supervisor.running.len() < max_parallel {
+            for entry in &supervisor.entries {
+                if supervisor.running.contains_key(&entry.name) {
+                    continue;
+                }
+                let include = match entry.order {
+                    IntegrationOrder::AfterHosts => after_hosts_pending,
+                    IntegrationOrder::Independent | IntegrationOrder::BeforeHosts => true,
+                };
+                if include {
+                    consider(entry.schedule.next_run());
+                }
             }
         }
+    }
+    if let Some(retry) = supervisor.snapshot_retry_at {
+        consider(retry);
     }
     wake
 }
@@ -3741,6 +3971,7 @@ mod tests {
     use nod_domain::governance::{PolicyDocument, PolicySet};
     use nod_domain::health::{DeploymentReport, HealthVerdict};
     use nod_domain::host::{BuilderHost, HostEntity};
+    use nod_domain::ownership::Ownership;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::events::{
@@ -3749,10 +3980,18 @@ mod tests {
     use nod_domain::ports::git::GitPort;
     use nod_domain::ports::integration_runtime::{
         IntegrationDeclaration, IntegrationDeclarationPort, IntegrationStatePort,
+        ProviderFactoryPort, ProviderSessionPort,
     };
     use nod_domain::ports::pull_permit::PullPermitStatePort;
     use nod_domain::ports::sync_lock::{LockGuard, RuntimeLockPort, SyncLockPort};
     use nod_domain::ports::sync_state::SyncStatePort;
+    use nod_domain::ports::system::SystemPort;
+    use nod_domain::provider::RollbackPlan;
+    use nod_domain::provider::{
+        AppliedChange, ApplyResponse, Change, DesiredResource, Handshake, ObserveResponse,
+        ObservedResource, OwnershipMode, PlanResponse,
+    };
+    use nod_domain::sync::now_secs;
     use nod_domain::sync::SyncState;
     use tokio::sync::Notify;
 
@@ -3934,7 +4173,7 @@ mod tests {
     }
 
     struct TestGit {
-        local_head: String,
+        local_head: Mutex<String>,
         remote_head: String,
         dirty: bool,
         dirty_error: AtomicBool,
@@ -3960,9 +4199,13 @@ mod tests {
     }
 
     impl TestGit {
+        fn set_local_head(&self, head: &str) {
+            *self.local_head.lock().unwrap() = head.to_string();
+        }
+
         fn new(head: &str) -> Self {
             Self {
-                local_head: head.to_string(),
+                local_head: Mutex::new(head.to_string()),
                 remote_head: head.to_string(),
                 dirty: false,
                 dirty_error: AtomicBool::new(false),
@@ -3986,7 +4229,7 @@ mod tests {
         }
 
         async fn local_head(&self, _repo: &Path) -> Result<String, NodError> {
-            Ok(self.local_head.clone())
+            Ok(self.local_head.lock().unwrap().clone())
         }
 
         async fn remote_head(
@@ -4196,13 +4439,27 @@ mod tests {
 
     struct TestProviderState {
         lock_fail: AtomicBool,
+        active_locks: Arc<AtomicUsize>,
+    }
+
+    struct CountedLock(Arc<AtomicUsize>);
+
+    impl Drop for CountedLock {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl TestProviderState {
         fn new() -> Self {
             Self {
                 lock_fail: AtomicBool::new(false),
+                active_locks: Arc::new(AtomicUsize::new(0)),
             }
+        }
+
+        fn active_locks(&self) -> usize {
+            self.active_locks.load(Ordering::SeqCst)
         }
     }
 
@@ -4239,7 +4496,8 @@ mod tests {
             if self.lock_fail.load(Ordering::SeqCst) {
                 return Err(NodError::config(format!("provider `{provider}` is locked")));
             }
-            Ok(Box::new(()))
+            self.active_locks.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(CountedLock(self.active_locks.clone())))
         }
     }
 
@@ -4438,6 +4696,8 @@ windows = [{{ days = ["{closed_day}"], start = "00:00", end = "23:59", timezone 
             env_files: Vec::new(),
             policy: Policy::default(),
             depends_on: Vec::new(),
+            failure_policy: nod_domain::provider::IntegrationFailurePolicy::Abort,
+            runs_on: None,
         }
     }
 
@@ -5228,6 +5488,7 @@ effect = "deny"
                 integration,
                 outcome,
                 detail,
+                ..
             } => {
                 assert_eq!(integration, "example");
                 assert_eq!(outcome, IntegrationRunOutcome::Failed);
@@ -5920,6 +6181,718 @@ actions = ["switch"]
         let kinds = ports.log.kinds();
         assert!(!kinds.contains(&"daemon_started"));
         assert!(kinds.contains(&"daemon_stopped"));
+    }
+
+    struct TestSystem {
+        hostname: String,
+    }
+
+    impl SystemPort for TestSystem {
+        fn hostname(&self) -> String {
+            self.hostname.clone()
+        }
+        fn state_dir(&self) -> PathBuf {
+            PathBuf::from("/tmp/nod-runtime-test-state")
+        }
+        fn daemon_socket(&self) -> String {
+            "/tmp/nod-runtime-test.sock".to_string()
+        }
+    }
+
+    struct EmptyProviderSession {
+        handshake: Handshake,
+    }
+
+    #[async_trait]
+    impl ProviderSessionPort for EmptyProviderSession {
+        fn handshake(&self) -> &Handshake {
+            &self.handshake
+        }
+        async fn observe(
+            &mut self,
+            _settings: &serde_json::Value,
+        ) -> Result<ObserveResponse, NodError> {
+            Ok(ObserveResponse {
+                resources: Vec::new(),
+                conditions: Vec::new(),
+            })
+        }
+        async fn plan(
+            &mut self,
+            _settings: &serde_json::Value,
+            _desired: &[DesiredResource],
+            _observed: &[ObservedResource],
+        ) -> Result<PlanResponse, NodError> {
+            Ok(PlanResponse {
+                changes: Vec::new(),
+                conditions: Vec::new(),
+            })
+        }
+        async fn apply(
+            &mut self,
+            _settings: &serde_json::Value,
+            _changes: &[Change],
+        ) -> Result<ApplyResponse, NodError> {
+            Ok(ApplyResponse {
+                applied: Vec::<AppliedChange>::new(),
+                conditions: Vec::new(),
+            })
+        }
+        async fn invoke_operation(
+            &mut self,
+            _operation: &str,
+            _settings: &serde_json::Value,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, NodError> {
+            Err(NodError::provider("unsupported"))
+        }
+    }
+
+    struct BlockingProviderFactory {
+        gate: tokio::sync::Semaphore,
+        started: AtomicUsize,
+        opened: Mutex<Vec<String>>,
+    }
+
+    impl BlockingProviderFactory {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                gate: tokio::sync::Semaphore::new(0),
+                started: AtomicUsize::new(0),
+                opened: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn started(&self) -> usize {
+            self.started.load(Ordering::SeqCst)
+        }
+
+        fn release(&self, permits: usize) {
+            self.gate.add_permits(permits);
+        }
+
+        fn opened(&self) -> Vec<String> {
+            self.opened.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ProviderFactoryPort for BlockingProviderFactory {
+        async fn open(
+            &self,
+            command: &Path,
+            _timeout: Duration,
+            _env: &[String],
+            _env_files: &[PathBuf],
+        ) -> Result<Box<dyn ProviderSessionPort>, NodError> {
+            let name = command
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("unknown")
+                .to_string();
+            self.opened.lock().unwrap().push(name);
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let permit = self
+                .gate
+                .acquire()
+                .await
+                .map_err(|_| NodError::provider("provider gate closed"))?;
+            permit.forget();
+            Ok(Box::new(EmptyProviderSession {
+                handshake: Handshake {
+                    provider: "fake".into(),
+                    version: "0.1.0".into(),
+                    protocol: nod_domain::provider::PROTOCOL_VERSION,
+                    kinds: Vec::new(),
+                    operations: Vec::new(),
+                    required_permissions: Vec::new(),
+                    ownership: OwnershipMode::Marker,
+                    settings_schema: serde_json::json!({}),
+                },
+            }))
+        }
+    }
+
+    fn declaration_with_runs_on(
+        name: &str,
+        order: IntegrationOrder,
+        runs_on: Option<&str>,
+    ) -> IntegrationDeclaration {
+        let mut declaration = provider_declaration(name, order);
+        declaration.runs_on = runs_on.map(str::to_string);
+        declaration
+    }
+
+    fn reconcile_node_config(max_parallel: u32) -> NodeConfig {
+        let mut config = NodeConfig::default();
+        config.integrations.reconcile = true;
+        config.integrations.max_parallel = max_parallel;
+        config
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn runtime_with_factory(
+        ports: &Ports,
+        options: SyncOptions,
+        reconcile_integrations: bool,
+        node_config: NodeConfig,
+        flake_path: &str,
+        factory: Arc<dyn ProviderFactoryPort>,
+        hostname: &str,
+        evaluator: Option<Arc<dyn EvaluatorPort>>,
+    ) -> (DaemonRuntime, RuntimeHandle) {
+        let evaluator: Arc<dyn EvaluatorPort> = match evaluator {
+            Some(evaluator) => evaluator,
+            None => ports.evaluator.clone(),
+        };
+        let ctx = AppContext::new(evaluator, ports.deployer.clone(), ports.deployer.clone())
+            .with_git_port(ports.git.clone())
+            .with_sync_state(ports.sync_state.clone())
+            .with_sync_lock(ports.lock.clone())
+            .with_runtime_lock(ports.runtime_lock.clone())
+            .with_integration_declarations(ports.declarations.clone())
+            .with_integration_state(ports.integration_state.clone())
+            .with_provider_factory(factory)
+            .with_system(Arc::new(TestSystem {
+                hostname: hostname.to_string(),
+            }));
+        let config = DaemonConfig::new(flake_path, options)
+            .with_reconcile_integrations(reconcile_integrations)
+            .with_node_config(node_config);
+        let runtime = DaemonRuntime::new(ctx, config, ports.log.clone(), ports.broadcast.clone());
+        let handle = runtime.handle();
+        (runtime, handle)
+    }
+
+    struct VerificationEvaluator {
+        hosts: Vec<HostEntity>,
+        healthy: bool,
+    }
+
+    #[async_trait]
+    impl EvaluatorPort for VerificationEvaluator {
+        async fn discover_hosts(&self, _: &Path, _: bool) -> Result<Vec<HostEntity>, NodError> {
+            Ok(self.hosts.clone())
+        }
+        async fn build_toplevel<'a>(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<String>,
+            _: Option<&'a BuilderHost>,
+            _: bool,
+        ) -> Result<PathBuf, NodError> {
+            Ok(PathBuf::from("/nix/store/runtime-test"))
+        }
+        async fn resolve_closures(
+            &self,
+            _: &Path,
+            requests: &[nod_domain::closure::ClosureRequest],
+            _: bool,
+        ) -> Result<
+            Vec<nod_domain::closure::TargetResult<nod_domain::closure::DeclaredClosure>>,
+            NodError,
+        > {
+            Ok(requests
+                .iter()
+                .map(|request| {
+                    let result = if self.healthy {
+                        Ok(nod_domain::closure::DeclaredClosure {
+                            target: request.target.clone(),
+                            drv_path: PathBuf::from("/nix/store/runtime-test.drv"),
+                            out_path: PathBuf::from("/nix/store/runtime-test"),
+                        })
+                    } else {
+                        Err(NodError::evaluation("declared closure failed"))
+                    };
+                    nod_domain::closure::TargetResult {
+                        target: request.target.clone(),
+                        result,
+                    }
+                })
+                .collect())
+        }
+    }
+
+    async fn wait_integration_finished(handle: &RuntimeHandle, count: usize) {
+        wait_until(
+            || {
+                let snapshot = handle.snapshot();
+                snapshot.metrics.integration_runs >= count as u64
+            },
+            "integration runs finished",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_integration_workers_are_bounded_by_max_parallel() {
+        let mut ports = ports();
+        ports.declarations = Arc::new(TestDeclarations::new(vec![
+            provider_declaration("alpha", IntegrationOrder::Independent),
+            provider_declaration("beta", IntegrationOrder::Independent),
+            provider_declaration("gamma", IntegrationOrder::Independent),
+        ]));
+        let factory = BlockingProviderFactory::new();
+        let mut opts = options();
+        opts.clear_scope();
+        let (runtime, handle) = runtime_with_factory(
+            &ports,
+            opts,
+            false,
+            reconcile_node_config(2),
+            "/flake",
+            factory.clone(),
+            "",
+            None,
+        );
+        let task = tokio::spawn(runtime.run());
+        wait_until(|| factory.started() >= 2, "two workers started").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(factory.started(), 2, "max_parallel=2 must bound starts");
+        assert_eq!(factory.opened().len(), 2);
+        let snapshot = handle.snapshot();
+        assert_eq!(snapshot.integrations.len(), 3);
+        let running: Vec<&str> = snapshot
+            .integrations
+            .iter()
+            .filter(|integration| integration.running)
+            .map(|integration| integration.integration.as_str())
+            .collect();
+        assert_eq!(running.len(), 2);
+        assert!(snapshot
+            .integrations
+            .iter()
+            .all(|integration| integration.revision.starts_with("local:")));
+        assert!(snapshot
+            .integrations
+            .iter()
+            .filter(|integration| integration.running)
+            .all(|integration| integration.running_since.is_some()));
+
+        factory.release(1);
+        wait_until(|| factory.started() >= 3, "third worker after slot free").await;
+        factory.release(2);
+        wait_integration_finished(&handle, 3).await;
+        wait_until(
+            || {
+                handle
+                    .snapshot()
+                    .integrations
+                    .iter()
+                    .all(|integration| !integration.running && integration.last_outcome.is_some())
+            },
+            "all workers finished",
+        )
+        .await;
+        assert_eq!(ports.integration_state.active_locks(), 0);
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pause_stops_new_integration_starts_and_resume_continues() {
+        let mut ports = ports();
+        ports.declarations = Arc::new(TestDeclarations::new(vec![
+            provider_declaration("alpha", IntegrationOrder::Independent),
+            provider_declaration("beta", IntegrationOrder::Independent),
+            provider_declaration("gamma", IntegrationOrder::Independent),
+        ]));
+        let factory = BlockingProviderFactory::new();
+        let mut opts = options();
+        opts.clear_scope();
+        let (runtime, handle) = runtime_with_factory(
+            &ports,
+            opts,
+            false,
+            reconcile_node_config(2),
+            "/flake",
+            factory.clone(),
+            "",
+            None,
+        );
+        let task = tokio::spawn(runtime.run());
+        wait_until(|| factory.started() >= 2, "two workers started").await;
+        handle.pause().await.unwrap();
+        factory.release(1);
+        wait_integration_finished(&handle, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(factory.started(), 2, "paused daemon must not start a third");
+        let snapshot = handle.snapshot();
+        assert!(snapshot.paused);
+        assert_eq!(
+            snapshot
+                .integrations
+                .iter()
+                .filter(|integration| integration.running)
+                .count(),
+            1
+        );
+        handle.resume().await.unwrap();
+        wait_until(|| factory.started() >= 3, "third starts after resume").await;
+        factory.release(2);
+        wait_integration_finished(&handle, 3).await;
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_runs_while_integration_worker_is_active_without_cancelling() {
+        let mut ports = ports();
+        ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+            "alpha",
+            IntegrationOrder::Independent,
+        )]));
+        let factory = BlockingProviderFactory::new();
+        let mut opts = options();
+        opts.clear_scope();
+        let (runtime, handle) = runtime_with_factory(
+            &ports,
+            opts,
+            false,
+            reconcile_node_config(2),
+            "/flake",
+            factory.clone(),
+            "",
+            None,
+        );
+        let task = tokio::spawn(runtime.run());
+        wait_until(|| factory.started() >= 1, "worker started").await;
+        wait_until(
+            || {
+                handle
+                    .snapshot()
+                    .integrations
+                    .first()
+                    .is_some_and(|entry| entry.running)
+            },
+            "worker snapshot running",
+        )
+        .await;
+        assert_eq!(handle.reload().await.unwrap(), 1);
+        wait_until(
+            || ports.log.count("daemon_reloaded") == 1,
+            "daemon reloaded",
+        )
+        .await;
+        assert!(handle.snapshot().integrations[0].running);
+        handle.pause().await.unwrap();
+        factory.release(1);
+        wait_integration_finished(&handle, 1).await;
+        let snapshot = handle.snapshot();
+        assert!(!snapshot.integrations[0].running);
+        assert_eq!(
+            snapshot.integrations[0].last_outcome, None,
+            "an old-generation result must not update the new snapshot entry"
+        );
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn sweep_runs_concurrently_with_integration_worker() {
+        let mut ports = ports();
+        ports.git.block_remote.store(true, Ordering::SeqCst);
+        ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+            "alpha",
+            IntegrationOrder::Independent,
+        )]));
+        let factory = BlockingProviderFactory::new();
+        let (runtime, handle) = runtime_with_factory(
+            &ports,
+            options(),
+            false,
+            reconcile_node_config(2),
+            "/flake",
+            factory.clone(),
+            "",
+            None,
+        );
+        let task = tokio::spawn(runtime.run());
+        ports.git.remote_entered.notified().await;
+        wait_until(|| factory.started() >= 1, "integration started").await;
+        let snapshot = handle.snapshot();
+        assert!(matches!(snapshot.activity, Activity::Sweep { .. }));
+        assert!(snapshot.integrations.iter().any(|entry| entry.running));
+        ports.git.remote_release.notify_one();
+        wait_until(
+            || ports.log.count("cycle_finished") >= 1,
+            "sweep finished while integration remains blocked",
+        )
+        .await;
+        assert!(handle
+            .snapshot()
+            .integrations
+            .iter()
+            .any(|entry| entry.running));
+        factory.release(1);
+        wait_integration_finished(&handle, 1).await;
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn drain_aborts_running_integration_and_releases_lock() {
+        let mut ports = ports();
+        ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+            "alpha",
+            IntegrationOrder::Independent,
+        )]));
+        let factory = BlockingProviderFactory::new();
+        let mut opts = options();
+        opts.clear_scope();
+        let (runtime, handle) = runtime_with_factory(
+            &ports,
+            opts,
+            false,
+            reconcile_node_config(2),
+            "/flake",
+            factory.clone(),
+            "",
+            None,
+        );
+        let task = tokio::spawn(runtime.run());
+        wait_until(|| factory.started() >= 1, "integration started").await;
+        wait_until(
+            || ports.integration_state.active_locks() == 1,
+            "integration lock held",
+        )
+        .await;
+        handle.drain().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("drain aborts the blocked integration")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ports.integration_state.active_locks(), 0);
+        assert_eq!(ports.log.count("daemon_stopped"), 1);
+        assert!(ports.log.records().iter().any(|record| matches!(
+            &record.event,
+            Event::IntegrationFinished { detail: Some(detail), .. }
+                if detail.contains("cancelled")
+        )));
+    }
+
+    #[tokio::test]
+    async fn shutdown_grace_aborts_running_integration_after_deadline() {
+        let mut ports = ports();
+        ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+            "alpha",
+            IntegrationOrder::Independent,
+        )]));
+        let factory = BlockingProviderFactory::new();
+        let mut opts = options();
+        opts.clear_scope();
+        let (runtime, handle) = runtime_with_factory(
+            &ports,
+            opts,
+            false,
+            reconcile_node_config(2),
+            "/flake",
+            factory.clone(),
+            "",
+            None,
+        );
+        let task = tokio::spawn(runtime.run());
+        wait_until(|| factory.started() >= 1, "integration started").await;
+        wait_until(
+            || ports.integration_state.active_locks() == 1,
+            "integration lock held",
+        )
+        .await;
+        let started = std::time::Instant::now();
+        handle.shutdown(Duration::from_millis(100)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!task.is_finished(), "shutdown waits for the grace window");
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("shutdown is bounded")
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(80));
+        assert_eq!(ports.integration_state.active_locks(), 0);
+    }
+
+    #[tokio::test]
+    async fn startup_waits_for_verified_checkout_and_snapshot_loader_retries() {
+        let mut ports = ports();
+        ports.git = Arc::new(TestGit::new("bbb"));
+        ports.sync_state = Arc::new(TestSyncState::new(Some(idle_state("aaa"))));
+        ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+            "alpha",
+            IntegrationOrder::Independent,
+        )]));
+        ports.git.block_remote.store(true, Ordering::SeqCst);
+        let factory = BlockingProviderFactory::new();
+        let (runtime, handle) = runtime_with_factory(
+            &ports,
+            options(),
+            true,
+            reconcile_node_config(2),
+            "/flake",
+            factory.clone(),
+            "",
+            None,
+        );
+        let task = tokio::spawn(runtime.run());
+        wait_until(
+            || handle.snapshot().lifecycle == Lifecycle::Running,
+            "running",
+        )
+        .await;
+        assert_eq!(ports.declarations.calls.load(Ordering::SeqCst), 0);
+        assert!(handle.snapshot().integrations.is_empty());
+        ports.git.remote_release.notify_one();
+        handle.shutdown(Duration::from_millis(50)).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+
+        // Direct snapshot loader: checkout mismatch is a retryable failure;
+        // once the checkout moves to the verified revision, loading succeeds.
+        let loader_ports = self::ports();
+        let (tx, mut rx) = mpsc::unbounded_channel::<IntegrationEvent>();
+        let git = Arc::new(TestGit::new("bbb"));
+        let ctx = Arc::new(
+            AppContext::new(
+                loader_ports.evaluator.clone(),
+                loader_ports.deployer.clone(),
+                loader_ports.deployer.clone(),
+            )
+            .with_git_port(git.clone())
+            .with_sync_state(loader_ports.sync_state.clone())
+            .with_integration_declarations(Arc::new(TestDeclarations::new(vec![
+                provider_declaration("alpha", IntegrationOrder::Independent),
+            ]))),
+        );
+        let _ = spawn_integration_snapshot_load(
+            ctx.clone(),
+            PathBuf::from("/flake"),
+            None,
+            "aaa".to_string(),
+            tx.clone(),
+        )
+        .await;
+        match rx.recv().await.expect("snapshot load event") {
+            IntegrationEvent::SnapshotLoaded {
+                result: Err(failure),
+            } => {
+                assert!(failure.retryable);
+                assert!(failure.error.to_string().contains("checkout revision"));
+            }
+            _ => panic!("expected retryable snapshot load failure"),
+        }
+        git.set_local_head("aaa");
+        let _ = spawn_integration_snapshot_load(
+            ctx,
+            PathBuf::from("/flake"),
+            None,
+            "aaa".to_string(),
+            tx,
+        )
+        .await;
+        match rx.recv().await.expect("snapshot load event") {
+            IntegrationEvent::SnapshotLoaded { result: Ok(loaded) } => {
+                assert_eq!(loaded.revision.as_deref(), Some("aaa"));
+                assert_eq!(loaded.entries.len(), 1);
+            }
+            _ => panic!("expected snapshot load success"),
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_sweep_installs_snapshot_and_unverified_sweep_does_not() {
+        for (healthy, expected_loaded) in [(true, true), (false, false)] {
+            let mut ports = ports();
+            ports.sync_state = Arc::new(TestSyncState::new(Some(SyncState::new(
+                "origin/main",
+                "main",
+            ))));
+            let evaluator: Arc<dyn EvaluatorPort> = Arc::new(VerificationEvaluator {
+                hosts: vec![gitops_scope_host("self", true, true, &["self"])],
+                healthy,
+            });
+            ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+                "alpha",
+                IntegrationOrder::Independent,
+            )]));
+            let factory = BlockingProviderFactory::new();
+            let (runtime, handle) = runtime_with_factory(
+                &ports,
+                options(),
+                false,
+                reconcile_node_config(2),
+                "/flake",
+                factory.clone(),
+                "",
+                Some(evaluator),
+            );
+            let task = tokio::spawn(runtime.run());
+            wait_until(
+                || ports.log.count("cycle_finished") >= 1,
+                "initial sweep finished",
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let snapshot = handle.snapshot();
+            if expected_loaded {
+                wait_until(
+                    || {
+                        let snapshot = handle.snapshot();
+                        snapshot.integrations.len() == 1
+                            && snapshot.integrations[0].revision == "aaa"
+                    },
+                    "verified snapshot installed",
+                )
+                .await;
+                assert!(ports.declarations.calls.load(Ordering::SeqCst) >= 1);
+                wait_until(|| factory.started() >= 1, "worker started").await;
+                factory.release(1);
+                wait_integration_finished(&handle, 1).await;
+            } else {
+                assert!(snapshot.integrations.is_empty());
+                assert!(!snapshot
+                    .integrations
+                    .iter()
+                    .any(|entry| entry.revision == "aaa"));
+            }
+            handle.drain().await.unwrap();
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_on_filters_daemon_schedule_to_the_matching_host() {
+        let mut ports = ports();
+        ports.declarations = Arc::new(TestDeclarations::new(vec![
+            declaration_with_runs_on("on-a", IntegrationOrder::Independent, Some("node-a")),
+            declaration_with_runs_on("on-b", IntegrationOrder::Independent, Some("node-b")),
+            declaration_with_runs_on("anywhere", IntegrationOrder::Independent, None),
+        ]));
+        let factory = BlockingProviderFactory::new();
+        let mut opts = options();
+        opts.clear_scope();
+        let (runtime, handle) = runtime_with_factory(
+            &ports,
+            opts,
+            false,
+            reconcile_node_config(2),
+            "/flake",
+            factory.clone(),
+            "node-a",
+            None,
+        );
+        let task = tokio::spawn(runtime.run());
+        wait_until(|| factory.started() >= 2, "matching workers started").await;
+        let snapshot = handle.snapshot();
+        let names: Vec<&str> = snapshot
+            .integrations
+            .iter()
+            .map(|entry| entry.integration.as_str())
+            .collect();
+        assert_eq!(names, vec!["anywhere", "on-a"]);
+        factory.release(2);
+        wait_integration_finished(&handle, 2).await;
+        handle.drain().await.unwrap();
+        task.await.unwrap().unwrap();
     }
 }
 

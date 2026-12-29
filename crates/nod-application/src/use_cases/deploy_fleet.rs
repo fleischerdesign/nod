@@ -3995,6 +3995,7 @@ mod tests {
                 build_groups: Vec::new(),
                 build_results: Default::default(),
                 hosts,
+                integrations: Default::default(),
                 pending_permits: Default::default(),
                 waves: vec![vec!["target-a".into()]],
                 plan: None,

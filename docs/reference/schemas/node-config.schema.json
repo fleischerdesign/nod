@@ -2293,6 +2293,13 @@
       "additionalProperties": false,
       "description": "Integration reconciliation loop configuration (`[integrations]`).\n\nThis switch schedules the declared integrations in the daemon and is\nseparate from the provider adapter plugin runners under `[providers]`.",
       "properties": {
+        "max_parallel": {
+          "default": 2,
+          "description": "Maximum concurrent integration workers spawned by the daemon.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "reconcile": {
           "default": false,
           "description": "Reconcile integration declarations from the flake/config in the daemon.",
@@ -3544,6 +3551,7 @@
     "integrations": {
       "$ref": "#/$defs/IntegrationsConfig",
       "default": {
+        "max_parallel": 2,
         "reconcile": false
       },
       "description": "Integration reconciliation loop configuration."

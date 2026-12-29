@@ -193,6 +193,7 @@ done
             },
             expected: Some(resource),
         }],
+        revision: None,
     };
 
     let report = rollback(
@@ -1023,6 +1024,7 @@ async fn rollback_validates_settings_before_observing() {
         integration: "fake".to_string(),
         applied_at: 1,
         changes: Vec::new(),
+        revision: None,
     };
     let error = rollback(
         &ProcessProviderFactory::new(),

@@ -662,6 +662,9 @@ pub struct SyncReport {
     /// waves, authority), when computed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gitops_plan: Option<Box<crate::gitops::GitOpsPlan>>,
+    /// Rollout-coupled integration node states for this cycle, when any.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub integrations: BTreeMap<String, crate::rollout::GitOpsIntegrationRollout>,
     /// Time spent checking/fetching/integrating the revision, when measured.
     #[serde(default)]
     pub fetch_ms: Option<u64>,
@@ -792,6 +795,7 @@ impl SyncReport {
             plan: Vec::new(),
             plan_hash: None,
             gitops_plan: None,
+            integrations: BTreeMap::new(),
             fetch_ms: None,
             evaluate_ms: None,
             deploy_ms: None,
@@ -813,6 +817,7 @@ impl SyncReport {
             plan: Vec::new(),
             plan_hash: None,
             gitops_plan: None,
+            integrations: BTreeMap::new(),
             fetch_ms: None,
             evaluate_ms: None,
             deploy_ms: None,
@@ -1013,6 +1018,7 @@ mod tests {
             plan: Vec::new(),
             plan_hash: None,
             gitops_plan: None,
+            integrations: Default::default(),
             fetch_ms: Some(1),
             evaluate_ms: Some(2),
             deploy_ms: Some(3),

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use crate::control::ScopeSummary;
 use crate::governance::plan_hash;
+use crate::provider::IntegrationFailurePolicy;
 
 /// Schema version of the serialized GitOps plan.
 pub const GITOPS_PLAN_SCHEMA_VERSION: u32 = 2;
@@ -195,6 +196,35 @@ pub struct GitOpsTargetPlan {
     pub candidates: Vec<GitOpsBuildCandidate>,
 }
 
+/// Rollout phase of one integration node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GitOpsIntegrationPhase {
+    /// Run before host deployment.
+    BeforeHosts,
+    /// Run after host deployment succeeds.
+    AfterHosts,
+}
+
+/// One rollout-coupled integration node in a GitOps plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitOpsIntegrationNode {
+    /// Integration declaration name.
+    pub name: String,
+    /// Rollout phase.
+    pub phase: GitOpsIntegrationPhase,
+    /// Other integration nodes that must complete first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// Failure policy for this node.
+    #[serde(default)]
+    pub failure_policy: IntegrationFailurePolicy,
+    /// Pinned revision of the declaration snapshot.
+    pub revision: String,
+    /// Canonical digest of the declaration.
+    pub declaration_digest: String,
+}
+
 /// One deterministic builder group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GitOpsBuildGroup {
@@ -380,6 +410,10 @@ pub struct GitOpsPlan {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distributed_build: Option<GitOpsDistributedBuild>,
+    /// Rollout-coupled integration nodes, sorted by name. Omitted when empty
+    /// so existing plans with no integrations keep identical plan hashes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integrations: Vec<GitOpsIntegrationNode>,
     /// Canonical deterministic plan hash (`sha256:<hex>`).
     #[serde(default)]
     pub plan_hash: String,
@@ -411,6 +445,12 @@ impl GitOpsPlan {
         });
         self.distribution
             .sort_by(|left, right| left.host.cmp(&right.host));
+        self.integrations
+            .sort_by(|left, right| left.name.cmp(&right.name));
+        for integration in &mut self.integrations {
+            integration.depends_on.sort();
+            integration.depends_on.dedup();
+        }
         if let Some(distributed) = &mut self.distributed_build {
             distributed.targets.sort_by(|left, right| {
                 left.host
@@ -560,6 +600,7 @@ mod tests {
                 waves: vec![vec!["b".into(), "a".into()]],
             },
             distributed_build: None,
+            integrations: Vec::new(),
             authority: GitOpsAuthority {
                 kind: Some("local_gitops".into()),
                 authority_epoch: Some(1),
@@ -618,5 +659,53 @@ mod tests {
         plan.scope.all = true;
         plan.normalize();
         assert!(plan.scope.targets.is_empty());
+    }
+
+    fn integration_node(name: &str, depends_on: &[&str]) -> GitOpsIntegrationNode {
+        GitOpsIntegrationNode {
+            name: name.to_string(),
+            phase: GitOpsIntegrationPhase::BeforeHosts,
+            depends_on: depends_on.iter().map(|value| value.to_string()).collect(),
+            failure_policy: IntegrationFailurePolicy::Abort,
+            revision: "rev-1".into(),
+            declaration_digest: format!("sha256:{name}"),
+        }
+    }
+
+    #[test]
+    fn integration_nodes_are_optional_sorted_and_hash_affecting() {
+        let base = plan();
+        let serialized = serde_json::to_value(&base).unwrap();
+        assert!(
+            serialized.get("integrations").is_none(),
+            "empty integrations stay omitted for existing plan hashes"
+        );
+        let decoded: GitOpsPlan = serde_json::from_value(serialized).unwrap();
+        assert!(decoded.integrations.is_empty());
+        assert_eq!(decoded.plan_hash, base.plan_hash);
+
+        let mut with_nodes = base.clone();
+        with_nodes.integrations = vec![
+            integration_node("zeta", &["alpha"]),
+            integration_node("alpha", &[]),
+        ];
+        let with_nodes = with_nodes.with_hash();
+        assert_eq!(
+            with_nodes
+                .integrations
+                .iter()
+                .map(|node| node.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "zeta"]
+        );
+        assert!(with_nodes.verify_hash().is_ok());
+        assert_ne!(with_nodes.plan_hash, base.plan_hash);
+
+        let mut changed = with_nodes.clone();
+        changed.integrations[1].declaration_digest = "sha256:different".into();
+        assert_ne!(changed.with_hash().plan_hash, with_nodes.plan_hash);
+        let mut changed_policy = with_nodes.clone();
+        changed_policy.integrations[0].failure_policy = IntegrationFailurePolicy::Continue;
+        assert_ne!(changed_policy.with_hash().plan_hash, with_nodes.plan_hash);
     }
 }

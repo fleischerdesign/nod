@@ -243,6 +243,18 @@ pub struct IntegrationRuntimeSnapshot {
     /// Outcome of the last run.
     #[serde(default)]
     pub last_outcome: Option<IntegrationRunOutcome>,
+    /// Revision label of the declaration snapshot.
+    #[serde(default)]
+    pub revision: String,
+    /// Whether a worker is currently running this integration.
+    #[serde(default)]
+    pub running: bool,
+    /// When the running worker started.
+    #[serde(default)]
+    pub running_since: Option<Timestamp>,
+    /// Plan digest produced by the last completed run, when any.
+    #[serde(default)]
+    pub plan_hash: Option<String>,
 }
 
 /// The scope a daemon owns.
@@ -581,6 +593,9 @@ pub struct RolloutSummary {
     /// When the latest cycle finished.
     #[serde(default)]
     pub finished_at: Option<Timestamp>,
+    /// Rollout-coupled integration nodes from persisted rollout state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integrations: Vec<crate::rollout::GitOpsIntegrationRollout>,
 }
 
 /// Snapshot of the target-side pull permit executor.

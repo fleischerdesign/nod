@@ -230,15 +230,29 @@ fn render_daemon(f: &mut Frame, area: Rect, app: &DashboardApp) {
         } else {
             for integration in &snapshot.integrations {
                 lines.push(Line::from(format!(
-                    "  integration {} apply={} interval={}s failures={} outcome={}",
+                    "  integration {} apply={} interval={}s failures={} running={} revision={} outcome={}",
                     integration.integration,
                     integration.apply,
                     integration.interval_secs,
                     integration.failures,
+                    integration.running,
+                    integration.revision,
                     integration
                         .last_outcome
                         .map(|outcome| format!("{outcome:?}").to_lowercase())
                         .unwrap_or_else(|| "-".to_string())
+                )));
+            }
+        }
+        if let Some(rollout) = &snapshot.rollout {
+            for node in &rollout.integrations {
+                lines.push(Line::from(format!(
+                    "  rollout integration {} {:?} {:?} rev {} plan {}",
+                    node.name,
+                    node.phase,
+                    node.state,
+                    node.revision,
+                    node.plan_hash.as_deref().unwrap_or("-")
                 )));
             }
         }

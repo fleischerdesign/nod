@@ -310,6 +310,11 @@
           },
           "type": "array"
         },
+        "revision": {
+          "default": "",
+          "description": "Declaration snapshot revision label.",
+          "type": "string"
+        },
         "rollback_recorded": {
           "description": "Whether a rollback plan was recorded.",
           "type": "boolean"

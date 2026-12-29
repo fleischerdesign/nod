@@ -12,6 +12,7 @@ use crate::contract::ApiError;
 use crate::observability::OperationEvents;
 use crate::operations::OperationsContext;
 use crate::provider_settings::validate_settings;
+use crate::use_cases::integration_execution::{local_snapshot_revision, resolve_declarations};
 use crate::use_cases::reconcile::{self, ReconcileGuard, ReconcileOptions};
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::errors::NodError;
@@ -296,6 +297,9 @@ pub struct DerivedResourceDto {
 pub struct IntegrationReconcileOutput {
     /// Integration name.
     pub integration: String,
+    /// Declaration snapshot revision label.
+    #[serde(default)]
+    pub revision: String,
     /// Provider adapter implementation version.
     pub version: String,
     /// Deterministic digest of the planned changes.
@@ -581,6 +585,12 @@ async fn reconcile_integration_inner(
         .integration
         .as_deref()
         .and_then(|name| declarations.iter().find(|entry| entry.name == name));
+    let revision = if declarations.is_empty() {
+        String::new()
+    } else {
+        let resolved = resolve_declarations(declarations_port.as_ref(), declarations.clone())?;
+        local_snapshot_revision(&resolved)
+    };
     if !request.rollback {
         if let Some(name) = request.integration.as_deref() {
             if configured.is_none() {
@@ -799,6 +809,7 @@ async fn reconcile_integration_inner(
                 integration,
                 applied_at: now_secs(),
                 changes: report.inverse.clone(),
+                revision: (!revision.is_empty()).then(|| revision.clone()),
             },
         )?;
     }
@@ -826,6 +837,12 @@ async fn reconcile_integration_inner(
         .with_duration_ms(duration_ms)
         .with_actor(Some(ctx.actor()))
         .with_run_id(Some(run_id.clone()));
+    if !revision.is_empty() {
+        entry = entry.with_revision(revision.clone());
+    }
+    if !report.plan_hash.is_empty() {
+        entry = entry.with_plan_hash(&report.plan_hash);
+    }
     if let Some(detail) = detail {
         entry = entry.with_detail(detail);
     }
@@ -838,6 +855,7 @@ async fn reconcile_integration_inner(
 
     let output = IntegrationReconcileOutput {
         integration: report.integration.clone(),
+        revision,
         version: report.version,
         plan_hash: report.plan_hash.clone(),
         observed: report.observed,
@@ -1198,6 +1216,8 @@ mod tests {
             env_files: Vec::new(),
             policy: Policy::default(),
             depends_on: Vec::new(),
+            failure_policy: nod_domain::provider::IntegrationFailurePolicy::Abort,
+            runs_on: None,
         }
     }
 

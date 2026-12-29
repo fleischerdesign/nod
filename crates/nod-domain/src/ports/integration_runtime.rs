@@ -10,8 +10,8 @@ use crate::ownership::Ownership;
 use crate::policy::Policy;
 use crate::ports::sync_lock::LockGuard;
 use crate::provider::{
-    ApplyResponse, Change, DesiredResource, Handshake, IntegrationOrder, ObserveResponse,
-    ObservedResource, PlanResponse, RollbackPlan,
+    ApplyResponse, Change, DesiredResource, Handshake, IntegrationFailurePolicy, IntegrationOrder,
+    ObserveResponse, ObservedResource, PlanResponse, RollbackPlan,
 };
 
 /// One integration resolved from the fleet declaration.
@@ -41,6 +41,10 @@ pub struct IntegrationDeclaration {
     pub policy: Policy,
     /// Other integrations this integration depends on.
     pub depends_on: Vec<String>,
+    /// What a rollout-coupled failure does to the rollout.
+    pub failure_policy: IntegrationFailurePolicy,
+    /// Explicit host placement; `None` schedules on every host.
+    pub runs_on: Option<String>,
 }
 
 impl IntegrationDeclaration {

@@ -311,6 +311,7 @@ impl GeneratePlanUseCase {
             waves,
             authority: authority_for_epoch(self.ctx.node_config(), Some(authority_epoch)),
             distributed_build: distributed.summary,
+            integrations: Vec::new(),
             plan_hash: String::new(),
         }
         .with_hash();

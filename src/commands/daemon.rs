@@ -663,14 +663,36 @@ fn render_status(snapshot: &RuntimeSnapshot) {
         println!("  integrations:");
         for integration in &snapshot.integrations {
             println!(
-                "    {} order={:?} apply={} interval={}s failures={} next={}",
+                "    {} order={:?} apply={} interval={}s failures={} running={} revision={} plan_hash={} next={}",
                 integration.integration,
                 integration.order,
                 integration.apply,
                 integration.interval_secs,
                 integration.failures,
+                integration.running,
+                integration.revision,
+                integration.plan_hash.as_deref().unwrap_or("-"),
                 integration.next_run_at.to_rfc3339()
             );
+        }
+    }
+    if let Some(rollout) = &snapshot.rollout {
+        if !rollout.integrations.is_empty() {
+            println!("  rollout integrations:");
+            for node in &rollout.integrations {
+                println!(
+                    "    {} phase={:?} state={:?} revision={} plan_hash={}{}",
+                    node.name,
+                    node.phase,
+                    node.state,
+                    node.revision,
+                    node.plan_hash.as_deref().unwrap_or("-"),
+                    node.detail
+                        .as_ref()
+                        .map(|detail| format!(" detail={detail}"))
+                        .unwrap_or_default()
+                );
+            }
         }
     }
     if let Some(cycle) = &snapshot.last_cycle {

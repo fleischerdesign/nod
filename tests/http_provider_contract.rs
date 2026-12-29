@@ -355,6 +355,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
         integration: "http".to_string(),
         applied_at: 1,
         changes: updated.inverse.clone(),
+        revision: None,
     };
     let restored = rollback(
         &ProcessProviderFactory::new(),
@@ -420,6 +421,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
         integration: "http".to_string(),
         applied_at: 2,
         changes: deleted.inverse.clone(),
+        revision: None,
     };
     let recreated = rollback(
         &ProcessProviderFactory::new(),
