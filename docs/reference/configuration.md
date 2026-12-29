@@ -48,7 +48,14 @@ snake_case in `.nod.toml`), including `buildHost`/`substituters`/
 `magicRollbackTimeoutSecs`/`dependsOn`, health systemd/TCP/HTTP/custom probes,
 and pre/post switch hooks. `roles` is an open list of validated strings;
 `dependsOn` is camelCase in `NodConfig` and `depends_on` in the `.nod.toml`
-adapter, without aliases.
+adapter, without aliases. `availability` is a closed host-profile enum
+(`always-on` default for servers, `intermittent` for laptops/desktops that
+sleep); the config store applies `[hosts.<name>]` overrides (including
+`availability`) on sync/reconciler, rollback, `sync status --drift` and
+startup self-check discovery through one shared helper. Verification excuses
+absence only for `intermittent` hosts; always-on offline/missing/stale hosts
+and any observed defect block verification and rollback verification (ADR-090).
+`gone_after_secs` remains only a status label and probe-memory threshold.
 
 ### GitOps runtime, plan, build placement and distribution
 

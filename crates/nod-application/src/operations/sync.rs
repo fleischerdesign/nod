@@ -9,7 +9,8 @@ use crate::catalog::CapabilityId;
 use crate::catalog::ScopeRequirement;
 use crate::contract::ApiError;
 use crate::governance::policy_hosts;
-use crate::operations::{discover_hosts, validate_scope, OperationsContext};
+use crate::operations::{validate_scope, OperationsContext};
+use crate::use_cases::host_discovery::discover_hosts_with_config;
 use crate::use_cases::sync_cycle::{self, SyncAuthorization};
 use crate::use_cases::sync_reconciler::ReconcileMode;
 use crate::use_cases::sync_status::SyncStatusUseCase;
@@ -88,7 +89,7 @@ pub async fn sync_status(
     }
 
     let hosts = if input.drift {
-        let hosts = discover_hosts(ctx).await?;
+        let hosts = discover_hosts_with_config(&app, ctx.flake_path(), ctx.verbose()).await?;
         let hostname = ctx.local_hostname();
         let selected = select_hosts(hosts, &options, &hostname)
             .map_err(map_selection_error)?
@@ -458,6 +459,7 @@ mod operation_tests {
     use async_trait::async_trait;
     use mockall::mock;
     use nod_domain::audit::{AuditEntry, AuditOperation};
+    use nod_domain::config::{FleetDefaults, HostAvailability, HostOverrides};
     use nod_domain::control::ScopeSummary;
     use nod_domain::health::HealthVerdict;
     use nod_domain::host::HostEntity;
@@ -466,6 +468,7 @@ mod operation_tests {
         PullPermitExecutionRecord, PullPermitExecutionStatus, PullPermitState,
     };
     use nod_domain::ports::audit_store::AuditStorePort;
+    use nod_domain::ports::config_store::ConfigStorePort;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::git::GitPort;
@@ -842,6 +845,84 @@ mod operation_tests {
             assert_eq!(status.conditions[0].pending, expected_pending);
             assert_eq!(status.conditions[0].label, "gone");
         }
+    }
+
+    struct AvailabilityConfigStore;
+
+    #[async_trait]
+    impl ConfigStorePort for AvailabilityConfigStore {
+        async fn host_overrides(&self, _name: &str) -> Result<HostOverrides, NodError> {
+            Ok(HostOverrides::default())
+        }
+
+        async fn fleet_defaults(&self) -> Result<FleetDefaults, NodError> {
+            Ok(FleetDefaults::default())
+        }
+
+        async fn apply_to(&self, mut host: HostEntity) -> Result<HostEntity, NodError> {
+            if host.name == "atlas" {
+                host.nod_config.availability = HostAvailability::Intermittent;
+            }
+            Ok(host)
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_status_drift_applies_config_store_availability_override() {
+        let mut git = MockGit::new();
+        git.expect_local_head().returning(|_| Ok("abc".to_string()));
+        git.expect_remote_head().times(0);
+
+        let state = state_with_history();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+
+        let mut eval = MockEvaluator::new();
+        // Flake metadata leaves availability at the always-on default; only
+        // the config store override makes atlas intermittent.
+        eval.expect_discover_hosts()
+            .returning(|_, _| Ok(vec![HostEntity::new("atlas", "10.0.0.8", false)]));
+        eval.expect_build_toplevel().times(0);
+        let mut remote = MockDeployer::new();
+        remote.expect_check_reachability().returning(|_| Ok(false));
+        remote.expect_current_closure().times(0);
+
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(MockDeployer::new()),
+            Arc::new(remote),
+        )
+        .with_git_port(Arc::new(git))
+        .with_sync_state(Arc::new(store))
+        .with_config_store(Arc::new(AvailabilityConfigStore));
+        let ctx = OperationsContext::new(Arc::new(app), "/repo").with_sync_defaults(SyncOptions {
+            state_dir: PathBuf::from("/tmp/nod-test-state"),
+            ..Default::default()
+        });
+        let status = sync_status(
+            &ctx,
+            SyncStatusInput {
+                scope: Some(TargetScope {
+                    all: true,
+                    ..Default::default()
+                }),
+                drift: true,
+                offline: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.hosts.len(), 1);
+        assert_eq!(status.hosts[0].availability, HostAvailability::Intermittent);
+        assert!(status.hosts[0].pending);
+        assert_eq!(status.conditions.len(), 1);
+        assert_eq!(
+            status.conditions[0].availability,
+            Some(HostAvailability::Intermittent)
+        );
+        assert!(status.conditions[0].pending);
     }
 
     struct MemoryRollout {

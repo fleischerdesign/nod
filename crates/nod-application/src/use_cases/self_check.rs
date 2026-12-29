@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use crate::context::AppContext;
+use crate::use_cases::host_discovery::discover_hosts_with_config;
 use nod_domain::errors::NodError;
 use nod_domain::health::HealthVerdict;
 use nod_domain::sync::now_secs;
@@ -20,10 +21,7 @@ pub async fn execute(
     ctx: &AppContext,
     flake_path: &Path,
 ) -> Result<Option<HealthVerdict>, NodError> {
-    let hosts = ctx
-        .evaluator()
-        .discover_hosts_degraded(flake_path, false)
-        .await?;
+    let hosts = discover_hosts_with_config(ctx, flake_path, false).await?;
     let Some(local) = hosts.iter().find(|host| host.is_self) else {
         return Ok(None);
     };

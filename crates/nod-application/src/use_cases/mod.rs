@@ -14,6 +14,7 @@ pub mod export_inventory;
 pub mod generate_iso;
 pub mod generate_plan;
 pub mod health_check;
+pub mod host_discovery;
 pub mod inspect_metadata;
 pub mod integration_execution;
 pub mod integration_schedule;

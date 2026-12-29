@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::context::AppContext;
 use crate::selection::{HostSelection, TargetSelection};
+use crate::use_cases::host_discovery::discover_hosts_with_config;
 use crate::use_cases::sync_reconciler::{ReconcileMode, SyncReconcilerUseCase};
 use nod_domain::actor::Actor;
 use nod_domain::audit::{AuditEntry, AuditOperation};
@@ -117,10 +118,8 @@ pub async fn cycle_with_authorization_and_mode(
             let sel_flake = flake.clone();
             let hostname = hostname.clone();
             async move {
-                let hosts = sel_ctx
-                    .evaluator()
-                    .discover_hosts_degraded(&sel_flake, sel_options.verbose)
-                    .await?;
+                let hosts =
+                    discover_hosts_with_config(&sel_ctx, &sel_flake, sel_options.verbose).await?;
                 select_hosts(hosts, &sel_options, &hostname)
             }
         })
