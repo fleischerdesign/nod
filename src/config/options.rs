@@ -1159,6 +1159,23 @@ pub enum SyncCommand {
     },
     /// Show the local target-side pull permit queue and latest result
     PullStatus,
+    /// Converge hosts and rollout-coupled integrations to the previous verified revision
+    Rollback {
+        #[command(flatten)]
+        target_args: TargetArgs,
+
+        /// Preview the rollback plan and hash without converging
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Plan hash returned by `nod sync rollback --dry-run`
+        #[arg(long, value_name = "HASH")]
+        plan_hash: Option<String>,
+
+        /// Approval id for a policy that requires approval
+        #[arg(long, value_name = "ID")]
+        approval_id: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2591,6 +2608,48 @@ mod tests {
             }
             _ => panic!("expected sync status"),
         }
+    }
+
+    #[test]
+    fn parses_sync_rollback_subcommand_with_scope_and_preview_flags() {
+        let cli = Cli::try_parse_from([
+            "nod",
+            "sync",
+            "--flake",
+            ".",
+            "--state-dir",
+            "/tmp/nod-state",
+            "rollback",
+            "atlas",
+            "--dry-run",
+            "--plan-hash",
+            "sha256:abc",
+            "--approval-id",
+            "approval-1",
+        ])
+        .expect("sync rollback flags parse");
+        let Commands::Sync {
+            sync,
+            command:
+                Some(SyncCommand::Rollback {
+                    target_args,
+                    dry_run,
+                    plan_hash,
+                    approval_id,
+                }),
+            ..
+        } = cli.command
+        else {
+            panic!("expected sync rollback");
+        };
+        assert_eq!(
+            sync.state_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/nod-state"))
+        );
+        assert_eq!(target_args.target.as_deref(), Some("atlas"));
+        assert!(dry_run);
+        assert_eq!(plan_hash.as_deref(), Some("sha256:abc"));
+        assert_eq!(approval_id.as_deref(), Some("approval-1"));
     }
 
     #[test]

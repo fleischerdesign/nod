@@ -1501,6 +1501,58 @@ async fn run(
                     let ctx = nod::commands::wiring::with_sync(ctx, &options.state_dir)?;
                     nod::commands::sync_status::execute_pull_status(ctx, output).await?;
                 }
+                Some(SyncCommand::Rollback {
+                    target_args,
+                    dry_run,
+                    plan_hash: command_plan_hash,
+                    approval_id: command_approval_id,
+                }) => {
+                    let mut options = sync_options(sync, true, &loaded_node_config)?;
+                    let dry_run = dry_run || options.dry_run || options.plan;
+                    options.plan = false;
+                    if target_args.target.is_some()
+                        || target_args.tag.is_some()
+                        || target_args.role.is_some()
+                        || target_args.all
+                    {
+                        options.all = target_args.all;
+                        options.targets = target_args.target.into_iter().collect();
+                        options.tag = target_args.tag;
+                        options.role = target_args.role;
+                        options.normalize_scope().map_err(ApiError::from)?;
+                    }
+                    options.verbose = verbose;
+                    let (ctx, artifact_runtime) = if dry_run {
+                        (
+                            governance
+                                .production_with_node_config(&flake_path, node_config.as_deref())?,
+                            None,
+                        )
+                    } else {
+                        governance
+                            .production_with_node_config_and_artifacts(
+                                &flake_path,
+                                node_config.as_deref(),
+                            )
+                            .await?
+                    };
+                    let ctx = nod::commands::wiring::with_sync(ctx, &options.state_dir)?;
+                    let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
+                    let result = nod::commands::sync::execute_rollback(
+                        ctx,
+                        &flake_path,
+                        options,
+                        dry_run,
+                        command_plan_hash.or(plan_hash),
+                        command_approval_id.or(approval_id),
+                        output,
+                    )
+                    .await;
+                    if let Some(runtime) = artifact_runtime {
+                        runtime.shutdown().await;
+                    }
+                    result?;
+                }
                 None => {
                     let mut options = sync_options(sync, once, &loaded_node_config)?;
                     options.verbose = verbose;

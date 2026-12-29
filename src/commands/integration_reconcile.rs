@@ -153,7 +153,22 @@ fn render_reconcile(report: &IntegrationReconcileOutput, apply: bool) {
 
 fn render_rollback(report: &IntegrationRollbackOutput) {
     println!("integration {} {}", report.integration, report.version);
+    if let Some(from) = &report.from_revision {
+        println!("from        {from}");
+    }
+    if let Some(to) = &report.to_revision {
+        println!("to          {to}");
+    }
+    if !report.plan_hash.is_empty() {
+        println!("plan hash   {}", report.plan_hash);
+    }
     println!("restored    {}", report.restored);
+    if report.planned > 0 || report.approved > 0 || report.applied > 0 || report.verified > 0 {
+        println!("planned     {}", report.planned);
+        println!("approved    {}", report.approved);
+        println!("applied     {}", report.applied);
+        println!("verified    {}", report.verified);
+    }
     println!("refused     {}", report.refused.len());
     for reason in &report.refused {
         println!("            {reason}");

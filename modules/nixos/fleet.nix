@@ -276,10 +276,15 @@ let
     lib.mapAttrsToList (
       _name: entry:
       let
+        # Interpolate paths and derivations before shell escaping: `toString`
+        # drops string context for path literals, which would keep the file out
+        # of the unit closure while preStart still referenced it.
         desiredPath =
           if builtins.isAttrs entry.desired && (entry.desired ? resources) then null
-          else toString entry.desired;
-        paths = lib.filter (path: path != null) ([ desiredPath ] ++ map toString entry.environmentFiles);
+          else "${entry.desired}";
+        paths = lib.filter (path: path != null) (
+          [ desiredPath ] ++ map (path: "${path}") entry.environmentFiles
+        );
       in
       lib.concatMapStringsSep "\n" (
         path:

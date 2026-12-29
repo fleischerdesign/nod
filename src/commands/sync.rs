@@ -10,7 +10,7 @@ use colored::Colorize;
 use crate::application::catalog::CapabilityId;
 use crate::application::context::AppContext;
 use crate::application::contract::ApiError;
-use crate::application::operations::sync::run_options_inner_with;
+use crate::application::operations::sync::{run_options_inner_with, run_rollback_options_with};
 use crate::application::operations::OperationsContext;
 use crate::commands::output::OutputOptions;
 use crate::domain::sync::{SyncHostResult, SyncReport};
@@ -46,6 +46,40 @@ pub async fn execute(
         approval_id,
     )
     .await?;
+
+    if output.is_machine() {
+        if let Some(error) = error {
+            return Err(error
+                .with_details(serde_json::to_value(&report).unwrap_or(serde_json::Value::Null)));
+        }
+        output.emit_success(operation, &report)?;
+        return Ok(());
+    }
+
+    emit(&report, &options);
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Executes one rollback convergence cycle and renders it.
+pub async fn execute_rollback(
+    ctx: AppContext,
+    flake_path: &Path,
+    options: SyncOptions,
+    dry_run: bool,
+    plan_hash: Option<String>,
+    approval_id: Option<String>,
+    output: &OutputOptions,
+) -> Result<(), ApiError> {
+    let operation = CapabilityId::SyncRollback.as_str();
+    let op_ctx = OperationsContext::new(Arc::new(ctx), flake_path)
+        .with_verbose(options.verbose)
+        .with_sync_defaults(options.clone());
+    let (report, error) =
+        run_rollback_options_with(&op_ctx, options.clone(), dry_run, plan_hash, approval_id)
+            .await?;
 
     if output.is_machine() {
         if let Some(error) = error {

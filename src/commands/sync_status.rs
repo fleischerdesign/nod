@@ -161,6 +161,15 @@ fn render(status: &SyncStatus) {
             "no host set has proven healthy yet".yellow()
         ),
     }
+    if !status.verified_history.is_empty() {
+        let history = status
+            .verified_history
+            .iter()
+            .map(|revision| short(revision))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        println!("  history   {history}");
+    }
     match status.observed_at {
         Some(at) => println!(
             "  observed  {}",

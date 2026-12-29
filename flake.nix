@@ -151,6 +151,54 @@
         };
         nod.node.integrations.reconcile = true;
       });
+      integrationProviderFixture = pkgs.runCommand "nod-provider-fixture" { } (
+        ''
+          mkdir -p $out/bin
+          cat > $out/bin/nod-provider-fixture <<'EOF'
+          #!${pkgs.runtimeShell}
+          exit 0
+          EOF
+          chmod +x $out/bin/nod-provider-fixture
+        ''
+      ) // { meta.mainProgram = "nod-provider-fixture"; };
+      integrationDesiredFixture = pkgs.writeText "integration-desired.json" "{}";
+      integrationEnvFixture = pkgs.writeText "integration.env" "TOKEN=fixture\n";
+      moduleIntegrations = lib.nixosSystem {
+        inherit system;
+        modules = [
+          self.nixosModules.default
+          self.nixosModules.fleet
+          ({ ... }: {
+            system.stateVersion = "24.11";
+            fileSystems."/" = {
+              device = "/dev/null";
+              fsType = "ext4";
+            };
+            boot.loader.grub.enable = false;
+            nod.daemon = {
+              enable = true;
+              package = nod;
+              flakePath = "/srv/nod";
+            };
+            services.nod.integrations.example = {
+              provider = integrationProviderFixture;
+              desired = "${integrationDesiredFixture}";
+              environmentFiles = [ "${integrationEnvFixture}" ];
+              apply = true;
+              interval = 60;
+              timeout = 30;
+              order = "before-hosts";
+              failurePolicy = "continue";
+              runsOn = "node-a";
+              env = [ "TOKEN" ];
+              policy = {
+                protect = [ "keep" ];
+                maxDeletions = 1;
+              };
+            };
+          })
+        ];
+      };
       moduleBuilder = mkModuleConfig ({ ... }: {
         nod.daemon = {
           enable = true;
@@ -836,8 +884,19 @@
             (builtins.filter (a: !a.assertion) moduleDisabled.config.assertions)
             + 1;
         assert !(moduleRuntimeOnly.config.systemd.services.nod-daemon.serviceConfig ? WorkingDirectory);
+        assert moduleIntegrations.config.services.nod.fleet.integrations.example.command == "${integrationProviderFixture}/bin/nod-provider-fixture";
+        assert moduleIntegrations.config.services.nod.fleet.integrations.example.failure_policy == "continue";
+        assert moduleIntegrations.config.services.nod.fleet.integrations.example.runs_on == "node-a";
+        assert moduleIntegrations.config.services.nod.fleet.integrations.example.env_files == [ "${integrationEnvFixture}" ];
+        assert moduleIntegrations.config.services.nod.fleet.integrations.example.policy == { protect = [ "keep" ]; max_deletions = 1; };
+        assert builtins.elem integrationProviderFixture moduleIntegrations.config.systemd.services.nod-daemon.path;
+        assert lib.hasInfix "test -e" moduleIntegrations.config.systemd.services.nod-daemon.preStart;
+        assert builtins.any (key: lib.hasSuffix "integration-desired.json.drv" key) (builtins.attrNames (builtins.getContext moduleIntegrations.config.systemd.services.nod-daemon.preStart));
+        assert builtins.any (key: lib.hasSuffix "integration.env.drv" key) (builtins.attrNames (builtins.getContext moduleIntegrations.config.systemd.services.nod-daemon.preStart));
         pkgs.runCommand "nod-module-eval" { } ''
           grep -qF '${nod}/bin/nod daemon' ${moduleExecStart}
+          grep -qF 'test -e ${integrationDesiredFixture}' ${pkgs.writeText "nod-module-integration-prestart" moduleIntegrations.config.systemd.services.nod-daemon.preStart}
+          grep -qF 'test -e ${integrationEnvFixture}' ${pkgs.writeText "nod-module-integration-prestart" moduleIntegrations.config.systemd.services.nod-daemon.preStart}
           grep -qF -- '--socket /run/nod/test.sock' ${moduleExecStart}
           grep -qF -- '--flake /srv/nod' ${moduleExecStart}
           grep -qF -- '--config /etc/nod/config.toml' ${moduleExecStart}
