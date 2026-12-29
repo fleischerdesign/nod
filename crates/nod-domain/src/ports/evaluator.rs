@@ -141,6 +141,21 @@ pub trait EvaluatorPort: Send + Sync {
         Ok(SourceSnapshot::checkout(fallback_revision, flake_path))
     }
 
+    /// Resolves the immutable source snapshot for a historical Git revision.
+    ///
+    /// `SyncReconcilerUseCase` rollback calls this with the previous verified
+    /// revision so the same pinned rollout graph can be built from that
+    /// commit without moving the checkout. Test evaluators inherit the
+    /// existing snapshot hook with the target as fallback revision; the Nix
+    /// adapter overrides it to evaluate the repository at `revision`.
+    async fn resolve_source_snapshot_at_revision(
+        &self,
+        flake_path: &Path,
+        revision: &str,
+    ) -> Result<SourceSnapshot, NodError> {
+        self.resolve_source_snapshot(flake_path, revision).await
+    }
+
     /// Evaluates a Nix attribute expression in the context of a host configuration (ADR-016).
     async fn eval_expr(
         &self,

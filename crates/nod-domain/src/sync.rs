@@ -24,7 +24,10 @@ use crate::watch::SyncOptions;
 /// Version 2 replaced the flat `unreachable` list with per-host memory. The
 /// state is memory, never the source of truth: an older document is discarded
 /// and costs one sweep, not correctness.
-pub const STATE_VERSION: u32 = 2;
+pub const STATE_VERSION: u32 = 3;
+
+/// Maximum verified revisions retained for `nod sync rollback`.
+pub const VERIFIED_HISTORY_LIMIT: usize = 20;
 
 /// How old a stored health verdict may be and still count as evidence for the
 /// fleet-wide verified marker.
@@ -78,6 +81,10 @@ pub struct SyncState {
     /// Unix time the verified revision was recorded, when it was.
     #[serde(default)]
     pub verified_at: Option<u64>,
+    /// Bounded verified-revision history, oldest first. The newest entry is
+    /// the active verified revision and `last_verified_rev` mirrors it.
+    #[serde(default)]
+    pub verified_history: Vec<String>,
     /// Unix time the fleet's health was last re-observed between deployments.
     ///
     /// Cheap gate for the refresh pass: without it, an idle cycle would have
@@ -283,6 +290,7 @@ impl SyncState {
             last_applied_rev: None,
             last_verified_rev: None,
             verified_at: None,
+            verified_history: Vec::new(),
             last_verification_at: None,
             consecutive_failures: 0,
             backoff_until: None,
@@ -444,11 +452,78 @@ impl SyncState {
         now: u64,
         gone_after_secs: u64,
     ) -> bool {
+        if !self.verified_fleet_healthy(hosts, now, gone_after_secs) {
+            return false;
+        }
+        self.record_verified_revision(revision, now);
+        true
+    }
+
+    /// Seeds the verified history from the scalar marker on upgrade and trims
+    /// it to the configured bound.
+    pub fn normalize_verified_history(&mut self) {
+        if self.verified_history.is_empty() {
+            if let Some(revision) = self.last_verified_rev.as_ref() {
+                if !revision.is_empty() {
+                    self.verified_history.push(revision.clone());
+                }
+            }
+        } else if self.last_verified_rev.is_none() {
+            self.last_verified_rev = self.verified_history.last().cloned();
+        } else if self.verified_history.last() != self.last_verified_rev.as_ref() {
+            if let Some(revision) = self.last_verified_rev.clone() {
+                self.verified_history.push(revision);
+            }
+        }
+        if self.verified_history.len() > VERIFIED_HISTORY_LIMIT {
+            let excess = self.verified_history.len() - VERIFIED_HISTORY_LIMIT;
+            self.verified_history.drain(0..excess);
+        }
+    }
+
+    /// The previous verified revision, or `None` when fewer than two distinct
+    /// verified revisions are recorded.
+    pub fn previous_verified_revision(&self) -> Option<&str> {
+        let active = self.verified_history.last()?;
+        self.verified_history
+            .iter()
+            .rev()
+            .skip(1)
+            .find(|revision| *revision != active)
+            .map(String::as_str)
+            .or_else(|| {
+                // Support callers that constructed state before normalization.
+                self.last_verified_rev
+                    .as_deref()
+                    .filter(|revision| !revision.is_empty() && *revision != active.as_str())
+            })
+    }
+
+    /// Records `revision` as verified.
+    ///
+    /// The same revision updates the newest entry; a different revision
+    /// pushes a new entry. The newest entry mirrors `last_verified_rev`.
+    fn record_verified_revision(&mut self, revision: &str, now: u64) {
+        if revision.is_empty() {
+            return;
+        }
+        if self.verified_history.last().map(String::as_str) != Some(revision) {
+            self.verified_history.push(revision.to_string());
+            if self.verified_history.len() > VERIFIED_HISTORY_LIMIT {
+                let excess = self.verified_history.len() - VERIFIED_HISTORY_LIMIT;
+                self.verified_history.drain(0..excess);
+            }
+        }
+        self.last_verified_rev = Some(revision.to_string());
+        self.verified_at = Some(now);
+    }
+
+    /// Whether every selected host is fresh, healthy or gone.
+    fn verified_fleet_healthy(&self, hosts: &[HostEntity], now: u64, gone_after_secs: u64) -> bool {
         if self.last_applied_rev.is_none() || hosts.is_empty() {
             return false;
         }
-
-        let all_healthy = hosts.iter().all(|host| {
+        hosts.iter().all(|host| {
             self.hosts.get(&host.name).is_some_and(|memory| {
                 memory.condition.is_gone(now, gone_after_secs)
                     || (matches!(memory.condition, HostCondition::Reachable)
@@ -457,13 +532,46 @@ impl SyncState {
                             .health_at
                             .is_some_and(|at| now.saturating_sub(at) <= HEALTH_FRESHNESS_SECS))
             })
-        });
+        })
+    }
 
-        if all_healthy {
-            self.last_verified_rev = Some(revision.to_string());
-            self.verified_at = Some(now);
+    /// Verifies a rollback target and pops newer verified revisions on success.
+    ///
+    /// The history only changes when every selected host is healthy (or
+    /// declared gone), matching the marker semantics of [`Self::mark_verified_when_all_healthy`].
+    pub fn complete_rollback_when_all_healthy(
+        &mut self,
+        target: &str,
+        hosts: &[HostEntity],
+        now: u64,
+        gone_after_secs: u64,
+    ) -> bool {
+        if !self.verified_fleet_healthy(hosts, now, gone_after_secs) {
+            return false;
         }
-        all_healthy
+        if !self
+            .verified_history
+            .iter()
+            .any(|revision| revision == target)
+        {
+            return false;
+        }
+        let Some(position) = self
+            .verified_history
+            .iter()
+            .rposition(|revision| revision == target)
+        else {
+            return false;
+        };
+        self.verified_history.truncate(position + 1);
+        self.last_verified_rev = Some(target.to_string());
+        self.last_applied_rev = Some(target.to_string());
+        self.verified_at = Some(now);
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
+        self.backoff_rev = None;
+        self.in_progress = None;
+        true
     }
 
     /// Seconds still to wait before the next cycle, zero when not backing off.
@@ -513,8 +621,7 @@ impl SyncState {
     pub fn record_success(&mut self, rev: impl Into<String>) {
         let rev = rev.into();
         self.last_applied_rev = Some(rev.clone());
-        self.last_verified_rev = Some(rev);
-        self.verified_at = Some(now_secs());
+        self.record_verified_revision(&rev, now_secs());
         self.consecutive_failures = 0;
         self.backoff_until = None;
         self.backoff_rev = None;
@@ -750,6 +857,9 @@ pub struct SyncStatus {
     /// When the verified revision was recorded.
     #[serde(default)]
     pub verified_at: Option<Timestamp>,
+    /// Bounded verified revision history, oldest first (rollback targets).
+    #[serde(default)]
+    pub verified_history: Vec<String>,
     /// Whether the applied revision differs from the remote one; `None` when
     /// the remote could not be read.
     pub behind: Option<bool>,
@@ -983,6 +1093,55 @@ mod tests {
         let state: SyncState = serde_json::from_str(json).unwrap();
         assert_eq!(state.last_applied_rev.as_deref(), Some("abc"));
         assert_eq!(state.last_verified_rev, None);
+    }
+
+    #[test]
+    fn verified_history_pushes_new_updates_same_and_pops_on_rollback() {
+        let mut state = SyncState::new("repo", "main");
+        state.record_success("v1");
+        state.record_success("v1");
+        assert_eq!(state.verified_history, vec!["v1".to_string()]);
+        state.record_success("v2");
+        assert_eq!(
+            state.verified_history,
+            vec!["v1".to_string(), "v2".to_string()]
+        );
+        assert_eq!(state.previous_verified_revision(), Some("v1"));
+
+        let now = 200_000;
+        let hosts = vec![host("a")];
+        state.last_applied_rev = Some("v1".to_string());
+        state.observe_reachable("a", now);
+        state.record_health("a", HealthVerdict::Healthy, now);
+        assert!(state.complete_rollback_when_all_healthy("v1", &hosts, now, 86_400));
+        assert_eq!(state.verified_history, vec!["v1".to_string()]);
+        assert_eq!(state.last_verified_rev.as_deref(), Some("v1"));
+        assert_eq!(state.last_applied_rev.as_deref(), Some("v1"));
+        assert_eq!(state.previous_verified_revision(), None);
+    }
+
+    #[test]
+    fn verified_history_is_bounded() {
+        let mut state = SyncState::new("repo", "main");
+        for index in 0..(VERIFIED_HISTORY_LIMIT + 3) {
+            state.record_success(format!("v{index}"));
+        }
+        assert_eq!(state.verified_history.len(), VERIFIED_HISTORY_LIMIT);
+        assert_eq!(state.verified_history.first().unwrap(), "v3");
+        assert_eq!(
+            state.verified_history.last().unwrap(),
+            &format!("v{}", VERIFIED_HISTORY_LIMIT + 2)
+        );
+    }
+
+    #[test]
+    fn old_state_seeds_verified_history_from_last_verified_revision() {
+        let json = r#"{"version":2,"repo":"repo","branch":"main","last_attempt_rev":null,"last_applied_rev":"abc","last_verified_rev":"abc","verified_at":5,"consecutive_failures":0,"backoff_until":null,"in_progress":null,"hosts":{}}"#;
+        let mut state: SyncState = serde_json::from_str(json).unwrap();
+        assert!(state.verified_history.is_empty());
+        state.normalize_verified_history();
+        assert_eq!(state.verified_history, vec!["abc".to_string()]);
+        assert_eq!(state.previous_verified_revision(), None);
     }
 
     #[test]

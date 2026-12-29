@@ -6,6 +6,7 @@ use async_trait::async_trait;
 
 use crate::desired::{Desired, DesiredSource};
 use crate::errors::NodError;
+use crate::integration_revision::IntegrationRevisionHistory;
 use crate::ownership::Ownership;
 use crate::policy::Policy;
 use crate::ports::sync_lock::LockGuard;
@@ -92,6 +93,20 @@ pub trait IntegrationStatePort: Send + Sync {
 
     /// Removes the recorded rollback plan.
     fn clear_plan(&self, state_dir: &Path, integration: &str) -> Result<(), NodError>;
+
+    /// Loads the verified declaration history, when present.
+    fn load_revisions(
+        &self,
+        state_dir: &Path,
+        integration: &str,
+    ) -> Result<Option<IntegrationRevisionHistory>, NodError>;
+
+    /// Saves the verified declaration history atomically.
+    fn save_revisions(
+        &self,
+        state_dir: &Path,
+        history: &IntegrationRevisionHistory,
+    ) -> Result<(), NodError>;
 
     /// Acquires the per-integration reconciliation lock.
     fn acquire_lock(&self, state_dir: &Path, integration: &str) -> Result<LockGuard, NodError>;
