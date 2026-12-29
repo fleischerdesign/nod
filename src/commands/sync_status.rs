@@ -267,12 +267,24 @@ fn render(status: &SyncStatus) {
     }
 
     for entry in status.conditions.iter().filter(|e| e.label != "reachable") {
+        let disposition = if entry.pending {
+            "pending (intermittent absence excused)".to_string()
+        } else if entry.label == "misconfigured" {
+            "blocking (observed defect)".to_string()
+        } else if entry.availability == Some(crate::domain::config::HostAvailability::AlwaysOn) {
+            "blocking (always-on)".to_string()
+        } else if entry.availability.is_some() {
+            "blocking".to_string()
+        } else {
+            "availability not inspected (pass --drift)".to_string()
+        };
         let mut line = format!(
-            "  {} {} {} for {}",
+            "  {} {} {} for {} [{}]",
             "!".yellow(),
             entry.host.bold(),
             entry.label.yellow(),
-            age(now, entry.since)
+            age(now, entry.since),
+            disposition
         );
         if let Some(detail) = &entry.detail {
             line.push_str(&format!(", {detail}"));
@@ -309,9 +321,32 @@ fn render(status: &SyncStatus) {
             _ if host.drifted => "drifted".yellow().to_string(),
             _ => "current".green().to_string(),
         };
-        println!("  {} {}", host.host.bold(), label);
+        let disposition = if host.pending {
+            format!(" {}", "pending/absent".yellow())
+        } else if host.unreachable {
+            format!(" {}", "blocking".red())
+        } else {
+            String::new()
+        };
+        println!(
+            "  {} [{}]{} {label}",
+            host.host.bold(),
+            host.availability.as_str().dimmed(),
+            disposition
+        );
         if let Some(error) = &host.error {
             println!("      {}", error.dimmed());
+        }
+        if host.pending {
+            println!(
+                "      {}",
+                "intermittent host is absent; verification excuses the absence (ADR-090)".dimmed()
+            );
+        } else if host.unreachable {
+            println!(
+                "      {}",
+                "unreachable host blocks verification (ADR-090)".dimmed()
+            );
         }
     }
     if status.hosts.is_empty() {

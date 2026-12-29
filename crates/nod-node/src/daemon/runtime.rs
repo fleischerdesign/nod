@@ -1065,12 +1065,7 @@ impl DaemonRuntime {
                         }
                         crate::daemon::ownership::preflight(&startup_ctx, &flake_path, &options)
                             .await?;
-                        match self_check::execute(
-                            &startup_ctx,
-                            &flake_path,
-                            options.gone_after_secs,
-                        )
-                        .await
+                        match self_check::execute(&startup_ctx, &flake_path).await
                         {
                             Ok(Some(verdict)) => {
                                 tracing::info!(?verdict, "local self-check recorded")
@@ -4388,6 +4383,37 @@ mod tests {
         }
     }
 
+    struct IntermittentOfflineDeployer;
+
+    #[async_trait]
+    impl DeployerPort for IntermittentOfflineDeployer {
+        async fn check_reachability(&self, host: &HostEntity) -> Result<bool, NodError> {
+            Ok(host.name == "self")
+        }
+
+        async fn current_closure(&self, host: &HostEntity) -> Result<Option<PathBuf>, NodError> {
+            Ok((host.name == "self").then(|| PathBuf::from("/nix/store/runtime-test")))
+        }
+
+        async fn deploy_and_activate(
+            &self,
+            _host: &HostEntity,
+            _closure: &Path,
+            _action: &str,
+            _verbose: bool,
+        ) -> Result<DeploymentReport, NodError> {
+            Ok(DeploymentReport::healthy())
+        }
+
+        async fn rollback(&self, _host: &HostEntity) -> Result<(), NodError> {
+            Ok(())
+        }
+
+        async fn observe_health(&self, _host: &HostEntity) -> Result<HealthVerdict, NodError> {
+            Ok(HealthVerdict::Healthy)
+        }
+    }
+
     struct TestDeclarations {
         declarations: Mutex<Vec<IntegrationDeclaration>>,
         calls: AtomicUsize,
@@ -4556,7 +4582,7 @@ mod tests {
         git: Arc<TestGit>,
         sync_state: Arc<TestSyncState>,
         evaluator: Arc<TestEvaluator>,
-        deployer: Arc<TestDeployer>,
+        deployer: Arc<dyn DeployerPort>,
         declarations: Arc<TestDeclarations>,
         integration_state: Arc<TestProviderState>,
     }
@@ -6870,6 +6896,75 @@ actions = ["switch"]
                     .integrations
                     .iter()
                     .any(|entry| entry.revision == "aaa"));
+            }
+            handle.drain().await.unwrap();
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_intermittent_client_does_not_keep_verified_snapshot_from_loading() {
+        for (availability, expected_loaded) in [
+            (nod_domain::config::HostAvailability::Intermittent, true),
+            (nod_domain::config::HostAvailability::AlwaysOn, false),
+        ] {
+            let mut ports = ports();
+            ports.sync_state = Arc::new(TestSyncState::new(Some(SyncState::new(
+                "origin/main",
+                "main",
+            ))));
+            ports.deployer = Arc::new(IntermittentOfflineDeployer);
+            let mut self_host = gitops_scope_host("self", true, true, &["self", "client"]);
+            self_host.nod_config.availability = nod_domain::config::HostAvailability::AlwaysOn;
+            let mut client = HostEntity::new("client", "client", false);
+            client.nod_config.availability = availability;
+            let evaluator: Arc<dyn EvaluatorPort> = Arc::new(VerificationEvaluator {
+                hosts: vec![self_host, client],
+                healthy: true,
+            });
+            ports.declarations = Arc::new(TestDeclarations::new(vec![provider_declaration(
+                "alpha",
+                IntegrationOrder::Independent,
+            )]));
+            let factory = BlockingProviderFactory::new();
+            let mut opts = options();
+            opts.targets = vec!["self".to_string(), "client".to_string()];
+            let (runtime, handle) = runtime_with_factory(
+                &ports,
+                opts,
+                false,
+                reconcile_node_config(2),
+                "/flake",
+                factory.clone(),
+                "",
+                Some(evaluator),
+            );
+            let task = tokio::spawn(runtime.run());
+            wait_until(
+                || ports.log.count("cycle_finished") >= 1,
+                "initial sweep finished",
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if expected_loaded {
+                wait_until(
+                    || {
+                        let snapshot = handle.snapshot();
+                        snapshot.integrations.len() == 1
+                            && snapshot.integrations[0].revision == "aaa"
+                    },
+                    "verified snapshot installed despite offline intermittent client",
+                )
+                .await;
+                wait_until(|| factory.started() >= 1, "worker started").await;
+                factory.release(1);
+                wait_integration_finished(&handle, 1).await;
+            } else {
+                let snapshot = handle.snapshot();
+                assert!(
+                    snapshot.integrations.is_empty(),
+                    "offline always-on host must keep the snapshot unverified"
+                );
             }
             handle.drain().await.unwrap();
             task.await.unwrap().unwrap();

@@ -2213,9 +2213,36 @@
         }
       ]
     },
+    "HostAvailability": {
+      "description": "How often a host is expected to be reachable for fleet verification\n(ADR-090).\n\nThis is declared per host in the profile (`options.nod.availability` or a\n`.nod.toml` host override), never encoded in free-form roles or tags. It\ndecides whether absence is excused during fleet verification; an observed\ndefect is never excused for either value.",
+      "oneOf": [
+        {
+          "const": "always-on",
+          "description": "Always-reachable server: offline, missing, stale or unhealthy blocks\nverification.",
+          "type": "string"
+        },
+        {
+          "const": "intermittent",
+          "description": "Laptop/desktop that sleeps: absence (offline or no memory) is pending\nand non-blocking, while a present host must have a fresh `Healthy`\nverdict and a misconfigured host is an observed defect that blocks.",
+          "type": "string"
+        }
+      ]
+    },
     "HostStateEntry": {
       "description": "One host's remembered condition, for status output.",
       "properties": {
+        "availability": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostAvailability"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Declared availability when the current host profile is known."
+        },
         "detail": {
           "default": null,
           "description": "Operator-facing detail, when the condition carries one.",
@@ -2240,6 +2267,11 @@
             "integer",
             "null"
           ]
+        },
+        "pending": {
+          "default": false,
+          "description": "`true` when the condition is excused absence: intermittent and\noffline. `false` on a non-reachable condition means blocking (an\nalways-on outage or a misconfigured host).",
+          "type": "boolean"
         },
         "since": {
           "description": "When the condition was first observed, when it is a defect.",
@@ -2740,6 +2772,11 @@
     "SyncHostStatus": {
       "description": "One host's line in a status report.",
       "properties": {
+        "availability": {
+          "$ref": "#/$defs/HostAvailability",
+          "default": "always-on",
+          "description": "Declared fleet availability (`always-on` default for older payloads)."
+        },
         "current": {
           "description": "Live closure, when known.",
           "type": [
@@ -2783,6 +2820,11 @@
         "host": {
           "description": "Host name.",
           "type": "string"
+        },
+        "pending": {
+          "default": false,
+          "description": "`true` when the host is absent/pending: intermittent and unreachable.\nAbsence is excused for verification; `false` with `unreachable` means\nblocking or an observed defect.",
+          "type": "boolean"
         },
         "target": {
           "description": "Declared closure, when the host answered.",
@@ -2918,7 +2960,7 @@
         },
         "verified_revision": {
           "default": null,
-          "description": "Revision where every host was activated **and** verified healthy.\n`None` says no cycle has proven the fleet healthy at a revision yet.",
+          "description": "Revision verified under the availability-aware fleet predicate\n(ADR-090). `None` says no cycle has proven the fleet yet.",
           "type": [
             "string",
             "null"

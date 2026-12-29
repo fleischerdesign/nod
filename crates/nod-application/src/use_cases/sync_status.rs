@@ -10,7 +10,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::context::AppContext;
-use crate::use_cases::sync_inspect::inspect_hosts;
+use crate::use_cases::sync_inspect::{inspect_hosts, Reachability};
+use nod_domain::config::HostAvailability;
 use nod_domain::errors::NodError;
 use nod_domain::host::HostEntity;
 use nod_domain::sync::{
@@ -86,6 +87,15 @@ impl SyncStatusUseCase {
             (None, _) => None,
         };
 
+        let host_availability: std::collections::BTreeMap<String, HostAvailability> = hosts
+            .as_ref()
+            .map(|hosts| {
+                hosts
+                    .iter()
+                    .map(|host| (host.name.clone(), host.availability()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut host_statuses = Vec::new();
         if let Some(hosts) = hosts {
             let inspections = inspect_hosts(
@@ -101,26 +111,37 @@ impl SyncStatusUseCase {
             .await?;
             host_statuses = inspections
                 .into_iter()
-                .map(|inspection| SyncHostStatus {
-                    host: inspection.host.name.clone(),
-                    drifted: inspection.drifted(),
-                    unreachable: inspection.is_unreachable(),
-                    current: inspection.current.map(|path| path.display().to_string()),
-                    target: inspection
+                .map(|inspection| {
+                    let name = inspection.host.name.clone();
+                    let availability = inspection.host.availability();
+                    let pending = availability == HostAvailability::Intermittent
+                        && matches!(
+                            inspection.reachability,
+                            Reachability::Unreachable { .. } | Reachability::Deferred { .. }
+                        );
+                    let drifted = inspection.drifted();
+                    let unreachable = inspection.is_unreachable();
+                    let current = inspection.current.map(|path| path.display().to_string());
+                    let target = inspection
                         .declared
                         .closure()
-                        .map(|closure| closure.out_path.display().to_string()),
-                    error: inspection.declared.failure().map(|error| error.to_string()),
-                    health: state
-                        .hosts
-                        .get(&inspection.host.name)
-                        .and_then(|memory| memory.health.clone()),
-                    health_at: from_unix_secs_opt(
-                        state
-                            .hosts
-                            .get(&inspection.host.name)
-                            .and_then(|memory| memory.health_at),
-                    ),
+                        .map(|closure| closure.out_path.display().to_string());
+                    let error = inspection.declared.failure().map(|error| error.to_string());
+                    let memory = state.hosts.get(&name);
+                    let health = memory.and_then(|memory| memory.health.clone());
+                    let health_at = from_unix_secs_opt(memory.and_then(|memory| memory.health_at));
+                    SyncHostStatus {
+                        host: name,
+                        availability,
+                        pending,
+                        drifted,
+                        unreachable,
+                        current,
+                        target,
+                        error,
+                        health,
+                        health_at,
+                    }
                 })
                 .collect();
         }
@@ -162,28 +183,35 @@ impl SyncStatusUseCase {
         let conditions = state
             .hosts
             .iter()
-            .map(|(host, memory)| HostStateEntry {
-                host: host.clone(),
-                label: if memory.condition.is_gone(now_secs(), policy.gone_after_secs) {
-                    "gone".to_string()
-                } else {
-                    memory.condition.label().to_string()
-                },
-                since: memory.condition.since().map(from_unix_secs),
-                next_probe_in: match memory.condition {
-                    HostCondition::Offline { next_probe_at, .. } => {
-                        Some(next_probe_at.saturating_sub(now_secs()))
-                    }
-                    _ => None,
-                },
-                detail: match &memory.condition {
-                    HostCondition::Misconfigured { detail, .. } => Some(detail.clone()),
-                    HostCondition::Offline { attempts, .. } => Some(match attempts {
-                        1 => "1 failed probe".to_string(),
-                        failed => format!("{failed} failed probes"),
-                    }),
-                    HostCondition::Reachable => None,
-                },
+            .map(|(host, memory)| {
+                let availability = host_availability.get(host).copied();
+                let pending = availability == Some(HostAvailability::Intermittent)
+                    && matches!(memory.condition, HostCondition::Offline { .. });
+                HostStateEntry {
+                    host: host.clone(),
+                    availability,
+                    pending,
+                    label: if memory.condition.is_gone(now_secs(), policy.gone_after_secs) {
+                        "gone".to_string()
+                    } else {
+                        memory.condition.label().to_string()
+                    },
+                    since: memory.condition.since().map(from_unix_secs),
+                    next_probe_in: match memory.condition {
+                        HostCondition::Offline { next_probe_at, .. } => {
+                            Some(next_probe_at.saturating_sub(now_secs()))
+                        }
+                        _ => None,
+                    },
+                    detail: match &memory.condition {
+                        HostCondition::Misconfigured { detail, .. } => Some(detail.clone()),
+                        HostCondition::Offline { attempts, .. } => Some(match attempts {
+                            1 => "1 failed probe".to_string(),
+                            failed => format!("{failed} failed probes"),
+                        }),
+                        HostCondition::Reachable => None,
+                    },
+                }
             })
             .collect();
 

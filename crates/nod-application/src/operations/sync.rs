@@ -782,6 +782,68 @@ mod operation_tests {
         );
     }
 
+    #[tokio::test]
+    async fn sync_status_marks_intermittent_pending_and_always_on_blocking() {
+        for (availability, expected_pending) in [
+            (nod_domain::config::HostAvailability::Intermittent, true),
+            (nod_domain::config::HostAvailability::AlwaysOn, false),
+        ] {
+            let mut git = MockGit::new();
+            git.expect_local_head().returning(|_| Ok("abc".to_string()));
+            git.expect_remote_head().times(0);
+
+            let state = state_with_history();
+            let mut store = MockState::new();
+            store
+                .expect_load()
+                .returning(move || Ok(Some(state.clone())));
+
+            let mut host = HostEntity::new("atlas", "10.0.0.8", false);
+            host.nod_config.availability = availability;
+            let mut eval = MockEvaluator::new();
+            eval.expect_discover_hosts()
+                .returning(move |_, _| Ok(vec![host.clone()]));
+            eval.expect_build_toplevel().times(0);
+            let mut remote = MockDeployer::new();
+            remote.expect_check_reachability().returning(|_| Ok(false));
+            remote.expect_current_closure().times(0);
+
+            let app = AppContext::new(
+                Arc::new(eval),
+                Arc::new(MockDeployer::new()),
+                Arc::new(remote),
+            )
+            .with_git_port(Arc::new(git))
+            .with_sync_state(Arc::new(store));
+            let ctx =
+                OperationsContext::new(Arc::new(app), "/repo").with_sync_defaults(SyncOptions {
+                    state_dir: PathBuf::from("/tmp/nod-test-state"),
+                    ..Default::default()
+                });
+            let status = sync_status(
+                &ctx,
+                SyncStatusInput {
+                    scope: Some(TargetScope {
+                        all: true,
+                        ..Default::default()
+                    }),
+                    drift: true,
+                    offline: true,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(status.hosts.len(), 1);
+            assert_eq!(status.hosts[0].availability, availability);
+            assert!(status.hosts[0].unreachable);
+            assert_eq!(status.hosts[0].pending, expected_pending);
+            assert_eq!(status.conditions.len(), 1);
+            assert_eq!(status.conditions[0].availability, Some(availability));
+            assert_eq!(status.conditions[0].pending, expected_pending);
+            assert_eq!(status.conditions[0].label, "gone");
+        }
+    }
+
     struct MemoryRollout {
         state: GitOpsRolloutState,
     }

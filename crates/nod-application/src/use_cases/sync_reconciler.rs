@@ -18,7 +18,7 @@
 //! The applied state is derived from closures; [`SyncState`] only remembers
 //! what was attempted, which drives the backoff and crash recovery.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -51,6 +51,7 @@ use crate::use_cases::sync_cycle::SyncAuthorization;
 use crate::use_cases::sync_inspect::{inspect_hosts, Reachability};
 use crate::use_cases::verify_fleet::VerifyFleetUseCase;
 use nod_domain::closure::{BuildPlacement, Declared, DeclaredClosure};
+use nod_domain::config::HostAvailability;
 use nod_domain::control::TriggerKind;
 use nod_domain::errors::NodError;
 use nod_domain::event::{CycleId, Event, RunId};
@@ -62,13 +63,14 @@ use nod_domain::governance::PolicyConstraints;
 use nod_domain::health::HealthVerdict;
 use nod_domain::host::HostEntity;
 use nod_domain::plan::{DeploymentAction, DeploymentOptions, DeploymentTarget, RolloutStrategy};
+use nod_domain::ports::gitops_rollout::GitOpsRolloutStatePort;
 use nod_domain::provider::IntegrationOrder;
 use nod_domain::rollout::{
     GitOpsHostRolloutState, GitOpsIntegrationRolloutState, GitOpsRolloutPhase, GitOpsRolloutState,
 };
 use nod_domain::sync::{
-    now_secs, HostCondition, HostMemory, RetryPolicy, SyncHostReport, SyncHostResult,
-    SyncPlanEntry, SyncReport, SyncState,
+    now_secs, HostCondition, RetryPolicy, SyncHostReport, SyncHostResult, SyncPlanEntry,
+    SyncReport, SyncState,
 };
 use nod_domain::watch::SyncOptions;
 
@@ -394,64 +396,16 @@ impl SyncReconcilerUseCase {
 
             if revision_unchanged && proven_applied && !recovered {
                 let policy = RetryPolicy::from_options(options);
-                let away = Self::away_hosts(&state, now, policy.gone_after_secs);
+                let has_away = state
+                    .hosts
+                    .values()
+                    .any(|memory| memory.condition != HostCondition::Reachable);
+                let verification_due = state.verification_is_due(now);
 
-                if away.is_empty() {
+                if !has_away && (options.dry_run || !verification_due) {
                     // A stale verdict is refreshed before any claim is made. An
                     // idle cycle that observed nothing may preserve the marker,
                     // never create it.
-                    if !options.dry_run && state.verification_is_due(now) {
-                        let hosts = match selected.take() {
-                            Some(selection) => selection.targets,
-                            None => select_hosts().await?.into().targets,
-                        };
-                        if evaluated.is_none() {
-                            evaluate_policy(
-                                &authorization.actor,
-                                authorization.policy.as_deref(),
-                                CapabilityId::SyncApply.as_str(),
-                                &policy_hosts(&hosts),
-                                nod_domain::time::now(),
-                            )
-                            .map_err(NodError::from)?;
-                        }
-                        let problems = VerifyFleetUseCase::new(self.ctx.clone())
-                            .observe_stale(&hosts, &mut state, now)
-                            .await?;
-                        state.last_verification_at = Some(now);
-                        state.record_deployed(local_before.clone());
-                        let verified = state.mark_verified_when_all_healthy(
-                            &local_before,
-                            &hosts,
-                            now,
-                            policy.gone_after_secs,
-                        );
-                        if verified {
-                            state.record_success(local_before.clone());
-                        }
-                        let report = SyncReport {
-                            revision: local_before.clone(),
-                            previous_revision: Some(local_before),
-                            applied: true,
-                            verified,
-                            hosts: problems,
-                            refused: None,
-                            error: None,
-                            backoff_secs: 0,
-                            plan: Vec::new(),
-                            plan_hash: None,
-                            gitops_plan: None,
-                            integrations: Default::default(),
-                            fetch_ms,
-                            evaluate_ms: None,
-                            deploy_ms: None,
-                            total_ms: Some(elapsed_ms(cycle_started)),
-                        };
-                        state_store.save(&state).await?;
-                        self.notify(&report, options).await;
-                        return Ok(report);
-                    }
-
                     let verified =
                         state.last_verified_rev.as_deref() == Some(local_before.as_str());
                     let report = SyncReport {
@@ -483,8 +437,6 @@ impl SyncReconcilerUseCase {
                     return Ok(report);
                 }
 
-                // Retry only the hosts whose retry is due. A host that is simply
-                // off costs one probe per backoff step, not one per cycle.
                 let selection = match selected.take() {
                     Some(selection) => selection,
                     None => select_hosts().await?.into(),
@@ -502,6 +454,9 @@ impl SyncReconcilerUseCase {
                     .map_err(NodError::from)?;
                     evaluated = Some((permit, policy_now));
                 }
+
+                // Retry only the hosts whose retry is due. A host that is simply
+                // off costs one probe per backoff step, not one per cycle.
                 let mut any_back = false;
                 for host in &hosts {
                     let due = match state.host(&host.name).map(|m| &m.condition) {
@@ -525,34 +480,63 @@ impl SyncReconcilerUseCase {
                         }
                     }
                 }
-                if !options.dry_run {
-                    state_store.save(&state).await?;
-                }
 
                 if !any_back {
+                    if !options.dry_run && verification_due {
+                        // Refresh stale reachable hosts and re-evaluate the
+                        // availability-aware marker. Absent intermittent hosts
+                        // are excused; a blocking always-on or misconfigured
+                        // host keeps `verified=false`.
+                        let mut report_hosts = Self::away_reports(&state, &hosts);
+                        let problems = VerifyFleetUseCase::new(self.ctx.clone())
+                            .observe_stale(&hosts, &mut state, now)
+                            .await?;
+                        state.last_verification_at = Some(now);
+                        for problem in problems {
+                            if !report_hosts.iter().any(|entry| entry.host == problem.host) {
+                                report_hosts.push(problem);
+                            }
+                        }
+                        let applied = Self::fleet_settled(&report_hosts, &hosts);
+                        let verified =
+                            state.mark_verified_when_all_healthy(&local_before, &hosts, now);
+                        state.record_deployed(local_before.clone());
+                        if verified {
+                            state.record_success(local_before.clone());
+                        }
+                        let report = SyncReport {
+                            revision: local_before.clone(),
+                            previous_revision: Some(local_before.clone()),
+                            applied,
+                            verified,
+                            hosts: report_hosts,
+                            refused: None,
+                            error: None,
+                            backoff_secs: 0,
+                            plan: Vec::new(),
+                            plan_hash: None,
+                            gitops_plan: None,
+                            integrations: Default::default(),
+                            fetch_ms,
+                            evaluate_ms: None,
+                            deploy_ms: None,
+                            total_ms: Some(elapsed_ms(cycle_started)),
+                        };
+                        state_store.save(&state).await?;
+                        self.notify(&report, options).await;
+                        return Ok(report);
+                    }
+
+                    let report_hosts = Self::away_reports(&state, &hosts);
+                    let applied = Self::fleet_settled(&report_hosts, &hosts);
+                    let verified = applied
+                        && state.last_verified_rev.as_deref() == Some(local_before.as_str());
                     let report = SyncReport {
                         revision: local_before.clone(),
-                        previous_revision: Some(local_before),
-                        applied: false,
-                        verified: false,
-                        hosts: state
-                            .hosts
-                            .iter()
-                            .filter(|(_, memory)| memory.condition != HostCondition::Reachable)
-                            .map(|(name, memory)| {
-                                let detail = match &memory.condition {
-                                    HostCondition::Offline {
-                                        since, attempts, ..
-                                    } => format!(
-                                        "offline since {since} ({attempts} probe(s) failed)"
-                                    ),
-                                    HostCondition::Misconfigured { detail, .. } => detail.clone(),
-                                    HostCondition::Reachable => String::new(),
-                                };
-                                SyncHostReport::new(name.clone(), SyncHostResult::Unreachable)
-                                    .with_detail(detail)
-                            })
-                            .collect(),
+                        previous_revision: Some(local_before.clone()),
+                        applied,
+                        verified,
+                        hosts: report_hosts,
                         refused: None,
                         error: None,
                         backoff_secs: 0,
@@ -565,12 +549,21 @@ impl SyncReconcilerUseCase {
                         deploy_ms: None,
                         total_ms: Some(elapsed_ms(cycle_started)),
                     };
-                    // A cycle that only confirmed known outages is not a success and
-                    // not a failure: nothing about the fleet changed.
-                    self.notify(&report, options).await;
+                    if !options.dry_run {
+                        // Nothing new was observed; preserve the marker and never
+                        // create it.
+                        if applied {
+                            state.record_deployed(local_before);
+                        }
+                        state_store.save(&state).await?;
+                        self.notify(&report, options).await;
+                    }
                     return Ok(report);
                 }
 
+                if !options.dry_run {
+                    state_store.save(&state).await?;
+                }
                 // A host answered again: fall through to a full check with the
                 // host list already in hand.
                 selected = Some(selection);
@@ -830,7 +823,7 @@ impl SyncReconcilerUseCase {
                     target_plan.status = GitOpsTargetStatus::Unreachable;
                     target_plan.detail = Some(detail.clone());
                     reports.push(
-                        SyncHostReport::new(host.name.clone(), SyncHostResult::Unreachable)
+                        SyncHostReport::new(host.name.clone(), SyncHostResult::Failed)
                             .with_detail(detail.clone())
                             .with_duration_ms(inspection.duration_ms),
                     );
@@ -1254,7 +1247,7 @@ impl SyncReconcilerUseCase {
                     store.save(&saved).await?;
                 } else if stale_terminal_rollout
                     && !pre_deploy_failed
-                    && reports.iter().all(|host| host.result.is_settled())
+                    && Self::fleet_settled(&reports, &hosts)
                 {
                     let mut completed = GitOpsRolloutState::from_plan_after(
                         &gitops_plan,
@@ -1302,6 +1295,174 @@ impl SyncReconcilerUseCase {
                 fetch_ms,
                 evaluate_ms,
             );
+            state_store.save(&state).await?;
+            self.notify(&report, options).await;
+            return Ok(report);
+        }
+
+        let returning_catch_up = !rollback_mode
+            && head == local_before
+            && state.last_verified_rev.as_deref() == Some(head.as_str())
+            && !changed_hosts.is_empty()
+            && changed_hosts
+                .iter()
+                .all(|host| host.availability() == HostAvailability::Intermittent)
+            && saved_rollout.as_ref().is_some_and(|saved| {
+                saved.phase == GitOpsRolloutPhase::Completed && saved.revision == head
+            });
+        if returning_catch_up {
+            let saved = saved_rollout.clone().expect("checked above");
+            let changed_names: Vec<String> = changed_hosts.iter().map(|h| h.name.clone()).collect();
+            state.begin_progress(head.clone(), changed_names.clone(), now);
+            state_store.save(&state).await?;
+            let recordable: BTreeSet<String> = changed_hosts
+                .iter()
+                .filter(|host| Self::saved_rollout_matches_host(&saved, host))
+                .map(|host| host.name.clone())
+                .collect();
+            let recorder = match (&rollout_store, recordable.is_empty()) {
+                (Some(store), false) => {
+                    let merge = Arc::new(CatchUpRolloutStore::new(
+                        store.clone(),
+                        saved.clone(),
+                        recordable,
+                    ));
+                    RolloutRecorder::new(saved.clone(), Some(merge))
+                }
+                _ => RolloutRecorder::new(saved.clone(), None),
+            };
+            let earlier = saved
+                .plan
+                .as_deref()
+                .map(|plan| crate::gitops_plan::earlier_wave_store_sources(plan, &inventory))
+                .unwrap_or_default();
+            let rollout_ctx = RolloutPermitContext {
+                plan_hash: saved.plan_hash.clone(),
+                revision: saved.revision.clone(),
+                authority_epoch: saved.authority_epoch.max(1),
+                recorder: recorder.clone(),
+                earlier_wave_sources: earlier,
+            };
+            let deployment = Self::deployment_options(options, cycle_id, &policy_constraints)?;
+            let mut targets = Vec::with_capacity(changed_hosts.len());
+            for host in &changed_hosts {
+                let declared = closures
+                    .get(&host.name)
+                    .cloned()
+                    .expect("a changed host has a declared closure");
+                let resolved = resolved_by_target.remove(&host.name);
+                let placement = resolved
+                    .as_ref()
+                    .map(TargetBuildCandidates::primary_placement)
+                    .unwrap_or(BuildPlacement::Local);
+                let candidates = resolved
+                    .map(|resolved| resolved.candidates)
+                    .unwrap_or_default();
+                let mut target =
+                    DeploymentTarget::new(host.clone(), Some(declared.clone()), placement)
+                        .with_candidates(candidates);
+                if let Some(prepared) = distributed.target(&host.name) {
+                    if prepared.status
+                        == nod_domain::gitops::GitOpsDistributedBuildStatus::Distributed
+                    {
+                        let result = execute_gitops_distributed_target(
+                            &self.ctx,
+                            prepared,
+                            Some(&declared.out_path.display().to_string()),
+                        )
+                        .await;
+                        target = target.with_prebuilt(result);
+                    }
+                }
+                targets.push(target);
+            }
+            let deploy_started = Instant::now();
+            let summary = DeployFleetUseCase::new(self.ctx.clone())
+                .execute_targets_with_rollout(targets, deployment, &build_source, Some(rollout_ctx))
+                .await?;
+            let deploy_ms = Some(elapsed_ms(deploy_started));
+            let mut failed = pre_deploy_failed;
+            let mut failure_reason: Option<String> = None;
+            for outcome in &summary.outcomes {
+                let mapped = Self::map_outcome(outcome);
+                if mapped.result.is_failure() {
+                    failed = true;
+                }
+                reports.push(mapped);
+            }
+            if let Some(reason) = &summary.abort_reason {
+                failed = true;
+                failure_reason = Some(reason.clone());
+                for name in &changed_names {
+                    if !summary
+                        .outcomes
+                        .iter()
+                        .any(|outcome| outcome.host_name == *name)
+                    {
+                        reports.push(
+                            SyncHostReport::new(name.clone(), SyncHostResult::Skipped)
+                                .with_detail(format!("not promoted: {reason}")),
+                        );
+                    }
+                }
+            }
+            for report in &reports {
+                if let Some(verdict) = &report.health {
+                    state.record_health(&report.host, verdict.clone(), now);
+                }
+            }
+            let settled = Self::fleet_settled(&reports, &hosts);
+            let mut report = SyncReport {
+                revision: head.clone(),
+                previous_revision: Some(local_before),
+                applied: settled && !failed,
+                verified: false,
+                hosts: reports,
+                refused: None,
+                error: None,
+                backoff_secs: 0,
+                plan: Vec::new(),
+                plan_hash: Some(saved.plan_hash.clone()),
+                gitops_plan: None,
+                integrations: Default::default(),
+                fetch_ms,
+                evaluate_ms,
+                deploy_ms,
+                total_ms: Some(elapsed_ms(cycle_started)),
+            };
+            if failed {
+                report.backoff_secs = state.record_failure(now_secs(), head.clone());
+                let error = failure_reason.unwrap_or_else(|| {
+                    format!(
+                        "{} host(s) failed",
+                        report
+                            .hosts
+                            .iter()
+                            .filter(|host| host.result.is_failure())
+                            .count()
+                    )
+                });
+                report.error = Some(error);
+                report.applied = false;
+            } else {
+                // A late returning intermittent host is caught up to the
+                // already-verified head without a new rollout record or a
+                // verified-history rewind (ADR-090).
+                state.record_deployed(head.clone());
+                let mut problems = Vec::new();
+                if settled && state.verification_is_due(now) {
+                    problems = VerifyFleetUseCase::new(self.ctx.clone())
+                        .observe_stale(&hosts, &mut state, now)
+                        .await?;
+                    state.last_verification_at = Some(now);
+                }
+                let verified = state.mark_verified_when_all_healthy(&head, &hosts, now);
+                if verified {
+                    state.record_success(head.clone());
+                }
+                report.verified = verified;
+                report.hosts.append(&mut problems);
+            }
             state_store.save(&state).await?;
             self.notify(&report, options).await;
             return Ok(report);
@@ -1513,7 +1674,7 @@ impl SyncReconcilerUseCase {
             }
         }
 
-        let settled = reports.iter().all(|host| host.result.is_settled());
+        let settled = Self::fleet_settled(&reports, &hosts);
         if let Some(recorder) = &rollout_recorder {
             if !failed && settled {
                 if let Some((name, detail)) = self
@@ -1621,17 +1782,21 @@ impl SyncReconcilerUseCase {
                     )
                     .await?;
             }
+        } else if !settled {
+            // No host failed, but the selected fleet is not settled: an
+            // always-on host is unreachable (or a report was skipped). Do not
+            // advance the applied/verified markers or complete the rollout.
+            if let Some(recorder) = &rollout_recorder {
+                if recorder.snapshot().await.phase == GitOpsRolloutPhase::Completed {
+                    recorder.set_phase(GitOpsRolloutPhase::Activating).await?;
+                }
+            }
         } else {
-            // A host that did not answer is not a failed cycle: the revision
-            // reached every host that answered. `record_deployed` keeps that
-            // distinction; the marker is a separate claim that every host was
-            // observed fresh and healthy.
             state.record_deployed(head.clone());
             let verified = if rollback_mode {
-                state.complete_rollback_when_all_healthy(&head, &hosts, now, retry.gone_after_secs)
+                state.complete_rollback_when_all_healthy(&head, &hosts, now)
             } else {
-                let verified =
-                    state.mark_verified_when_all_healthy(&head, &hosts, now, retry.gone_after_secs);
+                let verified = state.mark_verified_when_all_healthy(&head, &hosts, now);
                 if verified {
                     state.record_success(head.clone());
                 }
@@ -2015,22 +2180,85 @@ impl SyncReconcilerUseCase {
         }
     }
 
-    /// Hosts that are not reachable and not gone.
+    /// Hosts with a remembered non-reachable condition, rendered as reports.
     ///
-    /// A gone host is reported separately and must not starve the health
-    /// refresh: otherwise the fast path never reaches the verification pass
-    /// while one device is away, and `verified` can never move.
-    fn away_hosts(
-        state: &SyncState,
-        now: u64,
-        gone_after_secs: u64,
-    ) -> Vec<(&String, &HostMemory)> {
+    /// Availability is read from the current host profile: an offline
+    /// intermittent host is pending (Unreachable), while a misconfigured host
+    /// is an observed defect (Failed) for either availability.
+    fn away_reports(state: &SyncState, hosts: &[HostEntity]) -> Vec<SyncHostReport> {
         state
             .hosts
             .iter()
-            .filter(|(_, memory)| memory.condition != HostCondition::Reachable)
-            .filter(|(_, memory)| !memory.condition.is_gone(now, gone_after_secs))
+            .filter(|(name, memory)| {
+                memory.condition != HostCondition::Reachable
+                    && hosts.iter().any(|host| host.name == **name)
+            })
+            .map(|(name, memory)| {
+                let availability = hosts
+                    .iter()
+                    .find(|host| host.name == *name)
+                    .map(HostEntity::availability)
+                    .unwrap_or_default();
+                match &memory.condition {
+                    HostCondition::Offline {
+                        since, attempts, ..
+                    } => {
+                        let detail = match availability {
+                            HostAvailability::Intermittent => format!(
+                                "offline since {since} ({attempts} probe(s) failed; intermittent, pending)"
+                            ),
+                            HostAvailability::AlwaysOn => format!(
+                                "offline since {since} ({attempts} probe(s) failed; always-on, blocking)"
+                            ),
+                        };
+                        SyncHostReport::new(name.clone(), SyncHostResult::Unreachable)
+                            .with_detail(detail)
+                    }
+                    HostCondition::Misconfigured { detail, .. } => {
+                        SyncHostReport::new(name.clone(), SyncHostResult::Failed)
+                            .with_detail(detail.clone())
+                    }
+                    HostCondition::Reachable => SyncHostReport::new(
+                        name.clone(),
+                        SyncHostResult::Unchanged,
+                    ),
+                }
+            })
             .collect()
+    }
+
+    /// Whether every report is settled under the availability rule.
+    ///
+    /// An unreachable `intermittent` host is pending/absent and non-blocking;
+    /// an unreachable `always-on` host, a misconfigured host (reported as
+    /// `Failed`) or any failure/rollback/skip keeps the fleet unsettled.
+    fn fleet_settled(reports: &[SyncHostReport], hosts: &[HostEntity]) -> bool {
+        reports.iter().all(|report| {
+            if report.result.is_settled() {
+                return true;
+            }
+            if report.result == SyncHostResult::Unreachable {
+                return hosts
+                    .iter()
+                    .find(|host| host.name == report.host)
+                    .is_some_and(|host| host.availability() == HostAvailability::Intermittent);
+            }
+            false
+        })
+    }
+
+    /// Whether a completed rollout's saved state can record this host.
+    fn saved_rollout_matches_host(saved: &GitOpsRolloutState, host: &HostEntity) -> bool {
+        if !saved.hosts.contains_key(&host.name) {
+            return false;
+        }
+        match saved.plan.as_deref() {
+            Some(plan) => plan
+                .targets
+                .iter()
+                .any(|target| target.host == host.name && target.closure_attr == host.closure_attr),
+            None => true,
+        }
     }
 
     fn order_last(mut hosts: Vec<HostEntity>, last_hosts: &[String]) -> Vec<HostEntity> {
@@ -2128,6 +2356,64 @@ impl SyncReconcilerUseCase {
                 tracing::warn!("notify hook '{command}' failed: {e}");
             }
         }
+    }
+}
+
+/// Rollout store wrapper for late intermittent-host catch-up (ADR-090).
+///
+/// The completed rollout remains the authoritative record: its phase,
+/// revision, plan hash, authority epoch, plan snapshot, integrations and
+/// untouched hosts are never replaced. Only the allowed returning hosts'
+/// entries, pending permits and timestamps pass through to the real store, so
+/// pull permit sequences advance durably while a crash mid-catch-up can resume.
+struct CatchUpRolloutStore {
+    inner: Arc<dyn GitOpsRolloutStatePort>,
+    base: GitOpsRolloutState,
+    allowed: BTreeSet<String>,
+}
+
+impl CatchUpRolloutStore {
+    fn new(
+        inner: Arc<dyn GitOpsRolloutStatePort>,
+        base: GitOpsRolloutState,
+        allowed: BTreeSet<String>,
+    ) -> Self {
+        Self {
+            inner,
+            base,
+            allowed,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl GitOpsRolloutStatePort for CatchUpRolloutStore {
+    async fn load(&self) -> Result<Option<GitOpsRolloutState>, NodError> {
+        self.inner.load().await
+    }
+
+    async fn save(&self, candidate: &GitOpsRolloutState) -> Result<(), NodError> {
+        let mut merged = self.base.clone();
+        for host in &self.allowed {
+            if let Some(entry) = candidate.hosts.get(host) {
+                merged.hosts.insert(host.clone(), entry.clone());
+            }
+            match candidate.pending_permits.get(host) {
+                Some(pending) => {
+                    merged.pending_permits.insert(host.clone(), pending.clone());
+                }
+                None => {
+                    merged.pending_permits.remove(host);
+                }
+            }
+        }
+        merged.updated_at = candidate.updated_at;
+        merged.normalize();
+        self.inner.save(&merged).await
+    }
+
+    async fn reset(&self) -> Result<(), NodError> {
+        self.inner.reset().await
     }
 }
 
@@ -2411,21 +2697,52 @@ mod tests {
     }
 
     #[test]
-    fn a_gone_host_is_not_an_away_host() {
+    fn fleet_settled_excuses_only_absent_intermittent_hosts() {
         let now = 200_000;
         let policy = RetryPolicy {
             base_secs: 60,
             max_secs: 1800,
             gone_after_secs: 86_400,
         };
-        let mut state = SyncState::new("repo", "main");
-        state.observe_reachable("up", now);
-        state.observe_offline("recent", now - 1_000, &policy);
-        state.observe_offline("gone", 1, &policy);
+        let mut server = HostEntity::new("server", "10.0.0.1", false);
+        server.nod_config.availability = HostAvailability::AlwaysOn;
+        let mut laptop = HostEntity::new("laptop", "10.0.0.2", false);
+        laptop.nod_config.availability = HostAvailability::Intermittent;
+        let hosts = vec![server, laptop];
 
-        let away = SyncReconcilerUseCase::away_hosts(&state, now, policy.gone_after_secs);
-        let names: Vec<&str> = away.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, vec!["recent"]);
+        let mut state = SyncState::new("repo", "main");
+        state.observe_reachable("server", now);
+        state.observe_offline("laptop", 1, &policy);
+        let reports = SyncReconcilerUseCase::away_reports(&state, &hosts);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].host, "laptop");
+        assert_eq!(reports[0].result, SyncHostResult::Unreachable);
+        assert!(reports[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("pending"));
+        assert!(SyncReconcilerUseCase::fleet_settled(&reports, &hosts));
+
+        // Always-on offline is blocking, even past the gone label threshold.
+        state.observe_offline("server", 1, &policy);
+        let reports = SyncReconcilerUseCase::away_reports(&state, &hosts);
+        assert!(!SyncReconcilerUseCase::fleet_settled(&reports, &hosts));
+        assert!(reports
+            .iter()
+            .find(|report| report.host == "server")
+            .and_then(|report| report.detail.as_deref())
+            .is_some_and(|detail| detail.contains("blocking")));
+
+        // Misconfigured is the same observed defect for either availability.
+        state.observe_misconfigured("laptop", now, "permission denied");
+        let reports = SyncReconcilerUseCase::away_reports(&state, &hosts);
+        let laptop_report = reports
+            .iter()
+            .find(|report| report.host == "laptop")
+            .unwrap();
+        assert_eq!(laptop_report.result, SyncHostResult::Failed);
+        assert!(!SyncReconcilerUseCase::fleet_settled(&reports, &hosts));
     }
 
     #[test]
@@ -3161,7 +3478,9 @@ mod tests {
         let ctx = context(git, store, evaluator, deployer);
         SyncReconcilerUseCase::new(ctx)
             .reconcile_once(Path::new("/repo"), &options(), || async {
-                Ok(vec![host()])
+                let mut client = host();
+                client.nod_config.availability = HostAvailability::Intermittent;
+                Ok(vec![client])
             })
             .await
             .unwrap();
@@ -5909,6 +6228,694 @@ effect = "deny"
             .detail
             .as_deref()
             .is_none_or(|detail| !detail.contains("rolled back")));
+    }
+
+    fn intermittent_pair() -> Vec<HostEntity> {
+        let mut hosts = two_hosts();
+        hosts[1].nod_config.availability = HostAvailability::Intermittent;
+        hosts
+    }
+
+    fn distinct_realized(requests: &[ClosureRequest]) -> Vec<TargetResult<RealizedClosure>> {
+        requests
+            .iter()
+            .map(|request| TargetResult {
+                target: request.target.clone(),
+                result: Ok(RealizedClosure {
+                    target: request.target.clone(),
+                    path: PathBuf::from(format!("/nix/store/{}-new", request.target)),
+                    provenance: None,
+                }),
+            })
+            .collect()
+    }
+
+    fn host_at(now: u64, name: &str, availability: HostAvailability) -> HostEntity {
+        let mut host = HostEntity::new(name, name, name == "server");
+        host.nod_config.availability = availability;
+        let _ = now;
+        host
+    }
+
+    #[tokio::test]
+    async fn fast_path_advances_verified_when_only_intermittent_host_is_offline() {
+        let now = now_secs();
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        state.record_deployed("bbb");
+        state.last_verification_at = None;
+        state.observe_reachable("server", now);
+        state.record_health("server", HealthVerdict::Healthy, now);
+        let policy = RetryPolicy {
+            base_secs: 60,
+            max_secs: 1800,
+            gone_after_secs: 86_400,
+        };
+        state.observe_offline("client", now.saturating_sub(10), &policy);
+        state.hosts.get_mut("client").unwrap().condition = HostCondition::Offline {
+            since: 1,
+            attempts: 1,
+            next_probe_at: u64::MAX,
+        };
+        let saved = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_write = saved.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator.expect_build_toplevel().times(0);
+        // No probe is due and both reachable/stale observations are satisfied
+        // by fresh stored health, so the deployer must stay untouched.
+        let deployer = MockDeployer::new();
+        let ctx = context(git, store, evaluator, deployer);
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![
+                    host_at(now, "server", HostAvailability::AlwaysOn),
+                    host_at(now, "client", HostAvailability::Intermittent),
+                ])
+            })
+            .await
+            .unwrap();
+
+        assert!(report.applied, "{report:?}");
+        assert!(report.verified, "{report:?}");
+        assert_eq!(report.revision, "bbb");
+        let pending = report
+            .hosts
+            .iter()
+            .find(|host| host.host == "client")
+            .unwrap();
+        assert_eq!(pending.result, SyncHostResult::Unreachable);
+        assert!(pending
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("pending"));
+        let stored = saved.lock().unwrap().clone().expect("saved state");
+        assert_eq!(stored.last_verified_rev.as_deref(), Some("bbb"));
+        assert_eq!(stored.verified_history, vec!["aaa", "bbb"]);
+    }
+
+    #[tokio::test]
+    async fn fast_path_blocks_verification_for_offline_always_on_host_even_when_gone() {
+        let now = now_secs();
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        state.record_deployed("bbb");
+        state.observe_reachable("server", now);
+        state.record_health("server", HealthVerdict::Healthy, now);
+        state.hosts.insert(
+            "client".to_string(),
+            nod_domain::sync::HostMemory {
+                condition: HostCondition::Offline {
+                    since: 1,
+                    attempts: 1,
+                    next_probe_at: u64::MAX,
+                },
+                last_seen: 0,
+                health: None,
+                health_at: None,
+            },
+        );
+        let saved = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_write = saved.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator.expect_build_toplevel().times(0);
+        let ctx = context(git, store, evaluator, MockDeployer::new());
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![
+                    host_at(now, "server", HostAvailability::AlwaysOn),
+                    host_at(now, "client", HostAvailability::AlwaysOn),
+                ])
+            })
+            .await
+            .unwrap();
+
+        assert!(!report.applied, "{report:?}");
+        assert!(!report.verified, "{report:?}");
+        assert!(report.error.is_none());
+        let stored = saved.lock().unwrap().clone().expect("saved state");
+        assert_eq!(stored.last_verified_rev.as_deref(), Some("aaa"));
+        assert_eq!(stored.verified_history, vec!["aaa"]);
+    }
+
+    #[tokio::test]
+    async fn intermittent_misconfigured_host_blocks_verification_as_an_observed_defect() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().returning(|_, _, _| Ok(()));
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_fast_forward()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(|_| Ok(()));
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(resolved(requests, "/nix/store/a-new")));
+        evaluator.expect_build_toplevel().times(0);
+        let mut local = MockDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/a-new"))));
+        local.expect_deploy_and_activate().times(0);
+        let mut remote = MockDeployer::new();
+        remote
+            .expect_check_reachability()
+            .returning(|_| Err(NodError::auth("permission denied")));
+        remote.expect_current_closure().times(0);
+        remote.expect_deploy_and_activate().times(0);
+
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(store)),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &two_host_options(), || async {
+                Ok(intermittent_pair())
+            })
+            .await
+            .unwrap();
+
+        assert!(!report.applied, "{report:?}");
+        assert!(!report.verified, "{report:?}");
+        assert!(report.error.is_some());
+        let client = report.hosts.iter().find(|host| host.host == "b").unwrap();
+        assert_eq!(client.result, SyncHostResult::Failed);
+        assert!(client
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("permission denied"));
+    }
+
+    #[tokio::test]
+    async fn present_intermittent_host_failure_blocks_the_rollout() {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().returning(|_, _, _| Ok(()));
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_fast_forward()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        let saved = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_write = saved.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .returning(|_, requests, _, _| Ok(distinct_realized(requests)));
+        evaluator.expect_build_toplevel().times(0);
+        let mut local = MockDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/a-new"))));
+        local.expect_deploy_and_activate().times(0);
+        let mut remote = MockDeployer::new();
+        remote.expect_check_reachability().returning(|_| Ok(true));
+        remote
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        remote
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _| Err(NodError::deployment("switch failed")));
+        remote.expect_rollback().returning(|_| Ok(()));
+
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(store)),
+        );
+        let mut options = two_host_options();
+        options.auto_rollback = true;
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async {
+                Ok(intermittent_pair())
+            })
+            .await
+            .unwrap();
+
+        assert!(!report.applied, "{report:?}");
+        assert!(!report.verified, "{report:?}");
+        assert!(report.error.is_some());
+        let client = report.hosts.iter().find(|host| host.host == "b").unwrap();
+        assert!(client.result.is_failure(), "{client:?}");
+        let stored = saved.lock().unwrap().clone().expect("saved state");
+        assert_eq!(stored.last_verified_rev.as_deref(), Some("aaa"));
+        assert_eq!(stored.verified_history, vec!["aaa"]);
+        assert!(stored.consecutive_failures >= 1);
+    }
+
+    #[tokio::test]
+    async fn fast_path_probes_due_intermittent_host_on_its_backoff_schedule() {
+        let now = now_secs();
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("bbb");
+        state.last_verification_at = Some(now);
+        state.observe_reachable("server", now);
+        state.record_health("server", HealthVerdict::Healthy, now);
+        let policy = RetryPolicy {
+            base_secs: 60,
+            max_secs: 1800,
+            gone_after_secs: 86_400,
+        };
+        state.observe_offline("client", now.saturating_sub(120), &policy);
+        let saved = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_write = saved.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator.expect_build_toplevel().times(0);
+        let mut remote = MockDeployer::new();
+        remote
+            .expect_check_reachability()
+            .times(1)
+            .returning(|_| Ok(false));
+        let mut local = MockDeployer::new();
+        local.expect_check_reachability().times(0);
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(store)),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![
+                    host_at(now, "server", HostAvailability::AlwaysOn),
+                    host_at(now, "client", HostAvailability::Intermittent),
+                ])
+            })
+            .await
+            .unwrap();
+
+        assert!(report.applied, "{report:?}");
+        assert!(report.verified, "{report:?}");
+        let client = report
+            .hosts
+            .iter()
+            .find(|host| host.host == "client")
+            .unwrap();
+        assert_eq!(client.result, SyncHostResult::Unreachable);
+        let stored = saved.lock().unwrap().clone().expect("saved state");
+        assert!(matches!(
+            stored.host("client").map(|memory| &memory.condition),
+            Some(HostCondition::Offline { attempts: 2, .. })
+        ));
+    }
+
+    struct CatchUpFixture {
+        report: SyncReport,
+        stored_state: SyncState,
+        stored_rollout: Option<GitOpsRolloutState>,
+        deployed: Vec<String>,
+    }
+
+    async fn run_returning_host_catch_up(
+        saved: GitOpsRolloutState,
+        fail_deploy: bool,
+    ) -> CatchUpFixture {
+        let now = now_secs();
+        let saved_hash = saved.plan_hash.clone();
+        let saved_epoch = saved.authority_epoch;
+        let rollout_store = MemoryRolloutStore::new(Some(saved));
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("bbb");
+        state.last_verification_at = Some(now);
+        state.observe_reachable("a", now);
+        state.record_health("a", HealthVerdict::Healthy, now);
+        let policy = RetryPolicy {
+            base_secs: 60,
+            max_secs: 1800,
+            gone_after_secs: 86_400,
+        };
+        state.observe_offline("b", now.saturating_sub(120), &policy);
+        let saved_state = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_state_write = saved_state.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_state_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .returning(|_, requests, _, _| Ok(distinct_realized(requests)));
+        evaluator.expect_build_toplevel().times(0);
+
+        let deployed = Arc::new(StdMutex::new(Vec::new()));
+        let mut local = MockDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/a-new"))));
+        local.expect_deploy_and_activate().times(0);
+
+        let deployed_remote = deployed.clone();
+        let mut remote = MockDeployer::new();
+        remote.expect_check_reachability().returning(|_| Ok(true));
+        remote
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        remote
+            .expect_deploy_and_activate()
+            .times(1)
+            .withf(|host, closure, _, _| {
+                host.name == "b" && closure == Path::new("/nix/store/b-new")
+            })
+            .returning(move |host, _, _, _| {
+                deployed_remote.lock().unwrap().push(host.name.clone());
+                if fail_deploy {
+                    Err(NodError::deployment("switch failed"))
+                } else {
+                    Ok(DeploymentReport::healthy())
+                }
+            });
+        if fail_deploy {
+            remote.expect_rollback().returning(|_| Ok(()));
+        } else {
+            remote.expect_rollback().times(0);
+        }
+        let declarations = PinnedDeclarations::new(vec![
+            inline_declaration(
+                "before",
+                IntegrationOrder::BeforeHosts,
+                true,
+                IntegrationFailurePolicy::Abort,
+                Some("node-a"),
+                &[],
+            ),
+            inline_declaration(
+                "after",
+                IntegrationOrder::AfterHosts,
+                true,
+                IntegrationFailurePolicy::Abort,
+                Some("node-a"),
+                &[],
+            ),
+        ]);
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(store))
+                .with_gitops_rollout(rollout_store.clone())
+                .with_integration_declarations(declarations)
+                .with_system(Arc::new(FixedSystem {
+                    hostname: "node-a".into(),
+                })),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &two_host_options(), || async {
+                Ok(intermittent_pair())
+            })
+            .await
+            .unwrap();
+        let stored_rollout = rollout_store.get();
+        if let Some(rollout) = &stored_rollout {
+            assert_eq!(rollout.phase, GitOpsRolloutPhase::Completed);
+            assert_eq!(rollout.plan_hash, saved_hash);
+            assert_eq!(rollout.authority_epoch, saved_epoch);
+            assert_eq!(rollout.revision, "bbb");
+            rollout.validate().unwrap();
+        }
+        let deployed = deployed.lock().unwrap().clone();
+        let stored_state = saved_state.lock().unwrap().clone().expect("saved state");
+        CatchUpFixture {
+            report,
+            stored_state,
+            stored_rollout,
+            deployed,
+        }
+    }
+
+    #[tokio::test]
+    async fn returning_intermittent_host_catches_up_without_new_rollout_record_or_history_rewind() {
+        let options = two_host_options();
+        let plan = compute_two_host_plan(&options).await;
+        let mut saved = GitOpsRolloutState::from_plan(&plan, nod_domain::time::now());
+        saved.mark_completed(nod_domain::time::now());
+        let original_a = saved.hosts["a"].clone();
+        let original_started = saved.started_at;
+        let saved_plan_hash = saved.plan_hash.clone();
+
+        let fixture = run_returning_host_catch_up(saved, false).await;
+        assert!(fixture.report.applied, "{:?}", fixture.report);
+        assert!(fixture.report.verified, "{:?}", fixture.report);
+        assert_eq!(fixture.deployed, vec!["b".to_string()]);
+        assert_eq!(
+            fixture.report.plan_hash.as_deref(),
+            Some(saved_plan_hash.as_str()),
+            "catch-up reports the saved plan hash, not a new plan"
+        );
+        assert!(fixture.report.integrations.is_empty());
+        assert_eq!(
+            fixture.stored_state.last_verified_rev.as_deref(),
+            Some("bbb")
+        );
+        assert_eq!(fixture.stored_state.verified_history, vec!["bbb"]);
+        assert_eq!(
+            fixture.stored_state.last_applied_rev.as_deref(),
+            Some("bbb")
+        );
+        let rollout = fixture.stored_rollout.expect("saved rollout");
+        assert_eq!(rollout.started_at, original_started);
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(rollout.hosts["a"], original_a);
+        let b = &rollout.hosts["b"];
+        assert_eq!(b.state, GitOpsHostRolloutState::Deployed);
+        assert_eq!(b.current_closure.as_deref(), Some("/nix/store/b-new"));
+        assert_eq!(b.target_closure.as_deref(), Some("/nix/store/b-new"));
+        assert_eq!(b.health, Some(HealthVerdict::Healthy));
+    }
+
+    #[tokio::test]
+    async fn returning_intermittent_host_failure_preserves_verified_history_and_completed_rollout()
+    {
+        let options = two_host_options();
+        let plan = compute_two_host_plan(&options).await;
+        let mut saved = GitOpsRolloutState::from_plan(&plan, nod_domain::time::now());
+        saved.mark_completed(nod_domain::time::now());
+        let original_a = saved.hosts["a"].clone();
+        let saved_plan_hash = saved.plan_hash.clone();
+
+        let fixture = run_returning_host_catch_up(saved, true).await;
+        assert!(!fixture.report.applied, "{:?}", fixture.report);
+        assert!(!fixture.report.verified, "{:?}", fixture.report);
+        assert!(fixture.report.error.is_some());
+        assert!(fixture.report.backoff_secs > 0);
+        assert_eq!(fixture.deployed, vec!["b".to_string()]);
+        assert_eq!(
+            fixture.stored_state.last_verified_rev.as_deref(),
+            Some("bbb")
+        );
+        assert_eq!(fixture.stored_state.verified_history, vec!["bbb"]);
+        assert_eq!(
+            fixture.stored_state.last_applied_rev.as_deref(),
+            Some("bbb")
+        );
+        assert!(fixture.stored_state.consecutive_failures >= 1);
+        let rollout = fixture.stored_rollout.expect("saved rollout");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(rollout.plan_hash, saved_plan_hash);
+        assert_eq!(rollout.revision, "bbb");
+        assert_eq!(rollout.hosts["a"], original_a);
+        assert!(matches!(
+            rollout.hosts["b"].state,
+            GitOpsHostRolloutState::Failed | GitOpsHostRolloutState::RolledBack
+        ));
+        assert!(rollout.hosts["b"].detail.is_some());
+    }
+
+    #[tokio::test]
+    async fn returning_host_without_saved_rollout_entry_deploys_without_creating_a_record() {
+        let options = two_host_options();
+        let plan = compute_two_host_plan(&options).await;
+        let mut saved = GitOpsRolloutState::from_plan(&plan, nod_domain::time::now());
+        saved.mark_completed(nod_domain::time::now());
+        saved.hosts.remove("b");
+        let original = saved.clone();
+        let fixture = run_returning_host_catch_up(saved, false).await;
+        assert!(fixture.report.applied, "{:?}", fixture.report);
+        assert_eq!(fixture.deployed, vec!["b".to_string()]);
+        assert_eq!(
+            fixture.stored_rollout,
+            Some(original),
+            "no host entry means no rollout record mutation"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_returning_with_a_new_head_uses_the_normal_rollout_path() {
+        let options = two_host_options();
+        let plan = compute_two_host_plan(&options).await;
+        let mut saved = GitOpsRolloutState::from_plan(&plan, nod_domain::time::now());
+        saved.mark_completed(nod_domain::time::now());
+        let previous_epoch = saved.authority_epoch;
+        let rollout_store = MemoryRolloutStore::new(Some(saved));
+
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("aaa".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        git.expect_fetch().returning(|_, _, _| Ok(()));
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_fast_forward()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let now = now_secs();
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        state.last_verification_at = Some(now);
+        state.observe_reachable("a", now);
+        state.record_health("a", HealthVerdict::Healthy, now);
+        let saved_state = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_state_write = saved_state.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_state_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .returning(|_, requests, _, _| Ok(distinct_realized(requests)));
+        evaluator.expect_build_toplevel().times(0);
+        let mut local = MockDeployer::new();
+        local.expect_check_reachability().returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/a-new"))));
+        local.expect_deploy_and_activate().times(0);
+        let mut remote = MockDeployer::new();
+        remote.expect_check_reachability().returning(|_| Ok(true));
+        remote
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        remote
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(store))
+                .with_gitops_rollout(rollout_store.clone()),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async {
+                Ok(intermittent_pair())
+            })
+            .await
+            .unwrap();
+        assert!(report.applied, "{report:?}");
+        let stored = rollout_store.get().expect("new rollout");
+        assert_eq!(stored.revision, "bbb");
+        assert_eq!(stored.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(stored.authority_epoch, previous_epoch + 1);
+        assert_eq!(stored.plan_hash, report.plan_hash.clone().unwrap());
+        assert_eq!(stored.hosts["b"].state, GitOpsHostRolloutState::Deployed);
+        let stored_state = saved_state.lock().unwrap().clone().unwrap();
+        assert_eq!(stored_state.last_verified_rev.as_deref(), Some("bbb"));
     }
 
     fn rollback_state() -> SyncState {

@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::config::HostAvailability;
 use crate::health::HealthVerdict;
 use crate::host::HostEntity;
 use crate::time::Timestamp;
@@ -71,11 +72,16 @@ pub struct SyncState {
     pub last_attempt_rev: Option<String>,
     /// Revision that was last successfully activated.
     pub last_applied_rev: Option<String>,
-    /// Revision where every host was activated **and** verified healthy.
+    /// Revision where the fleet was activated **and** verified under the
+    /// availability rule (ADR-090).
     ///
     /// Distinct from `last_applied_rev` on purpose: reaching every host that
-    /// answered is a deployment, not a proof. A host that was offline or could
-    /// not be observed keeps this behind while `last_applied_rev` advances.
+    /// answered is a deployment, not a proof. Every `always-on` host must be
+    /// reachable with a fresh `Healthy` verdict (offline, missing, misconfigured
+    /// or stale blocks regardless of `gone_after_secs`). An `intermittent` host
+    /// may be absent (missing memory or offline); a present intermittent host
+    /// must be reachable with a fresh `Healthy` verdict, and a misconfigured
+    /// intermittent host blocks as an observed defect.
     #[serde(default)]
     pub last_verified_rev: Option<String>,
     /// Unix time the verified revision was recorded, when it was.
@@ -133,7 +139,9 @@ pub struct RetryPolicy {
     pub base_secs: u64,
     /// Ceiling for the retry delay, in seconds.
     pub max_secs: u64,
-    /// Seconds offline after which a host is reported as gone (0 disables).
+    /// Seconds offline after which a host is labelled gone in status
+    /// (0 disables). It is a label and probe-memory threshold only, never a
+    /// verification waiver (ADR-090).
     pub gone_after_secs: u64,
 }
 
@@ -203,8 +211,8 @@ impl HostCondition {
         }
     }
 
-    /// `true` when the host has been away long enough to be treated as gone
-    /// rather than temporarily unreachable.
+    /// `true` when the host has been away long enough to be labelled gone in
+    /// status. Verification does not waive a gone host (ADR-090).
     pub fn is_gone(&self, now: u64, threshold_secs: u64) -> bool {
         if threshold_secs == 0 {
             return false;
@@ -277,6 +285,14 @@ impl ProbePolicy {
     pub fn is_empty(&self) -> bool {
         self.deferred.is_empty()
     }
+}
+
+/// A reachable host supports verification only with a fresh `Healthy` verdict.
+fn fresh_healthy(memory: &HostMemory, now: u64) -> bool {
+    matches!(memory.health, Some(HealthVerdict::Healthy))
+        && memory
+            .health_at
+            .is_some_and(|at| now.saturating_sub(at) <= HEALTH_FRESHNESS_SECS)
 }
 
 impl SyncState {
@@ -428,19 +444,20 @@ impl SyncState {
             .is_none_or(|at| now.saturating_sub(at) >= HEALTH_REFRESH_SECS)
     }
 
-    /// Marks `revision` verified when every selected host answered, its last
-    /// verdict is `Healthy`, and that verdict is still fresh.
+    /// Marks `revision` verified when the availability-aware fleet predicate
+    /// holds (ADR-090): excuse absence, never excuse an observed defect.
     ///
     /// Returns whether the marker was set. The caller passes the revision it
     /// just proved: an idle cycle can establish "every host runs this head"
     /// by drift, and the marker belongs to that head, not to an older
     /// `last_applied_rev` that has not caught up yet.
     ///
-    /// A host that has been gone longer than `gone_after_secs` is outside the
-    /// claim: the operator declared it absent, the status still reports it as
-    /// gone, and one sleeping device must not make the marker unattainable.
-    /// An outage inside the threshold still blocks, because that host may be
-    /// about to come back.
+    /// * `always-on`: must be reachable with a fresh `Healthy` verdict.
+    ///   Offline (even past `gone_after_secs`), missing memory, misconfigured
+    ///   or stale/unhealthy all block.
+    /// * `intermittent`: missing memory or offline is absence/pending and
+    ///   non-blocking; misconfigured blocks as an observed defect; a
+    ///   reachable host must have a fresh `Healthy` verdict.
     ///
     /// A missing baseline never counts. Verification is a complete
     /// observation of the fleet, not an assumption about the hosts nobody
@@ -450,9 +467,8 @@ impl SyncState {
         revision: &str,
         hosts: &[HostEntity],
         now: u64,
-        gone_after_secs: u64,
     ) -> bool {
-        if !self.verified_fleet_healthy(hosts, now, gone_after_secs) {
+        if !self.verified_fleet_healthy(hosts, now) {
             return false;
         }
         self.record_verified_revision(revision, now);
@@ -518,35 +534,42 @@ impl SyncState {
         self.verified_at = Some(now);
     }
 
-    /// Whether every selected host is fresh, healthy or gone.
-    fn verified_fleet_healthy(&self, hosts: &[HostEntity], now: u64, gone_after_secs: u64) -> bool {
+    /// Whether the selected fleet satisfies the availability-aware
+    /// verification predicate (ADR-090).
+    fn verified_fleet_healthy(&self, hosts: &[HostEntity], now: u64) -> bool {
         if self.last_applied_rev.is_none() || hosts.is_empty() {
             return false;
         }
         hosts.iter().all(|host| {
-            self.hosts.get(&host.name).is_some_and(|memory| {
-                memory.condition.is_gone(now, gone_after_secs)
-                    || (matches!(memory.condition, HostCondition::Reachable)
-                        && matches!(memory.health, Some(HealthVerdict::Healthy))
-                        && memory
-                            .health_at
-                            .is_some_and(|at| now.saturating_sub(at) <= HEALTH_FRESHNESS_SECS))
-            })
+            let memory = self.hosts.get(&host.name);
+            match host.availability() {
+                HostAvailability::AlwaysOn => memory.is_some_and(|memory| {
+                    matches!(memory.condition, HostCondition::Reachable)
+                        && fresh_healthy(memory, now)
+                }),
+                HostAvailability::Intermittent => match memory {
+                    None => true,
+                    Some(memory) => match &memory.condition {
+                        HostCondition::Offline { .. } => true,
+                        HostCondition::Misconfigured { .. } => false,
+                        HostCondition::Reachable => fresh_healthy(memory, now),
+                    },
+                },
+            }
         })
     }
 
     /// Verifies a rollback target and pops newer verified revisions on success.
     ///
-    /// The history only changes when every selected host is healthy (or
-    /// declared gone), matching the marker semantics of [`Self::mark_verified_when_all_healthy`].
+    /// The history only changes under the same availability-aware fleet
+    /// predicate as [`Self::mark_verified_when_all_healthy`] (ADR-090).
     pub fn complete_rollback_when_all_healthy(
         &mut self,
         target: &str,
         hosts: &[HostEntity],
         now: u64,
-        gone_after_secs: u64,
     ) -> bool {
-        if !self.verified_fleet_healthy(hosts, now, gone_after_secs) {
+        if !self.verified_fleet_healthy(hosts, now) {
             return false;
         }
         if !self
@@ -628,8 +651,11 @@ impl SyncState {
         self.in_progress = None;
     }
 
-    /// Records a cycle that reached every host that answered, without claiming
-    /// verification: a host was unreachable, unobserved or owed a reboot.
+    /// Records a cycle whose selected fleet is settled (every answered host
+    /// succeeded and no host failed; absent intermittent hosts are pending),
+    /// without claiming verification: a host may still be unobserved or owe a
+    /// reboot. Always-on unreachable/misconfigured fleets are not settled and
+    /// must not call this.
     pub fn record_deployed(&mut self, rev: impl Into<String>) {
         self.last_applied_rev = Some(rev.into());
         self.consecutive_failures = 0;
@@ -662,7 +688,8 @@ pub enum SyncHostResult {
     RolledBack,
     /// Activation failed and the host stayed failed.
     Failed,
-    /// The host did not answer; retried next cycle.
+    /// The host did not answer; retried next cycle. Pending/absent when the
+    /// host profile declares `intermittent`.
     Unreachable,
     /// Selected but not attempted (dry run, or the cycle aborted).
     Skipped,
@@ -745,10 +772,16 @@ pub struct SyncReport {
     pub revision: String,
     /// Revision the cycle started at, when known.
     pub previous_revision: Option<String>,
-    /// `true` only when every selected host is settled and none failed.
+    /// `true` only when the selected fleet is settled under the availability
+    /// rule: every answered host succeeded and no host failed. An absent
+    /// `intermittent` host is pending and does not make this false; an
+    /// unreachable or misconfigured `always-on` host and a misconfigured
+    /// intermittent host do.
     pub applied: bool,
-    /// `true` only when every selected host is settled **and** verified
-    /// healthy. A deployment that merely ran is not a verification.
+    /// `true` only when the availability-aware verification predicate holds
+    /// (ADR-090): always-on hosts and present intermittent hosts fresh and
+    /// healthy, absent intermittent hosts excused. A deployment that merely
+    /// ran is not a verification.
     #[serde(default)]
     pub verified: bool,
     /// Per-host outcomes.
@@ -806,6 +839,14 @@ pub struct SyncPlanEntry {
 pub struct SyncHostStatus {
     /// Host name.
     pub host: String,
+    /// Declared fleet availability (`always-on` default for older payloads).
+    #[serde(default)]
+    pub availability: HostAvailability,
+    /// `true` when the host is absent/pending: intermittent and unreachable.
+    /// Absence is excused for verification; `false` with `unreachable` means
+    /// blocking or an observed defect.
+    #[serde(default)]
+    pub pending: bool,
     /// Whether the declared closure differs from the live one.
     pub drifted: bool,
     /// Whether the host did not answer.
@@ -830,6 +871,14 @@ pub struct SyncHostStatus {
 pub struct HostStateEntry {
     /// Host name.
     pub host: String,
+    /// Declared availability when the current host profile is known.
+    #[serde(default)]
+    pub availability: Option<HostAvailability>,
+    /// `true` when the condition is excused absence: intermittent and
+    /// offline. `false` on a non-reachable condition means blocking (an
+    /// always-on outage or a misconfigured host).
+    #[serde(default)]
+    pub pending: bool,
     /// Condition label: `reachable`, `offline`, `misconfigured` or `gone`.
     pub label: String,
     /// When the condition was first observed, when it is a defect.
@@ -850,8 +899,8 @@ pub struct SyncStatus {
     pub remote_revision: Option<String>,
     /// Revision the last settled cycle recorded.
     pub applied_revision: Option<String>,
-    /// Revision where every host was activated **and** verified healthy.
-    /// `None` says no cycle has proven the fleet healthy at a revision yet.
+    /// Revision verified under the availability-aware fleet predicate
+    /// (ADR-090). `None` says no cycle has proven the fleet yet.
     #[serde(default)]
     pub verified_revision: Option<String>,
     /// When the verified revision was recorded.
@@ -983,7 +1032,7 @@ mod tests {
         let mut state = SyncState::new("repo", "main");
         state.last_applied_rev = Some("abc".to_string());
 
-        assert!(!state.mark_verified_when_all_healthy("abc", &[], 1, 86_400));
+        assert!(!state.mark_verified_when_all_healthy("abc", &[], 1));
         assert_eq!(state.last_verified_rev, None);
     }
 
@@ -991,8 +1040,14 @@ mod tests {
         HostEntity::new(name, "10.0.0.1", false)
     }
 
+    fn intermittent_host(name: &str) -> HostEntity {
+        let mut host = host(name);
+        host.nod_config.availability = HostAvailability::Intermittent;
+        host
+    }
+
     #[test]
-    fn a_gone_host_does_not_block_the_marker() {
+    fn an_always_on_host_offline_past_gone_still_blocks_the_marker() {
         let now = 200_000;
         let hosts = vec![host("a"), host("b")];
         let mut state = SyncState::new("repo", "main");
@@ -1007,11 +1062,23 @@ mod tests {
         };
         state.observe_offline("b", 1, &policy);
 
-        assert!(state.mark_verified_when_all_healthy("abc", &hosts, now, 86_400));
+        assert!(
+            !state.mark_verified_when_all_healthy("abc", &hosts, now),
+            "gone_after_secs no longer waives verification"
+        );
     }
 
     #[test]
-    fn an_offline_host_inside_the_threshold_blocks_the_marker() {
+    fn an_always_on_host_missing_memory_blocks_the_marker() {
+        let now = 200_000;
+        let hosts = vec![host("a")];
+        let mut state = SyncState::new("repo", "main");
+        state.last_applied_rev = Some("abc".to_string());
+        assert!(!state.mark_verified_when_all_healthy("abc", &hosts, now));
+    }
+
+    #[test]
+    fn an_always_on_host_offline_blocks_the_marker() {
         let now = 200_000;
         let hosts = vec![host("a"), host("b")];
         let mut state = SyncState::new("repo", "main");
@@ -1026,7 +1093,180 @@ mod tests {
         };
         state.observe_offline("b", now - 1_000, &policy);
 
-        assert!(!state.mark_verified_when_all_healthy("abc", &hosts, now, 86_400));
+        assert!(!state.mark_verified_when_all_healthy("abc", &hosts, now));
+    }
+
+    #[test]
+    fn an_always_on_misconfigured_host_blocks_the_marker() {
+        let now = 200_000;
+        let hosts = vec![host("a"), host("b")];
+        let mut state = SyncState::new("repo", "main");
+        state.last_applied_rev = Some("abc".to_string());
+        state.observe_reachable("a", now);
+        state.record_health("a", HealthVerdict::Healthy, now);
+        state.observe_misconfigured("b", now - 10, "bad key");
+
+        assert!(!state.mark_verified_when_all_healthy("abc", &hosts, now));
+    }
+
+    #[test]
+    fn intermittent_absence_is_pending_and_does_not_block() {
+        let now = 200_000;
+        let hosts = vec![host("server"), intermittent_host("laptop")];
+        let mut state = SyncState::new("repo", "main");
+        state.last_applied_rev = Some("abc".to_string());
+        state.observe_reachable("server", now);
+        state.record_health("server", HealthVerdict::Healthy, now);
+
+        // Missing memory is absence.
+        assert!(state.mark_verified_when_all_healthy("abc", &hosts, now));
+
+        // Offline is absence regardless of duration.
+        let policy = RetryPolicy {
+            base_secs: 60,
+            max_secs: 1800,
+            gone_after_secs: 86_400,
+        };
+        state.observe_offline("laptop", 1, &policy);
+        assert!(state.mark_verified_when_all_healthy("abc", &hosts, now));
+    }
+
+    #[test]
+    fn intermittent_observed_defects_and_unhealthy_present_hosts_block() {
+        let now = 200_000;
+        let hosts = vec![host("server"), intermittent_host("laptop")];
+
+        // Misconfigured is an observed defect.
+        let mut misconfigured = SyncState::new("repo", "main");
+        misconfigured.last_applied_rev = Some("abc".to_string());
+        misconfigured.observe_reachable("server", now);
+        misconfigured.record_health("server", HealthVerdict::Healthy, now);
+        misconfigured.observe_misconfigured("laptop", now - 10, "bad key");
+        assert!(!misconfigured.mark_verified_when_all_healthy("abc", &hosts, now));
+
+        // Reachable without a verdict blocks.
+        let mut missing_health = SyncState::new("repo", "main");
+        missing_health.last_applied_rev = Some("abc".to_string());
+        missing_health.observe_reachable("server", now);
+        missing_health.record_health("server", HealthVerdict::Healthy, now);
+        missing_health.observe_reachable("laptop", now);
+        assert!(
+            !missing_health.mark_verified_when_all_healthy("abc", &hosts, now),
+            "a present host without an observation is not excused absence"
+        );
+
+        // Reachable unhealthy blocks.
+        let mut unhealthy = SyncState::new("repo", "main");
+        unhealthy.last_applied_rev = Some("abc".to_string());
+        unhealthy.observe_reachable("server", now);
+        unhealthy.record_health("server", HealthVerdict::Healthy, now);
+        unhealthy.observe_reachable("laptop", now);
+        unhealthy.record_health(
+            "laptop",
+            HealthVerdict::Degraded {
+                problems: vec!["web.service".into()],
+            },
+            now,
+        );
+        assert!(!unhealthy.mark_verified_when_all_healthy("abc", &hosts, now));
+
+        // Reachable stale healthy blocks.
+        let mut stale = SyncState::new("repo", "main");
+        stale.last_applied_rev = Some("abc".to_string());
+        stale.observe_reachable("server", now);
+        stale.record_health("server", HealthVerdict::Healthy, now);
+        stale.observe_reachable("laptop", now);
+        stale.record_health(
+            "laptop",
+            HealthVerdict::Healthy,
+            now - HEALTH_FRESHNESS_SECS - 1,
+        );
+        assert!(!stale.mark_verified_when_all_healthy("abc", &hosts, now));
+    }
+
+    #[test]
+    fn intermittent_reachable_fresh_healthy_allows_the_marker() {
+        let now = 200_000;
+        let hosts = vec![host("server"), intermittent_host("laptop")];
+        let mut state = SyncState::new("repo", "main");
+        state.last_applied_rev = Some("abc".to_string());
+        for name in ["server", "laptop"] {
+            state.observe_reachable(name, now);
+            state.record_health(name, HealthVerdict::Healthy, now);
+        }
+        assert!(state.mark_verified_when_all_healthy("abc", &hosts, now));
+    }
+
+    #[test]
+    fn mixed_fleet_requires_always_on_and_observed_intermittent_hosts() {
+        let now = 200_000;
+        let policy = RetryPolicy {
+            base_secs: 60,
+            max_secs: 1800,
+            gone_after_secs: 86_400,
+        };
+        let hosts = vec![
+            host("server"),
+            intermittent_host("laptop"),
+            intermittent_host("desktop"),
+        ];
+        let mut state = SyncState::new("repo", "main");
+        state.last_applied_rev = Some("abc".to_string());
+        state.observe_reachable("server", now);
+        state.record_health("server", HealthVerdict::Healthy, now);
+        state.observe_offline("laptop", 1, &policy);
+        state.observe_reachable("desktop", now);
+        state.record_health("desktop", HealthVerdict::Healthy, now);
+        assert!(state.mark_verified_when_all_healthy("abc", &hosts, now));
+
+        let mut always_on_offline = state.clone();
+        always_on_offline.observe_offline("server", 1, &policy);
+        assert!(!always_on_offline.mark_verified_when_all_healthy("abc", &hosts, now));
+
+        let mut present_intermittent_bad = state.clone();
+        present_intermittent_bad.observe_reachable("desktop", now);
+        present_intermittent_bad.record_health(
+            "desktop",
+            HealthVerdict::Unverified {
+                reason: "probe failed".into(),
+            },
+            now,
+        );
+        assert!(!present_intermittent_bad.mark_verified_when_all_healthy("abc", &hosts, now));
+    }
+
+    #[test]
+    fn rollback_verification_uses_the_same_availability_rule() {
+        let now = 200_000;
+        let policy = RetryPolicy {
+            base_secs: 60,
+            max_secs: 1800,
+            gone_after_secs: 86_400,
+        };
+        let hosts = vec![host("server"), intermittent_host("laptop")];
+        let mut state = SyncState::new("repo", "main");
+        state.record_success("v1");
+        state.record_success("v2");
+        state.observe_reachable("server", now);
+        state.record_health("server", HealthVerdict::Healthy, now);
+        state.observe_offline("laptop", 1, &policy);
+        assert!(state.complete_rollback_when_all_healthy("v1", &hosts, now));
+
+        let mut blocked = SyncState::new("repo", "main");
+        blocked.record_success("v1");
+        blocked.record_success("v2");
+        blocked.observe_offline("server", 1, &policy);
+        blocked.observe_reachable("laptop", now);
+        blocked.record_health("laptop", HealthVerdict::Healthy, now);
+        assert!(!blocked.complete_rollback_when_all_healthy("v1", &hosts, now));
+
+        let mut defect = SyncState::new("repo", "main");
+        defect.record_success("v1");
+        defect.record_success("v2");
+        defect.observe_reachable("server", now);
+        defect.record_health("server", HealthVerdict::Healthy, now);
+        defect.observe_misconfigured("laptop", now, "bad key");
+        assert!(!defect.complete_rollback_when_all_healthy("v1", &hosts, now));
     }
 
     #[test]
@@ -1113,7 +1353,7 @@ mod tests {
         state.last_applied_rev = Some("v1".to_string());
         state.observe_reachable("a", now);
         state.record_health("a", HealthVerdict::Healthy, now);
-        assert!(state.complete_rollback_when_all_healthy("v1", &hosts, now, 86_400));
+        assert!(state.complete_rollback_when_all_healthy("v1", &hosts, now));
         assert_eq!(state.verified_history, vec!["v1".to_string()]);
         assert_eq!(state.last_verified_rev.as_deref(), Some("v1"));
         assert_eq!(state.last_applied_rev.as_deref(), Some("v1"));
@@ -1206,6 +1446,23 @@ mod tests {
         assert!(parsed.deploy_ms.is_none());
         assert!(parsed.total_ms.is_none());
         assert!(parsed.hosts[0].duration_ms.is_none());
+    }
+
+    #[test]
+    fn legacy_status_payloads_default_availability_and_pending() {
+        let host: SyncHostStatus = serde_json::from_str(
+            r#"{"host":"atlas","drifted":false,"unreachable":true,"current":null,"target":null}"#,
+        )
+        .unwrap();
+        assert_eq!(host.availability, HostAvailability::AlwaysOn);
+        assert!(!host.pending);
+
+        let entry: HostStateEntry = serde_json::from_str(
+            r#"{"host":"atlas","label":"offline","since":null,"next_probe_in":null}"#,
+        )
+        .unwrap();
+        assert_eq!(entry.availability, None);
+        assert!(!entry.pending);
     }
 
     #[test]

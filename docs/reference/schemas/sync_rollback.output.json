@@ -1839,7 +1839,7 @@
         },
         {
           "const": "unreachable",
-          "description": "The host did not answer; retried next cycle.",
+          "description": "The host did not answer; retried next cycle. Pending/absent when the\nhost profile declares `intermittent`.",
           "type": "string"
         },
         {
@@ -1886,7 +1886,7 @@
       "description": "The outcome of one reconciliation cycle.",
       "properties": {
         "applied": {
-          "description": "`true` only when every selected host is settled and none failed.",
+          "description": "`true` only when the selected fleet is settled under the availability\nrule: every answered host succeeded and no host failed. An absent\n`intermittent` host is pending and does not make this false; an\nunreachable or misconfigured `always-on` host and a misconfigured\nintermittent host do.",
           "type": "boolean"
         },
         "backoff_secs": {
@@ -2003,7 +2003,7 @@
         },
         "verified": {
           "default": false,
-          "description": "`true` only when every selected host is settled **and** verified\nhealthy. A deployment that merely ran is not a verification.",
+          "description": "`true` only when the availability-aware verification predicate holds\n(ADR-090): always-on hosts and present intermittent hosts fresh and\nhealthy, absent intermittent hosts excused. A deployment that merely\nran is not a verification.",
           "type": "boolean"
         }
       },
