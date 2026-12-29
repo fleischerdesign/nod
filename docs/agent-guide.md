@@ -50,6 +50,11 @@ Open taxonomies are data or validated ids, not closed lists:
 - **Roles, labels, tags** are open metadata and selectors. Roles/tags are
   trimmed, non-empty, bounded, control-character-free; roles are matched
   case-insensitively. Capabilities, not roles, grant or authorize anything.
+  **Host availability** (`always-on` default | `intermittent`) is a closed
+  host-profile field (`options.nod.availability` or `[hosts.<name>]
+  availability`), not a role/tag: it decides whether offline/missing memory is
+  pending absence or blocking verification, while observed defects always
+  block (ADR-090).
 - **Secret backends** are open `SecretBackendDescriptor` records (detection
   paths/globs, secret globs, check/rekey argv templates with `{file}`, env
   names, settings). Built-in `sops` and `agenix` descriptors are ordinary
@@ -81,7 +86,8 @@ rejected:
   from the flake root/working directory. `[defaults]` accepts `flake` and
   `policy` (relative to the config file); `[fleet]` accepts build/rollout/
   health_checks/hooks defaults; `[hosts.<name>]` accepts `peer_endpoint`,
-  `node_id`, `expected_capabilities`, `roles`, `tags`, build/rollout/
+  `node_id`, `expected_capabilities`, `roles`, `tags`, `availability`
+  (`always-on` default or `intermittent`), build/rollout/
   health_checks/hooks; `[integrations.<name>]` declares an integration's
   provider adapter `command`, settings, desired state, apply, interval,
   timeout, order, allowlisted `env`, `env_files`, deletion policy,
@@ -172,7 +178,8 @@ rejected:
   configured anchors do not erase persisted anchors; invalid persisted anchors
   fail startup as a configuration error.
 - **NixOS module (`modules/nixos/default.nix`)**: exposes `options.nod`
-  (`enable`, `roles` open list, `tags`, `peerEndpoint`, `nodeId`,
+  (`enable`, `roles` open list, `tags`, `availability` enum
+  `always-on|intermittent` default `always-on`, `peerEndpoint`, `nodeId`,
   `expectedCapabilities`, `dependsOn`, `description`, `build`, `rollout`,
   `healthChecks`, `hooks`, `daemon`, and `node` mirroring the strict node
   config). `options.nod.daemon` holds runtime service options only (`enable`,
@@ -858,7 +865,25 @@ host freshly observed with its current closure equal to the target is settled
 (`deployed`, or preserved `unchanged`) with target closures, cleared
 details and fresh health—including when no changed hosts remain—and resume
 forces fresh fleet verification so `last_verified_rev` is set immediately once
-all hosts are healthy (ADR-087). A changed source/plan
+all always-on and present intermittent hosts are healthy, with absent
+intermittent hosts excused (ADR-087/090). Verification and rollback
+verification follow the availability rule: an `always-on` host offline
+(regardless of `gone_after_secs`), missing memory, misconfigured or
+stale/unhealthy blocks; an `intermittent` host offline/missing is pending and
+non-blocking, but misconfigured or a reachable host with a missing/stale/
+unhealthy verdict blocks. A cycle is `applied` when the fleet is settled
+(answered hosts succeeded, absent intermittent hosts pending, no always-on
+unreachability or observed defect). `gone_after_secs` is only a `nod sync
+status` label and probe-memory threshold, never a waiver. When the revision is
+unchanged, `last_verified_rev == head` and a completed rollout exists for
+`head`, a late returning intermittent host is caught up to head's declarations
+without new before/after-host integration phases, a new rollout state, plan
+hash or authority epoch: the completed record stays completed and only the
+returning host's entry (and pull sequence watermark) is updated; verified
+history is never rewound on late success or failure and always-on hosts are
+not rolled back. `nod sync status` shows per-host availability and
+pending/absent vs blocking/failed state (`SyncHostStatus`/`HostStateEntry`
+carry defaulted `availability`/`pending` fields). A changed source/plan
 emits `RolloutReset` with `gitops.plan_changed`, marks the saved rollout
 `aborted` and refuses to mix revisions; corrupt/inconsistent state emits
 `gitops.rollout_state_invalid`, resets the store and continues. A successful
@@ -1655,7 +1680,8 @@ loop without a flake path or `--config` fails closed.
 coordinator worker when no CLI/daemon flake applies); `interval_secs` >= 15
 (default 60); `gate_interval_secs` 0 (disabled) or >= 5 (default 15);
 `offline_backoff_secs` >= 1 (60), `offline_backoff_max_secs` >= initial
-(1800), `gone_after_secs` (86400; 0 disables), `jitter_percent` 0..=50 (10).
+(1800), `gone_after_secs` (86400; 0 disables; status label/probe memory only,
+never a verification waiver per ADR-090), `jitter_percent` 0..=50 (10).
 Scope selectors `targets`/`all`/`tag`/`role` are normalized (`targets` sorted;
 `targets = ["all"]` normalizes to `all = true` with empty targets; `all` +
 `targets` and mixed `"all"` rejected; duplicates rejected; `tag`/`role` alone

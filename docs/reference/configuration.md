@@ -35,7 +35,7 @@ are not accepted.
 |---|---|
 | `[defaults]` | optional `flake` and `policy` paths (relative to the config file directory) |
 | `[fleet]` | optional `description`, `build`, `rollout`, `health_checks`, `hooks` defaults |
-| `[hosts.<name>]` | optional `peer_endpoint`, `node_id`, `expected_capabilities`, `description`, `roles`, `tags`, `build`, `rollout`, `health_checks`, `hooks` |
+| `[hosts.<name>]` | optional `peer_endpoint`, `node_id`, `expected_capabilities`, `description`, `roles`, `tags`, `availability` (`always-on` default or `intermittent`; ADR-090), `build`, `rollout`, `health_checks`, `hooks` |
 | `[integrations.<name>]` | required `command` (provider adapter executable); optional `settings`, `desired`, `apply`, `interval_secs`, `timeout_secs`, `order`, `env`, `env_files`, `policy`, `depends_on`, `failure_policy` (`abort` default or `continue`), `runs_on` (hostname placement); retired `[providers.<name>]` is rejected naming `integrations` |
 | `[secrets.backends.<id>]` | optional `detection_paths`, `secret_globs`, `check_command`, `rekey_command`, `env`, `settings` |
 | `[runtime]` | optional `flake`, `state_dir`, `log`, `json` |
@@ -191,7 +191,7 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[policy]` | `trust_anchors` (unique 64-hex anchors permitted to sign platform policy layers); policy file paths are not node configuration |
 | `[integrations]` | optional `reconcile` (bool, default false): daemon integration reconciliation loop; `max_parallel` (default 2, range 1..=16): concurrent integration workers; old `providers.reconcile` is rejected |
 | `[providers]` | provider adapter plugin runners: optional `config_dir`, `enabled` entries `{name, command?, settings_file?, capabilities, capability_descriptors}` (unique names/capabilities/descriptors) |
-| `[gitops]` | optional coordinator/pull worker: `remote`/`branch` (`origin`/`main`), `flake_path` (absolute), `interval_secs` (>=15, default 60), `gate_interval_secs` (0 or >=5, default 15), `offline_backoff_secs` (>=1, default 60), `offline_backoff_max_secs` (>=backoff, default 1800), `gone_after_secs` (default 86400; 0 disables), `jitter_percent` (0..=50, default 10), normalized scope `targets`/`all`/`tag`/`role` (`targets=["all"]` → `all=true`; `all`+`targets` and mixed `"all"` rejected; `tag`/`role` alone valid), `strategy` (`all`\|`canary`\|`batch`, default `batch`), `batch_size` (>=1, default 1), `concurrency` (>=1, default 4), `fail_fast` (false), `auto_rollback` (true), `canary_hold_secs` (0), `require_canary_healthy` (false), `allow_downgrade` (false), `require_signature` (false), `last_hosts`, `build` (`[gitops.build]`), `pull` (`[gitops.pull]`). A scope or enabled pull requires `desired.gitops` in `[capabilities].enabled`; pull requires `[authority]`, Iroh/identity, `store.pull` and local action capabilities (artifacts are not required); an empty `[gitops]` is invalid. Detailed validation below. |
+| `[gitops]` | optional coordinator/pull worker: `remote`/`branch` (`origin`/`main`), `flake_path` (absolute), `interval_secs` (>=15, default 60), `gate_interval_secs` (0 or >=5, default 15), `offline_backoff_secs` (>=1, default 60), `offline_backoff_max_secs` (>=backoff, default 1800), `gone_after_secs` (default 86400; 0 disables the gone status label; never a verification waiver, ADR-090), `jitter_percent` (0..=50, default 10), normalized scope `targets`/`all`/`tag`/`role` (`targets=["all"]` → `all=true`; `all`+`targets` and mixed `"all"` rejected; `tag`/`role` alone valid), `strategy` (`all`\|`canary`\|`batch`, default `batch`), `batch_size` (>=1, default 1), `concurrency` (>=1, default 4), `fail_fast` (false), `auto_rollback` (true), `canary_hold_secs` (0), `require_canary_healthy` (false), `allow_downgrade` (false), `require_signature` (false), `last_hosts`, `build` (`[gitops.build]`), `pull` (`[gitops.pull]`). A scope or enabled pull requires `desired.gitops` in `[capabilities].enabled`; pull requires `[authority]`, Iroh/identity, `store.pull` and local action capabilities (artifacts are not required); an empty `[gitops]` is invalid. Detailed validation below. |
 | `[coordinator]` | optional `enabled`, `node_id` (required when enabled), `addresses`, `trust_anchor` |
 | `[authority]` | optional `kind` (`platform`\|`coordinator`\|`local_gitops`), `coordinator_node_id` (required for coordinator), `tenant` |
 | `[lease]` | optional `ttl_secs`, `renew_interval_secs` (>0, renew < ttl) |
@@ -256,7 +256,7 @@ Node config caveats verified against the current runtime:
 | `interval_secs` | 60; >= 15 |
 | `gate_interval_secs` | 15; 0 (disabled) or >= 5 |
 | `offline_backoff_secs`, `offline_backoff_max_secs` | 60, 1800; initial >= 1, max >= initial |
-| `gone_after_secs` | 86400; 0 disables the gone label |
+| `gone_after_secs` | 86400; 0 disables the gone label; status label/probe memory only, never a verification waiver |
 | `jitter_percent` | 10; 0..=50 |
 | `targets`, `all`, `tag`, `role` | empty/false; selectors normalized via `scope_summary()` (`targets` sorted, `targets=["all"]` → `all=true`, `all`+`targets` rejected, `"all"` mixed with a target rejected, duplicates rejected; `tag`/`role` alone select over all discovered hosts). A scope enables the coordinator worker |
 | `strategy`, `batch_size`, `concurrency`, `fail_fast`, `auto_rollback`, `canary_hold_secs`, `require_canary_healthy`, `allow_downgrade`, `require_signature`, `last_hosts` | `batch`, 1 (>=1), 4 (>=1), false, true, 0, false, false, false, `[]` |
@@ -302,6 +302,10 @@ GitOps/build/pull files and state:
   newer verified history on verified success. It fails closed with fewer than
   two verified revisions or an unavailable target; it does not move the local
   checkout, so normal sync continues to track the remote head.
+- Verification/status availability: `nod sync status` reports each host's
+  `availability` and `pending` marker (`SyncHostStatus`, `HostStateEntry`;
+  defaulted fields) so absent intermittent hosts are distinguished from
+  blocking always-on/misconfigured hosts and failed hosts (ADR-090).
 - Coordinator rollout state: `<state>/shared/gitops-rollout.json` (`0660`,
   schema version 3, atomic); reconciler state: `<state>/shared/state.json`
   (`0660`, schema version 3 with bounded `verified_history`); target private
@@ -429,8 +433,9 @@ configuration table above. Additional validation and behavior:
 ## NixOS module (`modules/nixos/default.nix`)
 
 Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
-`expectedCapabilities`, `roles`, `tags`, `dependsOn`, `description`, `build`,
-`rollout`, `healthChecks`, `hooks`, `daemon`, `node`).
+`expectedCapabilities`, `roles`, `tags`, `availability` (`always-on` default or
+`intermittent`; ADR-090), `dependsOn`, `description`, `build`, `rollout`,
+`healthChecks`, `hooks`, `daemon`, `node`).
 The separate fleet module (`nixosModules.fleet`) exposes
 `services.nod.integrations.<name>` with `provider` (a Nix package derivation
 resolved through `lib.getExe`/`meta.mainProgram`, or a string path), `settings`,

@@ -10,9 +10,11 @@
 > persistent activation records, pull progress/default keepalive and resumed
 > health/rollout reconciliation (ADR-087), and the Integration + Provider
 > protocol v2 surface with rollout-coupled concurrent integration workers and
-> revision-convergent rollback (ADR-088/089), with documentation synchronized
-> on `develop` and 7.0.0 release/migration notes in `CHANGELOG.md`. Historical
-> SSH/agentless entries in older ADRs/specs are annotated as superseded.
+> revision-convergent rollback (ADR-088/089), and availability-aware fleet
+> verification with late intermittent-host catch-up (ADR-090, implemented on
+> `develop`, unreleased), with documentation synchronized on `develop` and
+> 7.0.0 release/migration notes in `CHANGELOG.md`. Historical SSH/agentless
+> entries in older ADRs/specs are annotated as superseded.
 >
 > **Next:** `nod` 7.0.0 is released (2026-12-29), a breaking integration
 > release (ADR-088/089) after the 7.0.0 release-commit gate (see
@@ -59,8 +61,10 @@
   refusals before activation. Existing plan hashes/approvals are invalid.
 - Persistent rollout state (`shared/gitops-rollout.json`, schema v3; schema 2 loads and migrates on save, including rollout-coupled integration node states) with
   semantic resume (including settling saved hosts observed at target closure
-  with fresh health and setting `last_verified_rev` immediately once all are
-  healthy; ADR-087), changed-plan reset/refusal (`gitops.plan_changed`) and
+  with fresh health and setting `last_verified_rev` immediately once all
+  always-on and present intermittent hosts are healthy (absent intermittent
+  hosts excused; ADR-087/090), late intermittent-host catch-up without a new
+  rollout/authority epoch or verified-history rewind, changed-plan reset/refusal (`gitops.plan_changed`) and
   corrupt-state reset (`gitops.rollout_state_invalid`), next-epoch
   supersession of stale terminal failed/aborted rollouts by clean no-change
   reconciliation, durable authority epochs and monotonic per-target permit

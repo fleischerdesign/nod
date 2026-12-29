@@ -169,34 +169,54 @@ Feature: A deployment concludes exactly one verdict per host
 ## Feature: The fleet's verified marker
 
 ```gherkin
-@health @verified @fleet
-Feature: The verified marker is a complete observation, never an assumption
+@health @verified @fleet @adr-090
+Feature: The verified marker excuses absence, never an observed defect
 
-  Scenario: Every selected host must be reachable and healthy
+  Scenario: Every always-on host must be reachable and healthy
     Given a revision was applied
-    And every selected host is reachable
-    And every selected host's last verdict is Healthy
-    And every verdict is at most 1800 seconds old
+    And every selected host is declared always-on
+    And every selected host is reachable with a Healthy verdict at most 1800 seconds old
     Then the revision is marked verified
 
-  Scenario: One unhealthy host blocks the marker
+  Scenario: An always-on host offline blocks the marker regardless of gone-after
     Given a revision was applied
-    And one selected host is Degraded
+    And a selected always-on host is offline longer than the gone-after window
+    And every other selected host is reachable, healthy and fresh
+    Then the revision is not marked verified
+    And the gone host is still labelled gone in status
+
+  Scenario: An always-on host missing memory, misconfigured or unhealthy blocks
+    Given a revision was applied
+    And a selected always-on host has no memory, is misconfigured or is Degraded/Unverified/stale
+    Then the revision is not marked verified
+
+  Scenario: Offline or missing intermittent hosts are pending absence
+    Given a revision was applied
+    And an intermittent host is offline or has no stored memory
+    And every always-on host and every reachable intermittent host is fresh and Healthy
+    Then the revision is marked verified
+    And the intermittent host is reported as pending, not blocking
+
+  Scenario: An intermittent misconfigured host blocks as an observed defect
+    Given a revision was applied
+    And a selected intermittent host is misconfigured
+    Then the revision is not marked verified
+
+  Scenario: A reachable intermittent host must be fresh and Healthy
+    Given a revision was applied
+    And a selected intermittent host is reachable with a missing, stale, Degraded or Unverified verdict
     Then the revision is not marked verified
 
   Scenario: A missing baseline never marks verified
     Given no revision was applied
     Then the revision is not marked verified
 
-  Scenario: A host gone beyond the threshold is outside the claim
-    Given a selected host has been unreachable longer than the configured gone-after window
-    And every other selected host is reachable, healthy and fresh
-    Then the revision is marked verified
-    And the gone host is still reported as gone
-
-  Scenario: An outage inside the threshold blocks the marker
-    Given a selected host has been unreachable for less than the gone-after window
-    Then the revision is not marked verified
+  Scenario: Rollback verification uses the same availability rule
+    Given a rollback target exists in verified history
+    And every always-on host and every present intermittent host is fresh and Healthy
+    And absent intermittent hosts are offline or missing memory
+    Then the rollback target is marked verified and newer history is popped
+    And an offline always-on or misconfigured intermittent host blocks the pop
 
   Scenario: A stale verdict is refreshed before the marker is claimed
     Given a host's verdict is missing or at least 900 seconds old

@@ -124,7 +124,8 @@ Feature: GitOps node configuration is strict and normalized
     Then `[gitops]` defaults are `remote = "origin"`, `branch = "main"`,
       `interval_secs = 60`, `gate_interval_secs = 15`,
       `offline_backoff_secs = 60`, `offline_backoff_max_secs = 1800`,
-      `gone_after_secs = 86400`, `jitter_percent = 10`, `strategy = "batch"`,
+      `gone_after_secs = 86400` (status label/probe memory only; never a
+      verification waiver, ADR-090), `jitter_percent = 10`, `strategy = "batch"`,
       `batch_size = 1`, `concurrency = 4`, `fail_fast = false`,
       `auto_rollback = true`, `canary_hold_secs = 0`,
       `require_canary_healthy = false`, `allow_downgrade = false`,

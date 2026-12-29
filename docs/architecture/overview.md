@@ -13,7 +13,9 @@
 > persistent activation records, pull progress/default keepalive and resumed
 > health/rollout reconciliation (ADR-087), and the Integration + Provider
 > protocol v2 surface with rollout-coupled concurrent integration workers and
-> revision-convergent rollback (ADR-088/089).
+> revision-convergent rollback (ADR-088/089), plus availability-aware fleet
+> verification and late intermittent-host convergence (ADR-090, unreleased on
+> develop).
 
 ## Purpose
 

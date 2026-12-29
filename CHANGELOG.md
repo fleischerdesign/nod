@@ -8,6 +8,57 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 > catalog operations, 57 MCP tools and 29 read-only tools; counts cited in
 > older release sections below are historical for those releases.
 
+## Unreleased
+
+Implementation on `develop` (not released or tagged): availability-aware
+GitOps fleet verification and late client-host convergence
+([ADR-090](docs/adr/090-availability-aware-fleet-verification-and-late-host-convergence.md)).
+
+- **Host availability profile**: new `HostAvailability` enum (`always-on`
+  default, `intermittent`), exposed as `options.nod.availability` in the NixOS
+  module (`lib.types.enum [ "always-on" "intermittent" ]`), `config.nod`
+  camelCase metadata (`NodConfig.availability`, absent defaults to
+  `always-on`) and optional `.nod.toml` `[hosts.<name>] availability`
+  override; deliberately not a role/tag and not a `[fleet]` default.
+- **Verification rule (excuse absence, never excuse an observed defect)**:
+  `always-on` hosts must be reachable with a fresh `Healthy` verdict —
+  offline (regardless of `gone_after_secs`), missing memory, misconfigured or
+  stale/unhealthy blocks `last_verified_rev` and rollback verification.
+  `intermittent` hosts offline or with missing memory are pending/absent and
+  non-blocking; misconfigured or reachable-with-missing/stale/unhealthy
+  verdict blocks. `gone_after_secs` is retired from verification and rollback
+  verification and remains only a `nod sync status` label and probe backoff
+  memory. The reconciler fast path still probes offline intermittent hosts on
+  their backoff schedule and refreshes/advances the verified marker when due.
+- **Fleet-settled semantics and late catch-up**: `applied`/settled treats an
+  absent intermittent host as pending (not a false/blocking cycle), while an
+  always-on unreachable/misconfigured host blocks applied and verification and
+  prevents a completed rollout record; observed intermittent failures remain
+  failed with existing per-host handling. A late returning intermittent host
+  (unchanged revision, `last_verified_rev == head`, completed rollout record
+  for `head`) catches up directly to head's declarations without re-running
+  before/after-hosts integration phases, without a new rollout record, plan
+  hash or authority epoch, and without rewinding `last_verified_rev`/
+  `verified_history`; the completed rollout stays completed and only existing
+  host entries/permits/sequence watermarks update (or no rollout record is
+  created when no entry matches). Pull targets reuse the saved rollout permit
+  context. Changed revisions and non-intermittent drift keep the normal
+  rollout path.
+- **Integration snapshot gate unchanged**: the daemon still loads integration
+  declarations only from checkout `head == last_verified_rev`; because
+  verified now advances without absent intermittent clients, sleeping clients
+  no longer stall snapshot reloads (already-loaded snapshots keep running
+  while an always-on outage blocks a new verified revision).
+- **Status and schemas**: `SyncHostStatus` gains defaulted `availability` and
+  `pending`; `HostStateEntry` gains optional `availability` and `pending`;
+  `nod sync status` renders pending/absent intermittent hosts vs blocking
+  always-on/misconfigured and failed hosts. Catalog/protocol schema snapshots
+  regenerated; older JSON remains accepted via serde defaults. `SyncState`
+  schema stays v3 (availability is read from the current host profile).
+- **Compatibility**: older coordinators reject a nixfiles revision that sets
+  `config.nod.availability` because `NodConfig` rejects unknown fields; upgrade
+  the coordinator/daemon before rolling out nixfiles using the new option.
+
 ## 7.0.0 — 2026-12-29
 
 Breaking release introducing the **Integration + Provider protocol v2** machine

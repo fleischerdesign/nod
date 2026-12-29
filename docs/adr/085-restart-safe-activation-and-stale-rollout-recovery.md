@@ -138,7 +138,9 @@ cleared detail and fresh health recorded in the rollout state and `SyncState`;
 this runs for the `changed_hosts`-empty completion path too so stale
 `prepared`/`failed`/old-closure entries never survive. Resume forces fresh
 health verification even when `HEALTH_REFRESH_SECS` has not elapsed, so
-`last_verified_rev` is set immediately once all selected hosts are healthy.
+`last_verified_rev` is set immediately once all always-on and present
+intermittent selected hosts are healthy (absent intermittent hosts excused
+under ADR-090).
 
 ## Consequences
 

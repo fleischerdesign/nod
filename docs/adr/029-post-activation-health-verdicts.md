@@ -205,17 +205,19 @@ verdict is missing or older than `HEALTH_REFRESH_SECS` (half the freshness
 window) without activating anything. An idle cycle may preserve the marker,
 but only a complete, fresh observation can create it.
 
-A fleet-wide `last_verified_rev` is set only when every discovered host is
-reachable and its last recorded verdict is `healthy` — an aggregation of
-stored observations, not a claim that a missing observation is healthy. Each
-verdict carries `health_at`; only verdicts within `HEALTH_FRESHNESS_SECS`
-(30 minutes) count, because a `healthy` from hours ago is not evidence for the
-present.
+A fleet-wide `last_verified_rev` is set only when every selected host satisfies
+the availability-aware predicate (amended by ADR-090): every `always-on` host
+is reachable with a fresh `healthy` verdict, and every present `intermittent`
+host is fresh and `healthy`; absent (`offline` or missing memory) `intermittent`
+hosts are excused as pending. Each verdict carries `health_at`; only verdicts
+within `HEALTH_FRESHNESS_SECS` (30 minutes) count, because a `healthy` from
+hours ago is not evidence for the present.
 
-A host that has been gone longer than the operator's `--gone-after` threshold
-is outside that claim: the status still reports it as gone, and one sleeping
-device must not make the marker permanently unattainable. An outage *inside*
-the threshold still blocks, because that host may be about to come back.
+The former time-based `--gone-after` waiver is retired from verification:
+always-on hosts offline past the threshold still block, while
+`--gone-after` remains only a `nod sync status` label and probe-memory
+threshold. Absence is excused by explicit `intermittent` declaration, never
+by elapsed time.
 
 ## Consequences
 
@@ -273,8 +275,9 @@ Present in the code:
   whose verdict is missing or stale, through the same deployer probe path
   (`DeployerPort::observe_health`); it never activates or copies a closure.
   `SyncState::mark_verified_when_all_healthy` is the single place that decides
-  the marker, and it requires every selected host, not just the changed ones;
-  hosts gone past `--gone-after` are reported as gone and do not block it.
+  the marker, and it requires every selected host under the availability rule,
+  not just the changed ones; absent intermittent hosts are pending and do not
+  block, while always-on and observed-defect hosts do (ADR-090).
 - `last_applied_rev` (deployed to every host that answered) and
   `last_verified_rev` (every host settled and healthy) are separate facts.
   `nod status` prints `deployed` and `verified` on their own lines.

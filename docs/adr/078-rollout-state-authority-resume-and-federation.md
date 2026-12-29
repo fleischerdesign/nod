@@ -22,8 +22,16 @@
 > freshly probed health — including the `changed_hosts`-empty completion path
 > where every host already matches. Resume forces fresh fleet health
 > verification even before `HEALTH_REFRESH_SECS` elapses, so `last_verified_rev`
-> is set immediately once every selected host is healthy. Hosts still needing
+> is set immediately once every always-on and present intermittent host is
+> healthy (absent intermittent hosts excused, ADR-090). Hosts still needing
 > work deploy through the normal wave path.
+>
+> **Amended 2026-12-29 (ADR-090):** fleet-settled/`applied` and verified
+> semantics are availability-aware: absent intermittent hosts are pending and
+> non-blocking; unreachable/misconfigured always-on hosts block applied and
+> verification, and a late returning intermittent host catches up without a
+> new rollout state, plan hash or authority epoch (the completed rollout stays
+> completed).
 
 ## Context
 
@@ -122,7 +130,8 @@ incomplete:
   in `changed_hosts` (including an all-hosts-already-matching completion), so
   stale `prepared`/`failed` entries/old closures do not survive; resumed
   cycles force fresh health verification and set `last_verified_rev`
-  immediately once all selected hosts are healthy (ADR-087).
+  immediately once all always-on and present intermittent hosts are healthy
+  with absent intermittent hosts excused (ADR-087, ADR-090).
 - **Changed plan**: emit `RolloutReset { code: "gitops.plan_changed", ... }`,
   mark the saved rollout `aborted` with `last_error` naming
   `gitops.plan_changed`, clear pending permits, and return typed

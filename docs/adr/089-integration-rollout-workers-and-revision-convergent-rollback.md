@@ -32,7 +32,7 @@ Declaration digests include command, settings, resolved desired state, policy, a
 
 ### 2. Revision-pinned concurrent workers
 
-A GitOps daemon loads integration declarations only from a checkout matching the persisted `SyncState.last_verified_rev`. At startup a mismatch produces no schedulable snapshot; after a verification the snapshot reloads from `flake_path` only when the checkout matches and retries safely otherwise. Reload swaps the snapshot atomically but keeps in-flight runs bound to their original generation; their results update the schedule only when both name and generation still match.
+A GitOps daemon loads integration declarations only from a checkout matching the persisted `SyncState.last_verified_rev` (verified under the availability-aware rule of ADR-090: absent intermittent hosts do not hold verification back, while always-on hosts must be reachable fresh-healthy). At startup a mismatch produces no schedulable snapshot; after a verification the snapshot reloads from `flake_path` only when the checkout matches and retries safely otherwise, and an already-loaded snapshot keeps running while a later always-on outage blocks advancing a new verified revision. Reload swaps the snapshot atomically but keeps in-flight runs bound to their original generation; their results update the schedule only when both name and generation still match.
 
 Daemon integration runs live in a dedicated supervisor outside the single active activity slot. Up to `max_parallel` runs execute concurrently, including multiple runs of one adapter, while sweeps, gates and reload remain independent. Pause stops new starts while in-flight work finishes; drain and bounded shutdown abort integration tasks after the grace window and release their locks. Snapshots, events and audit include the pinned revision and deterministic plan hash. Without GitOps the snapshot revision is the deterministic local digest `local:<sha256 prefix>` over the declarations and resolved desired state.
 
@@ -74,7 +74,7 @@ The rollback cycle:
 
 - resolves the target source snapshot from Git at that revision (without moving the checkout) and runs the same pinned-revision graph: before-hosts integration nodes from the target snapshot, target host closures, after-hosts integration nodes;
 - allows downgrade for this explicit rollback and computes a new authority epoch/plan hash honestly for the target revision;
-- on verified success sets the target as applied/verified, pops newer verified history, and records the state and audit as rollback; on any pre-deployment refusal or failure the verified history is unchanged. A successful-but-unverified cycle does not pop verified history;
+- on verified success (same availability-aware predicate as ADR-090) sets the target as applied/verified, pops newer verified history, and records the state and audit as rollback; on any pre-deployment refusal or failure the verified history is unchanged. A successful-but-unverified cycle does not pop verified history;
 - does not move the local branch checkout; a subsequent normal reconcile still tracks the remote head and may redeploy it. Operators who want a durable fleet rollback should also revert the upstream revision or narrow the rollout scope.
 
 ### 7. Single-writer Authentik bootstrap and NixOS placement

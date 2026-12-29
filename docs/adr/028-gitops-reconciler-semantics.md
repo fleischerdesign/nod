@@ -2,6 +2,15 @@
 
 > **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
 >
+> **Amended by ADR-090:** verification is availability-aware. A host's
+> `options.nod.availability` (`always-on` default or `intermittent`) decides
+> whether absence is excused; `--gone-after` is only a status label and probe
+> backoff, never a verification or rollback-verification waiver. Always-on
+> hosts must be reachable fresh-healthy; intermittent hosts may be absent but
+> observed defects (misconfigured/unhealthy/stale) still block. Late returning
+> intermittent hosts catch up without a new rollout/authority epoch; see
+> ADR-090.
+>
 > **Amended by GitOps 2.0 (ADRs 075–079):** `nod daemon` is the node runtime with an optional GitOps worker; GitOps settings live in strict node config `[gitops]` (module `options.nod.node.gitops`) with CLI flags overriding per invocation (ADR-075), not only systemd flags. Placement includes the `[gitops.build]` builder pool with ordered fallbacks (ADR-077); previews emit the deterministic `GitOpsPlan`/`plan_hash` and never build (ADR-076, superseding the `--plan` realization note in ADR-071); rollouts persist state and validate federation (ADR-078); pull-executed targets use signed permits (ADR-079). Details below describe the original ADR-028 decision where not superseded.
 
 - **Status:** Accepted
@@ -109,8 +118,9 @@ sweep. What a probe learned is remembered per host, in one of three conditions:
   exponential delay (60 s, 120 s, … capped at 30 min by default), so an offline
   laptop costs *no* probe instead of one per cycle. An outage longer than
   `--gone-after` (24 h by default) is labelled `gone` in `nod sync status` - a
-  label, never a removal: the inventory is the truth, and a wrong address must
-  not look like success.
+  label and probe-memory threshold only, never a verification waiver
+  (ADR-090): the inventory is the truth, and a wrong address must not look
+  like success. Absence is excused only for hosts declared `intermittent`.
 - `misconfigured` - the host answers but refuses our credentials. This is a
   typed condition (`NodError::Auth`), never conflated with an outage: a wrong
   deploy key needs an operator, not time. Conflating the two is how a broken
@@ -226,7 +236,9 @@ allow-downgrade, require-signature, last-host, notify, json, dry-run
 The cadence knobs are separable on purpose. A fleet of servers keeps the gate
 short and the sweep short; a fleet with a laptop that sleeps for days leaves the
 gate short and stretches `--offline-backoff` and `--gone-after`. None of that
-requires a fork, and none of it is a constant in the loop.
+requires a fork, and none of it is a constant in the loop. `--gone-after`
+controls the status label/probe memory only; verification speaks
+availability (`always-on`/`intermittent`) instead (ADR-090).
 
 Rationale: a daemon started by systemd already has one declarative source for
 its arguments. Duplicating them in `.nod.toml` would create two places to

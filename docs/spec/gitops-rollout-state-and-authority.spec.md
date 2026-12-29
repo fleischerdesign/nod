@@ -120,7 +120,8 @@ Feature: An interrupted rollout resumes only when the recomputed plan matches
       entries do not survive)
     And resume forces fresh health verification even before
       `HEALTH_REFRESH_SECS` elapses, so `last_verified_rev` is set immediately
-      once all selected hosts are healthy
+      once every always-on and present intermittent host is healthy (absent
+      intermittent hosts are excused under ADR-090)
     And the rollout completes and persists `completed`
 
   Scenario: resumed rollout with every host already at target completes cleanly
@@ -133,7 +134,8 @@ Feature: An interrupted rollout resumes only when the recomputed plan matches
     And every saved host entry is settled with target current/target closures,
       cleared detail and fresh health
     And stale rollout `last_error` is cleared on `completed`
-    And the fleet verified marker is set once every selected host is healthy
+    And the fleet verified marker is set once every always-on and present
+      intermittent host is healthy, with absent intermittent hosts excused
       (without manual state edits or waiting for the refresh interval)
 
   Scenario: resumed rollout with one host already at target and one deploying
@@ -144,7 +146,7 @@ Feature: An interrupted rollout resumes only when the recomputed plan matches
     Then host A is settled with fresh health and target closure, not left stale
     And only host B is built/activated
     And the rollout completes with both hosts settled and the verified marker
-      set once all hosts are healthy
+      set once all always-on and present intermittent hosts are healthy
 
   Scenario: semantic plan comparison
     Then resume compares revision, normalized scope, action, source snapshot,
@@ -237,6 +239,56 @@ Feature: Multiple GitOps workers are allowed only with disjoint scopes
       preflight + GitOps lock/epochs
     And no leader election, consensus service, CRDT or multi-writer guarantee
       is provided
+```
+
+---
+
+## Feature: Availability-aware verification and late intermittent host convergence
+
+```gherkin
+@gitops @availability @catch-up @adr-090
+Feature: Sleeping client hosts do not block verified revisions or stall integrations
+
+  Scenario: Offline intermittent host does not block verification or applied
+    Given the revision is unchanged and proven applied
+    And an always-on host is reachable fresh healthy
+    And an intermittent host is offline or missing memory
+    When verification is due
+    Then the fast path still probes the offline intermittent host on its backoff schedule
+    And the verified marker advances without the absent host
+    And the report marks the intermittent host pending (Unreachable) without making applied false
+    And an always-on offline/misconfigured host or a misconfigured intermittent host keeps verified false
+
+  Scenario: Daemon integration snapshot loads once always-on hosts verify
+    Given the daemon has a GitOps worker and integrations enabled
+    And a client host is declared intermittent and offline
+    When the verified revision is produced
+    Then the integration snapshot loads from the checkout at `last_verified_rev`
+    And an already-loaded snapshot keeps running while a later always-on outage blocks a new verified revision
+
+  Scenario: Returning intermittent host catches up without a new rollout record
+    Given the revision is unchanged and `last_verified_rev == head`
+    And a completed rollout record exists for `head`
+    And only intermittent hosts drifted while offline
+    When the next sync cycle observes those hosts
+    Then only those hosts build, activate and health-verify to the head declarations
+    And before/after-hosts integration phases are not executed
+    And the saved rollout stays `completed` with the same plan hash, revision and authority epoch
+    And existing saved host entries update to deployed/rolled_back/failed with closures/health/detail
+    And pull targets reuse the saved rollout permit context and per-host sequence watermarks
+    And a host without a matching saved entry deploys without creating a rollout record
+
+  Scenario: Late return never rewinds verification or rolls back always-on hosts
+    Given a late returning intermittent host succeeds or fails
+    Then `last_verified_rev` and `verified_history` are never rewritten or rewound
+    And always-on hosts are not automatically rolled back
+    And failure records backoff and a failed/rolled-back host entry without flipping the rollout phase to failed/in_progress
+    And a crash mid-catch-up converges on the next cycle
+    And a changed revision or non-intermittent drift uses the normal rollout path
+
+  Scenario: Status shows availability and pending vs blocking state
+    Then `sync_status` exposes per-host availability and pending marker with serde defaults
+    And `nod sync status` distinguishes pending/absent intermittent hosts, blocking always-on/misconfigured hosts and failed hosts
 ```
 
 ---
