@@ -4,5 +4,7 @@ result
 result-*
 
 .direnv/
+__pycache__/
+*.pyc
 .pi/
 ACCEPTANCE_REPORT.json
