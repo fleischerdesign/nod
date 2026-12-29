@@ -139,6 +139,22 @@ let
         default = "independent";
         description = "Where the integration runs relative to the host sweep.";
       };
+      failurePolicy = lib.mkOption {
+        type = lib.types.enum [
+          "abort"
+          "continue"
+        ];
+        default = "abort";
+        description = ''
+          Rollout-coupled failure policy: `abort` fails the rollout, `continue`
+          records the node failure and lets the host rollout proceed.
+        '';
+      };
+      runsOn = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Explicit host placement; null schedules on every host.";
+      };
       env = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
@@ -188,6 +204,15 @@ let
     provider:
     if lib.isDerivation provider then lib.getExe provider else toString provider;
 
+  phaseRank =
+    order:
+    if order == "before-hosts" then
+      0
+    else if order == "after-hosts" then
+      1
+    else
+      null;
+
   dependencyErrors =
     integrations:
     let
@@ -196,6 +221,39 @@ let
         name:
         map (dep: "integration `${name}` depends on unknown integration `${dep}`") (
           builtins.filter (dep: !(builtins.elem dep names)) integrations.${name}.dependsOn
+        )
+      ) names;
+      independentSources = lib.concatMap (
+        name:
+        let
+          entry = integrations.${name};
+        in
+        if entry.order == "independent" && entry.dependsOn != [ ] then
+          [ "independent integration `${name}` cannot declare dependsOn" ]
+        else
+          [ ]
+      ) names;
+      independentTargets = lib.concatMap (
+        name:
+        map (dep: "integration `${name}` cannot depend on independent integration `${dep}`") (
+          builtins.filter (
+            dep: (builtins.elem dep names) && integrations.${dep}.order == "independent"
+          ) integrations.${name}.dependsOn
+        )
+      ) names;
+      backward = lib.concatMap (
+        name:
+        let
+          entry = integrations.${name};
+        in
+        map (dep: "integration `${name}` depends on `${dep}`, which is in a later phase") (
+          builtins.filter (
+            dep:
+            (builtins.elem dep names)
+            && phaseRank entry.order != null
+            && phaseRank integrations.${dep}.order != null
+            && phaseRank integrations.${dep}.order > phaseRank entry.order
+          ) entry.dependsOn
         )
       ) names;
       reaches =
@@ -212,7 +270,7 @@ let
             builtins.filter (name: reaches name name [ name ]) names
           );
     in
-    unknown ++ cycles;
+    unknown ++ independentSources ++ independentTargets ++ backward ++ cycles;
 
   pathChecks = lib.concatStringsSep "\n" (
     lib.mapAttrsToList (
@@ -271,6 +329,8 @@ in
               desired = projectDesired entry.desired;
               env_files = map toString entry.environmentFiles;
               depends_on = entry.dependsOn;
+              failure_policy = entry.failurePolicy;
+              runs_on = entry.runsOn;
               interval_secs = entry.interval;
               timeout_secs = entry.timeout;
               inherit (entry) order;

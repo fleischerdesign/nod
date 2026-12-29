@@ -385,6 +385,7 @@ let
     };
     integrations = {
       reconcile = node.integrations.reconcile;
+      max_parallel = node.integrations.maxParallel;
     };
     providers = {
       config_dir = node.providers.configDir;
@@ -2697,6 +2698,14 @@ in
                   description = ''
                     Reconcile declared integrations in the daemon loop,
                     independently of the GitOps worker.
+                  '';
+                };
+                maxParallel = lib.mkOption {
+                  type = lib.types.ints.between 1 16;
+                  default = 2;
+                  description = ''
+                    Maximum concurrent integration workers spawned by the
+                    daemon.
                   '';
                 };
               };
