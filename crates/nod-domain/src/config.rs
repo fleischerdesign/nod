@@ -14,11 +14,42 @@
 //! reads the Nix spelling; `.nod.toml` is parsed by its own snake_case adapter
 //! (`TomlConfigStore`) so no field aliases are accepted on `NodConfig`.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::capability::NodeCapabilityId;
 use crate::identity::NodeId;
+
+/// How often a host is expected to be reachable for fleet verification
+/// (ADR-090).
+///
+/// This is declared per host in the profile (`options.nod.availability` or a
+/// `.nod.toml` host override), never encoded in free-form roles or tags. It
+/// decides whether absence is excused during fleet verification; an observed
+/// defect is never excused for either value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostAvailability {
+    /// Always-reachable server: offline, missing, stale or unhealthy blocks
+    /// verification.
+    #[default]
+    AlwaysOn,
+    /// Laptop/desktop that sleeps: absence (offline or no memory) is pending
+    /// and non-blocking, while a present host must have a fresh `Healthy`
+    /// verdict and a misconfigured host is an observed defect that blocks.
+    Intermittent,
+}
+
+impl HostAvailability {
+    /// Stable kebab-case label used in config, status and details.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HostAvailability::AlwaysOn => "always-on",
+            HostAvailability::Intermittent => "intermittent",
+        }
+    }
+}
 
 /// Build customisation options (1:1 with `options.nod.build`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +173,9 @@ pub struct NodConfig {
     pub roles: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Fleet verification availability (default `always-on`).
+    #[serde(default)]
+    pub availability: HostAvailability,
     #[serde(default)]
     pub depends_on: Vec<String>,
     pub description: Option<String>,
@@ -177,6 +211,9 @@ pub struct HostOverrides {
     pub description: Option<String>,
     pub roles: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
+    /// Optional per-host availability override from `[hosts.<name>]`.
+    #[serde(default)]
+    pub availability: Option<HostAvailability>,
     pub build: Option<BuildConfig>,
     pub rollout: Option<RolloutConfig>,
     pub health_checks: Option<HealthCheckConfig>,
@@ -186,6 +223,10 @@ pub struct HostOverrides {
 /// Fleet-wide merged defaults: TOML `[fleet]`/`[defaults]` values (persistent
 /// policy). Ships the defaults every host inherits when it has no specific
 /// override.
+///
+/// `availability` is intentionally not a fleet default (like `roles` and
+/// `tags`): whether a machine is an always-on server or an intermittent
+/// laptop is a per-host declaration (ADR-090).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetDefaults {
     /// Optional default flake root from `[defaults].flake` (ADR-004 tier 2),
@@ -219,6 +260,7 @@ mod tests {
       "expectedCapabilities": ["exec.build", "exec.activate"],
       "roles": ["server", "edge"],
       "tags": ["prod", "edge"],
+      "availability": "intermittent",
       "description": "edge gateway",
       "build": {
         "buildHost": "buildy",
@@ -293,6 +335,7 @@ mod tests {
         );
         assert_eq!(nod.roles, vec!["server".to_string(), "edge".to_string()]);
         assert_eq!(nod.tags, vec!["prod".to_string(), "edge".to_string()]);
+        assert_eq!(nod.availability, HostAvailability::Intermittent);
         assert_eq!(nod.description, Some("edge gateway".to_string()));
         assert_eq!(nod.build.build_host, Some("buildy".to_string()));
         assert_eq!(nod.rollout.priority, Some(10));
@@ -310,6 +353,7 @@ mod tests {
         .unwrap();
         assert!(!nod.daemon.enable);
         assert_eq!(nod.daemon.socket, "/run/nod/daemon.sock");
+        assert_eq!(nod.availability, HostAvailability::AlwaysOn);
         assert!(nod.expected_capabilities.is_empty());
         assert_eq!(NodConfig::default().daemon, DaemonEndpointConfig::default());
     }
@@ -342,6 +386,7 @@ mod tests {
             description: Some("edge gateway".to_string()),
             roles: Some(vec!["server".to_string(), "gpu-builder".to_string()]),
             tags: Some(vec!["prod".to_string()]),
+            availability: Some(HostAvailability::Intermittent),
             build: None,
             rollout: None,
             health_checks: None,
@@ -350,6 +395,7 @@ mod tests {
         let json = serde_json::to_string(&overrides).unwrap();
         let back: HostOverrides = serde_json::from_str(&json).unwrap();
         assert_eq!(back, overrides);
+        assert_eq!(back.availability, Some(HostAvailability::Intermittent));
     }
 
     #[test]

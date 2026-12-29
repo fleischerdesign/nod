@@ -550,6 +550,22 @@ in
       '';
     };
 
+    availability = lib.mkOption {
+      type = lib.types.enum [ "always-on" "intermittent" ];
+      default = "always-on";
+      description = ''
+        Fleet verification availability for this host (ADR-090). `always-on`
+        (default; servers) means `last_verified_rev` advances only while the
+        host is reachable with a fresh Healthy verdict: offline (regardless of
+        `goneAfterSecs`), missing memory, misconfigured or stale/unhealthy
+        blocks. `intermittent` (laptops/desktops) excuses absence — offline or
+        missing memory is pending and non-blocking — but never excuses an
+        observed defect: misconfigured blocks, and a reachable host must have
+        a fresh Healthy verdict. This is explicit host profile data, not a
+        role or tag.
+      '';
+    };
+
     dependsOn = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [];

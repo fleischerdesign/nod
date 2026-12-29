@@ -412,6 +412,7 @@
           flakePath = "/srv/nod";
         };
         nod.roles = [ "gpu-builder" "cache" ];
+        nod.availability = "intermittent";
         nod.expectedCapabilities = [ "exec.build" "exec.activate" ];
         nod.node = {
           labels = { region = "eu"; };
@@ -796,6 +797,8 @@
           "exec.health"
         ];
         assert moduleNode.config.nod.roles == [ "gpu-builder" "cache" ];
+        assert moduleNode.config.nod.availability == "intermittent";
+        assert moduleDefault.config.nod.availability == "always-on";
         assert moduleNode.config.nod.expectedCapabilities == [ "exec.build" "exec.activate" ];
         assert moduleNode.config.nod.node.peers.builder.nodeId == "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
         assert moduleNode.config.nod.node.transport.iroh.relayMode == "configured";

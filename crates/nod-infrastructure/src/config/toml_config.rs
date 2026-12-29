@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use nod_domain::capability::NodeCapabilityId;
 use nod_domain::config::{
-    BuildConfig, CustomProbeConfig, FleetDefaults, HealthCheckConfig, HooksConfig, HostOverrides,
-    HttpProbeConfig, RolloutConfig, SystemdHealthConfig,
+    BuildConfig, CustomProbeConfig, FleetDefaults, HealthCheckConfig, HooksConfig,
+    HostAvailability, HostOverrides, HttpProbeConfig, RolloutConfig, SystemdHealthConfig,
 };
 use nod_domain::errors::NodError;
 use nod_domain::host::{validate_role_labels, HostEntity};
@@ -70,6 +70,8 @@ pub struct TomlHost {
     pub roles: Option<Vec<String>>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub availability: Option<HostAvailability>,
     #[serde(default)]
     pub build: Option<TomlBuild>,
     #[serde(default)]
@@ -540,6 +542,7 @@ impl ConfigStorePort for TomlConfigStore {
                 .or_else(|| fleet.and_then(|f| f.description.clone())),
             roles: host.and_then(|h| h.roles.clone()),
             tags: host.and_then(|h| h.tags.clone()),
+            availability: host.and_then(|h| h.availability),
             build: host
                 .and_then(|h| h.build.as_ref())
                 .or_else(|| fleet.and_then(|f| f.build.as_ref()))
@@ -592,6 +595,9 @@ impl ConfigStorePort for TomlConfigStore {
         }
         if let Some(tags) = overrides.tags {
             host.tags = tags;
+        }
+        if let Some(availability) = overrides.availability {
+            host.nod_config.availability = availability;
         }
         if let Some(build) = overrides.build {
             host.nod_config.build = build;
@@ -721,6 +727,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn host_availability_defaults_to_always_on_and_rejects_unknown_values() {
+        let dir = tempdir().unwrap();
+        write_toml(dir.path(), "[hosts.atlas]\nroles = [\"server\"]\n");
+        let s = store(dir.path());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let overrides = runtime.block_on(s.host_overrides("atlas")).unwrap();
+        assert_eq!(overrides.availability, None);
+        let materialized = runtime.block_on(s.apply_to(host("atlas"))).unwrap();
+        assert_eq!(
+            materialized.nod_config.availability,
+            HostAvailability::AlwaysOn
+        );
+
+        let invalid = tempdir().unwrap();
+        write_toml(
+            invalid.path(),
+            "[hosts.atlas]\navailability = \"sometimes\"\n",
+        );
+        assert!(TomlConfigStore::new(invalid.path()).is_err());
+    }
+
     #[tokio::test]
     async fn host_peer_and_granular_overrides_apply_to_the_host() {
         let dir = tempdir().unwrap();
@@ -736,6 +764,7 @@ node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
 expected_capabilities = ["exec.build", "exec.activate"]
 roles = ["server", "web"]
 tags = ["prod", "web"]
+availability = "intermittent"
 
 [hosts.atlas.health_checks.systemd]
 required_units = ["web.service"]
@@ -754,6 +783,7 @@ check_changed_units = false
             overrides.tags,
             Some(vec!["prod".to_string(), "web".to_string()])
         );
+        assert_eq!(overrides.availability, Some(HostAvailability::Intermittent));
         let systemd = &overrides
             .health_checks
             .expect("declared health checks")
@@ -775,6 +805,10 @@ check_changed_units = false
             vec!["server".to_string(), "web".to_string()]
         );
         assert_eq!(materialized.tags, vec!["prod", "web"]);
+        assert_eq!(
+            materialized.nod_config.availability,
+            HostAvailability::Intermittent
+        );
     }
 
     #[tokio::test]

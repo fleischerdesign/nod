@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::capability::NodeCapabilityId;
-use crate::config::NodConfig;
+use crate::config::{HostAvailability, NodConfig};
 use crate::errors::NodError;
 use crate::identity::NodeId;
 
@@ -139,6 +139,11 @@ impl HostEntity {
     pub fn validate_roles(&self) -> Result<(), NodError> {
         validate_role_labels(&self.roles)?;
         Ok(())
+    }
+
+    /// Fleet verification availability declared by this host profile.
+    pub fn availability(&self) -> HostAvailability {
+        self.nod_config.availability
     }
 
     /// True when this target declares something to build, compare and activate.
@@ -292,5 +297,21 @@ mod tests {
         let json = serde_json::to_string(&builder).unwrap();
         let back: BuilderHost = serde_json::from_str(&json).unwrap();
         assert_eq!(builder, back);
+    }
+
+    #[test]
+    fn availability_defaults_to_always_on_and_serializes_kebab_case() {
+        let host = HostEntity::new("atlas", "10.0.0.1", false);
+        assert_eq!(host.availability(), HostAvailability::AlwaysOn);
+        assert_eq!(
+            serde_json::to_string(&HostAvailability::Intermittent).unwrap(),
+            "\"intermittent\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HostAvailability::AlwaysOn).unwrap(),
+            "\"always-on\""
+        );
+        let parsed: HostAvailability = serde_json::from_str("\"always-on\"").unwrap();
+        assert_eq!(parsed, HostAvailability::AlwaysOn);
     }
 }

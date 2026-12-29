@@ -1896,6 +1896,26 @@ mod tests {
     }
 
     #[test]
+    fn collect_hosts_reads_availability_from_nod_config_and_defaults_always_on() {
+        let flake_json = r#"{"peerEndpoint":"laptop","nod":{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{},"availability":"intermittent"}}"#;
+        let meta = serde_json::from_str::<FlakeMeta>(flake_json).unwrap();
+        let hosts = NixCliEvaluator::collect_hosts(vec![("laptop".to_string(), Ok(meta))]);
+        let host = hosts[0].as_ref().unwrap();
+        assert_eq!(
+            host.availability(),
+            nod_domain::config::HostAvailability::Intermittent
+        );
+
+        let legacy_json = r#"{"peerEndpoint":"server","nod":{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{}}}"#;
+        let legacy = serde_json::from_str::<FlakeMeta>(legacy_json).unwrap();
+        let hosts = NixCliEvaluator::collect_hosts(vec![("server".to_string(), Ok(legacy))]);
+        assert_eq!(
+            hosts[0].as_ref().unwrap().availability(),
+            nod_domain::config::HostAvailability::AlwaysOn
+        );
+    }
+
+    #[test]
     fn collect_hosts_carries_failures_alongside_entities() {
         let metas = vec![
             meta_ok("atlas", "10.0.0.8", "server"),
