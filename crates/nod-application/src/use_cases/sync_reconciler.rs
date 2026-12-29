@@ -1735,7 +1735,9 @@ impl SyncReconcilerUseCase {
             } else {
                 GitOpsIntegrationRolloutState::Succeeded
             };
-            if !failed && spec.apply && result.applied > 0 {
+            // Any node that actually changed provider state is a rollback
+            // candidate, including one whose run failed after a partial apply.
+            if spec.apply && result.applied > 0 {
                 applied_in_run.push(name.clone());
             }
             let plan_hash = (!result.plan_hash.is_empty()).then(|| result.plan_hash.clone());

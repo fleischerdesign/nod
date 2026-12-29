@@ -658,6 +658,9 @@ async fn reconcile_integration_inner(
         let name = request.integration.as_deref().ok_or_else(|| {
             ApiError::config("--rollback needs an integration name to find its plan")
         })?;
+        // Hold the per-integration lock from reading the history through
+        // convergence/truncation so another writer cannot race the snapshot.
+        let _lock = state_port.acquire_lock(&request.state_dir, name)?;
         let history = state_port.load_revisions(&request.state_dir, name)?;
         if let Some(mut history) = history.filter(|history| !history.entries.is_empty()) {
             let Some(target) = history.rollback_target() else {
@@ -673,7 +676,6 @@ async fn reconcile_integration_inner(
                     target_entry.env.push(env_name.clone());
                 }
             }
-            let _lock = state_port.acquire_lock(&request.state_dir, name)?;
             let provider_factory = app.provider_factory()?;
             let mut ownership = state_port.load_ownership(&request.state_dir, name)?;
             ownership.integration = name.to_string();
@@ -826,7 +828,6 @@ async fn reconcile_integration_inner(
             .map(|entry| entry.env_files.clone())
             .unwrap_or_default();
         let timeout = Duration::from_secs(configured.map(|entry| entry.timeout_secs).unwrap_or(60));
-        let _lock = state_port.acquire_lock(&request.state_dir, name)?;
         let plan = state_port
             .load_plan(&request.state_dir, name)?
             .ok_or_else(|| {
