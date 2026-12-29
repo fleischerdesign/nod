@@ -44,7 +44,8 @@ use crate::rollout::{RolloutPermitContext, RolloutRecorder};
 use crate::selection::HostSelection;
 use crate::use_cases::deploy_fleet::{DeployFleetUseCase, HostOutcome};
 use crate::use_cases::integration_execution::{
-    execute_integration, load_integration_snapshot, ResolvedIntegration,
+    execute_integration, execute_integration_convergence, load_integration_snapshot,
+    resolved_from_verified_revision, ResolvedIntegration,
 };
 use crate::use_cases::sync_cycle::SyncAuthorization;
 use crate::use_cases::sync_inspect::{inspect_hosts, Reachability};
@@ -71,10 +72,21 @@ use nod_domain::sync::{
 };
 use nod_domain::watch::SyncOptions;
 
+/// Which convergence cycle the reconciler is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReconcileMode {
+    /// Track the remote branch and integrate new revisions.
+    #[default]
+    Normal,
+    /// Converge to the previous verified revision without moving the checkout.
+    Rollback,
+}
+
 /// Reconciles a repository into the running fleet.
 pub struct SyncReconcilerUseCase {
     ctx: Arc<AppContext>,
     authorization: Option<SyncAuthorization>,
+    mode: ReconcileMode,
 }
 
 impl SyncReconcilerUseCase {
@@ -83,6 +95,7 @@ impl SyncReconcilerUseCase {
         Self {
             ctx,
             authorization: None,
+            mode: ReconcileMode::Normal,
         }
     }
 
@@ -90,6 +103,12 @@ impl SyncReconcilerUseCase {
     /// plan hash/approval inputs) for this cycle.
     pub fn with_authorization(mut self, authorization: SyncAuthorization) -> Self {
         self.authorization = Some(authorization);
+        self
+    }
+
+    /// Selects normal reconciliation or rollback convergence.
+    pub fn with_mode(mut self, mode: ReconcileMode) -> Self {
+        self.mode = mode;
         self
     }
 
@@ -202,6 +221,49 @@ impl SyncReconcilerUseCase {
                 options.branch.clone(),
             ),
         };
+        state.normalize_verified_history();
+        let rollback_mode = self.mode == ReconcileMode::Rollback;
+        let rollback_target = if rollback_mode {
+            let Some(target) = state.previous_verified_revision().map(str::to_string) else {
+                let mut report = SyncReport::refused(
+                    state
+                        .last_verified_rev
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    "no previous verified revision to roll back to",
+                );
+                report.total_ms = Some(elapsed_ms(cycle_started));
+                return Ok(report);
+            };
+            match git.is_ancestor(flake_path, &target, &target).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let mut report = SyncReport::refused(
+                        target.clone(),
+                        format!("verified revision {target} is not available in the repository"),
+                    );
+                    report.total_ms = Some(elapsed_ms(cycle_started));
+                    return Ok(report);
+                }
+                Err(error) => {
+                    let mut report = SyncReport::refused(
+                        target.clone(),
+                        format!("verified revision {target} is not available in the repository: {error}"),
+                    );
+                    report.total_ms = Some(elapsed_ms(cycle_started));
+                    return Ok(report);
+                }
+            }
+            if options.require_signature && !git.verify_signature(flake_path, &target).await? {
+                let mut report =
+                    SyncReport::refused(target, "rollback revision has no verified signature");
+                report.total_ms = Some(elapsed_ms(cycle_started));
+                return Ok(report);
+            }
+            Some(target)
+        } else {
+            None
+        };
 
         let rollout_store = self.ctx.gitops_rollout();
         let mut saved_rollout: Option<GitOpsRolloutState> = None;
@@ -241,20 +303,22 @@ impl SyncReconcilerUseCase {
             )
         });
 
+        let evaluation_capability = if rollback_mode {
+            CapabilityId::SyncRollback.as_str()
+        } else if options.dry_run {
+            CapabilityId::SyncPlan.as_str()
+        } else {
+            CapabilityId::SyncApply.as_str()
+        };
         let mut selected: Option<HostSelection> = None;
         let mut evaluated: Option<(PolicyPermit, nod_domain::time::Timestamp)> = None;
         if self.authorization.is_some() && authorization.policy.is_some() {
             let selection: HostSelection = select_hosts().await?.into();
-            let capability = if options.dry_run {
-                CapabilityId::SyncPlan.as_str()
-            } else {
-                CapabilityId::SyncApply.as_str()
-            };
             let policy_now = nod_domain::time::now();
             let permit = evaluate_policy(
                 &authorization.actor,
                 authorization.policy.as_deref(),
-                capability,
+                evaluation_capability,
                 &policy_hosts(&selection.targets),
                 policy_now,
             )
@@ -263,7 +327,7 @@ impl SyncReconcilerUseCase {
             evaluated = Some((permit, policy_now));
         }
 
-        if state.backoff_remaining(now) > 0 {
+        if !rollback_mode && state.backoff_remaining(now) > 0 {
             let mut report = SyncReport::refused(
                 state
                     .last_attempt_rev
@@ -276,88 +340,126 @@ impl SyncReconcilerUseCase {
             return Ok(report);
         }
 
-        let fetch_started = Instant::now();
-        if git.is_dirty(flake_path).await? {
-            let mut report = SyncReport::refused(
-                git.local_head(flake_path).await.unwrap_or_default(),
-                "worktree has uncommitted changes; sync deploys commits only",
-            );
-            report.fetch_ms = Some(elapsed_ms(fetch_started));
-            report.total_ms = Some(elapsed_ms(cycle_started));
-            return Ok(report);
-        }
-
-        let local_before = git.local_head(flake_path).await?;
-        let remote = match git
-            .remote_head(flake_path, &options.remote, &options.branch)
-            .await
-        {
-            Ok(revision) => revision,
-            Err(error) => {
-                // A network failure is a failed cycle, not a refused one: it
-                // backs off and reports instead of flooding the next interval.
-                let backoff = state.record_failure(now, local_before.clone());
-                state_store.save(&state).await?;
-                let mut report = SyncReport::failed(local_before, error.to_string());
-                report.backoff_secs = backoff;
+        let local_before: String;
+        let mut fetch_ms: Option<u64> = None;
+        let mut resolved_hosts: Option<HostSelection>;
+        let head: String;
+        if rollback_mode {
+            head = rollback_target.clone().expect("rollback target validated");
+            local_before = state
+                .last_verified_rev
+                .clone()
+                .unwrap_or_else(|| head.clone());
+            resolved_hosts = selected.take();
+        } else {
+            let fetch_started = Instant::now();
+            if git.is_dirty(flake_path).await? {
+                let mut report = SyncReport::refused(
+                    git.local_head(flake_path).await.unwrap_or_default(),
+                    "worktree has uncommitted changes; sync deploys commits only",
+                );
                 report.fetch_ms = Some(elapsed_ms(fetch_started));
                 report.total_ms = Some(elapsed_ms(cycle_started));
-                self.notify(&report, options).await;
                 return Ok(report);
             }
-        };
-        let mut fetch_ms = Some(elapsed_ms(fetch_started));
 
-        // A cycle is a no-op only when the revision is unchanged *and* the last
-        // applied revision proves the fleet was reconciled at it. A missing or
-        // interrupted marker forces a drift check instead of an assumption.
-        let recovered = state.in_progress.is_some() || rollout_incomplete || stale_terminal_rollout;
-        let revision_unchanged = remote == local_before;
-        let proven_applied = state.last_applied_rev.as_deref() == Some(local_before.as_str());
+            local_before = git.local_head(flake_path).await?;
+            let remote = match git
+                .remote_head(flake_path, &options.remote, &options.branch)
+                .await
+            {
+                Ok(revision) => revision,
+                Err(error) => {
+                    // A network failure is a failed cycle, not a refused one: it
+                    // backs off and reports instead of flooding the next interval.
+                    let backoff = state.record_failure(now, local_before.clone());
+                    state_store.save(&state).await?;
+                    let mut report = SyncReport::failed(local_before, error.to_string());
+                    report.backoff_secs = backoff;
+                    report.fetch_ms = Some(elapsed_ms(fetch_started));
+                    report.total_ms = Some(elapsed_ms(cycle_started));
+                    self.notify(&report, options).await;
+                    return Ok(report);
+                }
+            };
+            fetch_ms = Some(elapsed_ms(fetch_started));
 
-        if revision_unchanged && proven_applied && !recovered {
-            let policy = RetryPolicy::from_options(options);
-            let away = Self::away_hosts(&state, now, policy.gone_after_secs);
+            // A cycle is a no-op only when the revision is unchanged *and* the last
+            // applied revision proves the fleet was reconciled at it. A missing or
+            // interrupted marker forces a drift check instead of an assumption.
+            let recovered =
+                state.in_progress.is_some() || rollout_incomplete || stale_terminal_rollout;
+            let revision_unchanged = remote == local_before;
+            let proven_applied = state.last_applied_rev.as_deref() == Some(local_before.as_str());
 
-            if away.is_empty() {
-                // A stale verdict is refreshed before any claim is made. An
-                // idle cycle that observed nothing may preserve the marker,
-                // never create it.
-                if !options.dry_run && state.verification_is_due(now) {
-                    let hosts = match selected.take() {
-                        Some(selection) => selection.targets,
-                        None => select_hosts().await?.into().targets,
-                    };
-                    if evaluated.is_none() {
-                        evaluate_policy(
-                            &authorization.actor,
-                            authorization.policy.as_deref(),
-                            CapabilityId::SyncApply.as_str(),
-                            &policy_hosts(&hosts),
-                            nod_domain::time::now(),
-                        )
-                        .map_err(NodError::from)?;
+            if revision_unchanged && proven_applied && !recovered {
+                let policy = RetryPolicy::from_options(options);
+                let away = Self::away_hosts(&state, now, policy.gone_after_secs);
+
+                if away.is_empty() {
+                    // A stale verdict is refreshed before any claim is made. An
+                    // idle cycle that observed nothing may preserve the marker,
+                    // never create it.
+                    if !options.dry_run && state.verification_is_due(now) {
+                        let hosts = match selected.take() {
+                            Some(selection) => selection.targets,
+                            None => select_hosts().await?.into().targets,
+                        };
+                        if evaluated.is_none() {
+                            evaluate_policy(
+                                &authorization.actor,
+                                authorization.policy.as_deref(),
+                                CapabilityId::SyncApply.as_str(),
+                                &policy_hosts(&hosts),
+                                nod_domain::time::now(),
+                            )
+                            .map_err(NodError::from)?;
+                        }
+                        let problems = VerifyFleetUseCase::new(self.ctx.clone())
+                            .observe_stale(&hosts, &mut state, now)
+                            .await?;
+                        state.last_verification_at = Some(now);
+                        state.record_deployed(local_before.clone());
+                        let verified = state.mark_verified_when_all_healthy(
+                            &local_before,
+                            &hosts,
+                            now,
+                            policy.gone_after_secs,
+                        );
+                        if verified {
+                            state.record_success(local_before.clone());
+                        }
+                        let report = SyncReport {
+                            revision: local_before.clone(),
+                            previous_revision: Some(local_before),
+                            applied: true,
+                            verified,
+                            hosts: problems,
+                            refused: None,
+                            error: None,
+                            backoff_secs: 0,
+                            plan: Vec::new(),
+                            plan_hash: None,
+                            gitops_plan: None,
+                            integrations: Default::default(),
+                            fetch_ms,
+                            evaluate_ms: None,
+                            deploy_ms: None,
+                            total_ms: Some(elapsed_ms(cycle_started)),
+                        };
+                        state_store.save(&state).await?;
+                        self.notify(&report, options).await;
+                        return Ok(report);
                     }
-                    let problems = VerifyFleetUseCase::new(self.ctx.clone())
-                        .observe_stale(&hosts, &mut state, now)
-                        .await?;
-                    state.last_verification_at = Some(now);
-                    state.record_deployed(local_before.clone());
-                    let verified = state.mark_verified_when_all_healthy(
-                        &local_before,
-                        &hosts,
-                        now,
-                        policy.gone_after_secs,
-                    );
-                    if verified {
-                        state.record_success(local_before.clone());
-                    }
+
+                    let verified =
+                        state.last_verified_rev.as_deref() == Some(local_before.as_str());
                     let report = SyncReport {
                         revision: local_before.clone(),
-                        previous_revision: Some(local_before),
+                        previous_revision: Some(local_before.clone()),
                         applied: true,
                         verified,
-                        hosts: problems,
+                        hosts: Vec::new(),
                         refused: None,
                         error: None,
                         backoff_secs: 0,
@@ -370,226 +472,196 @@ impl SyncReconcilerUseCase {
                         deploy_ms: None,
                         total_ms: Some(elapsed_ms(cycle_started)),
                     };
+                    if !options.dry_run {
+                        // Nothing was observed, so the marker is preserved, not
+                        // created: `record_deployed` leaves `last_verified_rev`
+                        // exactly as it was.
+                        state.record_deployed(local_before);
+                        state_store.save(&state).await?;
+                        self.notify(&report, options).await;
+                    }
+                    return Ok(report);
+                }
+
+                // Retry only the hosts whose retry is due. A host that is simply
+                // off costs one probe per backoff step, not one per cycle.
+                let selection = match selected.take() {
+                    Some(selection) => selection,
+                    None => select_hosts().await?.into(),
+                };
+                let hosts = selection.targets.clone();
+                if evaluated.is_none() {
+                    let policy_now = nod_domain::time::now();
+                    let permit = evaluate_policy(
+                        &authorization.actor,
+                        authorization.policy.as_deref(),
+                        evaluation_capability,
+                        &policy_hosts(&hosts),
+                        policy_now,
+                    )
+                    .map_err(NodError::from)?;
+                    evaluated = Some((permit, policy_now));
+                }
+                let mut any_back = false;
+                for host in &hosts {
+                    let due = match state.host(&host.name).map(|m| &m.condition) {
+                        Some(HostCondition::Offline { next_probe_at, .. }) => *next_probe_at <= now,
+                        Some(HostCondition::Misconfigured { .. }) => true,
+                        Some(HostCondition::Reachable) | None => false,
+                    };
+                    if !due {
+                        continue;
+                    }
+                    match self.ctx.deployer_for(host).check_reachability(host).await {
+                        Ok(true) => {
+                            state.observe_reachable(&host.name, now);
+                            any_back = true;
+                        }
+                        Ok(false) => {
+                            state.observe_offline(&host.name, now, &policy);
+                        }
+                        Err(error) => {
+                            Self::observe_probe_error(&mut state, &host.name, now, &policy, &error);
+                        }
+                    }
+                }
+                if !options.dry_run {
                     state_store.save(&state).await?;
+                }
+
+                if !any_back {
+                    let report = SyncReport {
+                        revision: local_before.clone(),
+                        previous_revision: Some(local_before),
+                        applied: false,
+                        verified: false,
+                        hosts: state
+                            .hosts
+                            .iter()
+                            .filter(|(_, memory)| memory.condition != HostCondition::Reachable)
+                            .map(|(name, memory)| {
+                                let detail = match &memory.condition {
+                                    HostCondition::Offline {
+                                        since, attempts, ..
+                                    } => format!(
+                                        "offline since {since} ({attempts} probe(s) failed)"
+                                    ),
+                                    HostCondition::Misconfigured { detail, .. } => detail.clone(),
+                                    HostCondition::Reachable => String::new(),
+                                };
+                                SyncHostReport::new(name.clone(), SyncHostResult::Unreachable)
+                                    .with_detail(detail)
+                            })
+                            .collect(),
+                        refused: None,
+                        error: None,
+                        backoff_secs: 0,
+                        plan: Vec::new(),
+                        plan_hash: None,
+                        gitops_plan: None,
+                        integrations: Default::default(),
+                        fetch_ms,
+                        evaluate_ms: None,
+                        deploy_ms: None,
+                        total_ms: Some(elapsed_ms(cycle_started)),
+                    };
+                    // A cycle that only confirmed known outages is not a success and
+                    // not a failure: nothing about the fleet changed.
                     self.notify(&report, options).await;
                     return Ok(report);
                 }
 
-                let verified = state.last_verified_rev.as_deref() == Some(local_before.as_str());
-                let report = SyncReport {
-                    revision: local_before.clone(),
-                    previous_revision: Some(local_before.clone()),
-                    applied: true,
-                    verified,
-                    hosts: Vec::new(),
-                    refused: None,
-                    error: None,
-                    backoff_secs: 0,
-                    plan: Vec::new(),
-                    plan_hash: None,
-                    gitops_plan: None,
-                    integrations: Default::default(),
-                    fetch_ms,
-                    evaluate_ms: None,
-                    deploy_ms: None,
-                    total_ms: Some(elapsed_ms(cycle_started)),
+                // A host answered again: fall through to a full check with the
+                // host list already in hand.
+                selected = Some(selection);
+            }
+
+            resolved_hosts = selected.take();
+            if !revision_unchanged {
+                let selection = match resolved_hosts.take() {
+                    Some(selection) => selection,
+                    None => select_hosts().await?.into(),
                 };
-                if !options.dry_run {
-                    // Nothing was observed, so the marker is preserved, not
-                    // created: `record_deployed` leaves `last_verified_rev`
-                    // exactly as it was.
-                    state.record_deployed(local_before);
+                let hosts = selection.targets.clone();
+                if hosts.is_empty() {
+                    return Err(NodError::config(
+                        "no hosts selected; pass --target/--all or set [gitops].targets",
+                    ));
+                }
+                if evaluated.is_none() {
+                    let policy_now = nod_domain::time::now();
+                    let permit = evaluate_policy(
+                        &authorization.actor,
+                        authorization.policy.as_deref(),
+                        evaluation_capability,
+                        &policy_hosts(&hosts),
+                        policy_now,
+                    )
+                    .map_err(NodError::from)?;
+                    evaluated = Some((permit, policy_now));
+                }
+                if options.dry_run {
+                    // A preview writes nothing, including the checkout: integrating
+                    // the remote here would be a side effect the caller did not ask
+                    // for and, for a non-root caller, an impossible one.
+                    let mut report = SyncReport::refused(
+                        local_before,
+                        format!("checkout is behind {remote}; a preview does not integrate"),
+                    );
+                    report.fetch_ms = Some(elapsed_ms(fetch_started));
+                    report.total_ms = Some(elapsed_ms(cycle_started));
+                    return Ok(report);
+                }
+                resolved_hosts = Some(selection);
+                if let Err(error) = git
+                    .fetch(flake_path, &options.remote, &options.branch)
+                    .await
+                {
+                    let backoff = state.record_failure(now, remote.clone());
                     state_store.save(&state).await?;
+                    let mut report = SyncReport::failed(local_before, error.to_string());
+                    report.backoff_secs = backoff;
+                    report.fetch_ms = Some(elapsed_ms(fetch_started));
+                    report.total_ms = Some(elapsed_ms(cycle_started));
                     self.notify(&report, options).await;
+                    return Ok(report);
                 }
-                return Ok(report);
+
+                if options.require_signature && !git.verify_signature(flake_path, &remote).await? {
+                    let mut report = SyncReport::refused(
+                        local_before,
+                        "integrated revision has no verified signature",
+                    );
+                    report.fetch_ms = Some(elapsed_ms(fetch_started));
+                    report.total_ms = Some(elapsed_ms(cycle_started));
+                    return Ok(report);
+                }
+
+                if !options.allow_downgrade {
+                    if let Some(applied) = state.last_applied_rev.as_deref() {
+                        if !git.is_ancestor(flake_path, applied, &remote).await? {
+                            let mut report = SyncReport::refused(
+                                local_before,
+                                format!(
+                                    "refusing downgrade: {remote} is not a descendant of {applied}"
+                                ),
+                            );
+                            report.fetch_ms = Some(elapsed_ms(fetch_started));
+                            report.total_ms = Some(elapsed_ms(cycle_started));
+                            return Ok(report);
+                        }
+                    }
+                }
             }
 
-            // Retry only the hosts whose retry is due. A host that is simply
-            // off costs one probe per backoff step, not one per cycle.
-            let selection = match selected.take() {
-                Some(selection) => selection,
-                None => select_hosts().await?.into(),
+            head = if revision_unchanged {
+                local_before.clone()
+            } else {
+                git.fast_forward(flake_path, &options.remote, &options.branch)
+                    .await?
             };
-            let hosts = selection.targets.clone();
-            if evaluated.is_none() {
-                let policy_now = nod_domain::time::now();
-                let permit = evaluate_policy(
-                    &authorization.actor,
-                    authorization.policy.as_deref(),
-                    if options.dry_run {
-                        CapabilityId::SyncPlan.as_str()
-                    } else {
-                        CapabilityId::SyncApply.as_str()
-                    },
-                    &policy_hosts(&hosts),
-                    policy_now,
-                )
-                .map_err(NodError::from)?;
-                evaluated = Some((permit, policy_now));
-            }
-            let mut any_back = false;
-            for host in &hosts {
-                let due = match state.host(&host.name).map(|m| &m.condition) {
-                    Some(HostCondition::Offline { next_probe_at, .. }) => *next_probe_at <= now,
-                    Some(HostCondition::Misconfigured { .. }) => true,
-                    Some(HostCondition::Reachable) | None => false,
-                };
-                if !due {
-                    continue;
-                }
-                match self.ctx.deployer_for(host).check_reachability(host).await {
-                    Ok(true) => {
-                        state.observe_reachable(&host.name, now);
-                        any_back = true;
-                    }
-                    Ok(false) => {
-                        state.observe_offline(&host.name, now, &policy);
-                    }
-                    Err(error) => {
-                        Self::observe_probe_error(&mut state, &host.name, now, &policy, &error);
-                    }
-                }
-            }
-            if !options.dry_run {
-                state_store.save(&state).await?;
-            }
-
-            if !any_back {
-                let report = SyncReport {
-                    revision: local_before.clone(),
-                    previous_revision: Some(local_before),
-                    applied: false,
-                    verified: false,
-                    hosts: state
-                        .hosts
-                        .iter()
-                        .filter(|(_, memory)| memory.condition != HostCondition::Reachable)
-                        .map(|(name, memory)| {
-                            let detail = match &memory.condition {
-                                HostCondition::Offline {
-                                    since, attempts, ..
-                                } => format!("offline since {since} ({attempts} probe(s) failed)"),
-                                HostCondition::Misconfigured { detail, .. } => detail.clone(),
-                                HostCondition::Reachable => String::new(),
-                            };
-                            SyncHostReport::new(name.clone(), SyncHostResult::Unreachable)
-                                .with_detail(detail)
-                        })
-                        .collect(),
-                    refused: None,
-                    error: None,
-                    backoff_secs: 0,
-                    plan: Vec::new(),
-                    plan_hash: None,
-                    gitops_plan: None,
-                    integrations: Default::default(),
-                    fetch_ms,
-                    evaluate_ms: None,
-                    deploy_ms: None,
-                    total_ms: Some(elapsed_ms(cycle_started)),
-                };
-                // A cycle that only confirmed known outages is not a success and
-                // not a failure: nothing about the fleet changed.
-                self.notify(&report, options).await;
-                return Ok(report);
-            }
-
-            // A host answered again: fall through to a full check with the
-            // host list already in hand.
-            selected = Some(selection);
+            fetch_ms = Some(elapsed_ms(fetch_started));
         }
-
-        let mut resolved_hosts = selected;
-        if !revision_unchanged {
-            let selection = match resolved_hosts.take() {
-                Some(selection) => selection,
-                None => select_hosts().await?.into(),
-            };
-            let hosts = selection.targets.clone();
-            if hosts.is_empty() {
-                return Err(NodError::config(
-                    "no hosts selected; pass --target/--all or set [gitops].targets",
-                ));
-            }
-            if evaluated.is_none() {
-                let capability = if options.dry_run {
-                    CapabilityId::SyncPlan.as_str()
-                } else {
-                    CapabilityId::SyncApply.as_str()
-                };
-                let policy_now = nod_domain::time::now();
-                let permit = evaluate_policy(
-                    &authorization.actor,
-                    authorization.policy.as_deref(),
-                    capability,
-                    &policy_hosts(&hosts),
-                    policy_now,
-                )
-                .map_err(NodError::from)?;
-                evaluated = Some((permit, policy_now));
-            }
-            if options.dry_run {
-                // A preview writes nothing, including the checkout: integrating
-                // the remote here would be a side effect the caller did not ask
-                // for and, for a non-root caller, an impossible one.
-                let mut report = SyncReport::refused(
-                    local_before,
-                    format!("checkout is behind {remote}; a preview does not integrate"),
-                );
-                report.fetch_ms = Some(elapsed_ms(fetch_started));
-                report.total_ms = Some(elapsed_ms(cycle_started));
-                return Ok(report);
-            }
-            resolved_hosts = Some(selection);
-            if let Err(error) = git
-                .fetch(flake_path, &options.remote, &options.branch)
-                .await
-            {
-                let backoff = state.record_failure(now, remote.clone());
-                state_store.save(&state).await?;
-                let mut report = SyncReport::failed(local_before, error.to_string());
-                report.backoff_secs = backoff;
-                report.fetch_ms = Some(elapsed_ms(fetch_started));
-                report.total_ms = Some(elapsed_ms(cycle_started));
-                self.notify(&report, options).await;
-                return Ok(report);
-            }
-
-            if options.require_signature && !git.verify_signature(flake_path, &remote).await? {
-                let mut report = SyncReport::refused(
-                    local_before,
-                    "integrated revision has no verified signature",
-                );
-                report.fetch_ms = Some(elapsed_ms(fetch_started));
-                report.total_ms = Some(elapsed_ms(cycle_started));
-                return Ok(report);
-            }
-
-            if !options.allow_downgrade {
-                if let Some(applied) = state.last_applied_rev.as_deref() {
-                    if !git.is_ancestor(flake_path, applied, &remote).await? {
-                        let mut report = SyncReport::refused(
-                            local_before,
-                            format!(
-                                "refusing downgrade: {remote} is not a descendant of {applied}"
-                            ),
-                        );
-                        report.fetch_ms = Some(elapsed_ms(fetch_started));
-                        report.total_ms = Some(elapsed_ms(cycle_started));
-                        return Ok(report);
-                    }
-                }
-            }
-        }
-
-        let head = if revision_unchanged {
-            local_before.clone()
-        } else {
-            git.fast_forward(flake_path, &options.remote, &options.branch)
-                .await?
-        };
-        fetch_ms = Some(elapsed_ms(fetch_started));
 
         let selection = match resolved_hosts {
             Some(selection) => selection,
@@ -607,16 +679,11 @@ impl SyncReconcilerUseCase {
         let (permit, policy_now) = match evaluated {
             Some((permit, policy_now)) => (permit, policy_now),
             None => {
-                let capability = if options.dry_run {
-                    CapabilityId::SyncPlan.as_str()
-                } else {
-                    CapabilityId::SyncApply.as_str()
-                };
                 let policy_now = nod_domain::time::now();
                 let permit = evaluate_policy(
                     &authorization.actor,
                     authorization.policy.as_deref(),
-                    capability,
+                    evaluation_capability,
                     &policy_hosts(&hosts),
                     policy_now,
                 )
@@ -630,11 +697,17 @@ impl SyncReconcilerUseCase {
         // Hosts known to be away are deferred until their retry is due, so an
         // offline laptop costs no probe instead of one per cycle.
         let policy = state.probe_policy(now, &retry);
-        let source_snapshot = self
-            .ctx
-            .evaluator()
-            .resolve_source_snapshot(flake_path, &head)
-            .await?;
+        let source_snapshot = if rollback_mode {
+            self.ctx
+                .evaluator()
+                .resolve_source_snapshot_at_revision(flake_path, &head)
+                .await?
+        } else {
+            self.ctx
+                .evaluator()
+                .resolve_source_snapshot(flake_path, &head)
+                .await?
+        };
         let plan_scope = scope_for(options);
         let authority_epoch = nod_domain::rollout::plan_authority_epoch(
             saved_rollout.as_ref(),
@@ -1129,7 +1202,7 @@ impl SyncReconcilerUseCase {
         let policy_constraints = permit.constraints.clone();
         self.ctx.preflight_audit().await?;
         enforce_destructive(DestructiveCheck {
-            capability: CapabilityId::SyncApply.as_str().to_string(),
+            capability: evaluation_capability.to_string(),
             permit,
             approvers: authorization
                 .policy
@@ -1286,6 +1359,7 @@ impl SyncReconcilerUseCase {
                 ),
             });
 
+        let mut applied_in_run: Vec<String> = Vec::new();
         // Before-hosts integration nodes run before any host activation.
         if let Some(recorder) = &rollout_recorder {
             if let Some((name, detail)) = self
@@ -1295,10 +1369,25 @@ impl SyncReconcilerUseCase {
                     &integration_specs,
                     recorder,
                     &integration_state_dir,
+                    rollback_mode,
+                    &mut applied_in_run,
                 )
                 .await?
             {
-                let message = format!("integration `{name}` failed: {detail}");
+                let mut message = format!("integration `{name}` failed: {detail}");
+                if !options.auto_rollback && !applied_in_run.is_empty() {
+                    message.push_str(
+                        "; applied integration nodes were not rolled back (auto_rollback=false)",
+                    );
+                }
+                self.rollback_applied_integrations(
+                    &gitops_plan,
+                    recorder,
+                    &integration_state_dir,
+                    &applied_in_run,
+                    options.auto_rollback,
+                )
+                .await?;
                 recorder
                     .skip_pending_integrations("not applied: rollout aborted")
                     .await?;
@@ -1434,6 +1523,8 @@ impl SyncReconcilerUseCase {
                         &integration_specs,
                         recorder,
                         &integration_state_dir,
+                        rollback_mode,
+                        &mut applied_in_run,
                     )
                     .await?
                 {
@@ -1448,6 +1539,18 @@ impl SyncReconcilerUseCase {
                 recorder
                     .skip_pending_integrations("not applied: host rollout did not succeed")
                     .await?;
+            }
+        }
+        if failed {
+            if let Some(recorder) = &rollout_recorder {
+                self.rollback_applied_integrations(
+                    &gitops_plan,
+                    recorder,
+                    &integration_state_dir,
+                    &applied_in_run,
+                    options.auto_rollback,
+                )
+                .await?;
             }
         }
         let applied = settled && !failed;
@@ -1492,7 +1595,7 @@ impl SyncReconcilerUseCase {
 
         if failed {
             report.backoff_secs = state.record_failure(now_secs(), head.clone());
-            report.error = Some(integration_failure.or(gate_failure).unwrap_or_else(|| {
+            let mut error = integration_failure.or(gate_failure).unwrap_or_else(|| {
                 format!(
                     "{} host(s) failed",
                     report
@@ -1501,7 +1604,13 @@ impl SyncReconcilerUseCase {
                         .filter(|h| h.result.is_failure())
                         .count()
                 )
-            }));
+            });
+            if !options.auto_rollback && !applied_in_run.is_empty() {
+                error.push_str(
+                    "; applied integration nodes were not rolled back (auto_rollback=false)",
+                );
+            }
+            report.error = Some(error);
             if let Some(recorder) = &rollout_recorder {
                 recorder
                     .mark_failed(
@@ -1518,11 +1627,16 @@ impl SyncReconcilerUseCase {
             // distinction; the marker is a separate claim that every host was
             // observed fresh and healthy.
             state.record_deployed(head.clone());
-            let verified =
-                state.mark_verified_when_all_healthy(&head, &hosts, now, retry.gone_after_secs);
-            if verified {
-                state.record_success(head.clone());
-            }
+            let verified = if rollback_mode {
+                state.complete_rollback_when_all_healthy(&head, &hosts, now, retry.gone_after_secs)
+            } else {
+                let verified =
+                    state.mark_verified_when_all_healthy(&head, &hosts, now, retry.gone_after_secs);
+                if verified {
+                    state.record_success(head.clone());
+                }
+                verified
+            };
             report.verified = verified;
             if let Some(recorder) = &rollout_recorder {
                 recorder.mark_completed().await?;
@@ -1539,6 +1653,7 @@ impl SyncReconcilerUseCase {
     ///
     /// Returns `Some((name, detail))` when an `abort`-policy node failed and the
     /// rollout must stop before the next phase or host activation.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_integration_phase(
         &self,
         phase: GitOpsIntegrationPhase,
@@ -1546,6 +1661,8 @@ impl SyncReconcilerUseCase {
         specs: &std::collections::BTreeMap<String, ResolvedIntegration>,
         recorder: &RolloutRecorder,
         state_dir: &Path,
+        converge_history: bool,
+        applied_in_run: &mut Vec<String>,
     ) -> Result<Option<(String, String)>, NodError> {
         let ordered = ordered_integration_nodes(plan, phase)?;
         let state = recorder.snapshot().await;
@@ -1595,7 +1712,11 @@ impl SyncReconcilerUseCase {
                 }
                 continue;
             };
-            let result = execute_integration(&self.ctx, spec, state_dir, &plan.revision).await;
+            let result = if converge_history && spec.apply {
+                execute_integration_convergence(&self.ctx, spec, state_dir, &plan.revision).await
+            } else {
+                execute_integration(&self.ctx, spec, state_dir, &plan.revision).await
+            };
             let apply_false_changes = !spec.apply && result.planned > 0;
             let failed = matches!(
                 result.outcome,
@@ -1614,6 +1735,9 @@ impl SyncReconcilerUseCase {
             } else {
                 GitOpsIntegrationRolloutState::Succeeded
             };
+            if !failed && spec.apply && result.applied > 0 {
+                applied_in_run.push(name.clone());
+            }
             let plan_hash = (!result.plan_hash.is_empty()).then(|| result.plan_hash.clone());
             recorder
                 .finish_integration(
@@ -1644,6 +1768,153 @@ impl SyncReconcilerUseCase {
             }
         }
         Ok(None)
+    }
+
+    /// Converges applied integration nodes back to their previous verified
+    /// declarations in reverse topological order after a failed rollout.
+    async fn rollback_applied_integrations(
+        &self,
+        plan: &GitOpsPlan,
+        recorder: &RolloutRecorder,
+        state_dir: &Path,
+        applied: &[String],
+        auto_rollback: bool,
+    ) -> Result<(), NodError> {
+        if applied.is_empty() {
+            return Ok(());
+        }
+        if !auto_rollback {
+            let detail = "rollback not attempted: auto_rollback=false";
+            let timestamp = nod_domain::time::now();
+            recorder
+                .update(|state| {
+                    for name in applied {
+                        if let Some(entry) = state.integrations.get_mut(name) {
+                            entry.detail = Some(detail.to_string());
+                            entry.updated_at = Some(timestamp);
+                        }
+                    }
+                })
+                .await?;
+            return Ok(());
+        }
+        let state_port = match self.ctx.integration_state() {
+            Ok(port) => port,
+            Err(error) => {
+                for name in applied {
+                    Self::mark_rollback_failure(
+                        recorder,
+                        name,
+                        format!("rollback failed: integration state unavailable: {error}"),
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
+        };
+        for name in applied.iter().rev() {
+            let history = match state_port.load_revisions(state_dir, name) {
+                Ok(Some(history)) => history,
+                Ok(None) => {
+                    Self::mark_rollback_failure(
+                        recorder,
+                        name,
+                        "rollback failed: no verified declaration history".to_string(),
+                    )
+                    .await?;
+                    continue;
+                }
+                Err(error) => {
+                    Self::mark_rollback_failure(
+                        recorder,
+                        name,
+                        format!("rollback failed: cannot read declaration history: {error}"),
+                    )
+                    .await?;
+                    continue;
+                }
+            };
+            let Some(target) = history.rollback_target() else {
+                Self::mark_rollback_failure(
+                    recorder,
+                    name,
+                    "rollback failed: no previous verified declaration".to_string(),
+                )
+                .await?;
+                continue;
+            };
+            let from_revision = history
+                .active()
+                .map(|entry| entry.revision.clone())
+                .unwrap_or_else(|| plan.revision.clone());
+            let to_revision = target.revision.clone();
+            let target_entry = resolved_from_verified_revision(name, target);
+            if let Some(sink) = self.ctx.event_sink() {
+                sink.emit(Event::IntegrationStarted {
+                    integration: name.clone(),
+                    revision: Some(to_revision.clone()),
+                });
+            }
+            let result =
+                execute_integration_convergence(&self.ctx, &target_entry, state_dir, &to_revision)
+                    .await;
+            let plan_hash = (!result.plan_hash.is_empty()).then(|| result.plan_hash.clone());
+            let success = result.verified_complete;
+            let detail = if success {
+                format!("rolled back from {from_revision} to {to_revision}")
+            } else {
+                format!(
+                    "rollback from {from_revision} to {to_revision} failed: {}",
+                    result
+                        .error
+                        .clone()
+                        .or_else(|| result.detail.clone())
+                        .unwrap_or_else(|| "rollback did not verify".to_string())
+                )
+            };
+            if let Some(sink) = self.ctx.event_sink() {
+                sink.emit(Event::IntegrationFinished {
+                    integration: name.clone(),
+                    outcome: result.outcome,
+                    detail: Some(detail.clone()),
+                    revision: Some(to_revision),
+                    plan_hash: plan_hash.clone(),
+                });
+            }
+            recorder
+                .finish_integration(
+                    name,
+                    if success {
+                        GitOpsIntegrationRolloutState::RolledBack
+                    } else {
+                        GitOpsIntegrationRolloutState::Failed
+                    },
+                    plan_hash,
+                    Some(detail),
+                    result.applied,
+                    result.planned,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn mark_rollback_failure(
+        recorder: &RolloutRecorder,
+        name: &str,
+        detail: String,
+    ) -> Result<(), NodError> {
+        let timestamp = nod_domain::time::now();
+        recorder
+            .update(|state| {
+                if let Some(entry) = state.integrations.get_mut(name) {
+                    entry.state = GitOpsIntegrationRolloutState::Failed;
+                    entry.detail = Some(detail);
+                    entry.finished_at = Some(timestamp);
+                    entry.updated_at = Some(timestamp);
+                }
+            })
+            .await
     }
 
     /// Builds the deployment policy from the sync options and policy
@@ -4447,6 +4718,47 @@ effect = "deny"
         }
     }
 
+    fn previous_history(
+        declaration: &IntegrationDeclaration,
+    ) -> nod_domain::integration_revision::IntegrationRevisionHistory {
+        let desired = match declaration.desired.as_ref() {
+            Some(DesiredSource::Inline(desired)) => {
+                let mut previous = desired.clone();
+                for resource in &mut previous.resources {
+                    if let Some(attributes) = resource.attributes.as_object_mut() {
+                        attributes.insert(
+                            "value".into(),
+                            serde_json::json!(format!("{}-previous", declaration.name)),
+                        );
+                    }
+                }
+                previous
+            }
+            _ => panic!("inline desired expected"),
+        };
+        let verified = nod_domain::integration_revision::IntegrationVerifiedRevision {
+            revision: "previous".into(),
+            verified_at: 1,
+            command: declaration.command.clone(),
+            settings: declaration.settings.clone(),
+            desired,
+            apply: declaration.apply,
+            interval_secs: declaration.interval_secs,
+            timeout_secs: declaration.timeout_secs,
+            order: declaration.order,
+            env: declaration.env.clone(),
+            env_files: declaration.env_files.clone(),
+            policy: declaration.policy.clone(),
+            depends_on: declaration.depends_on.clone(),
+            failure_policy: declaration.failure_policy,
+            runs_on: declaration.runs_on.clone(),
+        };
+        let mut history =
+            nod_domain::integration_revision::IntegrationRevisionHistory::new(&declaration.name);
+        history.record(verified);
+        history
+    }
+
     struct FixedSystem {
         hostname: String,
     }
@@ -4505,16 +4817,34 @@ effect = "deny"
 
     struct RecordingIntegrationState {
         plans: StdMutex<Vec<RollbackPlan>>,
+        revisions:
+            StdMutex<HashMap<String, nod_domain::integration_revision::IntegrationRevisionHistory>>,
     }
 
     impl RecordingIntegrationState {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 plans: StdMutex::new(Vec::new()),
+                revisions: StdMutex::new(HashMap::new()),
             })
         }
         fn plans(&self) -> Vec<RollbackPlan> {
             self.plans.lock().unwrap().clone()
+        }
+        fn seed_revisions(
+            &self,
+            history: nod_domain::integration_revision::IntegrationRevisionHistory,
+        ) {
+            self.revisions
+                .lock()
+                .unwrap()
+                .insert(history.integration.clone(), history);
+        }
+        fn revisions(
+            &self,
+            integration: &str,
+        ) -> Option<nod_domain::integration_revision::IntegrationRevisionHistory> {
+            self.revisions.lock().unwrap().get(integration).cloned()
         }
     }
 
@@ -4536,6 +4866,25 @@ effect = "deny"
             Ok(None)
         }
         fn clear_plan(&self, _: &Path, _: &str) -> Result<(), NodError> {
+            Ok(())
+        }
+        fn load_revisions(
+            &self,
+            _: &Path,
+            integration: &str,
+        ) -> Result<Option<nod_domain::integration_revision::IntegrationRevisionHistory>, NodError>
+        {
+            Ok(self.revisions.lock().unwrap().get(integration).cloned())
+        }
+        fn save_revisions(
+            &self,
+            _: &Path,
+            history: &nod_domain::integration_revision::IntegrationRevisionHistory,
+        ) -> Result<(), NodError> {
+            self.revisions
+                .lock()
+                .unwrap()
+                .insert(history.integration.clone(), history.clone());
             Ok(())
         }
         fn acquire_lock(&self, _: &Path, _: &str) -> Result<LockGuard, NodError> {
@@ -4563,6 +4912,31 @@ effect = "deny"
                 fail_names: names.iter().map(|value| value.to_string()).collect(),
                 state: Arc::new(StdMutex::new(HashMap::new())),
             })
+        }
+        fn seed_record(&self, name: &str, id: &str, value: &str) {
+            self.state
+                .lock()
+                .unwrap()
+                .entry(name.to_string())
+                .or_default()
+                .insert(
+                    id.to_string(),
+                    DesiredResource {
+                        kind: "test.record".into(),
+                        id: id.to_string(),
+                        attributes: serde_json::json!({"value": value}),
+                    },
+                );
+        }
+        fn value(&self, name: &str, id: &str) -> Option<serde_json::Value> {
+            self.state
+                .lock()
+                .unwrap()
+                .get(name)?
+                .get(id)?
+                .attributes
+                .get("value")
+                .cloned()
         }
     }
 
@@ -4804,6 +5178,87 @@ effect = "deny"
         }
     }
 
+    struct TargetSourceEvaluator {
+        source_path: PathBuf,
+        closure: PathBuf,
+        revisions: Arc<StdMutex<Vec<String>>>,
+        closure_paths: Arc<StdMutex<Vec<PathBuf>>>,
+    }
+
+    #[async_trait]
+    impl EvaluatorPort for TargetSourceEvaluator {
+        async fn discover_hosts(&self, _: &Path, _: bool) -> Result<Vec<HostEntity>, NodError> {
+            Ok(vec![HostEntity::new("self", "self", true)])
+        }
+        async fn build_toplevel<'a>(
+            &self,
+            _: &Path,
+            _: &str,
+            _: Option<String>,
+            _: Option<&'a BuilderHost>,
+            _: bool,
+        ) -> Result<PathBuf, NodError> {
+            Ok(self.closure.clone())
+        }
+        async fn resolve_source_snapshot(
+            &self,
+            _: &Path,
+            fallback_revision: &str,
+        ) -> Result<nod_domain::gitops::SourceSnapshot, NodError> {
+            self.revisions
+                .lock()
+                .unwrap()
+                .push(fallback_revision.to_string());
+            Ok(nod_domain::gitops::SourceSnapshot {
+                revision: fallback_revision.to_string(),
+                source_path: self.source_path.clone(),
+                digest: Some("sha256:target-source".into()),
+                pinned: true,
+            })
+        }
+        async fn resolve_closures(
+            &self,
+            flake_path: &Path,
+            requests: &[ClosureRequest],
+            _: bool,
+        ) -> Result<Vec<TargetResult<DeclaredClosure>>, NodError> {
+            self.closure_paths
+                .lock()
+                .unwrap()
+                .push(flake_path.to_path_buf());
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(DeclaredClosure {
+                        target: request.target.clone(),
+                        drv_path: PathBuf::from("/nix/store/target.drv"),
+                        out_path: self.closure.clone(),
+                    }),
+                })
+                .collect())
+        }
+        async fn realize_closures<'a>(
+            &self,
+            _: &Path,
+            requests: &[ClosureRequest],
+            _: Option<&'a BuilderHost>,
+            _: bool,
+        ) -> Result<Vec<TargetResult<RealizedClosure>>, NodError> {
+            Ok(requests
+                .iter()
+                .map(|request| TargetResult {
+                    target: request.target.clone(),
+                    result: Ok(RealizedClosure {
+                        target: request.target.clone(),
+                        path: self.closure.clone(),
+                        provenance: None,
+                    }),
+                })
+                .collect())
+        }
+    }
+
     struct OrderDeployer {
         log: Arc<StdMutex<Vec<String>>>,
     }
@@ -4849,14 +5304,46 @@ effect = "deny"
         dry_run: bool,
         fail_names: &[&str],
     ) -> IntegrationRolloutHarness {
+        run_integration_rollout_configured(
+            declarations,
+            hostname,
+            dry_run,
+            fail_names,
+            true,
+            true,
+            &[],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_integration_rollout_configured(
+        declarations: Vec<IntegrationDeclaration>,
+        hostname: &str,
+        dry_run: bool,
+        fail_names: &[&str],
+        auto_rollback: bool,
+        seed_previous: bool,
+        seeded_provider: &[(&str, &str, &str)],
+    ) -> IntegrationRolloutHarness {
         let log = Arc::new(StdMutex::new(Vec::new()));
-        let declarations_port = PinnedDeclarations::new(declarations);
         let provider = if fail_names.is_empty() {
             ScriptedProvider::new(log.clone())
         } else {
             ScriptedProvider::failing(log.clone(), fail_names)
         };
+        for (name, id, value) in seeded_provider {
+            provider.seed_record(name, id, value);
+        }
         let integration_state = RecordingIntegrationState::new();
+        if seed_previous {
+            for declaration in &declarations {
+                if declaration.apply {
+                    integration_state.seed_revisions(previous_history(declaration));
+                }
+            }
+        }
+        let declarations_port = PinnedDeclarations::new(declarations);
         let rollout_store = MemoryRolloutStore::new(None);
 
         let mut git = MockGit::new();
@@ -4890,6 +5377,7 @@ effect = "deny"
             targets: vec!["self".into()],
             strategy: RolloutStrategy::All,
             dry_run,
+            auto_rollback,
             ..Default::default()
         };
         let report = SyncReconcilerUseCase::new(ctx)
@@ -5184,5 +5672,516 @@ effect = "deny"
         );
         assert_eq!(rollout.integrations["plan-only"].planned, 1);
         assert_eq!(rollout.integrations["plan-only"].applied, 0);
+    }
+
+    #[tokio::test]
+    async fn before_hosts_failure_rolls_back_earlier_applied_nodes_and_skips_hosts() {
+        let before = inline_declaration(
+            "before-z",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let failing = inline_declaration(
+            "fail-before",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let run = run_integration_rollout_configured(
+            vec![before, failing],
+            "node-a",
+            false,
+            &["fail-before"],
+            true,
+            true,
+            &[],
+        )
+        .await;
+        assert!(!run.report.applied);
+        assert!(!run
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.starts_with("deploy:")));
+        let rollout = run.rollout.expect("failed rollout state");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Failed);
+        assert_eq!(
+            rollout.integrations["before-z"].state,
+            GitOpsIntegrationRolloutState::RolledBack
+        );
+        assert!(rollout.integrations["before-z"]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("rolled back from aaa to previous")));
+        assert_eq!(
+            rollout.integrations["fail-before"].state,
+            GitOpsIntegrationRolloutState::Failed
+        );
+        assert_eq!(
+            run.provider.value("before-z", "item-before-z"),
+            Some(serde_json::json!("before-z-previous"))
+        );
+        let history = run.integration_state.revisions("before-z").unwrap();
+        assert_eq!(history.entries.len(), 1);
+        assert_eq!(history.entries[0].revision, "previous");
+    }
+
+    #[tokio::test]
+    async fn after_hosts_failure_rolls_back_before_and_earlier_after_nodes() {
+        let before = inline_declaration(
+            "before",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let after_z = inline_declaration(
+            "after-z",
+            IntegrationOrder::AfterHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let failing = inline_declaration(
+            "fail-after",
+            IntegrationOrder::AfterHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let run = run_integration_rollout_configured(
+            vec![before, after_z, failing],
+            "node-a",
+            false,
+            &["fail-after"],
+            true,
+            true,
+            &[],
+        )
+        .await;
+        assert!(!run.report.applied);
+        assert!(run
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry == "deploy:self"));
+        let rollout = run.rollout.expect("failed rollout state");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Failed);
+        assert_eq!(
+            rollout.integrations["before"].state,
+            GitOpsIntegrationRolloutState::RolledBack
+        );
+        assert_eq!(
+            rollout.integrations["after-z"].state,
+            GitOpsIntegrationRolloutState::RolledBack
+        );
+        assert_eq!(
+            rollout.integrations["fail-after"].state,
+            GitOpsIntegrationRolloutState::Failed
+        );
+        assert_eq!(
+            run.provider.value("before", "item-before"),
+            Some(serde_json::json!("before-previous"))
+        );
+        assert_eq!(
+            run.provider.value("after-z", "item-after-z"),
+            Some(serde_json::json!("after-z-previous"))
+        );
+        let log = run.log.lock().unwrap().clone();
+        let last_before = log
+            .iter()
+            .rposition(|entry| entry == "open:before")
+            .unwrap();
+        let last_after = log
+            .iter()
+            .rposition(|entry| entry == "open:after-z")
+            .unwrap();
+        assert!(
+            last_after < last_before,
+            "rollback runs after-nodes before before-nodes: {log:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_rollback_false_records_not_attempted_and_keeps_applied_state() {
+        let before = inline_declaration(
+            "before-z",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let failing = inline_declaration(
+            "fail-before",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let run = run_integration_rollout_configured(
+            vec![before, failing],
+            "node-a",
+            false,
+            &["fail-before"],
+            false,
+            true,
+            &[],
+        )
+        .await;
+        let rollout = run.rollout.expect("failed rollout state");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Failed);
+        assert_eq!(
+            rollout.integrations["before-z"].state,
+            GitOpsIntegrationRolloutState::Succeeded
+        );
+        assert!(rollout.integrations["before-z"]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("auto_rollback=false")));
+        assert!(run
+            .report
+            .error
+            .as_deref()
+            .is_some_and(|detail| detail.contains("auto_rollback=false")));
+        assert_eq!(
+            run.provider.value("before-z", "item-before-z"),
+            Some(serde_json::json!("before-z"))
+        );
+        assert_eq!(
+            run.integration_state
+                .revisions("before-z")
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_only_node_is_not_rolled_back_on_later_failure() {
+        let plan_only = inline_declaration(
+            "a-plan-only",
+            IntegrationOrder::BeforeHosts,
+            false,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let failing = inline_declaration(
+            "fail-before",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        );
+        let run = run_integration_rollout_configured(
+            vec![plan_only, failing],
+            "node-a",
+            false,
+            &["fail-before"],
+            true,
+            false,
+            &[("a-plan-only", "item-a-plan-only", "a-plan-only")],
+        )
+        .await;
+        let rollout = run.rollout.expect("failed rollout state");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Failed);
+        assert_eq!(
+            rollout.integrations["a-plan-only"].state,
+            GitOpsIntegrationRolloutState::Succeeded
+        );
+        assert!(rollout.integrations["a-plan-only"]
+            .detail
+            .as_deref()
+            .is_none_or(|detail| !detail.contains("rolled back")));
+    }
+
+    fn rollback_state() -> SyncState {
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        state.record_success("bbb");
+        state
+    }
+
+    #[tokio::test]
+    async fn sync_rollback_targets_previous_verified_revision_and_pops_history() {
+        let state = rollback_state();
+        let saved = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_writer = saved.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_writer.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+        let mut git = MockGit::new();
+        git.expect_is_dirty().times(0);
+        git.expect_local_head().times(0);
+        git.expect_remote_head().times(0);
+        git.expect_fetch().times(0);
+        git.expect_fast_forward().times(0);
+        git.expect_is_ancestor()
+            .times(1)
+            .withf(|_, ancestor, descendant| ancestor == "aaa" && descendant == "aaa")
+            .returning(|_, _, _| Ok(true));
+        git.expect_verify_signature().times(0);
+        let evaluator = Arc::new(TargetSourceEvaluator {
+            source_path: PathBuf::from("/nix/store/target-source"),
+            closure: PathBuf::from("/nix/store/target-closure"),
+            revisions: Arc::new(StdMutex::new(Vec::new())),
+            closure_paths: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let mut deployer = MockDeployer::new();
+        deployer.expect_check_reachability().returning(|_| Ok(true));
+        deployer
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/current-closure"))));
+        deployer
+            .expect_deploy_and_activate()
+            .times(1)
+            .withf(|host, closure, action, _| {
+                host.name == "self"
+                    && closure == Path::new("/nix/store/target-closure")
+                    && action == "switch"
+            })
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+        let ctx = Arc::new(
+            AppContext::new(
+                evaluator.clone(),
+                Arc::new(deployer),
+                Arc::new(MockDeployer::new()),
+            )
+            .with_git_port(Arc::new(git))
+            .with_sync_state(Arc::new(store)),
+        );
+        let options = SyncOptions {
+            targets: vec!["self".into()],
+            strategy: RolloutStrategy::All,
+            ..Default::default()
+        };
+        let report = SyncReconcilerUseCase::new(ctx)
+            .with_mode(ReconcileMode::Rollback)
+            .reconcile_once(Path::new("/repo"), &options, || async {
+                Ok(vec![HostEntity::new("self", "self", true)])
+            })
+            .await
+            .unwrap();
+        assert!(report.applied, "{report:?}");
+        assert!(report.verified, "{report:?}");
+        assert_eq!(report.revision, "aaa");
+        assert_eq!(report.previous_revision.as_deref(), Some("bbb"));
+        let plan = report.gitops_plan.as_ref().unwrap();
+        assert_eq!(plan.revision, "aaa");
+        assert_eq!(plan.source.revision, "aaa");
+        assert_eq!(plan.source.source_path, "/nix/store/target-source");
+        assert_eq!(evaluator.revisions.lock().unwrap().as_slice(), &["aaa"]);
+        let stored = saved.lock().unwrap().clone().expect("saved state");
+        assert_eq!(stored.verified_history, vec!["aaa".to_string()]);
+        assert_eq!(stored.last_verified_rev.as_deref(), Some("aaa"));
+        assert_eq!(stored.last_applied_rev.as_deref(), Some("aaa"));
+    }
+
+    #[tokio::test]
+    async fn sync_rollback_refuses_without_a_previous_verified_revision() {
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("bbb");
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().times(0);
+        let mut git = MockGit::new();
+        git.expect_is_dirty().times(0);
+        git.expect_local_head().times(0);
+        git.expect_remote_head().times(0);
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(MockEvaluator::new()),
+                Arc::new(MockDeployer::new()),
+                Arc::new(MockDeployer::new()),
+            )
+            .with_git_port(Arc::new(git))
+            .with_sync_state(Arc::new(store)),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .with_mode(ReconcileMode::Rollback)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![host()])
+            })
+            .await
+            .unwrap();
+        assert!(!report.applied);
+        assert!(report
+            .refused
+            .as_deref()
+            .is_some_and(|reason| reason.contains("no previous verified revision")));
+    }
+
+    #[tokio::test]
+    async fn sync_rollback_refuses_an_unavailable_target_revision() {
+        let state = rollback_state();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().times(0);
+        let mut git = MockGit::new();
+        git.expect_is_dirty().times(0);
+        git.expect_remote_head().times(0);
+        git.expect_is_ancestor()
+            .times(1)
+            .withf(|_, ancestor, descendant| ancestor == "aaa" && descendant == "aaa")
+            .returning(|_, _, _| Ok(false));
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(MockEvaluator::new()),
+                Arc::new(MockDeployer::new()),
+                Arc::new(MockDeployer::new()),
+            )
+            .with_git_port(Arc::new(git))
+            .with_sync_state(Arc::new(store)),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .with_mode(ReconcileMode::Rollback)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![host()])
+            })
+            .await
+            .unwrap();
+        assert!(!report.applied);
+        assert!(report
+            .refused
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not available")));
+    }
+
+    #[tokio::test]
+    async fn sync_rollback_honors_signature_policy() {
+        let state = rollback_state();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().times(0);
+        let mut git = MockGit::new();
+        git.expect_is_dirty().times(0);
+        git.expect_remote_head().times(0);
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_verify_signature()
+            .times(1)
+            .withf(|_, revision| revision == "aaa")
+            .returning(|_, _| Ok(false));
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(MockEvaluator::new()),
+                Arc::new(MockDeployer::new()),
+                Arc::new(MockDeployer::new()),
+            )
+            .with_git_port(Arc::new(git))
+            .with_sync_state(Arc::new(store)),
+        );
+        let mut options = options();
+        options.require_signature = true;
+        let report = SyncReconcilerUseCase::new(ctx)
+            .with_mode(ReconcileMode::Rollback)
+            .reconcile_once(Path::new("/repo"), &options, || async { Ok(vec![host()]) })
+            .await
+            .unwrap();
+        assert!(!report.applied);
+        assert!(report
+            .refused
+            .as_deref()
+            .is_some_and(|reason| reason.contains("verified signature")));
+    }
+
+    #[tokio::test]
+    async fn sync_rollback_preview_pins_integration_nodes_at_target_revision() {
+        let state = rollback_state();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().times(0);
+        let mut git = MockGit::new();
+        git.expect_is_dirty().times(0);
+        git.expect_local_head().times(0);
+        git.expect_remote_head().times(0);
+        git.expect_fetch().times(0);
+        git.expect_fast_forward().times(0);
+        git.expect_is_ancestor().returning(|_, _, _| Ok(true));
+        git.expect_verify_signature().times(0);
+        let evaluator = Arc::new(TargetSourceEvaluator {
+            source_path: PathBuf::from("/nix/store/target-source"),
+            closure: PathBuf::from("/nix/store/target-closure"),
+            revisions: Arc::new(StdMutex::new(Vec::new())),
+            closure_paths: Arc::new(StdMutex::new(Vec::new())),
+        });
+        let declarations = PinnedDeclarations::new(vec![inline_declaration(
+            "before",
+            IntegrationOrder::BeforeHosts,
+            true,
+            IntegrationFailurePolicy::Abort,
+            None,
+            &[],
+        )]);
+        let mut deployer = MockDeployer::new();
+        deployer.expect_check_reachability().returning(|_| Ok(true));
+        deployer
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/current-closure"))));
+        deployer.expect_deploy_and_activate().times(0);
+        let ctx = Arc::new(
+            AppContext::new(
+                evaluator.clone(),
+                Arc::new(deployer),
+                Arc::new(MockDeployer::new()),
+            )
+            .with_git_port(Arc::new(git))
+            .with_sync_state(Arc::new(store))
+            .with_integration_declarations(declarations.clone()),
+        );
+        let mut options = options();
+        options.dry_run = true;
+        let report = SyncReconcilerUseCase::new(ctx)
+            .with_mode(ReconcileMode::Rollback)
+            .reconcile_once(Path::new("/repo"), &options, || async {
+                Ok(vec![HostEntity::new("self", "self", true)])
+            })
+            .await
+            .unwrap();
+        assert!(report.refused.is_none(), "{report:?}");
+        assert!(!report.applied);
+        let plan = report.gitops_plan.as_ref().unwrap();
+        assert_eq!(plan.revision, "aaa");
+        assert_eq!(plan.source.revision, "aaa");
+        assert_eq!(plan.integrations.len(), 1);
+        assert_eq!(plan.integrations[0].name, "before");
+        assert_eq!(plan.integrations[0].revision, "aaa");
+        assert_eq!(
+            declarations.paths(),
+            vec![PathBuf::from("/nix/store/target-source")]
+        );
+        let preview = report.integrations.get("before").unwrap();
+        assert_eq!(preview.state, GitOpsIntegrationRolloutState::Skipped);
+        assert_eq!(preview.revision, "aaa");
+        assert!(preview
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("preview")));
     }
 }

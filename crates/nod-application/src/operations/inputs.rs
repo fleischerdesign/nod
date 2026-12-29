@@ -133,6 +133,10 @@ pub struct SyncRunInput {
     /// Require the canary host to be healthy before promoting remaining waves.
     #[serde(default)]
     pub require_canary_healthy: bool,
+    /// Preview `sync_rollback` without converging; ignored by `sync_plan` and
+    /// `sync_apply` (they already choose preview/apply explicitly).
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 impl SyncRunInput {

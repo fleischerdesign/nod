@@ -302,6 +302,22 @@ define_catalog! {
         input_schema: || schema_of::<SyncRunInput>(),
         output_schema: || envelope_schema::<SyncReport>(),
     }, handler: crate::operations::sync::sync_apply, input: SyncRunInput, output: SyncReport;
+    SyncRollback => "sync_rollback", {
+        approval: ApprovalTargetPolicy::plan_required(),
+        title: "Sync rollback",
+        description: "Converge hosts and rollout-coupled integrations to the previous verified revision.",
+        group: CapabilityGroup::Sync,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::Required,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: true,
+        mcp_exposed: true,
+        required_node_capabilities: &["git.sync", "exec.eval", "exec.build", "exec.activate", "exec.health"],
+        input_schema: || schema_of::<SyncRunInput>(),
+        output_schema: || envelope_schema::<SyncReport>(),
+    }, handler: crate::operations::sync::sync_rollback, input: SyncRunInput, output: SyncReport;
     DaemonStatus => "daemon_status", {
         approval: ApprovalTargetPolicy::unsupported(),
         title: "Daemon status",
@@ -1792,14 +1808,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 59);
+        assert_eq!(entries.len(), 60);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 59);
+        assert_eq!(unique.len(), 60);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -1835,7 +1851,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            58
+            59
         );
     }
 
@@ -1934,6 +1950,7 @@ mod tests {
                 CapabilityId::RollbackApply,
                 CapabilityId::SyncPlan,
                 CapabilityId::SyncApply,
+                CapabilityId::SyncRollback,
                 CapabilityId::IntegrationPlan,
                 CapabilityId::IntegrationApply,
                 CapabilityId::StorePull,

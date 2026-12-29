@@ -62,11 +62,12 @@ impl SyncStatusUseCase {
         };
         // An unreadable state is reported, not fatal: the revisions are still
         // useful, and a status command that dies on a file mode helps nobody.
-        let (state, state_error) = match state_store.load().await {
+        let (mut state, state_error) = match state_store.load().await {
             Ok(Some(state)) => (state, None),
             Ok(None) => (fresh(), None),
             Err(error) => (fresh(), Some(error.to_string())),
         };
+        state.normalize_verified_history();
 
         let local_revision = git.local_head(flake_path).await?;
         let remote_revision = if offline {
@@ -192,6 +193,7 @@ impl SyncStatusUseCase {
             applied_revision: state.last_applied_rev,
             verified_revision: state.last_verified_rev,
             verified_at: from_unix_secs_opt(state.verified_at),
+            verified_history: state.verified_history,
             behind,
             backoff_secs,
             observed_at: from_unix_secs_opt(state.saved_at),

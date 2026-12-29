@@ -4492,6 +4492,23 @@ mod tests {
             Ok(())
         }
 
+        fn load_revisions(
+            &self,
+            _state_dir: &Path,
+            _integration: &str,
+        ) -> Result<Option<nod_domain::integration_revision::IntegrationRevisionHistory>, NodError>
+        {
+            Ok(None)
+        }
+
+        fn save_revisions(
+            &self,
+            _state_dir: &Path,
+            _history: &nod_domain::integration_revision::IntegrationRevisionHistory,
+        ) -> Result<(), NodError> {
+            Ok(())
+        }
+
         fn acquire_lock(&self, _state_dir: &Path, provider: &str) -> Result<LockGuard, NodError> {
             if self.lock_fail.load(Ordering::SeqCst) {
                 return Err(NodError::config(format!("provider `{provider}` is locked")));

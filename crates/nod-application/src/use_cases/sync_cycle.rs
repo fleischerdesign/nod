@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::context::AppContext;
 use crate::selection::{HostSelection, TargetSelection};
-use crate::use_cases::sync_reconciler::SyncReconcilerUseCase;
+use crate::use_cases::sync_reconciler::{ReconcileMode, SyncReconcilerUseCase};
 use nod_domain::actor::Actor;
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::control::TriggerKind;
@@ -74,6 +74,30 @@ pub async fn cycle_with_authorization(
     cycle_id: Option<CycleId>,
     authorization: Option<SyncAuthorization>,
 ) -> Result<SyncReport, NodError> {
+    cycle_with_authorization_and_mode(
+        ctx,
+        flake_path,
+        options,
+        trigger,
+        cycle_id,
+        authorization,
+        ReconcileMode::Normal,
+    )
+    .await
+}
+
+/// Runs one cycle with an explicit reconciliation mode (normal tracking or
+/// rollback convergence).
+#[allow(clippy::too_many_arguments)]
+pub async fn cycle_with_authorization_and_mode(
+    ctx: &Arc<AppContext>,
+    flake_path: &Path,
+    options: &SyncOptions,
+    trigger: TriggerKind,
+    cycle_id: Option<CycleId>,
+    authorization: Option<SyncAuthorization>,
+    mode: ReconcileMode,
+) -> Result<SyncReport, NodError> {
     let mut options = options.clone();
     options.normalize_scope()?;
     let options = &options;
@@ -82,7 +106,7 @@ pub async fn cycle_with_authorization(
     let selection_ctx = ctx.clone();
     let selection_options = options.clone();
 
-    let mut use_case = SyncReconcilerUseCase::new(ctx.clone());
+    let mut use_case = SyncReconcilerUseCase::new(ctx.clone()).with_mode(mode);
     if let Some(authorization) = authorization {
         use_case = use_case.with_authorization(authorization);
     }
@@ -211,6 +235,17 @@ pub async fn record_sync_audit(
     report: &SyncReport,
     duration_ms: Option<u64>,
 ) -> Result<(), NodError> {
+    record_sync_audit_with_operation(app, report, duration_ms, AuditOperation::sync()).await
+}
+
+/// Like [`record_sync_audit`] with an explicit audit operation (rollback uses
+/// the rollback operation).
+pub async fn record_sync_audit_with_operation(
+    app: &AppContext,
+    report: &SyncReport,
+    duration_ms: Option<u64>,
+    operation: AuditOperation,
+) -> Result<(), NodError> {
     let Ok(store) = app.audit_store() else {
         return Ok(());
     };
@@ -226,7 +261,7 @@ pub async fn record_sync_audit(
             SyncHostResult::Unreachable => "unreachable",
             SyncHostResult::Skipped => "skipped",
         };
-        let mut entry = AuditEntry::new(&host.host, AuditOperation::sync(), outcome)
+        let mut entry = AuditEntry::new(&host.host, operation.clone(), outcome)
             .with_revision(report.revision.clone())
             .with_actor(app.actor())
             .with_run_id(Some(run_id.clone()));

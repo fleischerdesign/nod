@@ -11,7 +11,9 @@ use crate::contract::ApiError;
 use crate::governance::policy_hosts;
 use crate::operations::{discover_hosts, validate_scope, OperationsContext};
 use crate::use_cases::sync_cycle::{self, SyncAuthorization};
+use crate::use_cases::sync_reconciler::ReconcileMode;
 use crate::use_cases::sync_status::SyncStatusUseCase;
+use nod_domain::audit::AuditOperation;
 use nod_domain::control::TriggerKind;
 use nod_domain::errors::NodError;
 use nod_domain::permit::PullPermitStatus;
@@ -126,6 +128,41 @@ pub async fn sync_apply(
     finish_sync(report, error)
 }
 
+/// Converges hosts and rollout-coupled integrations to the previous verified
+/// revision. With `dry_run` set in the input it only computes the rollback
+/// plan and hash.
+pub async fn sync_rollback(
+    ctx: &OperationsContext,
+    input: SyncRunInput,
+) -> Result<SyncReport, ApiError> {
+    let dry_run = input.dry_run;
+    let (report, error) = sync_rollback_inner(ctx, input, dry_run, false).await?;
+    finish_sync(report, error)
+}
+
+/// Runs one rollback convergence cycle and returns the report plus an optional
+/// failure error so a human renderer can still display the report.
+pub async fn sync_rollback_inner(
+    ctx: &OperationsContext,
+    input: SyncRunInput,
+    dry_run: bool,
+    plan: bool,
+) -> Result<(SyncReport, Option<ApiError>), ApiError> {
+    validate_scope(ScopeRequirement::Required, &input.scope)?;
+    let mut options = input.to_sync_options(ctx.sync_defaults())?;
+    options.verbose = ctx.verbose();
+    run_options_inner_mode(
+        ctx,
+        options,
+        dry_run,
+        plan,
+        input.plan_hash.clone(),
+        input.approval_id.clone(),
+        ReconcileMode::Rollback,
+    )
+    .await
+}
+
 /// Runs one cycle and returns the report plus an optional failure error so a
 /// human renderer can still display the report.
 pub async fn sync_run_inner(
@@ -162,11 +199,53 @@ pub async fn run_options_inner(
 /// Runs one cycle with optional plan-hash and approval inputs.
 pub async fn run_options_inner_with(
     ctx: &OperationsContext,
+    options: SyncOptions,
+    dry_run: bool,
+    plan: bool,
+    plan_hash: Option<String>,
+    approval_id: Option<String>,
+) -> Result<(SyncReport, Option<ApiError>), ApiError> {
+    run_options_inner_mode(
+        ctx,
+        options,
+        dry_run,
+        plan,
+        plan_hash,
+        approval_id,
+        ReconcileMode::Normal,
+    )
+    .await
+}
+
+/// Runs a CLI-built rollback cycle with optional plan hash and approval.
+pub async fn run_rollback_options_with(
+    ctx: &OperationsContext,
+    options: SyncOptions,
+    dry_run: bool,
+    plan_hash: Option<String>,
+    approval_id: Option<String>,
+) -> Result<(SyncReport, Option<ApiError>), ApiError> {
+    run_options_inner_mode(
+        ctx,
+        options,
+        dry_run,
+        false,
+        plan_hash,
+        approval_id,
+        ReconcileMode::Rollback,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_options_inner_mode(
+    ctx: &OperationsContext,
     mut options: SyncOptions,
     dry_run: bool,
     plan: bool,
     plan_hash: Option<String>,
     approval_id: Option<String>,
+    mode: ReconcileMode,
 ) -> Result<(SyncReport, Option<ApiError>), ApiError> {
     let app = ctx.app()?;
     options.json = false;
@@ -201,18 +280,29 @@ pub async fn run_options_inner_with(
         plan_hash,
         approval_id,
     };
-    let report = sync_cycle::cycle_with_authorization(
+    let report = sync_cycle::cycle_with_authorization_and_mode(
         &app,
         ctx.flake_path(),
         &options,
         TriggerKind::Manual,
         None,
         Some(authorization),
+        mode,
     )
     .await
     .map_err(map_selection_error)?;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let audit_result = record_sync_audit(&app, &report, Some(duration_ms)).await;
+    let audit_result = if mode == ReconcileMode::Rollback {
+        sync_cycle::record_sync_audit_with_operation(
+            &app,
+            &report,
+            Some(duration_ms),
+            AuditOperation::rollback(),
+        )
+        .await
+    } else {
+        record_sync_audit(&app, &report, Some(duration_ms)).await
+    };
     let audit_error = if dry_run || plan {
         if let Err(error) = audit_result {
             tracing::warn!(%error, "failed to record preview audit entry");
@@ -558,6 +648,20 @@ mod operation_tests {
         .unwrap();
         assert_eq!(status.remote_revision.as_deref(), Some("def"));
         assert_eq!(status.behind, Some(true));
+    }
+
+    #[tokio::test]
+    async fn sync_rollback_requires_a_scope() {
+        let error = sync_rollback_inner(
+            &OperationsContext::bare("/repo"),
+            SyncRunInput::default(),
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, "scope.required");
+        assert_eq!(error.exit_code(), 2);
     }
 
     #[tokio::test]

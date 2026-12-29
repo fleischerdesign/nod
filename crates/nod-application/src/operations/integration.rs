@@ -12,7 +12,10 @@ use crate::contract::ApiError;
 use crate::observability::OperationEvents;
 use crate::operations::OperationsContext;
 use crate::provider_settings::validate_settings;
-use crate::use_cases::integration_execution::{local_snapshot_revision, resolve_declarations};
+use crate::use_cases::integration_execution::{
+    is_verified_apply, local_snapshot_revision, record_verified_revision, resolve_declarations,
+    resolved_from_verified_revision,
+};
 use crate::use_cases::reconcile::{self, ReconcileGuard, ReconcileOptions};
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::errors::NodError;
@@ -344,8 +347,29 @@ pub struct IntegrationRollbackOutput {
     pub integration: String,
     /// Provider adapter implementation version.
     pub version: String,
-    /// Changes restored.
+    /// Revision the rollback started from, when history is available.
+    #[serde(default)]
+    pub from_revision: Option<String>,
+    /// Revision the rollback converged to, when history is available.
+    #[serde(default)]
+    pub to_revision: Option<String>,
+    /// Plan hash of the convergence run, when a plan was produced.
+    #[serde(default)]
+    pub plan_hash: String,
+    /// Changes restored (legacy plan fallback) or applied (convergence).
     pub restored: usize,
+    /// Changes the convergence run proposed.
+    #[serde(default)]
+    pub planned: usize,
+    /// Changes the policy approved.
+    #[serde(default)]
+    pub approved: usize,
+    /// Changes applied by the convergence run.
+    #[serde(default)]
+    pub applied: usize,
+    /// Desired resources verified after convergence.
+    #[serde(default)]
+    pub verified: usize,
     /// Refusals with reasons.
     pub refused: Vec<String>,
     /// Failed changes with reasons.
@@ -585,12 +609,20 @@ async fn reconcile_integration_inner(
         .integration
         .as_deref()
         .and_then(|name| declarations.iter().find(|entry| entry.name == name));
-    let revision = if declarations.is_empty() {
+    let resolved = if declarations.is_empty() {
+        Vec::new()
+    } else {
+        resolve_declarations(declarations_port.as_ref(), declarations.clone())?
+    };
+    let revision = if resolved.is_empty() {
         String::new()
     } else {
-        let resolved = resolve_declarations(declarations_port.as_ref(), declarations.clone())?;
         local_snapshot_revision(&resolved)
     };
+    let resolved_configured = request
+        .integration
+        .as_deref()
+        .and_then(|name| resolved.iter().find(|entry| entry.name == name));
     if !request.rollback {
         if let Some(name) = request.integration.as_deref() {
             if configured.is_none() {
@@ -601,49 +633,7 @@ async fn reconcile_integration_inner(
         }
     }
 
-    let command_path = request
-        .command
-        .clone()
-        .or_else(|| configured.map(|entry| entry.command.clone()))
-        .ok_or_else(|| {
-            ApiError::config("pass an integration name declared in the config, or --command <path>")
-        })?;
-
-    let _lock = match request.integration.as_deref() {
-        Some(name) => Some(state_port.acquire_lock(&request.state_dir, name)?),
-        None => None,
-    };
-
-    let settings = match &request.settings {
-        Some(path) => read_json(app.input_files()?.as_ref(), path)?,
-        None => configured
-            .map(|entry| entry.settings_or_empty())
-            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
-    };
-
-    let policy = configured
-        .map(|entry| entry.policy.clone())
-        .unwrap_or_default()
-        .narrowed(&request.protect, request.max_deletions);
-
-    let environment = {
-        let mut names = configured
-            .map(|entry| entry.env.clone())
-            .unwrap_or_default();
-        for name in &request.env {
-            if !names.contains(name) {
-                names.push(name.clone());
-            }
-        }
-        names
-    };
-
-    let env_files = configured
-        .map(|entry| entry.env_files.clone())
-        .unwrap_or_default();
-    let timeout = Duration::from_secs(configured.map(|entry| entry.timeout_secs).unwrap_or(60));
     let started = Instant::now();
-
     if request.rollback {
         if request.plan_hash.is_some() {
             return Err(ApiError::plan_unsupported(
@@ -668,6 +658,175 @@ async fn reconcile_integration_inner(
         let name = request.integration.as_deref().ok_or_else(|| {
             ApiError::config("--rollback needs an integration name to find its plan")
         })?;
+        let history = state_port.load_revisions(&request.state_dir, name)?;
+        if let Some(mut history) = history.filter(|history| !history.entries.is_empty()) {
+            let Some(target) = history.rollback_target() else {
+                return Err(ApiError::config(format!(
+                    "no previous verified declaration for integration `{name}`"
+                )));
+            };
+            let from_revision = history.active().map(|entry| entry.revision.clone());
+            let to_revision = target.revision.clone();
+            let mut target_entry = resolved_from_verified_revision(name, target);
+            for env_name in &request.env {
+                if !target_entry.env.contains(env_name) {
+                    target_entry.env.push(env_name.clone());
+                }
+            }
+            let _lock = state_port.acquire_lock(&request.state_dir, name)?;
+            let provider_factory = app.provider_factory()?;
+            let mut ownership = state_port.load_ownership(&request.state_dir, name)?;
+            ownership.integration = name.to_string();
+            let sink = PortOwnershipSink {
+                state: state_port.as_ref(),
+                state_dir: &request.state_dir,
+            };
+            let desired = target_entry
+                .desired
+                .as_ref()
+                .expect("verified history snapshots carry desired state");
+            let report = reconcile::execute_guarded_with_observer_and_env_files(
+                provider_factory.as_ref(),
+                &target_entry.command,
+                &target_entry.settings,
+                desired,
+                &ownership,
+                &sink,
+                ReconcileOptions { apply: true },
+                &target_entry.policy,
+                &target_entry.env,
+                &target_entry.env_files,
+                Duration::from_secs(target_entry.timeout_secs),
+                None,
+                None,
+            )
+            .await?;
+            let complete = is_verified_apply(true, &report);
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let detail = if !report.failed.is_empty() {
+                Some(report.failed.join("; "))
+            } else if !report.refused.is_empty() {
+                Some(report.refused.join("; "))
+            } else if !complete {
+                Some(format!(
+                    "rollback verified {}/{} desired resources",
+                    report.verified, report.desired
+                ))
+            } else {
+                None
+            };
+            if complete {
+                let mut saved = report.ownership.clone();
+                saved.integration = name.to_string();
+                state_port.save_ownership(&request.state_dir, &saved)?;
+                if report.inverse.is_empty() {
+                    state_port.clear_plan(&request.state_dir, name)?;
+                } else {
+                    state_port.save_plan(
+                        &request.state_dir,
+                        &RollbackPlan {
+                            integration: name.to_string(),
+                            applied_at: now_secs(),
+                            changes: report.inverse.clone(),
+                            revision: Some(to_revision.clone()),
+                        },
+                    )?;
+                }
+                if !history.truncate_to(&to_revision) {
+                    return Err(ApiError::config(format!(
+                        "revision `{to_revision}` disappeared from integration `{name}` history"
+                    )));
+                }
+                state_port.save_revisions(&request.state_dir, &history)?;
+            }
+            let outcome = if complete {
+                "rolled-back"
+            } else if !report.refused.is_empty() {
+                "rollback-refused"
+            } else {
+                "rollback-failed"
+            };
+            let mut entry = AuditEntry::new(name, AuditOperation::reconcile(), outcome)
+                .with_duration_ms(duration_ms)
+                .with_actor(Some(ctx.actor()))
+                .with_run_id(Some(run_id.clone()));
+            if !to_revision.is_empty() {
+                entry = entry.with_revision(to_revision.clone());
+            }
+            if !report.plan_hash.is_empty() {
+                entry = entry.with_plan_hash(&report.plan_hash);
+            }
+            if let Some(detail) = &detail {
+                entry = entry.with_detail(detail.clone());
+            }
+            super::audit::record_strict(ctx, entry).await?;
+            let output = IntegrationRollbackOutput {
+                integration: name.to_string(),
+                version: report.version.clone(),
+                from_revision,
+                to_revision: Some(to_revision),
+                plan_hash: report.plan_hash.clone(),
+                restored: report.applied,
+                planned: report.planned,
+                approved: report.approved.len(),
+                applied: report.applied,
+                verified: report.verified,
+                refused: report.refused.clone(),
+                failed: report.failed.clone(),
+            };
+            if complete {
+                return Ok((IntegrationCommandOutput::Rollback(output), None));
+            }
+            let error = if !report.refused.is_empty() {
+                NodError::refused(detail.unwrap_or_else(|| "rollback refused".to_string()))
+            } else {
+                NodError::provider(
+                    detail.unwrap_or_else(|| "rollback failed verification".to_string()),
+                )
+            };
+            return Ok((
+                IntegrationCommandOutput::Rollback(output),
+                Some(ApiError::from(error)),
+            ));
+        }
+
+        // Legacy inverse-plan fallback for pre-B2 state with no previous
+        // verified declaration snapshot.
+        let command_path = request
+            .command
+            .clone()
+            .or_else(|| configured.map(|entry| entry.command.clone()))
+            .ok_or_else(|| {
+                ApiError::config(
+                    "pass an integration name declared in the config, or --command <path>",
+                )
+            })?;
+        let settings = match &request.settings {
+            Some(path) => read_json(app.input_files()?.as_ref(), path)?,
+            None => configured
+                .map(|entry| entry.settings_or_empty())
+                .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
+        };
+        let policy = configured
+            .map(|entry| entry.policy.clone())
+            .unwrap_or_default()
+            .narrowed(&request.protect, request.max_deletions);
+        let environment = {
+            let mut names = configured
+                .map(|entry| entry.env.clone())
+                .unwrap_or_default();
+            for env_name in &request.env {
+                if !names.contains(env_name) {
+                    names.push(env_name.clone());
+                }
+            }
+            names
+        };
+        let env_files = configured
+            .map(|entry| entry.env_files.clone())
+            .unwrap_or_default();
+        let timeout = Duration::from_secs(configured.map(|entry| entry.timeout_secs).unwrap_or(60));
+        let _lock = state_port.acquire_lock(&request.state_dir, name)?;
         let plan = state_port
             .load_plan(&request.state_dir, name)?
             .ok_or_else(|| {
@@ -718,13 +877,62 @@ async fn reconcile_integration_inner(
             IntegrationCommandOutput::Rollback(IntegrationRollbackOutput {
                 integration: name.to_string(),
                 version: report.version,
+                from_revision: None,
+                to_revision: None,
+                plan_hash: String::new(),
                 restored: report.restored,
+                planned: 0,
+                approved: 0,
+                applied: report.restored,
+                verified: 0,
                 refused: report.refused,
                 failed: report.failed,
             }),
             None,
         ));
     }
+
+    let command_path = request
+        .command
+        .clone()
+        .or_else(|| configured.map(|entry| entry.command.clone()))
+        .ok_or_else(|| {
+            ApiError::config("pass an integration name declared in the config, or --command <path>")
+        })?;
+
+    let _lock = match request.integration.as_deref() {
+        Some(name) => Some(state_port.acquire_lock(&request.state_dir, name)?),
+        None => None,
+    };
+
+    let settings = match &request.settings {
+        Some(path) => read_json(app.input_files()?.as_ref(), path)?,
+        None => configured
+            .map(|entry| entry.settings_or_empty())
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
+    };
+
+    let policy = configured
+        .map(|entry| entry.policy.clone())
+        .unwrap_or_default()
+        .narrowed(&request.protect, request.max_deletions);
+
+    let environment = {
+        let mut names = configured
+            .map(|entry| entry.env.clone())
+            .unwrap_or_default();
+        for name in &request.env {
+            if !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+        names
+    };
+
+    let env_files = configured
+        .map(|entry| entry.env_files.clone())
+        .unwrap_or_default();
+    let timeout = Duration::from_secs(configured.map(|entry| entry.timeout_secs).unwrap_or(60));
 
     let desired = match &request.desired {
         Some(path) => {
@@ -812,6 +1020,17 @@ async fn reconcile_integration_inner(
                 revision: (!revision.is_empty()).then(|| revision.clone()),
             },
         )?;
+    }
+    if request.apply && is_verified_apply(true, &report) && !revision.is_empty() {
+        if let Some(entry) = resolved_configured {
+            record_verified_revision(
+                state_port.as_ref(),
+                &request.state_dir,
+                entry,
+                &revision,
+                now_secs(),
+            )?;
+        }
     }
 
     let outcome = if !report.refused.is_empty() {
@@ -1137,6 +1356,21 @@ mod tests {
             Ok(None)
         }
         fn clear_plan(&self, _: &Path, _: &str) -> Result<(), NodError> {
+            Ok(())
+        }
+        fn load_revisions(
+            &self,
+            _: &Path,
+            _: &str,
+        ) -> Result<Option<nod_domain::integration_revision::IntegrationRevisionHistory>, NodError>
+        {
+            Ok(None)
+        }
+        fn save_revisions(
+            &self,
+            _: &Path,
+            _: &nod_domain::integration_revision::IntegrationRevisionHistory,
+        ) -> Result<(), NodError> {
             Ok(())
         }
         fn acquire_lock(&self, _: &Path, _: &str) -> Result<LockGuard, NodError> {

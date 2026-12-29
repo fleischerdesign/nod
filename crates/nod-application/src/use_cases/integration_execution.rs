@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::context::AppContext;
-use crate::use_cases::reconcile::{self, ReconcileOptions};
+use crate::use_cases::reconcile::{self, ReconcileOptions, ReconcileReport};
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::control::IntegrationRunOutcome;
 use nod_domain::desired::Desired;
 use nod_domain::errors::NodError;
 use nod_domain::event::RunId;
 use nod_domain::governance::plan_hash;
+use nod_domain::integration_revision::{IntegrationRevisionHistory, IntegrationVerifiedRevision};
 use nod_domain::ownership::{Ownership, OwnershipSink};
 use nod_domain::policy::Policy;
 use nod_domain::ports::integration_runtime::{
@@ -71,6 +72,79 @@ impl ResolvedIntegration {
     /// and declaration metadata but never environment-file contents or values.
     pub fn digest(&self) -> String {
         declaration_digest(self)
+    }
+}
+
+/// Whether a reconcile report is a successful verified applied run.
+///
+/// The predicate is deliberately explicit: the run must have requested apply,
+/// refused nothing, failed nothing, and verified every desired resource after
+/// applying. An unchanged apply run (`apply=true` with no changes) is still a
+/// verified declaration snapshot; a plan-only run is not.
+pub fn is_verified_apply(apply: bool, report: &ReconcileReport) -> bool {
+    apply
+        && report.refused.is_empty()
+        && report.failed.is_empty()
+        && report.verified == report.desired
+}
+
+/// Builds the verified declaration snapshot for `entry`.
+pub fn verified_revision_from_entry(
+    entry: &ResolvedIntegration,
+    revision: &str,
+    verified_at: u64,
+) -> Option<IntegrationVerifiedRevision> {
+    if revision.is_empty() {
+        return None;
+    }
+    let desired = entry.desired.clone()?;
+    Some(IntegrationVerifiedRevision {
+        revision: revision.to_string(),
+        verified_at,
+        command: entry.command.clone(),
+        settings: entry.settings.clone(),
+        desired,
+        apply: entry.apply,
+        interval_secs: entry.interval_secs,
+        timeout_secs: entry.timeout_secs,
+        order: entry.order,
+        env: entry.env.clone(),
+        env_files: entry.env_files.clone(),
+        policy: entry.policy.clone(),
+        depends_on: entry.depends_on.clone(),
+        failure_policy: entry.failure_policy,
+        runs_on: entry.runs_on.clone(),
+    })
+}
+
+/// Rebuilds the runtime declaration from a verified history snapshot.
+///
+/// Credential values are never part of the snapshot; the historical
+/// environment names and environment-file paths are used, and their current
+/// contents are read at execution time.
+pub fn resolved_from_verified_revision(
+    name: &str,
+    revision: &IntegrationVerifiedRevision,
+) -> ResolvedIntegration {
+    ResolvedIntegration {
+        name: name.to_string(),
+        command: revision.command.clone(),
+        settings: if revision.settings.is_null() {
+            serde_json::Value::Object(serde_json::Map::new())
+        } else {
+            revision.settings.clone()
+        },
+        desired: Some(revision.desired.clone()),
+        apply: true,
+        interval_secs: revision.interval_secs,
+        timeout_secs: revision.timeout_secs,
+        order: revision.order,
+        env: revision.env.clone(),
+        env_files: revision.env_files.clone(),
+        policy: revision.policy.clone(),
+        depends_on: revision.depends_on.clone(),
+        failure_policy: revision.failure_policy,
+        runs_on: revision.runs_on.clone(),
     }
 }
 
@@ -203,6 +277,8 @@ pub fn local_snapshot_revision(entries: &[ResolvedIntegration]) -> String {
 pub struct IntegrationRunResult {
     /// Integration name.
     pub name: String,
+    /// Provider adapter implementation version, when a provider ran.
+    pub version: String,
     /// Classified terminal outcome.
     pub outcome: IntegrationRunOutcome,
     /// Revision label the run was bound to.
@@ -211,6 +287,8 @@ pub struct IntegrationRunResult {
     pub plan_hash: String,
     /// Changes the provider proposed.
     pub changes: Vec<Change>,
+    /// Desired resource count (including derived), when a plan was produced.
+    pub desired: usize,
     /// Planned change count.
     pub planned: usize,
     /// Approved change count.
@@ -231,6 +309,8 @@ pub struct IntegrationRunResult {
     pub condition: Option<String>,
     /// Provider-provided retry delay, when any.
     pub retry_after: Option<Duration>,
+    /// Whether the run was a successful verified apply (see [`is_verified_apply`]).
+    pub verified_complete: bool,
     /// Whether a rollback plan was persisted.
     pub rollback_recorded: bool,
     /// Whether the run failed before/while opening or reconciling (schedule
@@ -249,6 +329,16 @@ impl OwnershipSink for PortOwnershipSink<'_> {
     }
 }
 
+/// How the shared executor treats verified declaration history on success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryMode {
+    /// Record a successful verified applied run as the active snapshot.
+    Record,
+    /// Make the run's revision active (truncate to it when known, otherwise
+    /// record it) without pushing a duplicate of an older revision.
+    Converge,
+}
+
 /// Executes one integration run through the shared lock/ownership/plan/audit
 /// pipeline.
 pub async fn execute_integration(
@@ -257,13 +347,48 @@ pub async fn execute_integration(
     state_dir: &Path,
     revision: &str,
 ) -> IntegrationRunResult {
+    execute_integration_inner(
+        ctx,
+        entry,
+        state_dir,
+        revision,
+        entry.apply,
+        HistoryMode::Record,
+    )
+    .await
+}
+
+/// Executes one rollback-convergence run against a historical declaration.
+///
+/// The target snapshot's policy (protect and deletion budget) applies
+/// unchanged. On a successful verified apply the per-integration history is
+/// converged so the target revision becomes active.
+pub async fn execute_integration_convergence(
+    ctx: &AppContext,
+    entry: &ResolvedIntegration,
+    state_dir: &Path,
+    revision: &str,
+) -> IntegrationRunResult {
+    execute_integration_inner(ctx, entry, state_dir, revision, true, HistoryMode::Converge).await
+}
+
+async fn execute_integration_inner(
+    ctx: &AppContext,
+    entry: &ResolvedIntegration,
+    state_dir: &Path,
+    revision: &str,
+    apply: bool,
+    history_mode: HistoryMode,
+) -> IntegrationRunResult {
     let failure = |error: String, condition: Option<String>, retry_after: Option<Duration>| {
         IntegrationRunResult {
             name: entry.name.clone(),
+            version: String::new(),
             outcome: IntegrationRunOutcome::Failed,
             revision: revision.to_string(),
             plan_hash: String::new(),
             changes: Vec::new(),
+            desired: 0,
             planned: 0,
             approved: 0,
             applied: 0,
@@ -274,6 +399,7 @@ pub async fn execute_integration(
             error: Some(error),
             condition,
             retry_after,
+            verified_complete: false,
             rollback_recorded: false,
             task_failed: true,
         }
@@ -300,10 +426,12 @@ pub async fn execute_integration(
             );
             return IntegrationRunResult {
                 name: entry.name.clone(),
+                version: String::new(),
                 outcome: IntegrationRunOutcome::Deferred,
                 revision: revision.to_string(),
                 plan_hash: String::new(),
                 changes: Vec::new(),
+                desired: 0,
                 planned: 0,
                 approved: 0,
                 applied: 0,
@@ -314,6 +442,7 @@ pub async fn execute_integration(
                 error: None,
                 condition: None,
                 retry_after: None,
+                verified_complete: false,
                 rollback_recorded: false,
                 task_failed: false,
             };
@@ -347,7 +476,7 @@ pub async fn execute_integration(
         desired,
         &record,
         &sink,
-        ReconcileOptions { apply: entry.apply },
+        ReconcileOptions { apply },
         &entry.policy,
         &entry.env,
         &entry.env_files,
@@ -358,7 +487,8 @@ pub async fn execute_integration(
 
     match result {
         Ok(report) => {
-            let outcome = if !report.refused.is_empty() {
+            let verified_complete = is_verified_apply(apply, &report);
+            let mut outcome = if !report.refused.is_empty() {
                 IntegrationRunOutcome::Refused
             } else if !report.failed.is_empty() {
                 IntegrationRunOutcome::Failed
@@ -369,6 +499,38 @@ pub async fn execute_integration(
             } else {
                 IntegrationRunOutcome::Unchanged
             };
+            let mut detail = if !report.failed.is_empty() {
+                Some(report.failed.join("; "))
+            } else if !report.refused.is_empty() {
+                Some(report.refused.join("; "))
+            } else {
+                None
+            };
+            let mut history_failed = false;
+            if verified_complete {
+                let history_result = match history_mode {
+                    HistoryMode::Record => record_verified_revision(
+                        state_port.as_ref(),
+                        state_dir,
+                        entry,
+                        revision,
+                        now_secs(),
+                    ),
+                    HistoryMode::Converge => converge_verified_revision(
+                        state_port.as_ref(),
+                        state_dir,
+                        entry,
+                        revision,
+                        now_secs(),
+                    ),
+                };
+                if let Err(error) = history_result {
+                    outcome = IntegrationRunOutcome::Failed;
+                    history_failed = true;
+                    let message = format!("cannot record verified declaration history: {error}");
+                    detail = Some(message);
+                }
+            }
             let audit_outcome = match outcome {
                 IntegrationRunOutcome::Refused => "refused",
                 IntegrationRunOutcome::Failed => "failed",
@@ -376,13 +538,6 @@ pub async fn execute_integration(
                 IntegrationRunOutcome::Planned => "planned",
                 IntegrationRunOutcome::Unchanged => "unchanged",
                 IntegrationRunOutcome::Deferred => "deferred",
-            };
-            let detail = if !report.failed.is_empty() {
-                Some(report.failed.join("; "))
-            } else if !report.refused.is_empty() {
-                Some(report.refused.join("; "))
-            } else {
-                None
             };
             tracing::info!(
                 integration = %entry.name,
@@ -396,7 +551,7 @@ pub async fn execute_integration(
                 refused = report.refused.len(),
                 applied = report.applied,
                 failed = report.failed.len(),
-                apply = entry.apply,
+                apply,
                 "integration reconcile"
             );
             let mut audit =
@@ -426,7 +581,7 @@ pub async fn execute_integration(
                     "cannot record the derived set"
                 );
             }
-            let rollback_recorded = entry.apply && !report.inverse.is_empty();
+            let rollback_recorded = apply && !report.inverse.is_empty();
             if rollback_recorded {
                 let plan = RollbackPlan {
                     integration: entry.name.clone(),
@@ -442,16 +597,24 @@ pub async fn execute_integration(
                     );
                 }
             }
-            let error = match outcome {
-                IntegrationRunOutcome::Failed | IntegrationRunOutcome::Refused => detail.clone(),
-                _ => None,
+            let error = if history_failed {
+                detail.clone()
+            } else {
+                match outcome {
+                    IntegrationRunOutcome::Failed | IntegrationRunOutcome::Refused => {
+                        detail.clone()
+                    }
+                    _ => None,
+                }
             };
             IntegrationRunResult {
                 name: entry.name.clone(),
+                version: report.version,
                 outcome,
                 revision: revision.to_string(),
                 plan_hash: report.plan_hash,
                 changes: report.planned_changes,
+                desired: report.desired,
                 planned: report.planned,
                 approved: report.approved.len(),
                 applied: report.applied,
@@ -462,8 +625,9 @@ pub async fn execute_integration(
                 error,
                 condition: None,
                 retry_after: None,
+                verified_complete: verified_complete && !history_failed,
                 rollback_recorded,
-                task_failed: false,
+                task_failed: history_failed,
             }
         }
         Err(error) => {
@@ -490,6 +654,58 @@ pub async fn execute_integration(
             failure(detail, condition, retry_after)
         }
     }
+}
+
+/// Records a verified declaration snapshot as the newest history entry.
+pub fn record_verified_revision(
+    state: &dyn IntegrationStatePort,
+    state_dir: &Path,
+    entry: &ResolvedIntegration,
+    revision: &str,
+    verified_at: u64,
+) -> Result<(), NodError> {
+    let Some(verified) = verified_revision_from_entry(entry, revision, verified_at) else {
+        return Ok(());
+    };
+    let mut history = state
+        .load_revisions(state_dir, &entry.name)?
+        .unwrap_or_else(|| IntegrationRevisionHistory::new(&entry.name));
+    history.integration = entry.name.clone();
+    history.record(verified);
+    state.save_revisions(state_dir, &history)
+}
+
+/// Converges verified declaration history so `revision` is active.
+///
+/// A known revision truncates newer entries; an unknown revision is recorded
+/// as the active snapshot. The caller only invokes this after a successful
+/// verified apply, so refusal/failure leaves the history untouched.
+pub fn converge_verified_revision(
+    state: &dyn IntegrationStatePort,
+    state_dir: &Path,
+    entry: &ResolvedIntegration,
+    revision: &str,
+    verified_at: u64,
+) -> Result<(), NodError> {
+    if revision.is_empty() {
+        return Err(NodError::config(
+            "cannot converge verified declaration history without a revision",
+        ));
+    }
+    let mut history = state
+        .load_revisions(state_dir, &entry.name)?
+        .unwrap_or_else(|| IntegrationRevisionHistory::new(&entry.name));
+    history.integration = entry.name.clone();
+    if !history.truncate_to(revision) {
+        let Some(verified) = verified_revision_from_entry(entry, revision, verified_at) else {
+            return Err(NodError::config(format!(
+                "integration `{}` has no desired state to record at revision `{revision}`",
+                entry.name
+            )));
+        };
+        history.record(verified);
+    }
+    state.save_revisions(state_dir, &history)
 }
 
 async fn record_audit(ctx: &AppContext, mut entry: AuditEntry) {
@@ -586,6 +802,71 @@ mod tests {
         let mut changed = first.clone();
         changed[0].apply = false;
         assert_ne!(revision, local_snapshot_revision(&changed));
+    }
+
+    #[test]
+    fn verified_apply_predicate_requires_apply_no_failures_and_full_verification() {
+        use crate::use_cases::reconcile::ReconcileReport;
+        use nod_domain::ownership::Ownership;
+
+        let base = ReconcileReport {
+            integration: "example".into(),
+            version: "0.1.0".into(),
+            observed: 0,
+            unowned: 0,
+            desired: 2,
+            derived: 0,
+            derived_resources: Vec::new(),
+            ownership: Ownership::default(),
+            planned: 1,
+            approved: Vec::new(),
+            refused: Vec::new(),
+            applied: 1,
+            failed: Vec::new(),
+            verified: 2,
+            declared_deletions: 0,
+            implicit_deletions: 0,
+            conditions: Vec::new(),
+            inverse: Vec::new(),
+            planned_changes: Vec::new(),
+            plan_hash: "sha256:plan".into(),
+        };
+        assert!(is_verified_apply(true, &base));
+        assert!(!is_verified_apply(false, &base));
+
+        let mut failed = base.clone();
+        failed.failed = vec!["one: failed".into()];
+        assert!(!is_verified_apply(true, &failed));
+
+        let mut refused = base.clone();
+        refused.refused = vec!["one: protected resource".into()];
+        assert!(!is_verified_apply(true, &refused));
+
+        let mut incomplete = base.clone();
+        incomplete.verified = 1;
+        assert!(!is_verified_apply(true, &incomplete));
+    }
+
+    #[test]
+    fn history_conversion_preserves_declaration_fields_without_env_values() {
+        let entry = entry("example");
+        let verified = verified_revision_from_entry(&entry, "local:abc", 42).unwrap();
+        assert_eq!(verified.revision, "local:abc");
+        assert_eq!(verified.verified_at, 42);
+        assert_eq!(verified.env, vec!["TOKEN".to_string()]);
+        assert_eq!(
+            verified.env_files,
+            vec![PathBuf::from("/run/secrets/a.env")]
+        );
+        let restored = resolved_from_verified_revision("example", &verified);
+        assert_eq!(restored.command, entry.command);
+        assert_eq!(restored.settings, entry.settings);
+        assert_eq!(restored.desired, entry.desired);
+        assert_eq!(restored.policy, entry.policy);
+        assert_eq!(restored.failure_policy, entry.failure_policy);
+        assert_eq!(restored.runs_on, entry.runs_on);
+        assert!(restored.apply);
+        assert!(verified_revision_from_entry(&entry, "", 42).is_none());
     }
 
     #[test]
