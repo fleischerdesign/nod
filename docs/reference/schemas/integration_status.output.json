@@ -18,38 +18,6 @@
       ],
       "type": "object"
     },
-    "DerivedResourceDto": {
-      "description": "One derived resource in a reconcile report.",
-      "properties": {
-        "attributes": {
-          "description": "Provider-specific attributes."
-        },
-        "id": {
-          "description": "Resource id.",
-          "type": "string"
-        },
-        "kind": {
-          "description": "Resource kind.",
-          "type": "string"
-        },
-        "member": {
-          "description": "Member that produced it.",
-          "type": "string"
-        },
-        "rule": {
-          "description": "Rule that produced it.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "attributes",
-        "rule",
-        "member"
-      ],
-      "type": "object"
-    },
     "ErrorBody": {
       "description": "Machine-readable error body carried by error envelopes.",
       "properties": {
@@ -222,22 +190,27 @@
         }
       ]
     },
-    "ProviderReconcileOutput": {
-      "description": "Output for `provider_plan` and `provider_apply`.",
+    "IntegrationStatusOutput": {
+      "description": "Output for `integration_status`.",
       "properties": {
-        "applied": {
-          "description": "Applied changes.",
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "approved": {
-          "description": "Approved changes.",
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
+        "integrations": {
+          "description": "One row per declared integration in name order.",
+          "items": {
+            "$ref": "#/$defs/IntegrationStatusRow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "integrations"
+      ],
+      "type": "object"
+    },
+    "IntegrationStatusRow": {
+      "description": "One integration's status summary.",
+      "properties": {
         "conditions": {
+          "default": [],
           "description": "Conditions reported by the provider.",
           "items": {
             "$ref": "#/$defs/Condition"
@@ -245,110 +218,96 @@
           "type": "array"
         },
         "declared_deletions": {
-          "description": "Deletions authorized by declaration.",
+          "description": "Deletions the declaration authorized.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "derived": {
-          "description": "Derived resources count.",
+          "description": "Resources materialised by declared derivations.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
-        },
-        "derived_resources": {
-          "description": "Derived resource details.",
-          "items": {
-            "$ref": "#/$defs/DerivedResourceDto"
-          },
-          "type": "array"
         },
         "desired": {
-          "description": "Desired resources (including derived).",
+          "description": "Declared resources.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
-        "failed": {
-          "description": "Failed changes with reasons.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
+        "error": {
+          "default": null,
+          "description": "Error why the provider could not be summarised.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "implicit_deletions": {
-          "description": "Deletions not authorized by declaration.",
+          "description": "Deletions proposed without a declaration.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "integration": {
+          "description": "Integration name.",
+          "type": "string"
+        },
+        "note": {
+          "default": null,
+          "description": "Skip note (for example no desired state declared).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "observed": {
-          "description": "Observed resources.",
+          "description": "Resources the provider reported.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
-        },
-        "plan_hash": {
-          "default": "",
-          "description": "Deterministic digest of the planned changes.",
-          "type": "string"
         },
         "planned": {
-          "description": "Proposed changes.",
+          "description": "Changes the provider proposed.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
-        "provider": {
-          "description": "Provider name.",
-          "type": "string"
-        },
         "refused": {
-          "description": "Refusals with reasons.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "rollback_recorded": {
-          "description": "Whether a rollback plan was recorded.",
-          "type": "boolean"
+          "description": "Changes refused by policy.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         },
         "unowned": {
-          "description": "Unowned matching resources.",
+          "description": "Matching resources that lack the fleet ownership marker.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "verified": {
-          "description": "Verified desired resources.",
+          "description": "Declared resources that match after observation.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "version": {
-          "description": "Provider implementation version.",
+          "description": "Provider adapter implementation version.",
           "type": "string"
         }
       },
       "required": [
-        "provider",
+        "integration",
         "version",
         "observed",
         "unowned",
         "desired",
-        "planned",
-        "approved",
-        "refused",
-        "applied",
-        "failed",
-        "verified",
         "derived",
-        "derived_resources",
+        "planned",
+        "refused",
+        "verified",
         "declared_deletions",
-        "implicit_deletions",
-        "conditions",
-        "rollback_recorded"
+        "implicit_deletions"
       ],
       "type": "object"
     },
@@ -356,7 +315,7 @@
       "description": "Success envelope body.",
       "properties": {
         "data": {
-          "$ref": "#/$defs/ProviderReconcileOutput",
+          "$ref": "#/$defs/IntegrationStatusOutput",
           "description": "Operation output."
         },
         "ok": {

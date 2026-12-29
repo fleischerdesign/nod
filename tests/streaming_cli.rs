@@ -233,7 +233,7 @@ fn fake_provider(dir: &Path) -> PathBuf {
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[],"conditions":[]}'
@@ -258,9 +258,10 @@ fn provider_args<'a>(
     flake: &'a str,
     apply: bool,
 ) -> Vec<&'a str> {
-    let mut args = vec![
+    let args = vec![
         "--json-stream",
-        "reconcile",
+        "integration",
+        if apply { "apply" } else { "plan" },
         "--command",
         command,
         "--desired",
@@ -270,14 +271,11 @@ fn provider_args<'a>(
         "--flake",
         flake,
     ];
-    if apply {
-        args.push("--apply");
-    }
     args
 }
 
 #[test]
-fn cli_provider_plan_and_apply_stream_operation_events() {
+fn cli_integration_plan_and_apply_stream_operation_events() {
     let dir = tempdir().unwrap();
     let flake = dir.path().join("flake");
     let state = dir.path().join("state");
@@ -315,8 +313,8 @@ fn cli_provider_plan_and_apply_stream_operation_events() {
         String::from_utf8_lossy(&plan.stderr)
     );
     let lines = parse_lines(&plan);
-    let result = assert_operation_stream(&lines, "provider_plan");
-    assert_eq!(result["data"]["provider"], "fake");
+    let result = assert_operation_stream(&lines, "integration_plan");
+    assert_eq!(result["data"]["integration"], "fake");
     let steps: Vec<&str> = lines
         .iter()
         .filter_map(|line| {
@@ -344,8 +342,8 @@ fn cli_provider_plan_and_apply_stream_operation_events() {
         String::from_utf8_lossy(&apply.stderr)
     );
     let lines = parse_lines(&apply);
-    let result = assert_operation_stream(&lines, "provider_apply");
-    assert_eq!(result["data"]["provider"], "fake");
+    let result = assert_operation_stream(&lines, "integration_apply");
+    assert_eq!(result["data"]["integration"], "fake");
     assert_eq!(result["data"]["applied"], 0);
     let steps: Vec<&str> = lines
         .iter()

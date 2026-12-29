@@ -182,7 +182,7 @@ mod tests {
         let manifest = serde_json::json!({
             "name": "custom",
             "version": "0.1.0",
-            "protocol": 1,
+            "protocol": 2,
             "ownership": "marker",
             "capability_descriptors": [{
                 "id": "provider.run.custom",

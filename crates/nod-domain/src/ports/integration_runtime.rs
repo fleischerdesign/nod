@@ -1,4 +1,4 @@
-//! Provider declaration and state ports used by the provider operations.
+//! Integration declaration and state ports used by the integration operations.
 
 use std::path::{Path, PathBuf};
 
@@ -10,16 +10,16 @@ use crate::ownership::Ownership;
 use crate::policy::Policy;
 use crate::ports::sync_lock::LockGuard;
 use crate::provider::{
-    ApplyResponse, Change, DesiredResource, Handshake, ObserveResponse, ObservedResource,
-    PlanResponse, ProviderOrder, RollbackPlan,
+    ApplyResponse, Change, DesiredResource, Handshake, IntegrationOrder, ObserveResponse,
+    ObservedResource, PlanResponse, RollbackPlan,
 };
 
-/// One provider resolved from the fleet declaration.
+/// One integration resolved from the fleet declaration.
 #[derive(Debug, Clone)]
-pub struct ProviderDeclaration {
-    /// Provider name.
+pub struct IntegrationDeclaration {
+    /// Integration name (the declaration key).
     pub name: String,
-    /// Provider executable.
+    /// Provider adapter executable.
     pub command: PathBuf,
     /// Settings passed to the provider (empty object by default).
     pub settings: serde_json::Value,
@@ -32,14 +32,18 @@ pub struct ProviderDeclaration {
     /// Per-operation timeout in seconds.
     pub timeout_secs: u64,
     /// Ordering relative to host sweeps.
-    pub order: ProviderOrder,
-    /// Environment variable names forwarded to the provider.
+    pub order: IntegrationOrder,
+    /// Environment variable names forwarded to the provider adapter.
     pub env: Vec<String>,
-    /// Deletion policy declared for this provider.
+    /// Files declaring KEY=VALUE lines for the allowlisted environment names.
+    pub env_files: Vec<PathBuf>,
+    /// Deletion policy declared for this integration.
     pub policy: Policy,
+    /// Other integrations this integration depends on.
+    pub depends_on: Vec<String>,
 }
 
-impl ProviderDeclaration {
+impl IntegrationDeclaration {
     /// Settings with the empty-object default applied.
     pub fn settings_or_empty(&self) -> serde_json::Value {
         if self.settings.is_null() {
@@ -50,40 +54,43 @@ impl ProviderDeclaration {
     }
 }
 
-/// Loads provider declarations from the flake output or `.nod.toml`.
+/// Loads integration declarations from the flake output or `.nod.toml`.
 #[async_trait]
-pub trait ProviderDeclarationPort: Send + Sync {
-    /// Loads all declared providers in deterministic name order.
+pub trait IntegrationDeclarationPort: Send + Sync {
+    /// Loads all declared integrations in deterministic name order.
     async fn declarations(
         &self,
         flake_path: &Path,
         config: Option<&Path>,
-    ) -> Result<Vec<ProviderDeclaration>, NodError>;
+    ) -> Result<Vec<IntegrationDeclaration>, NodError>;
 
     /// Resolves an inline or file-backed desired-state source.
     fn resolve_desired(&self, source: &DesiredSource) -> Result<Desired, NodError>;
 }
 
-/// Persists provider ownership records, rollback plans and locks.
-pub trait ProviderStatePort: Send + Sync {
-    /// Loads the ownership record for `provider`, defaulting when absent.
-    fn load_ownership(&self, state_dir: &Path, provider: &str) -> Result<Ownership, NodError>;
+/// Persists integration ownership records, rollback plans and locks.
+pub trait IntegrationStatePort: Send + Sync {
+    /// Loads the ownership record for `integration`, defaulting when absent.
+    fn load_ownership(&self, state_dir: &Path, integration: &str) -> Result<Ownership, NodError>;
 
     /// Saves the ownership record.
     fn save_ownership(&self, state_dir: &Path, record: &Ownership) -> Result<(), NodError>;
 
-    /// Saves the rollback plan for a provider.
+    /// Saves the rollback plan for an integration.
     fn save_plan(&self, state_dir: &Path, plan: &RollbackPlan) -> Result<(), NodError>;
 
     /// Loads the recorded rollback plan, when present.
-    fn load_plan(&self, state_dir: &Path, provider: &str)
-        -> Result<Option<RollbackPlan>, NodError>;
+    fn load_plan(
+        &self,
+        state_dir: &Path,
+        integration: &str,
+    ) -> Result<Option<RollbackPlan>, NodError>;
 
     /// Removes the recorded rollback plan.
-    fn clear_plan(&self, state_dir: &Path, provider: &str) -> Result<(), NodError>;
+    fn clear_plan(&self, state_dir: &Path, integration: &str) -> Result<(), NodError>;
 
-    /// Acquires the per-provider reconciliation lock.
-    fn acquire_lock(&self, state_dir: &Path, provider: &str) -> Result<LockGuard, NodError>;
+    /// Acquires the per-integration reconciliation lock.
+    fn acquire_lock(&self, state_dir: &Path, integration: &str) -> Result<LockGuard, NodError>;
 }
 
 /// One open provider protocol session.
@@ -128,11 +135,13 @@ pub trait ProviderSessionPort: Send {
 /// Opens provider sessions for reconcile/adopt/rollback use cases.
 #[async_trait]
 pub trait ProviderFactoryPort: Send + Sync {
-    /// Starts `command`, performs the handshake and returns the open session.
+    /// Starts `command`, loads `env_files`, resolves the allowlisted `env`
+    /// names, performs the handshake and returns the open session.
     async fn open(
         &self,
         command: &Path,
         timeout: std::time::Duration,
         env: &[String],
+        env_files: &[PathBuf],
     ) -> Result<Box<dyn ProviderSessionPort>, NodError>;
 }

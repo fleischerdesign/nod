@@ -29,13 +29,13 @@ use crate::errors::NodError;
 /// a configuration error and aborts the run - continuing would perform writes
 /// the record does not back.
 pub trait OwnershipSink: Send + Sync {
-    /// Writes `record`, replacing the provider's previous record.
+    /// Writes `record`, replacing the integration's previous record.
     fn persist(&self, record: &Ownership) -> Result<(), NodError>;
 }
 
 /// The sink for runs that observe without writing.
 ///
-/// `provider status` and dry runs resolve a pending intent in memory so their
+/// `integration status` and dry runs resolve a pending intent in memory so their
 /// report is truthful, but they must not touch the record: a read-only command
 /// that rewrites state is not read-only.
 pub struct NoopSink;
@@ -66,13 +66,13 @@ impl OwnedId {
     }
 }
 
-/// The resources one provider's declaration proved it owns.
+/// The resources one integration's declaration proved it owns.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ownership {
-    /// Provider the record belongs to.
-    #[serde(default)]
-    pub provider: String,
+    /// Integration (declaration name) the record belongs to.
+    #[serde(default, alias = "provider")]
+    pub integration: String,
     /// Rule id -> the resources it produced in the last successful run.
     #[serde(default)]
     pub rules: BTreeMap<String, Vec<OwnedId>>,

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::application::provider_settings::validate_settings;
 use crate::domain::errors::NodError;
-use crate::domain::provider::Manifest;
+use crate::domain::provider::{check_manifest_agreement, Manifest};
 use crate::infrastructure::provider::process::ProcessProvider;
 
 /// Timeout for provider operations during inspection and conformance.
@@ -44,7 +44,7 @@ pub async fn list(dir: &Path) -> Result<(), NodError> {
     }
 
     println!(
-        "{:<16} {:<10} {:<9} {:<12} CAPABILITIES",
+        "{:<16} {:<10} {:<9} {:<12} KINDS",
         "NAME", "VERSION", "PROTOCOL", "OWNERSHIP"
     );
     for (_, manifest) in manifests {
@@ -54,7 +54,12 @@ pub async fn list(dir: &Path) -> Result<(), NodError> {
             manifest.version,
             manifest.protocol,
             format!("{:?}", manifest.ownership).to_lowercase(),
-            manifest.capabilities.join(",")
+            manifest
+                .kinds
+                .iter()
+                .map(|kind| kind.id.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
         );
     }
     Ok(())
@@ -73,7 +78,7 @@ fn manifest_for(command: &Path) -> Option<Manifest> {
 
 /// Prints the provider's handshake.
 pub async fn inspect(command: &Path) -> Result<(), NodError> {
-    let (_provider, handshake) = ProcessProvider::open(command, OP_TIMEOUT, &[]).await?;
+    let (_provider, handshake) = ProcessProvider::open(command, OP_TIMEOUT, &[], &[]).await?;
     let text = serde_json::to_string_pretty(&handshake)
         .map_err(|error| NodError::provider(format!("cannot render handshake: {error}")))?;
     println!("{text}");
@@ -82,7 +87,7 @@ pub async fn inspect(command: &Path) -> Result<(), NodError> {
 
 /// Prints the provider's settings schema.
 pub async fn schema(command: &Path) -> Result<(), NodError> {
-    let (_provider, handshake) = ProcessProvider::open(command, OP_TIMEOUT, &[]).await?;
+    let (_provider, handshake) = ProcessProvider::open(command, OP_TIMEOUT, &[], &[]).await?;
     let text = serde_json::to_string_pretty(&handshake.settings_schema)
         .map_err(|error| NodError::provider(format!("cannot render schema: {error}")))?;
     println!("{text}");
@@ -102,7 +107,7 @@ pub async fn test(
     env: &[String],
 ) -> Result<(), NodError> {
     let settings = read_settings(settings_path)?;
-    let (mut provider, handshake) = ProcessProvider::open(command, OP_TIMEOUT, env).await?;
+    let (mut provider, handshake) = ProcessProvider::open(command, OP_TIMEOUT, env, &[]).await?;
 
     println!(
         "handshake   ok   {} {} (protocol {})",
@@ -111,38 +116,7 @@ pub async fn test(
 
     match manifest_for(command) {
         Some(manifest) => {
-            if manifest.name != handshake.provider {
-                return Err(NodError::provider(format!(
-                    "manifest names `{}` but the handshake says `{}`",
-                    manifest.name, handshake.provider
-                )));
-            }
-            if manifest.protocol != handshake.protocol {
-                return Err(NodError::provider(format!(
-                    "manifest declares protocol {} but the provider speaks {}",
-                    manifest.protocol, handshake.protocol
-                )));
-            }
-            for operation in &manifest.operations {
-                if !handshake.operations.contains(operation) {
-                    return Err(NodError::provider(format!(
-                        "manifest declares operation `{operation}` but the provider does not offer it"
-                    )));
-                }
-            }
-            for permission in &manifest.required_permissions {
-                if !handshake.required_permissions.contains(permission) {
-                    return Err(NodError::provider(format!(
-                        "manifest requires permission `{permission}` but the provider does not declare it"
-                    )));
-                }
-            }
-            if manifest.ownership != handshake.ownership {
-                return Err(NodError::provider(format!(
-                    "manifest declares ownership `{:?}` but the provider uses `{:?}`",
-                    manifest.ownership, handshake.ownership
-                )));
-            }
+            check_manifest_agreement(&manifest, &handshake)?;
             println!("manifest    ok   matches the handshake");
         }
         None => println!("manifest    --   none next to the binary"),
@@ -169,14 +143,14 @@ pub async fn test(
     assert_no_secret(&plan, env)?;
     println!("plan        ok   {} change(s)", plan.changes.len());
 
-    // A declaration that names capabilities must stay inside them — checked
-    // here as well, so `provider test` catches it before a real run does.
-    crate::application::use_cases::reconcile::check_capabilities(
+    // A provider that declares kinds must stay inside them — checked here as
+    // well, so `provider test` catches it before a real run does.
+    crate::application::use_cases::reconcile::check_kinds(
         &handshake,
         &observed.resources,
         &plan.changes,
     )?;
-    println!("capabilities ok  stays inside the declaration");
+    println!("kinds       ok   stays inside the declaration");
 
     // Every optional operation advertised in the handshake is invoked
     // generically; an empty call proves the provider answers without relying
@@ -299,6 +273,8 @@ async fn write_conformance(
         )));
     }
 
+    let mut approved = approved;
+    crate::application::use_cases::reconcile::annotate_expected(&mut approved, &observed.resources);
     let applied = provider.apply(settings, &approved).await?;
     assert_no_secret(&applied, env)?;
     if applied.applied.iter().any(|entry| !entry.ok) {
@@ -341,6 +317,7 @@ async fn write_conformance(
                 id: resource.id.clone(),
                 attributes: resource.attributes.clone(),
             },
+            expected: Some(resource.clone()),
         })
         .collect();
 

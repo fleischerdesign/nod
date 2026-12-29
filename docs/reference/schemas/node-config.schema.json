@@ -2289,6 +2289,18 @@
       },
       "type": "object"
     },
+    "IntegrationsConfig": {
+      "additionalProperties": false,
+      "description": "Integration reconciliation loop configuration (`[integrations]`).\n\nThis switch schedules the declared integrations in the daemon and is\nseparate from the provider adapter plugin runners under `[providers]`.",
+      "properties": {
+        "reconcile": {
+          "default": false,
+          "description": "Reconcile integration declarations from the flake/config in the daemon.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "IrohDiscoveryConfig": {
       "additionalProperties": false,
       "description": "Iroh discovery settings.",
@@ -2570,13 +2582,13 @@
         }
       ]
     },
-    "ProviderNodeConfig": {
+    "ProviderRunnerConfig": {
       "additionalProperties": false,
-      "description": "One provider runner configured on the node.",
+      "description": "One provider adapter plugin runner configured on the node.",
       "properties": {
         "capabilities": {
           "default": [],
-          "description": "Capabilities this provider offers (for example `provider.run.cloudflare`).",
+          "description": "Capabilities this provider adapter offers (for example `provider.run.cloudflare`).",
           "items": {
             "description": "Namespaced node capability identifier (for example `exec.build`).",
             "maxLength": 128,
@@ -2602,7 +2614,7 @@
           ]
         },
         "name": {
-          "description": "Provider name.",
+          "description": "Provider adapter name.",
           "type": "string"
         },
         "settings_file": {
@@ -2619,13 +2631,13 @@
       ],
       "type": "object"
     },
-    "ProvidersConfig": {
+    "ProviderRunnersConfig": {
       "additionalProperties": false,
-      "description": "Provider runner configuration.",
+      "description": "Provider adapter plugin runner configuration (`[providers]`).\n\nThese entries describe node capability plugin providers (manifests,\nbinaries, descriptors); they are not declared fleet integrations.",
       "properties": {
         "config_dir": {
           "default": null,
-          "description": "Directory holding provider manifests/configurations.",
+          "description": "Directory holding provider adapter manifests/configurations.",
           "type": [
             "string",
             "null"
@@ -2633,16 +2645,11 @@
         },
         "enabled": {
           "default": [],
-          "description": "Explicitly enabled provider runners.",
+          "description": "Explicitly enabled provider adapter plugin runners.",
           "items": {
-            "$ref": "#/$defs/ProviderNodeConfig"
+            "$ref": "#/$defs/ProviderRunnerConfig"
           },
           "type": "array"
-        },
-        "reconcile": {
-          "default": false,
-          "description": "Reconcile provider declarations from the flake/config in the daemon.",
-          "type": "boolean"
         }
       },
       "type": "object"
@@ -3534,6 +3541,13 @@
       },
       "description": "Node identity key path and pinned node id."
     },
+    "integrations": {
+      "$ref": "#/$defs/IntegrationsConfig",
+      "default": {
+        "reconcile": false
+      },
+      "description": "Integration reconciliation loop configuration."
+    },
     "labels": {
       "additionalProperties": {
         "type": "string"
@@ -3570,13 +3584,12 @@
       "description": "Policy trust anchors."
     },
     "providers": {
-      "$ref": "#/$defs/ProvidersConfig",
+      "$ref": "#/$defs/ProviderRunnersConfig",
       "default": {
         "config_dir": null,
-        "enabled": [],
-        "reconcile": false
+        "enabled": []
       },
-      "description": "Provider runner configuration."
+      "description": "Provider adapter plugin runner configuration."
     },
     "roles": {
       "default": [],

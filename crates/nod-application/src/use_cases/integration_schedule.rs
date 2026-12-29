@@ -13,7 +13,7 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(3600);
 
 /// One provider's schedule.
 #[derive(Debug, Clone)]
-pub struct ProviderSchedule {
+pub struct IntegrationSchedule {
     interval: Duration,
     max_backoff: Duration,
     next_run: Instant,
@@ -21,7 +21,7 @@ pub struct ProviderSchedule {
     condition: Option<String>,
 }
 
-impl ProviderSchedule {
+impl IntegrationSchedule {
     /// A schedule that is due immediately.
     pub fn new(interval: Duration, now: Instant) -> Self {
         Self {
@@ -110,8 +110,8 @@ impl ProviderSchedule {
 mod tests {
     use super::*;
 
-    fn schedule() -> ProviderSchedule {
-        ProviderSchedule::new(Duration::from_secs(60), Instant::now())
+    fn schedule() -> IntegrationSchedule {
+        IntegrationSchedule::new(Duration::from_secs(60), Instant::now())
     }
 
     #[test]

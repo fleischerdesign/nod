@@ -45,7 +45,7 @@ fn snapshot_json() -> Value {
             "backoff_until": null,
             "backoff_rev": null
         },
-        "providers": [],
+        "integrations": [],
         "last_cycle": null,
         "pending_trigger": null,
         "last_gate": null,
@@ -57,8 +57,8 @@ fn snapshot_json() -> Value {
             "hosts_rolled_back": 1,
             "hosts_failed": 1,
             "hosts_unreachable": 1,
-            "provider_runs": 4,
-            "provider_failures": 2,
+            "integration_runs": 4,
+            "integration_failures": 2,
             "gate_checks": 5,
             "gate_failures": 1,
             "events_emitted": 42,
@@ -383,7 +383,7 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
     assert!(info.capabilities.resources.is_some());
 
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 57);
+    assert_eq!(tools.tools.len(), 58);
     assert!(!tools
         .tools
         .iter()
@@ -604,7 +604,7 @@ async fn mcp_lists_tools_and_calls_daemon_tools_over_socket() {
         panic!("expected text resource");
     };
     let catalog: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(catalog.as_array().unwrap().len(), 58);
+    assert_eq!(catalog.as_array().unwrap().len(), 59);
     assert_eq!(catalog[0]["id"], "capabilities_list");
 
     let error = client
@@ -721,7 +721,7 @@ async fn mcp_emits_progress_notifications_for_operation_events() {
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[],"conditions":[]}'
@@ -744,7 +744,7 @@ done
     .unwrap();
     std::fs::write(
         flake.join(".nod.toml"),
-        "[providers.fake]\ncommand = \"fake-provider.sh\"\ndesired = \"desired.json\"\n",
+        "[integrations.fake]\ncommand = \"fake-provider.sh\"\ndesired = \"desired.json\"\n",
     )
     .unwrap();
 
@@ -766,15 +766,15 @@ done
         .expect("MCP client connects");
 
     let token = ProgressToken(NumberOrString::String("progress-1".into()));
-    let mut params = CallToolRequestParams::new("provider_plan")
-        .with_arguments(args_map(&[("provider", json!("fake"))]));
+    let mut params = CallToolRequestParams::new("integration_plan")
+        .with_arguments(args_map(&[("integration", json!("fake"))]));
     params.meta = Some(RequestMetaObject::with_progress_token(token.clone()));
     let result = client.call_tool(params).await.unwrap();
     let envelope = structured(&result);
     assert_eq!(result.is_error, Some(false), "envelope: {envelope}");
     assert_eq!(envelope["ok"], true);
-    assert_eq!(envelope["operation"], "provider_plan");
-    assert_eq!(envelope["data"]["provider"], "fake");
+    assert_eq!(envelope["operation"], "integration_plan");
+    assert_eq!(envelope["data"]["integration"], "fake");
 
     let mut received = Vec::new();
     for _ in 0..200 {
@@ -811,19 +811,19 @@ done
     assert!(
         messages
             .iter()
-            .any(|message| message.contains("operation_started provider_plan")),
+            .any(|message| message.contains("operation_started integration_plan")),
         "{messages:?}"
     );
     assert!(
         messages
             .iter()
-            .any(|message| message.contains("operation_progress provider_plan")),
+            .any(|message| message.contains("operation_progress integration_plan")),
         "{messages:?}"
     );
     assert!(
         messages
             .iter()
-            .any(|message| message.contains("operation_finished provider_plan ok=true")),
+            .any(|message| message.contains("operation_finished integration_plan ok=true")),
         "{messages:?}"
     );
 
@@ -840,7 +840,7 @@ async fn mcp_read_only_filters_tools_and_rejects_mutations() {
     let client = spawn_client(&flake, true).await;
 
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 29);
+    assert_eq!(tools.tools.len(), 30);
     assert!(tools
         .tools
         .iter()
@@ -849,8 +849,8 @@ async fn mcp_read_only_filters_tools_and_rejects_mutations() {
         "deploy_apply",
         "rollback_apply",
         "sync_apply",
-        "provider_apply",
-        "provider_rollback",
+        "integration_apply",
+        "integration_rollback",
         "daemon_trigger",
         "daemon_pause",
         "daemon_resume",
@@ -874,8 +874,9 @@ async fn mcp_read_only_filters_tools_and_rejects_mutations() {
         "daemon_fleet_status",
         "daemon_ownership",
         "daemon_events",
-        "provider_status",
-        "provider_plan",
+        "integration_status",
+        "integration_plan",
+        "integration_check",
         "audit_list",
     ] {
         assert!(
@@ -986,7 +987,7 @@ async fn mcp_raw_stdio_negotiates_legacy_and_discover_and_stays_clean() {
         .unwrap();
     let response: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(response["id"], 2);
-    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 57);
+    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 58);
     // Every stdout line was a complete JSON-RPC document (the raw parse above
     // succeeded) and no logs leaked into it.
     assert!(line.trim_start().starts_with('{'));
@@ -1093,7 +1094,7 @@ async fn mcp_supports_2026_discover_lifecycle() {
     let info = client.peer_info().expect("server info");
     assert_eq!(info.protocol_version, ProtocolVersion::V_2026_07_28);
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 57);
+    assert_eq!(tools.tools.len(), 58);
     let result = client
         .call_tool(
             CallToolRequestParams::new("daemon_status").with_arguments(args_map(&[(

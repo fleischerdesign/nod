@@ -1,8 +1,37 @@
 {
   "name": "cloudflare",
   "version": "0.1.0",
-  "protocol": 1,
-  "capabilities": ["dns.record", "zone.settings"],
+  "protocol": 2,
+  "kinds": [
+    {
+      "id": "dns.record",
+      "description": "A DNS record in the zone",
+      "attributes_schema": {
+        "type": "object",
+        "properties": {
+          "type": { "type": "string", "minLength": 1, "description": "Record type, e.g. A, CNAME or TXT" },
+          "name": { "type": "string", "minLength": 1, "description": "Record name" },
+          "content": { "type": "string", "description": "Record content" },
+          "ttl": { "type": "integer", "minimum": 1, "description": "TTL in seconds; 1 means automatic" },
+          "proxied": { "type": "boolean", "description": "Whether Cloudflare proxies the record" },
+          "record_id": { "type": "string", "description": "Cloudflare record id (bookkeeping)" },
+          "comment": { "type": ["string", "null"], "description": "Record comment carrying the ownership marker" }
+        }
+      }
+    },
+    {
+      "id": "zone.settings",
+      "description": "Zone edge settings singleton",
+      "attributes_schema": {
+        "type": "object",
+        "properties": {
+          "ssl": { "type": "string", "enum": ["off", "flexible", "full", "strict"] },
+          "always_use_https": { "type": "string", "enum": ["on", "off"] },
+          "min_tls_version": { "type": "string", "enum": ["1.0", "1.1", "1.2", "1.3"] }
+        }
+      }
+    }
+  ],
   "operations": ["adopt"],
   "ownership": "marker",
   "description": "Cloudflare DNS records and edge settings"

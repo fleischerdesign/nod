@@ -20,9 +20,10 @@ use nod_application::governance::{
     enforce_destructive, policy_capability_for_node, DestructiveCheck,
 };
 use nod_application::observability::OperationEvents;
-use nod_application::operations::provider::{
-    provider_apply, provider_plan, provider_rollback, provider_status_with, ProviderApplyInput,
-    ProviderPlanInput, ProviderRollbackInput, ProviderStatusRequest,
+use nod_application::operations::integration::{
+    integration_apply, integration_check, integration_plan, integration_rollback,
+    integration_status_with, IntegrationApplyInput, IntegrationCheckInput, IntegrationPlanInput,
+    IntegrationRollbackInput, IntegrationStatusRequest,
 };
 use nod_application::operations::store::{
     cache_serve, store_pull_with_progress, store_serve, CacheServeInput, StorePullInput,
@@ -157,7 +158,7 @@ impl LocalCapabilityHandler {
         OperationsContext::new(self.ctx.clone(), &self.flake_path)
             .with_policy(self.current_policy())
             .with_state_dir(self.state_dir.clone())
-            .with_provider_state_dir(self.state_dir.clone())
+            .with_integration_state_dir(self.state_dir.clone())
     }
 
     fn operations_context_for(&self, request: &CapabilityRequest) -> OperationsContext {
@@ -1061,7 +1062,7 @@ impl LocalCapabilityHandler {
         request: &CapabilityRequest,
     ) -> Result<Value, NodError> {
         if let Some(callback) = &progress {
-            callback("provider", Some("running provider capability"), None);
+            callback("integration", Some("running integration capability"), None);
         }
         let action = args
             .get("action")
@@ -1069,13 +1070,13 @@ impl LocalCapabilityHandler {
             .ok_or_else(|| NodError::config("provider.run requires `action`"))?;
         let mut ops = self.operations_context_for(request);
         if let Some(config) = args.get("config").and_then(Value::as_str) {
-            ops = ops.with_provider_config(Some(PathBuf::from(config)));
+            ops = ops.with_integration_config(Some(PathBuf::from(config)));
         }
         let result = match action {
             "status" => {
-                let request = ProviderStatusRequest {
-                    provider: args
-                        .get("provider")
+                let request = IntegrationStatusRequest {
+                    integration: args
+                        .get("integration")
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned),
                     state_dir: self.state_dir.clone(),
@@ -1084,29 +1085,39 @@ impl LocalCapabilityHandler {
                         .and_then(Value::as_str)
                         .map(PathBuf::from),
                 };
-                let output = provider_status_with(&ops, request)
+                let output = integration_status_with(&ops, request)
                     .await
                     .map_err(api_to_nod_error)?;
                 serde_json::to_value(output)
                     .map_err(|error| NodError::internal(error.to_string()))?
             }
             "plan" => {
-                let input: ProviderPlanInput = parse_args(args)?;
-                let output = provider_plan(&ops, input).await.map_err(api_to_nod_error)?;
+                let input: IntegrationPlanInput = parse_args(args)?;
+                let output = integration_plan(&ops, input)
+                    .await
+                    .map_err(api_to_nod_error)?;
                 serde_json::to_value(output)
                     .map_err(|error| NodError::internal(error.to_string()))?
             }
             "apply" => {
-                let input: ProviderApplyInput = parse_args(args)?;
-                let output = provider_apply(&ops, input)
+                let input: IntegrationApplyInput = parse_args(args)?;
+                let output = integration_apply(&ops, input)
                     .await
                     .map_err(api_to_nod_error)?;
                 serde_json::to_value(output)
                     .map_err(|error| NodError::internal(error.to_string()))?
             }
             "rollback" => {
-                let input: ProviderRollbackInput = parse_args(args)?;
-                let output = provider_rollback(&ops, input)
+                let input: IntegrationRollbackInput = parse_args(args)?;
+                let output = integration_rollback(&ops, input)
+                    .await
+                    .map_err(api_to_nod_error)?;
+                serde_json::to_value(output)
+                    .map_err(|error| NodError::internal(error.to_string()))?
+            }
+            "check" => {
+                let input: IntegrationCheckInput = parse_args(args)?;
+                let output = integration_check(&ops, input)
                     .await
                     .map_err(api_to_nod_error)?;
                 serde_json::to_value(output)

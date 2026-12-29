@@ -56,7 +56,7 @@ pub async fn execute(
     ctx: AppContext,
     flake_path: Option<PathBuf>,
     mut options: SyncOptions,
-    reconcile_providers: bool,
+    reconcile_integrations: bool,
     config: Option<&Path>,
     node_config_path: Option<&Path>,
     socket: &str,
@@ -240,7 +240,7 @@ pub async fn execute(
         None => policy,
     };
     let daemon_config = DaemonConfig::new(flake_path.unwrap_or_default(), options.clone())
-        .with_reconcile_providers(reconcile_providers || node_config.providers.reconcile)
+        .with_reconcile_integrations(reconcile_integrations || node_config.integrations.reconcile)
         .with_config_path(config.map(Path::to_path_buf))
         .with_event_notify(event_notify)
         .with_policy(policy)
@@ -489,7 +489,11 @@ pub async fn execute_subcommand(
                     &result,
                 )?;
             } else {
-                println!("{} Reloaded {} provider(s).", "✓".green(), result.providers);
+                println!(
+                    "{} Reloaded {} integration(s).",
+                    "✓".green(),
+                    result.integrations
+                );
             }
             Ok(())
         }
@@ -566,9 +570,9 @@ fn render_status(snapshot: &RuntimeSnapshot) {
         snapshot.state_dir
     );
     println!(
-        "  workers: gitops={} providers={} pull={} build={}",
+        "  workers: gitops={} integrations={} pull={} build={}",
         snapshot.workers.gitops,
-        snapshot.workers.providers,
+        snapshot.workers.integrations,
         snapshot.workers.pull,
         snapshot.workers.build
     );
@@ -655,17 +659,17 @@ fn render_status(snapshot: &RuntimeSnapshot) {
             );
         }
     }
-    if !snapshot.providers.is_empty() {
-        println!("  providers:");
-        for provider in &snapshot.providers {
+    if !snapshot.integrations.is_empty() {
+        println!("  integrations:");
+        for integration in &snapshot.integrations {
             println!(
                 "    {} order={:?} apply={} interval={}s failures={} next={}",
-                provider.name,
-                provider.order,
-                provider.apply,
-                provider.interval_secs,
-                provider.failures,
-                provider.next_run_at.to_rfc3339()
+                integration.integration,
+                integration.order,
+                integration.apply,
+                integration.interval_secs,
+                integration.failures,
+                integration.next_run_at.to_rfc3339()
             );
         }
     }
@@ -712,13 +716,13 @@ fn render_activity(activity: &crate::domain::control::Activity) -> String {
                 host_summary.join(", ")
             )
         }
-        Activity::Provider {
-            provider,
+        Activity::Integration {
+            integration,
             order,
             started_at,
         } => format!(
-            "provider={} order={:?} started={}",
-            provider,
+            "integration={} order={:?} started={}",
+            integration,
             order,
             started_at.to_rfc3339()
         ),
@@ -860,14 +864,14 @@ fn metrics_prometheus(metrics: &RuntimeMetrics) -> String {
             metrics.hosts_unreachable,
         ),
         (
-            "nod_provider_runs_total",
-            "Provider runs finished.",
-            metrics.provider_runs,
+            "nod_integration_runs_total",
+            "Integration runs finished.",
+            metrics.integration_runs,
         ),
         (
-            "nod_provider_failures_total",
-            "Provider runs that failed.",
-            metrics.provider_failures,
+            "nod_integration_failures_total",
+            "Integration runs that failed.",
+            metrics.integration_failures,
         ),
         (
             "nod_gate_checks_total",

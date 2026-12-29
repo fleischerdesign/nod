@@ -1,9 +1,9 @@
-//! `nod provider adopt`: take ownership of resources that already match the
+//! `nod integration adopt`: take ownership of resources that already match the
 //! declaration (ADR-032).
 //!
-//! The provider is resolved exactly like `nod reconcile`: a declaration or an
-//! ad-hoc `--command`. Nothing is inferred; `--apply` writes the marker, and
-//! a conflicting resource needs `--force <id>`.
+//! The integration is resolved exactly like `nod integration plan`: a
+//! declaration or an ad-hoc `--command`. Nothing is inferred; `--apply` writes
+//! the marker, and a conflicting resource needs `--force <id>`.
 
 use std::path::Path;
 use std::time::Duration;
@@ -14,13 +14,13 @@ use crate::commands::output::OutputOptions;
 use crate::domain::errors::NodError;
 use crate::infrastructure::config::toml_config::TomlConfigStore;
 use crate::infrastructure::provider::process::ProcessProviderFactory;
-use crate::infrastructure::state::provider_lock::ProviderLock;
-use crate::infrastructure::storage::provider_ownership::ProviderOwnershipStore;
+use crate::infrastructure::state::integration_lock::IntegrationLock;
+use crate::infrastructure::storage::integration_ownership::IntegrationOwnershipStore;
 
 /// Runs one adoption pass and renders the report.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute(
-    provider: Option<&str>,
+    integration: Option<&str>,
     state_dir: &Path,
     command: Option<&Path>,
     settings_path: Option<&Path>,
@@ -37,20 +37,20 @@ pub async fn execute(
         None => TomlConfigStore::new(Path::new(flake))?,
     };
 
-    let fleet = match provider {
+    let fleet = match integration {
         Some(_) => {
             Some(crate::infrastructure::config::fleet::load(Path::new(flake), &store).await?)
         }
         None => None,
     };
-    let configured = match provider {
+    let configured = match integration {
         Some(name) => Some(
             fleet
                 .as_ref()
-                .and_then(|fleet| fleet.providers.get(name))
+                .and_then(|fleet| fleet.integrations.get(name))
                 .ok_or_else(|| {
                     NodError::config(format!(
-                        "provider `{name}` is not declared in the fleet declaration"
+                        "integration `{name}` is not declared in the fleet declaration"
                     ))
                 })?,
         ),
@@ -60,7 +60,7 @@ pub async fn execute(
     let command_path = command
         .or_else(|| configured.map(|entry| entry.command.as_path()))
         .ok_or_else(|| {
-            NodError::config("pass a provider name declared in the config, or --command <path>")
+            NodError::config("pass an integration name declared in the config, or --command <path>")
         })?;
 
     let settings = match settings_path {
@@ -84,7 +84,7 @@ pub async fn execute(
             let source = configured
                 .and_then(|entry| entry.desired.as_ref())
                 .ok_or_else(|| {
-                    NodError::config("pass --desired or declare `desired` for the provider")
+                    NodError::config("pass --desired or declare `desired` for the integration")
                 })?;
             crate::infrastructure::config::fleet::resolve_desired(source)?
         }
@@ -101,6 +101,9 @@ pub async fn execute(
         }
         names
     };
+    let env_files = configured
+        .map(|entry| entry.env_files.clone())
+        .unwrap_or_default();
     let timeout = Duration::from_secs(
         configured
             .and_then(|entry| entry.timeout_secs)
@@ -110,13 +113,13 @@ pub async fn execute(
     // A reconcile may run while an operator adopts; the lock keeps the two from
     // rewriting the ownership record from different snapshots. An ad-hoc
     // `--command` has no configured name to lock on, and is documented as such.
-    let _lock = match provider {
-        Some(name) => Some(ProviderLock::acquire(state_dir, name)?),
+    let _lock = match integration {
+        Some(name) => Some(IntegrationLock::acquire(state_dir, name)?),
         None => None,
     };
 
     let provider_factory = ProcessProviderFactory::new();
-    let report = adopt::execute(
+    let mut report = adopt::execute_with_env_files(
         &provider_factory,
         command_path,
         &settings,
@@ -126,17 +129,22 @@ pub async fn execute(
             force: force.to_vec(),
         },
         &environment,
+        &env_files,
         timeout,
     )
     .await?;
+    let integration_name = integration
+        .map(str::to_string)
+        .unwrap_or_else(|| report.integration.clone());
+    report.integration = integration_name.clone();
 
     // Adoption is evidence: the marker (where the kind has one) and the record.
     // A corrupt record is a hard error — overwriting it would lose what the
     // daemon recorded.
     if apply && !report.adopted_resources.is_empty() {
-        let store = ProviderOwnershipStore::new(state_dir);
-        let mut record = store.load(&report.provider)?.unwrap_or_default();
-        record.provider = report.provider.clone();
+        let store = IntegrationOwnershipStore::new(state_dir);
+        let mut record = store.load(&integration_name)?.unwrap_or_default();
+        record.integration = integration_name.clone();
         for (kind, id) in &report.adopted_resources {
             record.adopt(kind, id);
         }
@@ -168,19 +176,19 @@ pub async fn execute(
             Some(state_dir.join("private").join("audit.jsonl")),
         );
         let entry = crate::domain::audit::AuditEntry::new(
-            &report.provider,
+            &integration_name,
             crate::domain::audit::AuditOperation::provider(),
             outcome,
         )
         .with_actor(Some(crate::infrastructure::identity::current_actor()));
         if let Err(error) = store.record(entry).await {
-            tracing::warn!(provider = %report.provider, %error, "cannot record the provider run in the audit trail");
+            tracing::warn!(integration = %integration_name, %error, "cannot record the integration run in the audit trail");
         }
     }
 
     if output.is_machine() {
         let value = serde_json::json!({
-            "provider": report.provider,
+            "integration": report.integration,
             "version": report.version,
             "observed": report.observed,
             "unowned": report.unowned,
@@ -202,11 +210,14 @@ pub async fn execute(
                 NodError::provider(format!("{} resource(s) failed", report.failed.len())).into();
             return Err(error.with_details(value));
         }
-        output.emit_success(crate::application::catalog::cli_ops::PROVIDER_ADOPT, &value)?;
+        output.emit_success(
+            crate::application::catalog::cli_ops::INTEGRATION_ADOPT,
+            &value,
+        )?;
         return Ok(());
     }
 
-    println!("provider  {} {}", report.provider, report.version);
+    println!("integration {} {}", report.integration, report.version);
     println!("observed  {}", report.observed);
     println!("unowned   {}", report.unowned);
     println!("eligible  {}", report.eligible);

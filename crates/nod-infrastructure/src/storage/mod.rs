@@ -1,5 +1,5 @@
-//! Audit store adapters: persistent deployment-outcome audit log.
+//! Integration state storage adapters.
 
-pub mod provider_ownership;
-pub mod provider_plan;
-pub mod provider_state;
+pub mod integration_ownership;
+pub mod integration_plan;
+pub mod integration_state;

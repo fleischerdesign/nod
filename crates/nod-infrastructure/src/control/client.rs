@@ -242,7 +242,7 @@ struct TriggerResult {
 
 #[derive(Debug, Deserialize)]
 struct ReloadResult {
-    providers: u32,
+    integrations: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -694,7 +694,7 @@ impl DaemonControlPort for DaemonClient {
     async fn reload(&self, target: &ResolvedDaemonTarget) -> Result<u32, DaemonControlError> {
         let value = self.request(target, "reload", json!({})).await?;
         let result: ReloadResult = parse_result(value, "reload")?;
-        Ok(result.providers)
+        Ok(result.integrations)
     }
 
     async fn drain(&self, target: &ResolvedDaemonTarget) -> Result<(), DaemonControlError> {

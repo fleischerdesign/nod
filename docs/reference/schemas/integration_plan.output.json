@@ -222,8 +222,8 @@
         }
       ]
     },
-    "ProviderReconcileOutput": {
-      "description": "Output for `provider_plan` and `provider_apply`.",
+    "IntegrationReconcileOutput": {
+      "description": "Output for `integration_plan` and `integration_apply`.",
       "properties": {
         "applied": {
           "description": "Applied changes.",
@@ -282,6 +282,10 @@
           "minimum": 0,
           "type": "integer"
         },
+        "integration": {
+          "description": "Integration name.",
+          "type": "string"
+        },
         "observed": {
           "description": "Observed resources.",
           "format": "uint",
@@ -298,10 +302,6 @@
           "format": "uint",
           "minimum": 0,
           "type": "integer"
-        },
-        "provider": {
-          "description": "Provider name.",
-          "type": "string"
         },
         "refused": {
           "description": "Refusals with reasons.",
@@ -327,12 +327,12 @@
           "type": "integer"
         },
         "version": {
-          "description": "Provider implementation version.",
+          "description": "Provider adapter implementation version.",
           "type": "string"
         }
       },
       "required": [
-        "provider",
+        "integration",
         "version",
         "observed",
         "unowned",
@@ -356,7 +356,7 @@
       "description": "Success envelope body.",
       "properties": {
         "data": {
-          "$ref": "#/$defs/ProviderReconcileOutput",
+          "$ref": "#/$defs/IntegrationReconcileOutput",
           "description": "Operation output."
         },
         "ok": {

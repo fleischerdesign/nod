@@ -494,11 +494,11 @@ impl PolicyDocument {
             if rule.require_plan
                 && rule.capabilities.iter().any(|pattern| {
                     glob_match(pattern, "rollback_apply")
-                        || glob_match(pattern, "provider_rollback")
+                        || glob_match(pattern, "integration_rollback")
                 })
             {
                 return Err(NodError::config(format!(
-                    "policy rule '{}' sets require_plan but matches 'rollback_apply' or 'provider_rollback', which cannot be bound to a plan hash",
+                    "policy rule '{}' sets require_plan but matches 'rollback_apply' or 'integration_rollback', which cannot be bound to a plan hash",
                     rule.id
                 )));
             }
@@ -1249,9 +1249,9 @@ impl SyncPlanDigest {
     }
 }
 
-/// One provider change in a provider plan digest.
+/// One change in an integration plan digest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ProviderChangeDigest {
+pub struct IntegrationChangeDigest {
     /// Change kind (`create`, `update`, `delete`).
     pub kind: String,
     /// Whether the fleet owns the resource.
@@ -1266,21 +1266,21 @@ pub struct ProviderChangeDigest {
     pub attributes: serde_json::Value,
 }
 
-/// Digest input for `provider_apply`.
+/// Digest input for `integration_apply`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ProviderPlanDigest {
-    /// Provider name.
-    pub provider: String,
+pub struct IntegrationPlanDigest {
+    /// Integration name.
+    pub integration: String,
     /// Planned changes, sorted deterministically.
-    pub changes: Vec<ProviderChangeDigest>,
+    pub changes: Vec<IntegrationChangeDigest>,
 }
 
-impl ProviderPlanDigest {
+impl IntegrationPlanDigest {
     /// Builds a digest from planned changes.
-    pub fn from_changes(provider: impl Into<String>, changes: &[Change]) -> Self {
-        let mut digest_changes: Vec<ProviderChangeDigest> = changes
+    pub fn from_changes(integration: impl Into<String>, changes: &[Change]) -> Self {
+        let mut digest_changes: Vec<IntegrationChangeDigest> = changes
             .iter()
-            .map(|change| ProviderChangeDigest {
+            .map(|change| IntegrationChangeDigest {
                 kind: match change.kind {
                     ChangeKind::Create => "create".to_string(),
                     ChangeKind::Update => "update".to_string(),
@@ -1301,7 +1301,7 @@ impl ProviderPlanDigest {
             ))
         });
         Self {
-            provider: provider.into(),
+            integration: integration.into(),
             changes: digest_changes,
         }
     }
@@ -1383,7 +1383,7 @@ effect = "allow"
             PolicyDecision::Allow { constraints } if constraints.plan_required && constraints.max_hosts == Some(2)
         ));
 
-        let decision = doc.evaluate(&request(ops, "provider_apply", vec![]));
+        let decision = doc.evaluate(&request(ops, "integration_apply", vec![]));
         assert!(matches!(
             decision,
             PolicyDecision::Deny { code, .. } if code == "policy.denied"
@@ -1407,7 +1407,11 @@ effect = "allow"
             PolicyDecision::Allow { .. }
         ));
         assert!(matches!(
-            doc.evaluate(&request(actor(1001, "eve", &[]), "provider_apply", vec![])),
+            doc.evaluate(&request(
+                actor(1001, "eve", &[]),
+                "integration_apply",
+                vec![]
+            )),
             PolicyDecision::Deny { .. }
         ));
     }
@@ -1609,11 +1613,12 @@ windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/
                 id: "one".into(),
                 attributes: serde_json::json!({"value": "a"}),
             },
+            expected: None,
         };
         let mut changed = change.clone();
         changed.resource.attributes = serde_json::json!({"value": "b"});
-        let first = ProviderPlanDigest::from_changes("cloudflare", &[change]);
-        let second = ProviderPlanDigest::from_changes("cloudflare", &[changed]);
+        let first = IntegrationPlanDigest::from_changes("cloudflare", &[change]);
+        let second = IntegrationPlanDigest::from_changes("cloudflare", &[changed]);
         assert_ne!(first.hash(), second.hash());
     }
     #[test]
@@ -1904,10 +1909,13 @@ effect = "deny"
         )
         .is_ok());
         let error = PolicyDocument::from_toml_str(
-            "[[rules]]\nid = \"provider-rollback-plan\"\nactors = [\"*\"]\ncapabilities = [\"provider_rollback\"]\neffect = \"allow\"\nrequire_plan = true\n",
+            "[[rules]]\nid = \"provider-rollback-plan\"\nactors = [\"*\"]\ncapabilities = [\"integration_rollback\"]\neffect = \"allow\"\nrequire_plan = true\n",
         )
         .unwrap_err();
-        assert!(error.to_string().contains("provider_rollback"), "{error}");
+        assert!(
+            error.to_string().contains("integration_rollback"),
+            "{error}"
+        );
     }
 
     #[test]

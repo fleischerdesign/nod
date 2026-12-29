@@ -210,9 +210,9 @@ fn render_daemon(f: &mut Frame, area: Rect, app: &DashboardApp) {
             metrics.hosts_unreachable
         )));
         lines.push(Line::from(format!(
-            "  providers: runs {}  failures {}  gates: checks {}  failures {}",
-            metrics.provider_runs,
-            metrics.provider_failures,
+            "  integrations: runs {}  failures {}  gates: checks {}  failures {}",
+            metrics.integration_runs,
+            metrics.integration_failures,
             metrics.gate_checks,
             metrics.gate_failures
         )));
@@ -225,17 +225,17 @@ fn render_daemon(f: &mut Frame, area: Rect, app: &DashboardApp) {
                 .unwrap_or_else(|| "-".to_string()),
             metrics.uptime_secs
         )));
-        if snapshot.providers.is_empty() {
-            lines.push(Line::from("  providers: none"));
+        if snapshot.integrations.is_empty() {
+            lines.push(Line::from("  integrations: none"));
         } else {
-            for provider in &snapshot.providers {
+            for integration in &snapshot.integrations {
                 lines.push(Line::from(format!(
-                    "  provider {} apply={} interval={}s failures={} outcome={}",
-                    provider.name,
-                    provider.apply,
-                    provider.interval_secs,
-                    provider.failures,
-                    provider
+                    "  integration {} apply={} interval={}s failures={} outcome={}",
+                    integration.integration,
+                    integration.apply,
+                    integration.interval_secs,
+                    integration.failures,
+                    integration
                         .last_outcome
                         .map(|outcome| format!("{outcome:?}").to_lowercase())
                         .unwrap_or_else(|| "-".to_string())
@@ -296,7 +296,7 @@ fn activity_text(activity: &Activity) -> String {
     match activity {
         Activity::Idle => "idle".to_string(),
         Activity::Sweep { trigger, .. } => format!("sweep ({trigger:?})"),
-        Activity::Provider { provider, .. } => format!("provider {provider}"),
+        Activity::Integration { integration, .. } => format!("integration {integration}"),
         Activity::Gate { .. } => "gate".to_string(),
         Activity::Reload { .. } => "reload".to_string(),
     }
@@ -529,7 +529,7 @@ mod tests {
                 backoff_until: None,
                 backoff_rev: None,
             }),
-            providers: Vec::new(),
+            integrations: Vec::new(),
             last_cycle: None,
             pending_trigger: None,
             last_gate: None,

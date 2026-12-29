@@ -11,7 +11,7 @@ use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::control::{ProviderRunOutcome, TriggerKind};
+use crate::control::{IntegrationRunOutcome, TriggerKind};
 use crate::deployment::{DeploymentState, HostOutcomeDto};
 use crate::errors::NodError;
 use crate::plan::DeploymentAction;
@@ -106,15 +106,15 @@ pub enum Event {
     },
     /// Daemon configuration reloaded.
     DaemonReloaded {
-        /// Number of providers loaded.
-        providers: u32,
+        /// Number of integrations loaded.
+        integrations: u32,
     },
     /// Daemon configuration reload failed.
     DaemonReloadFailed {
         /// Error message.
         message: String,
     },
-    /// Daemon paused sweeps and provider runs.
+    /// Daemon paused sweeps and integration runs.
     DaemonPaused {},
     /// Daemon resumed from paused state.
     DaemonResumed {},
@@ -122,7 +122,7 @@ pub enum Event {
     DaemonDraining {},
     /// Daemon stopped cleanly.
     DaemonStopped {},
-    /// A scheduled cycle or provider run was deferred by policy.
+    /// A scheduled cycle or integration run was deferred by policy.
     CycleDeferred {
         /// Why the activity did not start.
         reason: String,
@@ -230,17 +230,17 @@ pub enum Event {
         #[serde(default)]
         duration_ms: Option<u64>,
     },
-    /// Provider run started.
-    ProviderStarted {
-        /// Provider name.
-        provider: String,
+    /// Integration run started.
+    IntegrationStarted {
+        /// Integration name.
+        integration: String,
     },
-    /// Provider run finished.
-    ProviderFinished {
-        /// Provider name.
-        provider: String,
+    /// Integration run finished.
+    IntegrationFinished {
+        /// Integration name.
+        integration: String,
         /// Terminal outcome.
-        outcome: ProviderRunOutcome,
+        outcome: IntegrationRunOutcome,
         /// Optional detail.
         detail: Option<String>,
     },
@@ -947,8 +947,8 @@ impl Event {
             Event::DeploymentStarted { .. } => "deployment_started",
             Event::HostStateChanged { .. } => "host_state_changed",
             Event::DeploymentFinished { .. } => "deployment_finished",
-            Event::ProviderStarted { .. } => "provider_started",
-            Event::ProviderFinished { .. } => "provider_finished",
+            Event::IntegrationStarted { .. } => "integration_started",
+            Event::IntegrationFinished { .. } => "integration_finished",
             Event::CacheUploadCommitted { .. } => "cache_upload_committed",
             Event::CacheConflictRejected { .. } => "cache_conflict_rejected",
             Event::CacheGcFinished { .. } => "cache_gc_finished",

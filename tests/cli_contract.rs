@@ -140,43 +140,47 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(value["ok"], true);
     assert_eq!(value["operation"], "capabilities_list");
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 58);
+    assert_eq!(operations.len(), 59);
     assert_eq!(operations[0]["id"], "capabilities_list");
-    assert_eq!(operations[28]["id"], "provider_rollback");
+    assert_eq!(operations[28]["id"], "integration_rollback");
     assert_eq!(operations[28]["effect"], "destructive");
     assert_eq!(operations[28]["scope"], "none");
     assert_eq!(operations[28]["idempotency"], "non_idempotent");
     assert_eq!(operations[28]["open_world"], true);
     assert_eq!(operations[28]["mcp_exposed"], true);
-    assert_eq!(operations[29]["id"], "audit_list");
-    assert_eq!(operations[30]["id"], "approval_request");
-    assert_eq!(operations[30]["effect"], "state_changing");
-    assert_eq!(operations[30]["scope"], "none");
-    assert_eq!(operations[30]["idempotency"], "non_idempotent");
-    assert_eq!(operations[30]["open_world"], false);
-    assert_eq!(operations[30]["mcp_exposed"], true);
-    assert_eq!(operations[31]["id"], "store_pull");
+    assert_eq!(operations[29]["id"], "integration_check");
+    assert_eq!(operations[29]["effect"], "read_only");
+    assert_eq!(operations[29]["open_world"], false);
+    assert_eq!(operations[29]["mcp_exposed"], true);
+    assert_eq!(operations[30]["id"], "audit_list");
+    assert_eq!(operations[31]["id"], "approval_request");
     assert_eq!(operations[31]["effect"], "state_changing");
-    assert_eq!(operations[31]["open_world"], true);
+    assert_eq!(operations[31]["scope"], "none");
+    assert_eq!(operations[31]["idempotency"], "non_idempotent");
+    assert_eq!(operations[31]["open_world"], false);
     assert_eq!(operations[31]["mcp_exposed"], true);
-    assert_eq!(operations[32]["id"], "store_serve");
+    assert_eq!(operations[32]["id"], "store_pull");
     assert_eq!(operations[32]["effect"], "state_changing");
     assert_eq!(operations[32]["open_world"], true);
     assert_eq!(operations[32]["mcp_exposed"], true);
-    assert_eq!(operations[33]["id"], "cache_serve");
+    assert_eq!(operations[33]["id"], "store_serve");
+    assert_eq!(operations[33]["effect"], "state_changing");
+    assert_eq!(operations[33]["open_world"], true);
+    assert_eq!(operations[33]["mcp_exposed"], true);
+    assert_eq!(operations[34]["id"], "cache_serve");
     assert_eq!(operations[33]["effect"], "state_changing");
     assert_eq!(operations[33]["open_world"], true);
     assert_eq!(operations[33]["mcp_exposed"], true);
     for (index, id) in [
-        (34, "cache_status"),
-        (35, "cache_push"),
-        (36, "cache_verify"),
-        (37, "cache_gc"),
-        (38, "cache_pin"),
-        (39, "cache_unpin"),
-        (40, "cache_export"),
-        (41, "cache_delete"),
-        (42, "cache_rebuild_index"),
+        (35, "cache_status"),
+        (36, "cache_push"),
+        (37, "cache_verify"),
+        (38, "cache_gc"),
+        (39, "cache_pin"),
+        (40, "cache_unpin"),
+        (41, "cache_export"),
+        (42, "cache_delete"),
+        (43, "cache_rebuild_index"),
     ] {
         assert_eq!(operations[index]["id"], id);
         assert_eq!(operations[index]["mcp_exposed"], true);
@@ -204,7 +208,7 @@ fn json_error_is_an_envelope_with_exit_code() {
     let dir = tempfile::tempdir().unwrap();
     let output = run(&[
         "--json",
-        "provider",
+        "integration",
         "status",
         "--flake",
         dir.path().to_str().unwrap(),
@@ -213,14 +217,14 @@ fn json_error_is_an_envelope_with_exit_code() {
     let value = stdout_json(&output);
     assert_eq!(value["schema_version"], 1);
     assert_eq!(value["ok"], false);
-    assert_eq!(value["operation"], "provider_status");
+    assert_eq!(value["operation"], "integration_status");
     assert_eq!(value["error"]["kind"], "config");
     assert_eq!(value["error"]["code"], "config");
     assert_eq!(value["error"]["retryable"], false);
     assert!(value["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("no providers"));
+        .contains("no integrations"));
 }
 
 #[test]
@@ -503,7 +507,7 @@ fn policy_flag_and_env_enforce_cli_governance() {
 }
 
 #[test]
-fn cli_provider_rollback_uses_the_provider_rollback_capability() {
+fn cli_integration_rollback_uses_the_integration_rollback_capability() {
     let dir = tempfile::tempdir().unwrap();
     let policy_path = dir.path().join("policy.toml");
     std::fs::write(
@@ -512,9 +516,9 @@ fn cli_provider_rollback_uses_the_provider_rollback_capability() {
 default = "deny"
 
 [[rules]]
-id = "allow-provider-rollback"
+id = "allow-integration-rollback"
 actors = ["*"]
-capabilities = ["provider_rollback"]
+capabilities = ["integration_rollback"]
 effect = "allow"
 "#,
     )
@@ -524,8 +528,8 @@ effect = "allow"
             "--json",
             "--policy",
             policy_path.to_str().unwrap(),
-            "reconcile",
-            "--rollback",
+            "integration",
+            "rollback",
             "example",
             "--flake",
             dir.path().to_str().unwrap(),
@@ -533,10 +537,10 @@ effect = "allow"
         .output()
         .unwrap();
     let value = stdout_json(&output);
-    assert_eq!(value["operation"], "provider_rollback");
+    assert_eq!(value["operation"], "integration_rollback");
     assert_ne!(
         value["error"]["code"], "policy.denied",
-        "provider_rollback must be authorized by the provider_rollback capability: {value}"
+        "integration_rollback must be authorized by the integration_rollback capability: {value}"
     );
 }
 

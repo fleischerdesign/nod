@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `integration_check`.",
+  "properties": {
+    "integration": {
+      "default": null,
+      "description": "Integration name; absent checks every declared integration.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "IntegrationCheckInput",
+  "type": "object"
+}

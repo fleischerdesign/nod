@@ -42,8 +42,8 @@ use nod_infrastructure::build::{
     RemoteBuildArtifactTransfer,
 };
 use nod_infrastructure::capabilities::detect_runtime_environment;
+use nod_infrastructure::config::integration_declarations::FleetIntegrationDeclarations;
 use nod_infrastructure::config::policy::FilePolicyLoader;
-use nod_infrastructure::config::provider_declarations::FleetProviderDeclarations;
 pub use nod_infrastructure::config::runtime::default_state_dir;
 use nod_infrastructure::config::toml_config::TomlConfigStore;
 use nod_infrastructure::control::{agent_token_from_env, local_daemon_socket, DaemonClient};
@@ -69,7 +69,7 @@ use nod_infrastructure::state::{
     PrivatePullPermitStore,
 };
 use nod_infrastructure::state::{FileRuntimeLock, FileSyncLock, JsonSyncStateStore, SyncLock};
-use nod_infrastructure::storage::provider_state::FileProviderState;
+use nod_infrastructure::storage::integration_state::FileIntegrationState;
 use nod_infrastructure::store_path::runtime::RuntimeStorePath;
 use nod_infrastructure::store_path::server::StorePathServeRouter;
 use nod_infrastructure::system::OsSystemPort;
@@ -263,8 +263,8 @@ fn production_with_config(
     let closure_diff = Arc::new(CliClosureDiff::new());
     let sync_lock = Arc::new(FileSyncLock::new());
     let runtime_lock = Arc::new(FileRuntimeLock::new());
-    let provider_declarations = Arc::new(FleetProviderDeclarations::new());
-    let provider_state = Arc::new(FileProviderState::new());
+    let integration_declarations = Arc::new(FleetIntegrationDeclarations::new());
+    let integration_state = Arc::new(FileIntegrationState::new());
     let provider_factory = Arc::new(ProcessProviderFactory::new());
     let process_runner = Arc::new(OsProcessRunner);
     let input_files = Arc::new(LocalInputFiles);
@@ -286,8 +286,8 @@ fn production_with_config(
     .with_closure_diff(closure_diff.clone())
     .with_sync_lock(sync_lock.clone())
     .with_runtime_lock(runtime_lock.clone())
-    .with_provider_declarations(provider_declarations.clone())
-    .with_provider_state(provider_state.clone())
+    .with_integration_declarations(integration_declarations.clone())
+    .with_integration_state(integration_state.clone())
     .with_provider_factory(provider_factory.clone())
     .with_process_runner(process_runner.clone())
     .with_input_files(input_files.clone())
@@ -413,8 +413,8 @@ fn production_with_config(
         .with_closure_diff(closure_diff)
         .with_sync_lock(sync_lock)
         .with_runtime_lock(runtime_lock)
-        .with_provider_declarations(provider_declarations)
-        .with_provider_state(provider_state)
+        .with_integration_declarations(integration_declarations)
+        .with_integration_state(integration_state)
         .with_provider_factory(provider_factory)
         .with_process_runner(process_runner)
         .with_input_files(input_files)

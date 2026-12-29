@@ -68,9 +68,12 @@ pub struct NodeConfig {
     /// Policy trust anchors.
     #[serde(default)]
     pub policy: PolicyConfig,
-    /// Provider runner configuration.
+    /// Integration reconciliation loop configuration.
     #[serde(default)]
-    pub providers: ProvidersConfig,
+    pub integrations: IntegrationsConfig,
+    /// Provider adapter plugin runner configuration.
+    #[serde(default)]
+    pub providers: ProviderRunnersConfig,
     /// Optional local GitOps loop.
     #[serde(default)]
     pub gitops: Option<GitOpsConfig>,
@@ -1342,22 +1345,34 @@ impl PolicyConfig {
     }
 }
 
-/// Provider runner configuration.
+/// Integration reconciliation loop configuration (`[integrations]`).
+///
+/// This switch schedules the declared integrations in the daemon and is
+/// separate from the provider adapter plugin runners under `[providers]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ProvidersConfig {
-    /// Reconcile provider declarations from the flake/config in the daemon.
+pub struct IntegrationsConfig {
+    /// Reconcile integration declarations from the flake/config in the daemon.
     #[serde(default)]
     pub reconcile: bool,
-    /// Directory holding provider manifests/configurations.
-    #[serde(default)]
-    pub config_dir: Option<PathBuf>,
-    /// Explicitly enabled provider runners.
-    #[serde(default)]
-    pub enabled: Vec<ProviderNodeConfig>,
 }
 
-impl ProvidersConfig {
+/// Provider adapter plugin runner configuration (`[providers]`).
+///
+/// These entries describe node capability plugin providers (manifests,
+/// binaries, descriptors); they are not declared fleet integrations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderRunnersConfig {
+    /// Directory holding provider adapter manifests/configurations.
+    #[serde(default)]
+    pub config_dir: Option<PathBuf>,
+    /// Explicitly enabled provider adapter plugin runners.
+    #[serde(default)]
+    pub enabled: Vec<ProviderRunnerConfig>,
+}
+
+impl ProviderRunnersConfig {
     fn validate(&self) -> Result<(), NodError> {
         if let Some(path) = &self.config_dir {
             validate_path("providers.config_dir", path)?;
@@ -1376,11 +1391,11 @@ impl ProvidersConfig {
     }
 }
 
-/// One provider runner configured on the node.
+/// One provider adapter plugin runner configured on the node.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ProviderNodeConfig {
-    /// Provider name.
+pub struct ProviderRunnerConfig {
+    /// Provider adapter name.
     pub name: String,
     /// Provider executable path.
     #[serde(default)]
@@ -1388,7 +1403,7 @@ pub struct ProviderNodeConfig {
     /// Provider settings file path.
     #[serde(default)]
     pub settings_file: Option<PathBuf>,
-    /// Capabilities this provider offers (for example `provider.run.cloudflare`).
+    /// Capabilities this provider adapter offers (for example `provider.run.cloudflare`).
     #[serde(default)]
     pub capabilities: Vec<NodeCapabilityId>,
     /// Plugin capability descriptors declared by this provider config.
@@ -1396,7 +1411,7 @@ pub struct ProviderNodeConfig {
     pub capability_descriptors: Vec<CapabilityDescriptor>,
 }
 
-impl ProviderNodeConfig {
+impl ProviderRunnerConfig {
     fn validate(&self) -> Result<(), NodError> {
         validate_token("providers.enabled.name", &self.name)?;
         if let Some(path) = &self.command {
@@ -2350,6 +2365,9 @@ shared_dir = "/var/lib/nod/shared"
 [policy]
 trust_anchors = ["6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"]
 
+[integrations]
+reconcile = true
+
 [providers]
 config_dir = "/etc/nod/providers"
 
@@ -2390,6 +2408,7 @@ timeout_secs = 30
         assert_eq!(config.transport.iroh.relay_mode, IrohRelayMode::Configured);
         assert_eq!(config.labels.get("region").map(String::as_str), Some("eu"));
         assert_eq!(config.providers.enabled.len(), 1);
+        assert!(config.integrations.reconcile);
         assert!(config.transport.tls_fallback.as_ref().unwrap().enabled);
         assert_eq!(config.lease.as_ref().unwrap().ttl_secs, 60);
         assert_eq!(config.trust_anchors().unwrap().len(), 2);
@@ -3166,10 +3185,14 @@ actions = ["switch", "rollback"]
         );
     }
     #[test]
-    fn providers_reconcile_parses_and_defaults_false() {
-        assert!(!NodeConfig::default().providers.reconcile);
-        let config = NodeConfig::parse("[providers]\nreconcile = true\n").unwrap();
-        assert!(config.providers.reconcile);
+    fn integrations_reconcile_parses_and_defaults_false() {
+        assert!(!NodeConfig::default().integrations.reconcile);
+        let config = NodeConfig::parse("[integrations]\nreconcile = true\n").unwrap();
+        assert!(config.integrations.reconcile);
+        assert!(
+            NodeConfig::parse("[providers]\nreconcile = true\n").is_err(),
+            "the old ambiguous providers.reconcile key is rejected"
+        );
     }
     #[test]
     fn build_role_config_validation_requires_builder_capability_and_store_serve() {

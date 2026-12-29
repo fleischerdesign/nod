@@ -395,11 +395,12 @@ impl EventBus {
                         snapshot.metrics.gate_failures.saturating_add(1);
                 }
             }
-            Event::ProviderFinished { outcome, .. } => {
-                snapshot.metrics.provider_runs = snapshot.metrics.provider_runs.saturating_add(1);
-                if *outcome == nod_domain::control::ProviderRunOutcome::Failed {
-                    snapshot.metrics.provider_failures =
-                        snapshot.metrics.provider_failures.saturating_add(1);
+            Event::IntegrationFinished { outcome, .. } => {
+                snapshot.metrics.integration_runs =
+                    snapshot.metrics.integration_runs.saturating_add(1);
+                if *outcome == nod_domain::control::IntegrationRunOutcome::Failed {
+                    snapshot.metrics.integration_failures =
+                        snapshot.metrics.integration_failures.saturating_add(1);
                 }
             }
             Event::GitOpsPermitSent { .. } => {
@@ -834,7 +835,7 @@ mod tests {
                 backoff_until: None,
                 backoff_rev: None,
             }),
-            providers: Vec::new(),
+            integrations: Vec::new(),
             last_cycle: None,
             pending_trigger: None,
             last_gate: None,
@@ -1165,14 +1166,14 @@ mod tests {
             cycle_id: CycleId("cycle-1".to_string()),
             report,
         });
-        bus.emit(Event::ProviderFinished {
-            provider: "fake".to_string(),
-            outcome: nod_domain::control::ProviderRunOutcome::Failed,
+        bus.emit(Event::IntegrationFinished {
+            integration: "fake".to_string(),
+            outcome: nod_domain::control::IntegrationRunOutcome::Failed,
             detail: Some("failed".to_string()),
         });
-        bus.emit(Event::ProviderFinished {
-            provider: "fake".to_string(),
-            outcome: nod_domain::control::ProviderRunOutcome::Applied,
+        bus.emit(Event::IntegrationFinished {
+            integration: "fake".to_string(),
+            outcome: nod_domain::control::IntegrationRunOutcome::Applied,
             detail: None,
         });
         bus.emit(Event::GateEvaluated {
@@ -1197,8 +1198,8 @@ mod tests {
         assert_eq!(metrics.hosts_rolled_back, 1);
         assert_eq!(metrics.hosts_failed, 1);
         assert_eq!(metrics.hosts_unreachable, 1);
-        assert_eq!(metrics.provider_runs, 2);
-        assert_eq!(metrics.provider_failures, 1);
+        assert_eq!(metrics.integration_runs, 2);
+        assert_eq!(metrics.integration_failures, 1);
         assert_eq!(metrics.gate_checks, 2);
         assert_eq!(metrics.gate_failures, 1);
         assert_eq!(metrics.last_cycle_duration_ms, Some(60));

@@ -1,4 +1,4 @@
-//! Provider status and reconcile operations.
+//! Integration status, plan, apply, rollback and check operations.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,28 +11,29 @@ use crate::catalog::CapabilityId;
 use crate::contract::ApiError;
 use crate::observability::OperationEvents;
 use crate::operations::OperationsContext;
+use crate::provider_settings::validate_settings;
 use crate::use_cases::reconcile::{self, ReconcileGuard, ReconcileOptions};
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::errors::NodError;
 use nod_domain::event::RunId;
 use nod_domain::ownership::{NoopSink, Ownership, OwnershipSink};
 use nod_domain::policy::Policy;
-use nod_domain::ports::provider_runtime::ProviderStatePort;
+use nod_domain::ports::integration_runtime::IntegrationStatePort;
 use nod_domain::provider::{Condition, RollbackPlan};
 use nod_domain::sync::now_secs;
 use nod_domain::time::now;
 
-/// Input for `provider_status` (empty object).
+/// Input for `integration_status` (empty object).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ProviderStatusInput {}
+pub struct IntegrationStatusInput {}
 
-/// One provider's status summary.
+/// One integration's status summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ProviderStatusRow {
-    /// Provider name.
-    pub provider: String,
-    /// Provider implementation version.
+pub struct IntegrationStatusRow {
+    /// Integration name.
+    pub integration: String,
+    /// Provider adapter implementation version.
     pub version: String,
     /// Resources the provider reported.
     pub observed: usize,
@@ -63,10 +64,10 @@ pub struct ProviderStatusRow {
     pub conditions: Vec<Condition>,
 }
 
-impl ProviderStatusRow {
+impl IntegrationStatusRow {
     fn failed(name: &str, error: impl Into<String>) -> Self {
         Self {
-            provider: name.to_string(),
+            integration: name.to_string(),
             version: String::new(),
             observed: 0,
             unowned: 0,
@@ -85,7 +86,7 @@ impl ProviderStatusRow {
 
     fn skipped(name: &str, note: impl Into<String>) -> Self {
         Self {
-            provider: name.to_string(),
+            integration: name.to_string(),
             version: String::new(),
             observed: 0,
             unowned: 0,
@@ -103,49 +104,49 @@ impl ProviderStatusRow {
     }
 }
 
-/// Output for `provider_status`.
+/// Output for `integration_status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ProviderStatusOutput {
-    /// One row per declared provider in name order.
-    pub providers: Vec<ProviderStatusRow>,
+pub struct IntegrationStatusOutput {
+    /// One row per declared integration in name order.
+    pub integrations: Vec<IntegrationStatusRow>,
 }
 
-/// Internal options for provider status (CLI filtering/state overrides).
+/// Internal options for integration status (CLI filtering/state overrides).
 #[derive(Debug, Clone)]
-pub struct ProviderStatusRequest {
-    /// Restrict to one provider.
-    pub provider: Option<String>,
+pub struct IntegrationStatusRequest {
+    /// Restrict to one integration.
+    pub integration: Option<String>,
     /// Directory holding ownership state.
     pub state_dir: PathBuf,
     /// Explicit configuration file, overriding flake discovery.
     pub config: Option<PathBuf>,
 }
 
-/// Summarises every declared provider, or one by name.
-pub async fn provider_status(
+/// Summarises every declared integration, or one by name.
+pub async fn integration_status(
     ctx: &OperationsContext,
-    _input: ProviderStatusInput,
-) -> Result<ProviderStatusOutput, ApiError> {
-    provider_status_with(
+    _input: IntegrationStatusInput,
+) -> Result<IntegrationStatusOutput, ApiError> {
+    integration_status_with(
         ctx,
-        ProviderStatusRequest {
-            provider: None,
-            state_dir: ctx.provider_state_dir().to_path_buf(),
-            config: ctx.provider_config().map(PathBuf::from),
+        IntegrationStatusRequest {
+            integration: None,
+            state_dir: ctx.integration_state_dir().to_path_buf(),
+            config: ctx.integration_config().map(PathBuf::from),
         },
     )
     .await
 }
 
-/// Provider status with CLI-provided filters and state directory.
-pub async fn provider_status_with(
+/// Integration status with CLI-provided filters and state directory.
+pub async fn integration_status_with(
     ctx: &OperationsContext,
-    request: ProviderStatusRequest,
-) -> Result<ProviderStatusOutput, ApiError> {
-    ctx.authorize(CapabilityId::ProviderStatus.as_str(), &[], now())?;
+    request: IntegrationStatusRequest,
+) -> Result<IntegrationStatusOutput, ApiError> {
+    ctx.authorize(CapabilityId::IntegrationStatus.as_str(), &[], now())?;
     let app = ctx.app()?;
-    let declarations_port = app.provider_declarations()?;
-    let state_port = app.provider_state()?;
+    let declarations_port = app.integration_declarations()?;
+    let state_port = app.integration_state()?;
     let declarations = declarations_port
         .declarations(ctx.flake_path(), request.config.as_deref())
         .await?;
@@ -153,7 +154,7 @@ pub async fn provider_status_with(
     let mut rows = Vec::new();
     for declaration in &declarations {
         if request
-            .provider
+            .integration
             .as_deref()
             .is_some_and(|wanted| wanted != declaration.name)
         {
@@ -172,42 +173,42 @@ pub async fn provider_status_with(
     }
 
     if rows.is_empty() {
-        return Err(ApiError::config(match request.provider {
-            Some(name) => format!("provider `{name}` is not declared in the fleet declaration"),
-            None => "the fleet declares no providers".to_string(),
+        return Err(ApiError::config(match request.integration {
+            Some(name) => format!("integration `{name}` is not declared in the fleet declaration"),
+            None => "the fleet declares no integrations".to_string(),
         }));
     }
-    Ok(ProviderStatusOutput { providers: rows })
+    Ok(IntegrationStatusOutput { integrations: rows })
 }
 
 async fn summarise_declaration(
-    declaration: &nod_domain::ports::provider_runtime::ProviderDeclaration,
-    declarations_port: &dyn nod_domain::ports::provider_runtime::ProviderDeclarationPort,
-    state_port: &dyn ProviderStatePort,
+    declaration: &nod_domain::ports::integration_runtime::IntegrationDeclaration,
+    declarations_port: &dyn nod_domain::ports::integration_runtime::IntegrationDeclarationPort,
+    state_port: &dyn IntegrationStatePort,
     state_dir: &Path,
-    provider_factory: Option<Arc<dyn nod_domain::ports::provider_runtime::ProviderFactoryPort>>,
-) -> ProviderStatusRow {
+    provider_factory: Option<Arc<dyn nod_domain::ports::integration_runtime::ProviderFactoryPort>>,
+) -> IntegrationStatusRow {
     let Some(source) = &declaration.desired else {
-        return ProviderStatusRow::skipped(
+        return IntegrationStatusRow::skipped(
             &declaration.name,
             "no desired state declared; not scheduled",
         );
     };
     let desired = match declarations_port.resolve_desired(source) {
         Ok(desired) => desired,
-        Err(error) => return ProviderStatusRow::failed(&declaration.name, error.to_string()),
+        Err(error) => return IntegrationStatusRow::failed(&declaration.name, error.to_string()),
     };
     let settings = declaration.settings_or_empty();
     let ownership = match state_port.load_ownership(state_dir, &declaration.name) {
         Ok(record) => record,
-        Err(error) => return ProviderStatusRow::failed(&declaration.name, error.to_string()),
+        Err(error) => return IntegrationStatusRow::failed(&declaration.name, error.to_string()),
     };
     let timeout = Duration::from_secs(declaration.timeout_secs);
     let Some(provider_factory) = provider_factory else {
-        return ProviderStatusRow::failed(&declaration.name, "ProviderFactoryPort is not bound");
+        return IntegrationStatusRow::failed(&declaration.name, "ProviderFactoryPort is not bound");
     };
 
-    match reconcile::execute(
+    match reconcile::execute_with_env_files(
         provider_factory.as_ref(),
         &declaration.command,
         &settings,
@@ -217,12 +218,13 @@ async fn summarise_declaration(
         ReconcileOptions { apply: false },
         &declaration.policy,
         &declaration.env,
+        &declaration.env_files,
         timeout,
     )
     .await
     {
-        Ok(report) => ProviderStatusRow {
-            provider: declaration.name.clone(),
+        Ok(report) => IntegrationStatusRow {
+            integration: declaration.name.clone(),
             version: report.version,
             observed: report.observed,
             unowned: report.unowned,
@@ -237,25 +239,25 @@ async fn summarise_declaration(
             error: None,
             conditions: report.conditions,
         },
-        Err(error) => ProviderStatusRow::failed(&declaration.name, error.to_string()),
+        Err(error) => IntegrationStatusRow::failed(&declaration.name, error.to_string()),
     }
 }
 
-/// Input for `provider_plan`.
+/// Input for `integration_plan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ProviderPlanInput {
-    /// Provider name declared in the fleet.
-    pub provider: String,
+pub struct IntegrationPlanInput {
+    /// Integration name declared in the fleet.
+    pub integration: String,
 }
 
-/// Input for `provider_apply`.
+/// Input for `integration_apply`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ProviderApplyInput {
-    /// Provider name declared in the fleet.
-    pub provider: String,
-    /// Plan hash returned by `provider_plan`; verified before writing.
+pub struct IntegrationApplyInput {
+    /// Integration name declared in the fleet.
+    pub integration: String,
+    /// Plan hash returned by `integration_plan`; verified before writing.
     #[serde(default)]
     pub plan_hash: Option<String>,
     /// Approval id for a policy that requires approval.
@@ -263,12 +265,12 @@ pub struct ProviderApplyInput {
     pub approval_id: Option<String>,
 }
 
-/// Input for `provider_rollback`.
+/// Input for `integration_rollback`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ProviderRollbackInput {
-    /// Provider name declared in the fleet.
-    pub provider: String,
+pub struct IntegrationRollbackInput {
+    /// Integration name declared in the fleet.
+    pub integration: String,
     /// Approval id for a policy that requires approval.
     #[serde(default)]
     pub approval_id: Option<String>,
@@ -289,12 +291,12 @@ pub struct DerivedResourceDto {
     pub member: String,
 }
 
-/// Output for `provider_plan` and `provider_apply`.
+/// Output for `integration_plan` and `integration_apply`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct ProviderReconcileOutput {
-    /// Provider name.
-    pub provider: String,
-    /// Provider implementation version.
+pub struct IntegrationReconcileOutput {
+    /// Integration name.
+    pub integration: String,
+    /// Provider adapter implementation version.
     pub version: String,
     /// Deterministic digest of the planned changes.
     #[serde(default)]
@@ -331,12 +333,12 @@ pub struct ProviderReconcileOutput {
     pub rollback_recorded: bool,
 }
 
-/// Output for a provider rollback run.
+/// Output for an integration rollback run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ProviderRollbackOutput {
-    /// Provider name.
-    pub provider: String,
-    /// Provider implementation version.
+pub struct IntegrationRollbackOutput {
+    /// Integration name.
+    pub integration: String,
+    /// Provider adapter implementation version.
     pub version: String,
     /// Changes restored.
     pub restored: usize,
@@ -349,19 +351,19 @@ pub struct ProviderRollbackOutput {
 /// Output of the CLI reconcile helper (normal reconcile or rollback).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum ProviderCommandOutput {
+pub enum IntegrationCommandOutput {
     /// Observe/plan/apply report.
-    Reconcile(ProviderReconcileOutput),
+    Reconcile(IntegrationReconcileOutput),
     /// Rollback report.
-    Rollback(ProviderRollbackOutput),
+    Rollback(IntegrationRollbackOutput),
 }
 
 /// Internal request carrying the full CLI reconcile surface.
 #[derive(Debug, Clone)]
-pub struct ReconcileRequest {
-    /// Provider name declared in the fleet.
-    pub provider: Option<String>,
-    /// Ad-hoc provider executable override.
+pub struct IntegrationReconcileRequest {
+    /// Integration name declared in the fleet.
+    pub integration: Option<String>,
+    /// Ad-hoc provider adapter executable override.
     pub command: Option<PathBuf>,
     /// JSON settings file override.
     pub settings: Option<PathBuf>,
@@ -389,23 +391,23 @@ pub struct ReconcileRequest {
     pub run_id: Option<RunId>,
 }
 
-/// Runs `provider_plan` (observe + plan, no apply).
-pub async fn provider_plan(
+/// Runs `integration_plan` (observe + plan, no apply).
+pub async fn integration_plan(
     ctx: &OperationsContext,
-    input: ProviderPlanInput,
-) -> Result<ProviderReconcileOutput, ApiError> {
-    if input.provider.trim().is_empty() {
-        return Err(ApiError::invalid_input("provider must not be empty"));
+    input: IntegrationPlanInput,
+) -> Result<IntegrationReconcileOutput, ApiError> {
+    if input.integration.trim().is_empty() {
+        return Err(ApiError::invalid_input("integration must not be empty"));
     }
-    let request = ReconcileRequest {
-        provider: Some(input.provider),
+    let request = IntegrationReconcileRequest {
+        integration: Some(input.integration),
         command: None,
         settings: None,
         desired: None,
         apply: false,
         rollback: false,
-        state_dir: ctx.provider_state_dir().to_path_buf(),
-        config: ctx.provider_config().map(PathBuf::from),
+        state_dir: ctx.integration_state_dir().to_path_buf(),
+        config: ctx.integration_config().map(PathBuf::from),
         protect: Vec::new(),
         max_deletions: None,
         env: Vec::new(),
@@ -413,36 +415,36 @@ pub async fn provider_plan(
         approval_id: None,
         run_id: None,
     };
-    let (output, error) = reconcile_provider(ctx, request).await?;
+    let (output, error) = reconcile_integration(ctx, request).await?;
     match (output, error) {
-        (ProviderCommandOutput::Reconcile(output), None) => Ok(output),
-        (ProviderCommandOutput::Reconcile(output), Some(error)) => {
+        (IntegrationCommandOutput::Reconcile(output), None) => Ok(output),
+        (IntegrationCommandOutput::Reconcile(output), Some(error)) => {
             Err(error
                 .with_details(serde_json::to_value(&output).unwrap_or(serde_json::Value::Null)))
         }
-        (ProviderCommandOutput::Rollback(_), _) => Err(ApiError::internal(
-            "provider_plan produced a rollback output",
+        (IntegrationCommandOutput::Rollback(_), _) => Err(ApiError::internal(
+            "integration_plan produced a rollback output",
         )),
     }
 }
 
-/// Runs `provider_apply` (observe + plan + apply).
-pub async fn provider_apply(
+/// Runs `integration_apply` (observe + plan + apply).
+pub async fn integration_apply(
     ctx: &OperationsContext,
-    input: ProviderApplyInput,
-) -> Result<ProviderReconcileOutput, ApiError> {
-    if input.provider.trim().is_empty() {
-        return Err(ApiError::invalid_input("provider must not be empty"));
+    input: IntegrationApplyInput,
+) -> Result<IntegrationReconcileOutput, ApiError> {
+    if input.integration.trim().is_empty() {
+        return Err(ApiError::invalid_input("integration must not be empty"));
     }
-    let request = ReconcileRequest {
-        provider: Some(input.provider),
+    let request = IntegrationReconcileRequest {
+        integration: Some(input.integration),
         command: None,
         settings: None,
         desired: None,
         apply: true,
         rollback: false,
-        state_dir: ctx.provider_state_dir().to_path_buf(),
-        config: ctx.provider_config().map(PathBuf::from),
+        state_dir: ctx.integration_state_dir().to_path_buf(),
+        config: ctx.integration_config().map(PathBuf::from),
         protect: Vec::new(),
         max_deletions: None,
         env: Vec::new(),
@@ -450,36 +452,36 @@ pub async fn provider_apply(
         approval_id: input.approval_id,
         run_id: None,
     };
-    let (output, error) = reconcile_provider(ctx, request).await?;
+    let (output, error) = reconcile_integration(ctx, request).await?;
     match (output, error) {
-        (ProviderCommandOutput::Reconcile(output), None) => Ok(output),
-        (ProviderCommandOutput::Reconcile(output), Some(error)) => {
+        (IntegrationCommandOutput::Reconcile(output), None) => Ok(output),
+        (IntegrationCommandOutput::Reconcile(output), Some(error)) => {
             Err(error
                 .with_details(serde_json::to_value(&output).unwrap_or(serde_json::Value::Null)))
         }
-        (ProviderCommandOutput::Rollback(_), _) => Err(ApiError::internal(
-            "provider_apply produced a rollback output",
+        (IntegrationCommandOutput::Rollback(_), _) => Err(ApiError::internal(
+            "integration_apply produced a rollback output",
         )),
     }
 }
 
-/// Undoes the last recorded plan for one declared provider.
-pub async fn provider_rollback(
+/// Undoes the last recorded plan for one declared integration.
+pub async fn integration_rollback(
     ctx: &OperationsContext,
-    input: ProviderRollbackInput,
-) -> Result<ProviderRollbackOutput, ApiError> {
-    if input.provider.trim().is_empty() {
-        return Err(ApiError::invalid_input("provider must not be empty"));
+    input: IntegrationRollbackInput,
+) -> Result<IntegrationRollbackOutput, ApiError> {
+    if input.integration.trim().is_empty() {
+        return Err(ApiError::invalid_input("integration must not be empty"));
     }
-    let request = ReconcileRequest {
-        provider: Some(input.provider),
+    let request = IntegrationReconcileRequest {
+        integration: Some(input.integration),
         command: None,
         settings: None,
         desired: None,
         apply: false,
         rollback: true,
-        state_dir: ctx.provider_state_dir().to_path_buf(),
-        config: ctx.provider_config().map(PathBuf::from),
+        state_dir: ctx.integration_state_dir().to_path_buf(),
+        config: ctx.integration_config().map(PathBuf::from),
         protect: Vec::new(),
         max_deletions: None,
         env: Vec::new(),
@@ -487,21 +489,21 @@ pub async fn provider_rollback(
         approval_id: input.approval_id,
         run_id: None,
     };
-    let (output, error) = reconcile_provider(ctx, request).await?;
+    let (output, error) = reconcile_integration(ctx, request).await?;
     match (output, error) {
-        (ProviderCommandOutput::Rollback(output), None) => Ok(output),
-        (ProviderCommandOutput::Rollback(output), Some(error)) => {
+        (IntegrationCommandOutput::Rollback(output), None) => Ok(output),
+        (IntegrationCommandOutput::Rollback(output), Some(error)) => {
             Err(error
                 .with_details(serde_json::to_value(&output).unwrap_or(serde_json::Value::Null)))
         }
-        (ProviderCommandOutput::Reconcile(_), _) => Err(ApiError::internal(
-            "provider_rollback produced a reconcile output",
+        (IntegrationCommandOutput::Reconcile(_), _) => Err(ApiError::internal(
+            "integration_rollback produced a reconcile output",
         )),
     }
 }
 
 struct PortOwnershipSink<'a> {
-    state: &'a dyn ProviderStatePort,
+    state: &'a dyn IntegrationStatePort,
     state_dir: &'a Path,
 }
 
@@ -511,23 +513,23 @@ impl OwnershipSink for PortOwnershipSink<'_> {
     }
 }
 
-/// Runs one reconcile or rollback command and returns the output plus an
-/// optional post-run failure (failed changes during apply).
+/// Runs one integration plan/apply or rollback command and returns the output
+/// plus an optional post-run failure (failed changes during apply).
 ///
-/// Provider plan/apply runs emit operation events with the same run id as the
-/// audit entry. Rollback keeps its existing reconcile audit behavior.
-pub async fn reconcile_provider(
+/// Plan/apply runs emit operation events with the same run id as the audit
+/// entry. Rollback keeps its existing reconcile audit behavior.
+pub async fn reconcile_integration(
     ctx: &OperationsContext,
-    mut request: ReconcileRequest,
-) -> Result<(ProviderCommandOutput, Option<ApiError>), ApiError> {
+    mut request: IntegrationReconcileRequest,
+) -> Result<(IntegrationCommandOutput, Option<ApiError>), ApiError> {
     let run_id = request.run_id.clone().unwrap_or_else(RunId::generate);
     request.run_id = Some(run_id.clone());
     let operation = if request.rollback {
         None
     } else if request.apply {
-        Some(CapabilityId::ProviderApply.as_str())
+        Some(CapabilityId::IntegrationApply.as_str())
     } else {
-        Some(CapabilityId::ProviderPlan.as_str())
+        Some(CapabilityId::IntegrationPlan.as_str())
     };
     let events = match (operation, ctx.app_opt()) {
         (Some(operation), Some(app)) => Some(OperationEvents::start_with_run_id(
@@ -538,7 +540,7 @@ pub async fn reconcile_provider(
         )),
         _ => None,
     };
-    let result = reconcile_provider_inner(ctx, request, events.as_ref()).await;
+    let result = reconcile_integration_inner(ctx, request, events.as_ref()).await;
     if let Some(events) = &events {
         match &result {
             Ok((_, Some(error))) => events.finish(false, Some(error.to_string())),
@@ -549,26 +551,26 @@ pub async fn reconcile_provider(
     result
 }
 
-async fn reconcile_provider_inner(
+async fn reconcile_integration_inner(
     ctx: &OperationsContext,
-    request: ReconcileRequest,
+    request: IntegrationReconcileRequest,
     events: Option<&OperationEvents>,
-) -> Result<(ProviderCommandOutput, Option<ApiError>), ApiError> {
+) -> Result<(IntegrationCommandOutput, Option<ApiError>), ApiError> {
     let capability = if request.rollback {
-        CapabilityId::ProviderRollback.as_str()
+        CapabilityId::IntegrationRollback.as_str()
     } else if request.apply {
-        CapabilityId::ProviderApply.as_str()
+        CapabilityId::IntegrationApply.as_str()
     } else {
-        CapabilityId::ProviderPlan.as_str()
+        CapabilityId::IntegrationPlan.as_str()
     };
     let now = now();
     let permit = ctx.authorize(capability, &[], now)?;
     let run_id = request.run_id.clone().unwrap_or_else(RunId::generate);
     let app = ctx.app()?;
-    let declarations_port = app.provider_declarations()?;
-    let state_port = app.provider_state()?;
+    let declarations_port = app.integration_declarations()?;
+    let state_port = app.integration_state()?;
 
-    let declarations = if request.provider.is_some() {
+    let declarations = if request.integration.is_some() {
         declarations_port
             .declarations(ctx.flake_path(), request.config.as_deref())
             .await?
@@ -576,14 +578,14 @@ async fn reconcile_provider_inner(
         Vec::new()
     };
     let configured = request
-        .provider
+        .integration
         .as_deref()
         .and_then(|name| declarations.iter().find(|entry| entry.name == name));
     if !request.rollback {
-        if let Some(name) = request.provider.as_deref() {
+        if let Some(name) = request.integration.as_deref() {
             if configured.is_none() {
                 return Err(ApiError::config(format!(
-                    "provider `{name}` is not declared in the fleet declaration"
+                    "integration `{name}` is not declared in the fleet declaration"
                 )));
             }
         }
@@ -594,10 +596,10 @@ async fn reconcile_provider_inner(
         .clone()
         .or_else(|| configured.map(|entry| entry.command.clone()))
         .ok_or_else(|| {
-            ApiError::config("pass a provider name declared in the config, or --command <path>")
+            ApiError::config("pass an integration name declared in the config, or --command <path>")
         })?;
 
-    let _lock = match request.provider.as_deref() {
+    let _lock = match request.integration.as_deref() {
         Some(name) => Some(state_port.acquire_lock(&request.state_dir, name)?),
         None => None,
     };
@@ -626,18 +628,21 @@ async fn reconcile_provider_inner(
         names
     };
 
+    let env_files = configured
+        .map(|entry| entry.env_files.clone())
+        .unwrap_or_default();
     let timeout = Duration::from_secs(configured.map(|entry| entry.timeout_secs).unwrap_or(60));
     let started = Instant::now();
 
     if request.rollback {
         if request.plan_hash.is_some() {
             return Err(ApiError::plan_unsupported(
-                "provider rollback cannot be bound to a plan hash",
+                "integration rollback cannot be bound to a plan hash",
             ));
         }
         ctx.preflight_audit().await?;
         crate::governance::enforce_destructive(crate::governance::DestructiveCheck {
-            capability: CapabilityId::ProviderRollback.as_str().to_string(),
+            capability: CapabilityId::IntegrationRollback.as_str().to_string(),
             permit,
             approvers: ctx.approvers(),
             computed_plan_hash: None,
@@ -650,21 +655,23 @@ async fn reconcile_provider_inner(
         })
         .await
         .map_err(ApiError::from)?;
-        let name = request
-            .provider
-            .as_deref()
-            .ok_or_else(|| ApiError::config("--rollback needs a provider name to find its plan"))?;
+        let name = request.integration.as_deref().ok_or_else(|| {
+            ApiError::config("--rollback needs an integration name to find its plan")
+        })?;
         let plan = state_port
             .load_plan(&request.state_dir, name)?
-            .ok_or_else(|| ApiError::config(format!("no recorded plan for provider `{name}`")))?;
+            .ok_or_else(|| {
+                ApiError::config(format!("no recorded plan for integration `{name}`"))
+            })?;
         let provider_factory = app.provider_factory()?;
-        let report = reconcile::rollback(
+        let report = reconcile::rollback_with_env_files(
             provider_factory.as_ref(),
             &command_path,
             &settings,
             &plan,
             &policy,
             &environment,
+            &env_files,
             timeout,
         )
         .await?;
@@ -689,7 +696,7 @@ async fn reconcile_provider_inner(
         } else {
             None
         };
-        let mut entry = AuditEntry::new(&report.provider, AuditOperation::reconcile(), outcome)
+        let mut entry = AuditEntry::new(name, AuditOperation::reconcile(), outcome)
             .with_duration_ms(duration_ms)
             .with_actor(Some(ctx.actor()))
             .with_run_id(Some(run_id.clone()));
@@ -698,8 +705,8 @@ async fn reconcile_provider_inner(
         }
         super::audit::record_strict(ctx, entry).await?;
         return Ok((
-            ProviderCommandOutput::Rollback(ProviderRollbackOutput {
-                provider: report.provider,
+            IntegrationCommandOutput::Rollback(IntegrationRollbackOutput {
+                integration: name.to_string(),
                 version: report.version,
                 restored: report.restored,
                 refused: report.refused,
@@ -718,16 +725,16 @@ async fn reconcile_provider_inner(
             let source = configured
                 .and_then(|entry| entry.desired.as_ref())
                 .ok_or_else(|| {
-                    ApiError::config("pass --desired or declare `desired` for the provider")
+                    ApiError::config("pass --desired or declare `desired` for the integration")
                 })?;
             declarations_port.resolve_desired(source)?
         }
     };
 
-    let ownership = match request.provider.as_deref() {
+    let ownership = match request.integration.as_deref() {
         Some(name) => {
             let mut record = state_port.load_ownership(&request.state_dir, name)?;
-            record.provider = name.to_string();
+            record.integration = name.to_string();
             record
         }
         None => Ownership::default(),
@@ -756,7 +763,7 @@ async fn reconcile_provider_inner(
         }
     };
     let provider_factory = app.provider_factory()?;
-    let report = reconcile::execute_guarded_with_observer(
+    let report = reconcile::execute_guarded_with_observer_and_env_files(
         provider_factory.as_ref(),
         &command_path,
         &settings,
@@ -768,23 +775,28 @@ async fn reconcile_provider_inner(
         },
         &policy,
         &environment,
+        &env_files,
         timeout,
         guard.as_ref(),
         Some(&observer),
     )
     .await?;
 
-    if let Some(name) = request.provider.as_deref() {
+    if let Some(name) = request.integration.as_deref() {
         let mut record = report.ownership.clone();
-        record.provider = name.to_string();
+        record.integration = name.to_string();
         state_port.save_ownership(&request.state_dir, &record)?;
     }
 
     if request.apply && !report.inverse.is_empty() {
+        let integration = request
+            .integration
+            .clone()
+            .unwrap_or_else(|| report.integration.clone());
         state_port.save_plan(
             &request.state_dir,
             &RollbackPlan {
-                provider: report.provider.clone(),
+                integration,
                 applied_at: now_secs(),
                 changes: report.inverse.clone(),
             },
@@ -810,7 +822,7 @@ async fn reconcile_provider_inner(
     } else {
         None
     };
-    let mut entry = AuditEntry::new(&report.provider, AuditOperation::reconcile(), outcome)
+    let mut entry = AuditEntry::new(&report.integration, AuditOperation::reconcile(), outcome)
         .with_duration_ms(duration_ms)
         .with_actor(Some(ctx.actor()))
         .with_run_id(Some(run_id.clone()));
@@ -824,8 +836,8 @@ async fn reconcile_provider_inner(
         None
     };
 
-    let output = ProviderReconcileOutput {
-        provider: report.provider.clone(),
+    let output = IntegrationReconcileOutput {
+        integration: report.integration.clone(),
         version: report.version,
         plan_hash: report.plan_hash.clone(),
         observed: report.observed,
@@ -863,7 +875,182 @@ async fn reconcile_provider_inner(
         None
     };
     let error = super::audit::merge_completion_error(error, audit_error);
-    Ok((ProviderCommandOutput::Reconcile(output), error))
+    Ok((IntegrationCommandOutput::Reconcile(output), error))
+}
+
+/// Input for `integration_check`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationCheckInput {
+    /// Integration name; absent checks every declared integration.
+    #[serde(default)]
+    pub integration: Option<String>,
+}
+
+/// One checked integration. No observe or API write is performed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IntegrationCheckOutput {
+    /// Checked integrations in name order.
+    pub integrations: Vec<IntegrationCheckRow>,
+}
+
+/// Result of one offline integration check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IntegrationCheckRow {
+    /// Integration name (declaration name, or the adapter name for ad-hoc).
+    pub integration: String,
+    /// Provider adapter name from the handshake.
+    pub provider: String,
+    /// Provider adapter implementation version.
+    pub version: String,
+    /// Kinds declared by the handshake.
+    pub kinds: Vec<String>,
+}
+
+/// Internal options for the CLI `integration check` command.
+#[derive(Debug, Clone, Default)]
+pub struct IntegrationCheckRequest {
+    /// Restrict to one declared integration.
+    pub integration: Option<String>,
+    /// Ad-hoc provider adapter executable.
+    pub command: Option<PathBuf>,
+    /// JSON settings file override.
+    pub settings: Option<PathBuf>,
+    /// Desired-state file override.
+    pub desired: Option<PathBuf>,
+    /// Extra environment variable names.
+    pub env: Vec<String>,
+}
+
+/// Checks declared integrations offline: handshake, settings, desired schema
+/// and environment presence. Never observes or writes through the provider.
+pub async fn integration_check(
+    ctx: &OperationsContext,
+    input: IntegrationCheckInput,
+) -> Result<IntegrationCheckOutput, ApiError> {
+    integration_check_with(
+        ctx,
+        IntegrationCheckRequest {
+            integration: input.integration,
+            ..IntegrationCheckRequest::default()
+        },
+    )
+    .await
+}
+
+/// Offline integration check with CLI-provided overrides.
+pub async fn integration_check_with(
+    ctx: &OperationsContext,
+    request: IntegrationCheckRequest,
+) -> Result<IntegrationCheckOutput, ApiError> {
+    ctx.authorize(CapabilityId::IntegrationCheck.as_str(), &[], now())?;
+    let app = ctx.app()?;
+    let declarations_port = app.integration_declarations()?;
+    let factory = app.provider_factory()?;
+    let declarations = declarations_port
+        .declarations(ctx.flake_path(), ctx.integration_config())
+        .await?;
+
+    let selected: Vec<Option<nod_domain::ports::integration_runtime::IntegrationDeclaration>> =
+        if let Some(name) = request.integration.as_deref() {
+            let declaration = declarations
+                .iter()
+                .find(|entry| entry.name == name)
+                .cloned()
+                .ok_or_else(|| {
+                    ApiError::config(format!(
+                        "integration `{name}` is not declared in the fleet declaration"
+                    ))
+                })?;
+            vec![Some(declaration)]
+        } else if request.command.is_some() {
+            vec![None]
+        } else {
+            if declarations.is_empty() {
+                return Err(ApiError::config("the fleet declares no integrations"));
+            }
+            declarations.into_iter().map(Some).collect()
+        };
+
+    let mut rows = Vec::new();
+    for declaration in &selected {
+        rows.push(
+            check_integration(
+                app.input_files()?.as_ref(),
+                declarations_port.as_ref(),
+                factory.as_ref(),
+                &request,
+                declaration.as_ref(),
+            )
+            .await?,
+        );
+    }
+    Ok(IntegrationCheckOutput { integrations: rows })
+}
+
+async fn check_integration(
+    input_files: &dyn nod_domain::ports::input_files::InputFilePort,
+    declarations_port: &dyn nod_domain::ports::integration_runtime::IntegrationDeclarationPort,
+    factory: &dyn nod_domain::ports::integration_runtime::ProviderFactoryPort,
+    request: &IntegrationCheckRequest,
+    declaration: Option<&nod_domain::ports::integration_runtime::IntegrationDeclaration>,
+) -> Result<IntegrationCheckRow, ApiError> {
+    let command = request
+        .command
+        .clone()
+        .or_else(|| declaration.map(|entry| entry.command.clone()))
+        .ok_or_else(|| {
+            ApiError::config("pass an integration name declared in the config, or --command <path>")
+        })?;
+    let settings = match &request.settings {
+        Some(path) => read_json(input_files, path)?,
+        None => declaration
+            .map(|entry| entry.settings_or_empty())
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
+    };
+    let desired = match &request.desired {
+        Some(path) => {
+            let raw = input_files.read_text(path)?;
+            Some(reconcile::parse_desired(&raw)?)
+        }
+        None => match declaration.and_then(|entry| entry.desired.as_ref()) {
+            Some(source) => Some(declarations_port.resolve_desired(source)?),
+            None => None,
+        },
+    };
+    let mut environment = declaration
+        .map(|entry| entry.env.clone())
+        .unwrap_or_default();
+    for name in &request.env {
+        if !environment.contains(name) {
+            environment.push(name.clone());
+        }
+    }
+    let env_files = declaration
+        .map(|entry| entry.env_files.clone())
+        .unwrap_or_default();
+    let timeout = Duration::from_secs(declaration.map(|entry| entry.timeout_secs).unwrap_or(60));
+
+    // Opening validates env files, env presence and the handshake; the session
+    // is dropped without observe or any API write.
+    let provider = factory
+        .open(&command, timeout, &environment, &env_files)
+        .await?;
+    let handshake = provider.handshake().clone();
+    validate_settings(&handshake.settings_schema, &settings)?;
+    if let Some(desired) = &desired {
+        crate::desired_validation::validate_desired(&handshake, desired)?;
+    }
+    drop(provider);
+
+    Ok(IntegrationCheckRow {
+        integration: declaration
+            .map(|entry| entry.name.clone())
+            .unwrap_or_else(|| handshake.provider.clone()),
+        provider: handshake.provider,
+        version: handshake.version,
+        kinds: handshake.kinds.into_iter().map(|kind| kind.id).collect(),
+    })
 }
 
 fn read_json(
@@ -891,23 +1078,23 @@ mod tests {
     use nod_domain::host::{BuilderHost, HostEntity};
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
-    use nod_domain::ports::provider_runtime::{
-        ProviderDeclaration, ProviderDeclarationPort, ProviderStatePort,
+    use nod_domain::ports::integration_runtime::{
+        IntegrationDeclaration, IntegrationDeclarationPort, IntegrationStatePort,
     };
     use nod_domain::ports::sync_lock::LockGuard;
     use std::sync::Arc;
 
     struct FakeDeclarations {
-        declarations: Vec<ProviderDeclaration>,
+        declarations: Vec<IntegrationDeclaration>,
     }
 
     #[async_trait]
-    impl ProviderDeclarationPort for FakeDeclarations {
+    impl IntegrationDeclarationPort for FakeDeclarations {
         async fn declarations(
             &self,
             _flake_path: &Path,
             _config: Option<&Path>,
-        ) -> Result<Vec<ProviderDeclaration>, NodError> {
+        ) -> Result<Vec<IntegrationDeclaration>, NodError> {
             Ok(self.declarations.clone())
         }
 
@@ -918,7 +1105,7 @@ mod tests {
 
     struct FakeState;
 
-    impl ProviderStatePort for FakeState {
+    impl IntegrationStatePort for FakeState {
         fn load_ownership(&self, _: &Path, _: &str) -> Result<Ownership, NodError> {
             Ok(Ownership::default())
         }
@@ -985,20 +1172,20 @@ mod tests {
         }
     }
 
-    fn ctx_with(declarations: Vec<ProviderDeclaration>) -> OperationsContext {
+    fn ctx_with(declarations: Vec<IntegrationDeclaration>) -> OperationsContext {
         let app = AppContext::new(
             Arc::new(NoEvaluator),
             Arc::new(NoDeployer),
             Arc::new(NoDeployer),
         )
-        .with_provider_declarations(Arc::new(FakeDeclarations { declarations }))
-        .with_provider_state(Arc::new(FakeState));
+        .with_integration_declarations(Arc::new(FakeDeclarations { declarations }))
+        .with_integration_state(Arc::new(FakeState));
         OperationsContext::new(Arc::new(app), "/flake")
-            .with_provider_state_dir(PathBuf::from("/tmp/nod-provider-test"))
+            .with_integration_state_dir(PathBuf::from("/tmp/nod-provider-test"))
     }
 
-    fn declaration(name: &str, desired: Option<DesiredSource>) -> ProviderDeclaration {
-        ProviderDeclaration {
+    fn declaration(name: &str, desired: Option<DesiredSource>) -> IntegrationDeclaration {
+        IntegrationDeclaration {
             name: name.to_string(),
             command: PathBuf::from("/bin/true"),
             settings: serde_json::Value::Object(serde_json::Map::new()),
@@ -1008,44 +1195,46 @@ mod tests {
             timeout_secs: 60,
             order: Default::default(),
             env: Vec::new(),
+            env_files: Vec::new(),
             policy: Policy::default(),
+            depends_on: Vec::new(),
         }
     }
 
     #[tokio::test]
-    async fn provider_status_empty_fleet_is_a_config_error() {
-        let error = provider_status(&ctx_with(Vec::new()), ProviderStatusInput::default())
+    async fn integration_status_empty_fleet_is_a_config_error() {
+        let error = integration_status(&ctx_with(Vec::new()), IntegrationStatusInput::default())
             .await
             .unwrap_err();
         assert_eq!(error.body.kind, crate::contract::ErrorKind::Config);
         assert_eq!(error.exit_code(), 2);
-        assert!(error.to_string().contains("declares no providers"));
+        assert!(error.to_string().contains("declares no integrations"));
     }
 
     #[tokio::test]
-    async fn provider_status_skips_a_provider_without_desired_state() {
-        let output = provider_status(
+    async fn integration_status_skips_an_integration_without_desired_state() {
+        let output = integration_status(
             &ctx_with(vec![declaration("example", None)]),
-            ProviderStatusInput::default(),
+            IntegrationStatusInput::default(),
         )
         .await
         .unwrap();
-        assert_eq!(output.providers.len(), 1);
-        assert_eq!(output.providers[0].provider, "example");
-        assert!(output.providers[0]
+        assert_eq!(output.integrations.len(), 1);
+        assert_eq!(output.integrations[0].integration, "example");
+        assert!(output.integrations[0]
             .note
             .as_deref()
             .unwrap()
             .contains("no desired state"));
-        assert!(output.providers[0].error.is_none());
+        assert!(output.integrations[0].error.is_none());
     }
 
     #[tokio::test]
-    async fn provider_plan_rejects_an_undeclared_provider() {
-        let error = provider_plan(
+    async fn integration_plan_rejects_an_undeclared_provider() {
+        let error = integration_plan(
             &ctx_with(vec![declaration("other", None)]),
-            ProviderPlanInput {
-                provider: "missing".to_string(),
+            IntegrationPlanInput {
+                integration: "missing".to_string(),
             },
         )
         .await
@@ -1054,7 +1243,7 @@ mod tests {
         assert!(error.to_string().contains("not declared"));
     }
     #[tokio::test]
-    async fn provider_operations_are_denied_by_policy() {
+    async fn integration_operations_are_denied_by_policy() {
         let policy = Arc::new(PolicySet::from_document(
             PolicyDocument::from_toml_str("version = 1\ndefault = \"deny\"\n").unwrap(),
         ));
@@ -1067,10 +1256,10 @@ mod tests {
                 agent: None,
             })
             .with_policy(Some(policy));
-        let error = provider_plan(
+        let error = integration_plan(
             &ctx,
-            ProviderPlanInput {
-                provider: "example".to_string(),
+            IntegrationPlanInput {
+                integration: "example".to_string(),
             },
         )
         .await
@@ -1079,7 +1268,7 @@ mod tests {
         assert_eq!(error.exit_code(), 3);
     }
     #[tokio::test]
-    async fn provider_rollback_requires_approval_when_policy_requires_it() {
+    async fn integration_rollback_requires_approval_when_policy_requires_it() {
         let policy = Arc::new(PolicySet::from_document(
             PolicyDocument::from_toml_str(
                 r#"version = 1
@@ -1088,7 +1277,7 @@ default = "allow"
 [[rules]]
 id = "approve-provider"
 actors = ["*"]
-capabilities = ["provider_rollback"]
+capabilities = ["integration_rollback"]
 effect = "require_approval"
 "#,
             )
@@ -1103,10 +1292,10 @@ effect = "require_approval"
                 agent: None,
             })
             .with_policy(Some(policy));
-        let error = provider_rollback(
+        let error = integration_rollback(
             &ctx,
-            ProviderRollbackInput {
-                provider: "example".to_string(),
+            IntegrationRollbackInput {
+                integration: "example".to_string(),
                 approval_id: None,
             },
         )
@@ -1117,12 +1306,12 @@ effect = "require_approval"
     }
 
     #[tokio::test]
-    async fn provider_rollback_requires_a_recorded_plan_after_authorization() {
+    async fn integration_rollback_requires_a_recorded_plan_after_authorization() {
         let ctx = ctx_with(vec![declaration("example", None)]);
-        let error = provider_rollback(
+        let error = integration_rollback(
             &ctx,
-            ProviderRollbackInput {
-                provider: "example".to_string(),
+            IntegrationRollbackInput {
+                integration: "example".to_string(),
                 approval_id: None,
             },
         )

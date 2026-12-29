@@ -167,9 +167,13 @@ pub struct TomlConfig {
     pub fleet: Option<TomlFleet>,
     #[serde(default)]
     pub hosts: HashMap<String, TomlHost>,
-    /// Provider executables declared for `nod reconcile` (ADR-030).
+    /// Integration declarations (ADR-030, ADR-088).
     #[serde(default)]
-    pub providers: HashMap<String, TomlProvider>,
+    pub integrations: HashMap<String, TomlIntegration>,
+    /// Retired `[providers]` section, parsed only so the error can name the new
+    /// key instead of a generic unknown-field failure.
+    #[serde(default, rename = "providers")]
+    pub legacy_providers: Option<toml::Value>,
     /// Operational defaults for this fleet (ADR-031).
     #[serde(default)]
     pub runtime: Option<TomlRuntime>,
@@ -222,11 +226,11 @@ pub struct TomlRuntime {
     pub json: Option<bool>,
 }
 
-/// `[providers.<name>]` — one provider executable and its settings.
+/// `[integrations.<name>]` — one declared integration and its provider.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TomlProvider {
-    /// Path to the provider executable.
+pub struct TomlIntegration {
+    /// Path to the provider adapter executable.
     pub command: PathBuf,
     /// Provider settings, opaque to nod and validated by the provider.
     #[serde(default)]
@@ -245,13 +249,19 @@ pub struct TomlProvider {
     pub timeout_secs: Option<u64>,
     /// Where the provider runs relative to the host sweep.
     #[serde(default)]
-    pub order: Option<nod_domain::provider::ProviderOrder>,
-    /// Environment variables the provider inherits, by name (ADR-030).
+    pub order: Option<nod_domain::provider::IntegrationOrder>,
+    /// Environment variable names forwarded to the provider adapter.
     #[serde(default)]
     pub env: Vec<String>,
-    /// What the core allows this provider's runs to delete (ADR-030).
+    /// Files declaring KEY=VALUE lines for the allowlisted environment names.
+    #[serde(default)]
+    pub env_files: Vec<PathBuf>,
+    /// What the core allows this integration's runs to delete (ADR-030).
     #[serde(default)]
     pub policy: Option<nod_domain::policy::Policy>,
+    /// Other integrations that must reconcile before this one (ADR-088).
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 /// Config store backed by a local `.nod.toml` discovered bottom-up from the
@@ -284,9 +294,9 @@ impl TomlConfigStore {
         })
     }
 
-    /// The `[providers.<name>]` entry, when the configuration declares one.
-    pub fn provider(&self, name: &str) -> Option<&TomlProvider> {
-        self.toml.providers.get(name)
+    /// The `[integrations.<name>]` entry, when the configuration declares one.
+    pub fn integration(&self, name: &str) -> Option<&TomlIntegration> {
+        self.toml.integrations.get(name)
     }
 
     /// Configured open secrets backend descriptors.
@@ -310,9 +320,9 @@ impl TomlConfigStore {
         Ok(out)
     }
 
-    /// Every declared provider, in name order.
-    pub fn providers(&self) -> impl Iterator<Item = (&String, &TomlProvider)> {
-        self.toml.providers.iter()
+    /// Every declared integration, in name order.
+    pub fn integrations(&self) -> impl Iterator<Item = (&String, &TomlIntegration)> {
+        self.toml.integrations.iter()
     }
 
     /// Directory of the configuration file, for relative paths.
@@ -360,8 +370,15 @@ impl TomlConfigStore {
         let raw = std::fs::read_to_string(path).map_err(|e| {
             NodError::config_parse(format!("cannot read {}: {}", path.display(), e))
         })?;
-        toml::from_str::<TomlConfig>(&raw)
-            .map_err(|e| NodError::config_parse(format!("invalid {}: {}", path.display(), e)))
+        let parsed = toml::from_str::<TomlConfig>(&raw)
+            .map_err(|e| NodError::config_parse(format!("invalid {}: {}", path.display(), e)))?;
+        if parsed.legacy_providers.is_some() {
+            return Err(NodError::config(format!(
+                "invalid {}: `[providers.<name>]` was renamed; declare integrations under `[integrations.<name>]`",
+                path.display()
+            )));
+        }
+        Ok(parsed)
     }
 }
 
@@ -608,10 +625,10 @@ mod tests {
         let dir = tempdir().unwrap();
         write_toml(
             dir.path(),
-            "[providers.example]\ncommand = \"/bin/true\"\n\n[providers.example.settings]\nstate = \"/tmp/state.json\"\n",
+            "[integrations.example]\ncommand = \"/bin/true\"\n\n[integrations.example.settings]\nstate = \"/tmp/state.json\"\n",
         );
         let config = store(dir.path());
-        let provider = config.provider("example").expect("declared provider");
+        let provider = config.integration("example").expect("declared provider");
         assert_eq!(provider.command, PathBuf::from("/bin/true"));
         assert_eq!(
             provider
@@ -624,20 +641,45 @@ mod tests {
     }
 
     #[test]
+    fn the_old_providers_section_is_rejected_naming_integrations() {
+        let dir = tempdir().unwrap();
+        write_toml(dir.path(), "[providers.example]\ncommand = \"/bin/true\"\n");
+        let error = TomlConfigStore::new(dir.path())
+            .err()
+            .expect("legacy section must fail");
+        let message = error.to_string();
+        assert!(message.contains("integrations"), "{message}");
+        assert!(message.contains("providers"), "{message}");
+    }
+
+    #[test]
+    fn integrations_parse_env_files_and_depends_on() {
+        let dir = tempdir().unwrap();
+        write_toml(
+            dir.path(),
+            "[integrations.example]\ncommand = \"/bin/true\"\nenv_files = [\"secrets.env\"]\ndepends_on = [\"base\"]\n",
+        );
+        let config = store(dir.path());
+        let integration = config.integration("example").expect("declared integration");
+        assert_eq!(integration.env_files, vec![PathBuf::from("secrets.env")]);
+        assert_eq!(integration.depends_on, vec!["base".to_string()]);
+    }
+
+    #[test]
     fn a_provider_policy_is_parsed_and_defaults_to_no_deletions() {
         let dir = tempdir().unwrap();
         write_toml(
             dir.path(),
-            "[providers.guarded]\ncommand = \"/bin/true\"\n\n\
-             [providers.guarded.policy]\nprotect = [\"*:example.com\"]\nmax_deletions = 2\n\n\
-             [providers.plain]\ncommand = \"/bin/true\"\n",
+            "[integrations.guarded]\ncommand = \"/bin/true\"\n\n\
+             [integrations.guarded.policy]\nprotect = [\"*:example.com\"]\nmax_deletions = 2\n\n\
+             [integrations.plain]\ncommand = \"/bin/true\"\n",
         );
         let config = store(dir.path());
-        let guarded = config.provider("guarded").expect("declared provider");
+        let guarded = config.integration("guarded").expect("declared provider");
         let policy = guarded.policy.as_ref().expect("declared policy");
         assert!(policy.is_protected("A:example.com"));
         assert_eq!(policy.max_deletions, 2);
-        let plain = config.provider("plain").expect("declared provider");
+        let plain = config.integration("plain").expect("declared provider");
         assert!(plain.policy.is_none(), "silence must not mean permission");
     }
 
@@ -646,8 +688,8 @@ mod tests {
         let dir = tempdir().unwrap();
         write_toml(
             dir.path(),
-            "[providers.example]\ncommand = \"/bin/true\"\n\n\
-             [providers.example.policy]\nmaxdeletions = 1\n",
+            "[integrations.example]\ncommand = \"/bin/true\"\n\n\
+             [integrations.example.policy]\nmaxdeletions = 1\n",
         );
         assert!(TomlConfigStore::new(dir.path()).is_err());
     }

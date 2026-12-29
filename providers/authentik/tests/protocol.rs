@@ -88,14 +88,32 @@ fn the_provider_speaks_the_contract_without_a_real_instance() {
         serde_json::from_str(&line).unwrap()
     };
 
-    let handshake = send(serde_json::json!({ "protocol": 1 }));
+    let handshake = send(serde_json::json!({ "protocol": 2 }));
     assert_eq!(handshake["provider"], "authentik");
-    assert_eq!(handshake["capabilities"][0], "authentik.group");
+    assert_eq!(handshake["protocol"], 2);
     assert_eq!(handshake["ownership"], "marker");
-    assert!(handshake["capabilities"]
-        .as_array()
-        .unwrap()
-        .contains(&serde_json::json!("authentik.provider.oauth2")));
+    let kinds = handshake["kinds"].as_array().expect("kinds are declared");
+    assert_eq!(kinds.len(), 8);
+    assert_eq!(kinds[0]["id"], "authentik.group");
+    assert!(kinds.iter().any(|kind| kind["id"] == "authentik.provider.oauth2"));
+    assert!(kinds
+        .iter()
+        .any(|kind| kind["id"] == "authentik.certificatekeypair"));
+    assert!(kinds.iter().all(|kind| kind["attributes_schema"].is_object()));
+
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/provider.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["name"], handshake["provider"]);
+    assert_eq!(manifest["protocol"], handshake["protocol"]);
+    assert_eq!(manifest["kinds"], handshake["kinds"]);
+    assert_eq!(manifest["operations"], handshake["operations"]);
+    assert_eq!(
+        manifest["required_permissions"],
+        handshake["required_permissions"]
+    );
+    assert_eq!(manifest["ownership"], handshake["ownership"]);
 
     let observed = send(serde_json::json!({
         "op": "observe",

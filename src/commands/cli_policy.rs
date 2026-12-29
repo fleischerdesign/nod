@@ -1,7 +1,7 @@
 //! CLI surface policy classification (H5).
 //!
 //! Every CLI command and subcommand is classified here. Commands already
-//! authorized by a catalog operation, sync/provider use case, daemon control
+//! authorized by a catalog operation, sync/integration use case, daemon control
 //! method or MCP tool policy are mapped explicitly and not evaluated a second
 //! time. CLI-only utilities are authorized with a host-agnostic capability
 //! (`cli_*`) through the same `evaluate_policy` engine as everything else;
@@ -16,8 +16,8 @@ use crate::application::contract::ApiError;
 use crate::application::governance::{evaluate_policy, PolicyFailure};
 use crate::commands::wiring::Governance;
 use crate::config::options::{
-    CacheCommands, Commands, DaemonCommands, ProviderCommands, SecretCommands, StoreCommands,
-    SyncCommand,
+    CacheCommands, Commands, DaemonCommands, IntegrationCommands, ProviderCommands, SecretCommands,
+    StoreCommands, SyncCommand,
 };
 use crate::domain::audit::{AuditEntry, AuditOperation};
 use crate::domain::ports::approval_store::ApprovalTargetPolicy;
@@ -170,28 +170,25 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
                     None
                 },
             ),
-            ProviderCommands::Adopt { apply, .. } => cli_op(
-                cli_ops::PROVIDER_ADOPT,
+        },
+        Commands::Integration { command } => match command {
+            IntegrationCommands::Status { .. } => already_catalog(CapabilityId::IntegrationStatus),
+            IntegrationCommands::Plan { .. } => already_catalog(CapabilityId::IntegrationPlan),
+            IntegrationCommands::Apply { .. } => already_catalog(CapabilityId::IntegrationApply),
+            IntegrationCommands::Rollback { .. } => {
+                already_catalog(CapabilityId::IntegrationRollback)
+            }
+            IntegrationCommands::Check { .. } => already_catalog(CapabilityId::IntegrationCheck),
+            IntegrationCommands::Adopt { apply, .. } => cli_op(
+                cli_ops::INTEGRATION_ADOPT,
                 if *apply {
                     Some(Effect::StateChanging)
                 } else {
                     None
                 },
             ),
-            ProviderCommands::Status { .. } => already_catalog(CapabilityId::ProviderStatus),
         },
         Commands::Config { .. } => cli_op(cli_ops::CONFIG, None),
-        Commands::Reconcile {
-            apply, rollback, ..
-        } => {
-            if *rollback {
-                already_catalog(CapabilityId::ProviderRollback)
-            } else if *apply {
-                already_catalog(CapabilityId::ProviderApply)
-            } else {
-                already_catalog(CapabilityId::ProviderPlan)
-            }
-        }
         Commands::Store {
             command: StoreCommands::Optimize { .. },
         } => cli_op(cli_ops::STORE_OPTIMIZE, None),
@@ -615,36 +612,28 @@ mod tests {
                 cli("cli_provider", Effect::StateChanging),
             ),
             (
-                &["provider", "adopt"],
-                cli("cli_provider", Effect::ReadOnly),
+                &["integration", "adopt"],
+                cli("cli_integration", Effect::ReadOnly),
             ),
             (
-                &["provider", "adopt", "--apply"],
-                cli("cli_provider", Effect::StateChanging),
+                &["integration", "adopt", "--apply"],
+                cli("cli_integration", Effect::StateChanging),
             ),
-            (&["provider", "status"], enforced("provider_status")),
+            (&["integration", "status"], enforced("integration_status")),
+            (
+                &["integration", "plan", "example"],
+                enforced("integration_plan"),
+            ),
+            (
+                &["integration", "apply", "example"],
+                enforced("integration_apply"),
+            ),
+            (
+                &["integration", "rollback", "example"],
+                enforced("integration_rollback"),
+            ),
+            (&["integration", "check"], enforced("integration_check")),
             (&["config"], cli("cli_config", Effect::ReadOnly)),
-            (
-                &["reconcile"],
-                CliPolicyClass::AlreadyEnforced {
-                    capability: "provider_plan",
-                    mechanism: "test",
-                },
-            ),
-            (
-                &["reconcile", "--apply"],
-                CliPolicyClass::AlreadyEnforced {
-                    capability: "provider_apply",
-                    mechanism: "test",
-                },
-            ),
-            (
-                &["reconcile", "--rollback"],
-                CliPolicyClass::AlreadyEnforced {
-                    capability: "provider_rollback",
-                    mechanism: "test",
-                },
-            ),
             (
                 &["store", "optimize"],
                 cli("cli_store", Effect::StateChanging),
@@ -845,8 +834,8 @@ mod tests {
             &["switch"][..],
             &["capabilities"][..],
             &["sync"][..],
-            &["reconcile", "--rollback"][..],
-            &["provider", "status"][..],
+            &["integration", "rollback", "example"][..],
+            &["integration", "status"][..],
             &["daemon", "status"][..],
             &["store", "pull", "--root", "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root", "--source", "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c=nod-iroh:v1:ticket"][..],
             &["store", "serve", "--root", "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root"][..],
@@ -870,7 +859,7 @@ mod tests {
             &["check"][..],
             &["reboot"][..],
             &["secrets", "rekey"][..],
-            &["provider", "adopt", "--apply"][..],
+            &["integration", "adopt", "--apply"][..],
         ] {
             assert!(authorize_command(&no_policy, &parse(args)).is_ok());
         }

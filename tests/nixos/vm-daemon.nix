@@ -57,7 +57,7 @@ let
     [[rules]]
     id = "daemon-service"
     actors = ["user:nod"]
-    capabilities = ["sync_apply", "provider_apply"]
+    capabilities = ["sync_apply", "integration_apply"]
     effect = "allow"
 
     [[rules]]
@@ -97,15 +97,15 @@ let
     effect = "deny"
 
     [[rules]]
-    id = "reader-provider-plan"
+    id = "reader-integration-plan"
     actors = ["user:reader"]
-    capabilities = ["provider_plan"]
+    capabilities = ["integration_plan"]
     effect = "allow"
 
     [[rules]]
-    id = "reader-provider-approval"
+    id = "reader-integration-approval"
     actors = ["user:reader"]
-    capabilities = ["provider_apply"]
+    capabilities = ["integration_apply"]
     effect = "require_approval"
   '';
 in
@@ -359,7 +359,7 @@ in
         "daemon idle before reload",
     )
     reload = run_json(f"{nod} --json daemon reload")
-    assert reload["data"]["providers"] == 0, reload
+    assert reload["data"]["integrations"] == 0, reload
     page = run_json(f"{nod} --json daemon events --tail 100")
     reloaded = sum(
         1
@@ -479,11 +479,11 @@ in
     )
     machine.succeed(
         "cat > /tmp/nod-provider/config.toml <<'EOF'\n"
-        "[providers.example]\n"
+        "[integrations.example]\n"
         f'command = "{example_provider}"\n'
         'desired = "/tmp/nod-provider/desired.json"\n'
         "apply = true\n\n"
-        "[providers.example.settings]\n"
+        "[integrations.example.settings]\n"
         'state = "/tmp/nod-provider-state.json"\n'
         "EOF\n"
     )
@@ -491,18 +491,18 @@ in
     reader_common = (
         f"{runuser} -u reader -- {env_bin} "
         f"NOD_STATE_DIR=/var/lib/nod {nod} --policy /etc/nod/policy.toml "
-        f"--json reconcile example --config /tmp/nod-provider/config.toml "
+        f"--json integration plan example --config /tmp/nod-provider/config.toml "
         "--state-dir /var/lib/nod "
         "--flake /tmp/nod-provider"
     )
     plan = run_json(reader_common)
-    assert plan["operation"] == "provider_plan", plan
+    assert plan["operation"] == "integration_plan", plan
     plan_hash = plan["data"]["plan_hash"]
     assert plan_hash.startswith("sha256:"), plan_hash
 
     approve = run_json(
         f"{runuser} -u operator -- {nod} --policy /etc/nod/policy.toml "
-        "--json approve --capability provider_apply "
+        "--json approve --capability integration_apply "
         f"--plan-hash {plan_hash} --ttl 5m --state-dir /var/lib/nod"
     )
     approval_id = approve["data"]["id"]
@@ -514,11 +514,11 @@ in
     assert machine.execute("test ! -e /var/lib/nod/approvals.json")[0] == 0
 
     applied = run_json(
-        f"{reader_common} --apply --plan-hash {plan_hash} "
+        f"{reader_common.replace('integration plan', 'integration apply')} --plan-hash {plan_hash} "
         f"--approval-id {approval_id}",
         timeout=120,
     )
-    assert applied["operation"] == "provider_apply", applied
+    assert applied["operation"] == "integration_apply", applied
 
     approvals = run_json(
         f"{runuser} -u operator -- {nod} --json approvals --state-dir /var/lib/nod"
@@ -530,12 +530,12 @@ in
     assert entry["created_by"]["user"] == "operator", entry
 
     for path in [
-        "/var/lib/nod/shared/providers",
-        "/var/lib/nod/shared/providers/example.ownership.json",
+        "/var/lib/nod/shared/integrations",
+        "/var/lib/nod/shared/integrations/example.ownership.json",
     ]:
         file_mode = machine.succeed(f"stat -c '%a' {path}").strip()
         file_group = machine.succeed(f"stat -c '%G' {path}").strip()
-        expected = "2770" if path.endswith("providers") else "660"
+        expected = "2770" if path.endswith("integrations") else "660"
         assert file_mode == expected, f"{path} mode is {file_mode}, expected {expected}"
         assert file_group == "nod", f"{path} group is {file_group}, expected nod"
     for path in [

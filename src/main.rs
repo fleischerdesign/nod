@@ -8,8 +8,8 @@ use nod::application::operations::TargetScope;
 use nod::commands::output::{resolve_color, OutputOptions};
 use nod::commands::wiring::Governance;
 use nod::config::options::{
-    Cli, Commands, DaemonCommands, LogFormat, ProviderCommands, SecretCommands, StoreCommands,
-    SyncArgs, SyncCommand, TargetArgs,
+    Cli, Commands, DaemonCommands, IntegrationCommands, LogFormat, ProviderCommands,
+    SecretCommands, StoreCommands, SyncArgs, SyncCommand, TargetArgs,
 };
 use nod::domain::node_config::NodeConfig;
 use nod::domain::watch::SyncOptions;
@@ -184,10 +184,7 @@ fn command_supports_machine(command: &Commands) -> bool {
         | Commands::Watch { .. }
         | Commands::Mcp { .. } => false,
         Commands::Daemon { .. } => true,
-        Commands::Provider { command } => matches!(
-            command,
-            ProviderCommands::Status { .. } | ProviderCommands::Adopt { .. }
-        ),
+        Commands::Provider { .. } => false,
         _ => true,
     }
 }
@@ -800,8 +797,134 @@ async fn run(
                 write,
                 env,
             } => nod::commands::provider::test(&command, settings.as_deref(), write, &env).await?,
-            ProviderCommands::Adopt {
-                provider,
+        },
+        Commands::Integration { command } => match command {
+            IntegrationCommands::Status {
+                integration,
+                state_dir,
+                flake,
+                config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                let ctx = governance.production(&flake_path)?;
+                nod::commands::integration_status::execute(
+                    ctx,
+                    &flake_path,
+                    integration.as_deref(),
+                    &state_dir,
+                    config.as_deref(),
+                    output,
+                )
+                .await?
+            }
+            IntegrationCommands::Plan {
+                integration,
+                command,
+                settings,
+                desired,
+                protect,
+                max_deletions,
+                env,
+                state_dir,
+                flake,
+                config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                let ctx = governance.production(&flake_path)?;
+                let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
+                nod::commands::integration_reconcile::execute(
+                    ctx,
+                    &flake_path,
+                    integration.as_deref(),
+                    command.as_deref(),
+                    settings.as_deref(),
+                    desired.as_deref(),
+                    false,
+                    false,
+                    None,
+                    None,
+                    &state_dir,
+                    config.as_deref(),
+                    &protect,
+                    max_deletions,
+                    &env,
+                    output,
+                )
+                .await?
+            }
+            IntegrationCommands::Apply {
+                integration,
+                command,
+                settings,
+                desired,
+                plan_hash,
+                approval_id,
+                protect,
+                max_deletions,
+                env,
+                state_dir,
+                flake,
+                config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                let ctx = governance.production(&flake_path)?;
+                let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
+                nod::commands::integration_reconcile::execute(
+                    ctx,
+                    &flake_path,
+                    integration.as_deref(),
+                    command.as_deref(),
+                    settings.as_deref(),
+                    desired.as_deref(),
+                    true,
+                    false,
+                    plan_hash.as_deref(),
+                    approval_id.as_deref(),
+                    &state_dir,
+                    config.as_deref(),
+                    &protect,
+                    max_deletions,
+                    &env,
+                    output,
+                )
+                .await?
+            }
+            IntegrationCommands::Rollback {
+                integration,
+                command,
+                settings,
+                approval_id,
+                env,
+                state_dir,
+                flake,
+                config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                let ctx = governance.production(&flake_path)?;
+                let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
+                let _ = (&command, &settings, &env);
+                nod::commands::integration_reconcile::execute(
+                    ctx,
+                    &flake_path,
+                    Some(&integration),
+                    command.as_deref(),
+                    settings.as_deref(),
+                    None,
+                    false,
+                    true,
+                    None,
+                    approval_id.as_deref(),
+                    &state_dir,
+                    config.as_deref(),
+                    &[],
+                    None,
+                    &env,
+                    output,
+                )
+                .await?
+            }
+            IntegrationCommands::Adopt {
+                integration,
                 command,
                 settings,
                 desired,
@@ -812,8 +935,8 @@ async fn run(
                 flake,
                 config,
             } => {
-                nod::commands::adopt::execute(
-                    provider.as_deref(),
+                nod::commands::integration_adopt::execute(
+                    integration.as_deref(),
                     &state_dir,
                     command.as_deref(),
                     settings.as_deref(),
@@ -827,19 +950,25 @@ async fn run(
                 )
                 .await?
             }
-            ProviderCommands::Status {
-                provider,
-                state_dir,
+            IntegrationCommands::Check {
+                integration,
+                command,
+                settings,
+                desired,
+                env,
                 flake,
                 config,
             } => {
                 let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
                 let ctx = governance.production(&flake_path)?;
-                nod::commands::provider_status::execute(
+                nod::commands::integration_check::execute(
                     ctx,
                     &flake_path,
-                    provider.as_deref(),
-                    &state_dir,
+                    integration.as_deref(),
+                    command.as_deref(),
+                    settings.as_deref(),
+                    desired.as_deref(),
+                    &env,
                     config.as_deref(),
                     output,
                 )
@@ -853,45 +982,6 @@ async fn run(
             log,
         } => {
             nod::commands::config::execute(flake, config, state_dir, log, output).await?;
-        }
-        Commands::Reconcile {
-            provider,
-            command,
-            settings,
-            desired,
-            apply,
-            rollback,
-            plan_hash,
-            approval_id,
-            protect,
-            max_deletions,
-            env,
-            state_dir,
-            flake,
-            config,
-        } => {
-            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
-            let ctx = governance.production(&flake_path)?;
-            let ctx = nod::commands::wiring::with_stream_sink(ctx, output);
-            nod::commands::reconcile::execute(
-                ctx,
-                &flake_path,
-                provider.as_deref(),
-                command.as_deref(),
-                settings.as_deref(),
-                desired.as_deref(),
-                apply,
-                rollback,
-                plan_hash.as_deref(),
-                approval_id.as_deref(),
-                &state_dir,
-                config.as_deref(),
-                &protect,
-                max_deletions,
-                &env,
-                output,
-            )
-            .await?;
         }
         Commands::Secrets { command } => match command {
             SecretCommands::Check { target_args, flake } => {
@@ -1450,7 +1540,7 @@ async fn run(
             command,
             flake,
             sync,
-            reconcile_providers,
+            reconcile_integrations,
             config,
             node_config,
             socket,
@@ -1479,7 +1569,7 @@ async fn run(
                     ctx,
                     explicit_flake,
                     options,
-                    reconcile_providers,
+                    reconcile_integrations,
                     config.as_deref(),
                     node_config.as_deref(),
                     &socket,

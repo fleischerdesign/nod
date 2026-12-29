@@ -783,64 +783,10 @@ pub enum Commands {
         log: Option<String>,
     },
 
-    /// Reconcile declared state against a provider API (ADR-030)
-    Reconcile {
-        /// Provider name declared in the fleet (flake `nod` output or `.nod.toml`)
-        provider: Option<String>,
-
-        /// Provider executable (overrides the configured command)
-        #[arg(long)]
-        command: Option<PathBuf>,
-
-        /// JSON file with the provider settings (overrides the configured ones)
-        #[arg(long)]
-        settings: Option<PathBuf>,
-
-        /// Desired state: an array or an object with a `resources` array
-        #[arg(long)]
-        desired: Option<PathBuf>,
-
-        /// Apply the approved changes
-        #[arg(long)]
-        apply: bool,
-
-        /// Undo the last recorded plan instead of reconciling
-        #[arg(long)]
-        rollback: bool,
-
-        /// Plan hash returned by a provider plan; verified before writing
-        #[arg(long, value_name = "HASH")]
-        plan_hash: Option<String>,
-
-        /// Approval id for a policy that requires approval
-        #[arg(long, value_name = "ID")]
-        approval_id: Option<String>,
-
-        /// Glob pattern on resource ids that must never be deleted (repeatable;
-        /// adds to the declared list, never replaces it)
-        #[arg(long)]
-        protect: Vec<String>,
-
-        /// Maximum deletions in this run; can only lower the declared cap
-        #[arg(long)]
-        max_deletions: Option<usize>,
-
-        /// Environment variable the provider inherits (repeatable; adds to the
-        /// declared list)
-        #[arg(long)]
-        env: Vec<String>,
-
-        /// Directory holding the reconciler state (plan records)
-        #[arg(long, default_value = "/var/lib/nod", env = "NOD_STATE_DIR")]
-        state_dir: PathBuf,
-
-        /// Custom path to flake root directory
-        #[arg(long, default_value = ".")]
-        flake: String,
-
-        /// Configuration file to read instead of discovering `.nod.toml`
-        #[arg(long)]
-        config: Option<PathBuf>,
+    /// Manage declared integrations (status, plan, apply, rollback, adopt, check)
+    Integration {
+        #[command(subcommand)]
+        command: IntegrationCommands,
     },
 
     /// Manage Nix store operations (optimization and deduplication)
@@ -960,9 +906,9 @@ pub enum Commands {
         #[command(flatten)]
         sync: SyncArgs,
 
-        /// Also reconcile the providers declared in `[providers.<name>]`
+        /// Also reconcile the integrations declared in `[integrations.<name>]`
         #[arg(long)]
-        reconcile_providers: bool,
+        reconcile_integrations: bool,
 
         /// Configuration file to read instead of discovering `.nod.toml`
         #[arg(long)]
@@ -1573,23 +1519,23 @@ pub enum CacheCommands {
 
 #[derive(Subcommand, Debug)]
 pub enum ProviderCommands {
-    /// List providers by their manifests without executing them
+    /// List provider adapter manifests without executing them
     List {
         /// Directory whose subdirectories contain a provider.json
         #[arg(long, default_value = ".")]
         dir: PathBuf,
     },
-    /// Print the provider's handshake
+    /// Print the provider adapter's handshake
     Inspect {
         /// Path to the provider executable
         command: PathBuf,
     },
-    /// Print the provider's settings schema
+    /// Print the provider adapter's settings schema
     Schema {
         /// Path to the provider executable
         command: PathBuf,
     },
-    /// Run the protocol conformance checks
+    /// Run the provider adapter protocol conformance checks
     Test {
         /// Path to the provider executable
         command: PathBuf,
@@ -1599,15 +1545,133 @@ pub enum ProviderCommands {
         /// Also run the write conformance in the provider's declared sandbox
         #[arg(long)]
         write: bool,
-        /// Environment variable the provider inherits (repeatable)
+        /// Environment variable the provider adapter inherits (repeatable)
         #[arg(long)]
         env: Vec<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum IntegrationCommands {
+    /// Show a read-only summary of every declared integration
+    Status {
+        /// Integration name (default: every declared integration)
+        integration: Option<String>,
+        /// Directory holding the reconciler state
+        #[arg(long, default_value = "/var/lib/nod", env = "NOD_STATE_DIR")]
+        state_dir: PathBuf,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Configuration file to read instead of discovering `.nod.toml`
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Observe and plan one integration without applying changes
+    Plan {
+        /// Integration name declared in the fleet (flake `nod` output or `.nod.toml`)
+        integration: Option<String>,
+        /// Provider adapter executable (overrides the configured command)
+        #[arg(long)]
+        command: Option<PathBuf>,
+        /// JSON file with the provider settings (overrides the configured ones)
+        #[arg(long)]
+        settings: Option<PathBuf>,
+        /// Desired state: an array or an object with a `resources` array
+        #[arg(long)]
+        desired: Option<PathBuf>,
+        /// Glob pattern on resource ids that must never be deleted (repeatable;
+        /// adds to the declared list, never replaces it)
+        #[arg(long)]
+        protect: Vec<String>,
+        /// Maximum deletions in this run; can only lower the declared cap
+        #[arg(long)]
+        max_deletions: Option<usize>,
+        /// Environment variable the provider inherits (repeatable; adds to the
+        /// declared list)
+        #[arg(long)]
+        env: Vec<String>,
+        /// Directory holding the reconciler state (plan records)
+        #[arg(long, default_value = "/var/lib/nod", env = "NOD_STATE_DIR")]
+        state_dir: PathBuf,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Configuration file to read instead of discovering `.nod.toml`
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Observe, plan and apply one integration
+    Apply {
+        /// Integration name declared in the fleet (flake `nod` output or `.nod.toml`)
+        integration: Option<String>,
+        /// Provider adapter executable (overrides the configured command)
+        #[arg(long)]
+        command: Option<PathBuf>,
+        /// JSON file with the provider settings (overrides the configured ones)
+        #[arg(long)]
+        settings: Option<PathBuf>,
+        /// Desired state: an array or an object with a `resources` array
+        #[arg(long)]
+        desired: Option<PathBuf>,
+        /// Plan hash returned by an integration plan; verified before writing
+        #[arg(long, value_name = "HASH")]
+        plan_hash: Option<String>,
+        /// Approval id for a policy that requires approval
+        #[arg(long, value_name = "ID")]
+        approval_id: Option<String>,
+        /// Glob pattern on resource ids that must never be deleted (repeatable;
+        /// adds to the declared list, never replaces it)
+        #[arg(long)]
+        protect: Vec<String>,
+        /// Maximum deletions in this run; can only lower the declared cap
+        #[arg(long)]
+        max_deletions: Option<usize>,
+        /// Environment variable the provider inherits (repeatable; adds to the
+        /// declared list)
+        #[arg(long)]
+        env: Vec<String>,
+        /// Directory holding the reconciler state (plan records)
+        #[arg(long, default_value = "/var/lib/nod", env = "NOD_STATE_DIR")]
+        state_dir: PathBuf,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Configuration file to read instead of discovering `.nod.toml`
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Undo the last recorded plan for one integration
+    Rollback {
+        /// Integration name declared in the fleet
+        integration: String,
+        /// Provider adapter executable (overrides the configured command)
+        #[arg(long)]
+        command: Option<PathBuf>,
+        /// JSON file with the provider settings (overrides the configured ones)
+        #[arg(long)]
+        settings: Option<PathBuf>,
+        /// Approval id for a policy that requires approval
+        #[arg(long, value_name = "ID")]
+        approval_id: Option<String>,
+        /// Environment variable the provider inherits (repeatable)
+        #[arg(long)]
+        env: Vec<String>,
+        /// Directory holding the reconciler state (plan records)
+        #[arg(long, default_value = "/var/lib/nod", env = "NOD_STATE_DIR")]
+        state_dir: PathBuf,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Configuration file to read instead of discovering `.nod.toml`
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Take ownership of resources that already match the declaration
     Adopt {
-        /// Provider name declared in the fleet (flake `nod` output or `.nod.toml`)
-        provider: Option<String>,
-        /// Provider executable (overrides the configured command)
+        /// Integration name declared in the fleet (flake `nod` output or `.nod.toml`)
+        integration: Option<String>,
+        /// Provider adapter executable (overrides the configured command)
         #[arg(long)]
         command: Option<PathBuf>,
         /// JSON file with the provider settings (overrides the configured ones)
@@ -1635,13 +1699,22 @@ pub enum ProviderCommands {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Show a read-only summary of every declared provider
-    Status {
-        /// Provider name (default: every declared provider)
-        provider: Option<String>,
-        /// Directory holding the reconciler state (ownership record)
-        #[arg(long, default_value = "/var/lib/nod", env = "NOD_STATE_DIR")]
-        state_dir: PathBuf,
+    /// Check declarations, handshake, settings, desired state and env offline
+    Check {
+        /// Integration name (default: every declared integration)
+        integration: Option<String>,
+        /// Provider adapter executable (overrides the configured command)
+        #[arg(long)]
+        command: Option<PathBuf>,
+        /// JSON file with the provider settings (overrides the configured ones)
+        #[arg(long)]
+        settings: Option<PathBuf>,
+        /// Desired state: an array or an object with a `resources` array
+        #[arg(long)]
+        desired: Option<PathBuf>,
+        /// Environment variable the provider inherits (repeatable)
+        #[arg(long)]
+        env: Vec<String>,
         /// Custom path to flake root directory
         #[arg(long, default_value = ".")]
         flake: String,

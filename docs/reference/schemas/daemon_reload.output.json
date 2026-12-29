@@ -3,15 +3,15 @@
     "DaemonReloadOutput": {
       "description": "Output for `daemon_reload`.",
       "properties": {
-        "providers": {
-          "description": "Number of providers loaded.",
+        "integrations": {
+          "description": "Number of integrations loaded.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "providers"
+        "integrations"
       ],
       "type": "object"
     },

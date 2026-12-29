@@ -38,11 +38,11 @@ use nod_domain::ports::git::GitPort;
 use nod_domain::ports::gitops_rollout::GitOpsRolloutStatePort;
 use nod_domain::ports::health_checker::HealthCheckerPort;
 use nod_domain::ports::input_files::InputFilePort;
+use nod_domain::ports::integration_runtime::{
+    IntegrationDeclarationPort, IntegrationStatePort, ProviderFactoryPort,
+};
 use nod_domain::ports::iso_builder::IsoBuilderPort;
 use nod_domain::ports::process::ProcessRunnerPort;
-use nod_domain::ports::provider_runtime::{
-    ProviderDeclarationPort, ProviderFactoryPort, ProviderStatePort,
-};
 use nod_domain::ports::pull_permit::PullPermitStatePort;
 use nod_domain::ports::secret::SecretPort;
 use nod_domain::ports::store::StorePort;
@@ -74,8 +74,8 @@ pub struct AppContext {
     closure_diff: Option<Arc<dyn ClosureDiffPort>>,
     sync_lock: Option<Arc<dyn SyncLockPort>>,
     runtime_lock: Option<Arc<dyn RuntimeLockPort>>,
-    provider_declarations: Option<Arc<dyn ProviderDeclarationPort>>,
-    provider_state: Option<Arc<dyn ProviderStatePort>>,
+    integration_declarations: Option<Arc<dyn IntegrationDeclarationPort>>,
+    integration_state: Option<Arc<dyn IntegrationStatePort>>,
     provider_factory: Option<Arc<dyn ProviderFactoryPort>>,
     process_runner: Option<Arc<dyn ProcessRunnerPort>>,
     input_files: Option<Arc<dyn InputFilePort>>,
@@ -133,8 +133,8 @@ impl AppContext {
             closure_diff: None,
             sync_lock: None,
             runtime_lock: None,
-            provider_declarations: None,
-            provider_state: None,
+            integration_declarations: None,
+            integration_state: None,
             provider_factory: None,
             process_runner: None,
             input_files: None,
@@ -709,29 +709,34 @@ impl AppContext {
     }
 
     /// Registers the provider declaration adapter.
-    pub fn with_provider_declarations(mut self, value: Arc<dyn ProviderDeclarationPort>) -> Self {
-        self.provider_declarations = Some(value);
+    pub fn with_integration_declarations(
+        mut self,
+        value: Arc<dyn IntegrationDeclarationPort>,
+    ) -> Self {
+        self.integration_declarations = Some(value);
         self
     }
 
     /// Resolves the provider declaration adapter, or raises a config error when missing.
-    pub fn provider_declarations(&self) -> Result<Arc<dyn ProviderDeclarationPort>, NodError> {
-        self.provider_declarations
+    pub fn integration_declarations(
+        &self,
+    ) -> Result<Arc<dyn IntegrationDeclarationPort>, NodError> {
+        self.integration_declarations
             .clone()
-            .ok_or_else(|| NodError::missing_binding("ProviderDeclarationPort"))
+            .ok_or_else(|| NodError::missing_binding("IntegrationDeclarationPort"))
     }
 
     /// Registers the provider state adapter.
-    pub fn with_provider_state(mut self, value: Arc<dyn ProviderStatePort>) -> Self {
-        self.provider_state = Some(value);
+    pub fn with_integration_state(mut self, value: Arc<dyn IntegrationStatePort>) -> Self {
+        self.integration_state = Some(value);
         self
     }
 
     /// Resolves the provider state adapter, or raises a config error when missing.
-    pub fn provider_state(&self) -> Result<Arc<dyn ProviderStatePort>, NodError> {
-        self.provider_state
+    pub fn integration_state(&self) -> Result<Arc<dyn IntegrationStatePort>, NodError> {
+        self.integration_state
             .clone()
-            .ok_or_else(|| NodError::missing_binding("ProviderStatePort"))
+            .ok_or_else(|| NodError::missing_binding("IntegrationStatePort"))
     }
 
     /// Registers the provider session factory used by reconcile/adopt/rollback.

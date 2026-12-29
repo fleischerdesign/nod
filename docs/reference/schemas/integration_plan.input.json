@@ -1,16 +1,16 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Input for `provider_plan`.",
+  "description": "Input for `integration_plan`.",
   "properties": {
-    "provider": {
-      "description": "Provider name declared in the fleet.",
+    "integration": {
+      "description": "Integration name declared in the fleet.",
       "type": "string"
     }
   },
   "required": [
-    "provider"
+    "integration"
   ],
-  "title": "ProviderPlanInput",
+  "title": "IntegrationPlanInput",
   "type": "object"
 }

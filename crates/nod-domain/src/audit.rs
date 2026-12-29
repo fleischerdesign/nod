@@ -44,7 +44,7 @@ impl AuditOperation {
     pub fn provider() -> Self {
         Self("provider".into())
     }
-    /// A provider reconcile run.
+    /// An integration reconcile run.
     pub fn reconcile() -> Self {
         Self("reconcile".into())
     }

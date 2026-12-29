@@ -1,8 +1,8 @@
 {
   "name": "http",
   "version": "0.1.0",
-  "protocol": 1,
-  "capabilities": [],
+  "protocol": 2,
+  "kinds": [],
   "ownership": "marker",
   "description": "A manifest-driven REST CRUD provider over HTTP",
   "sandbox": {

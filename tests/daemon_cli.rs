@@ -110,7 +110,7 @@ async fn handle_connection(stream: UnixStream, follow: FakeFollow) -> std::io::R
             "reload" => {
                 send_message(
                     &mut writer,
-                    OutgoingMessage::success(request.id, json!({ "providers": 2 })),
+                    OutgoingMessage::success(request.id, json!({ "integrations": 2 })),
                 )
                 .await?;
             }
@@ -194,7 +194,7 @@ fn snapshot_json() -> Value {
             "backoff_until": null,
             "backoff_rev": null
         },
-        "providers": [],
+        "integrations": [],
         "last_cycle": null,
         "pending_trigger": null,
         "last_gate": null,
@@ -206,8 +206,8 @@ fn snapshot_json() -> Value {
             "hosts_rolled_back": 1,
             "hosts_failed": 1,
             "hosts_unreachable": 1,
-            "provider_runs": 4,
-            "provider_failures": 2,
+            "integration_runs": 4,
+            "integration_failures": 2,
             "gate_checks": 5,
             "gate_failures": 1,
             "events_emitted": 42,
@@ -390,7 +390,7 @@ async fn cli_metrics_renders_json_and_prometheus() {
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("nod_cycles_started_total 3"), "{text}");
     assert!(text.contains("nod_hosts_deployed_total 2"), "{text}");
-    assert!(text.contains("nod_provider_failures_total 2"), "{text}");
+    assert!(text.contains("nod_integration_failures_total 2"), "{text}");
     assert!(text.contains("nod_gate_checks_total 5"), "{text}");
     assert!(text.contains("nod_events_emitted_total 42"), "{text}");
     assert!(text.contains("nod_permits_sent_total 11"), "{text}");

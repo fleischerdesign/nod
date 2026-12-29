@@ -43,19 +43,7 @@ pub fn validate_settings(schema: &Value, settings: &Value) -> Result<(), NodErro
         }
     }
 
-    let validator = jsonschema::validator_for(schema)
-        .map_err(|error| NodError::provider(format!("invalid settings_schema: {error}")))?;
-    let errors: Vec<String> = validator
-        .iter_errors(settings)
-        .map(|error| {
-            let path = error.instance_path().to_string();
-            if path.is_empty() {
-                format!("settings: {error}")
-            } else {
-                format!("settings{path}: {error}")
-            }
-        })
-        .collect();
+    let errors = schema_validation_errors(schema, settings, "settings", "settings_schema")?;
     if errors.is_empty() {
         Ok(())
     } else {
@@ -64,6 +52,41 @@ pub fn validate_settings(schema: &Value, settings: &Value) -> Result<(), NodErro
             errors.join("; ")
         )))
     }
+}
+
+/// Validates `value` against a JSON Schema, returning path-prefixed errors.
+///
+/// A missing (`null`) or empty (`{}`) schema allows any value. The prefix is
+/// prepended to each instance path, for example `settings/state` or
+/// `desired.resources[0] (dns.record/A:www).attributes/ttl`. Compilation errors
+/// name `schema_label`.
+pub fn schema_validation_errors(
+    schema: &Value,
+    value: &Value,
+    prefix: &str,
+    schema_label: &str,
+) -> Result<Vec<String>, NodError> {
+    if schema.is_null() || schema.as_object().is_some_and(|object| object.is_empty()) {
+        return Ok(Vec::new());
+    }
+    if !schema.is_object() {
+        return Err(NodError::provider(format!(
+            "{schema_label} must be a JSON object"
+        )));
+    }
+    let validator = jsonschema::validator_for(schema)
+        .map_err(|error| NodError::provider(format!("invalid {schema_label}: {error}")))?;
+    Ok(validator
+        .iter_errors(value)
+        .map(|error| {
+            let path = error.instance_path().to_string();
+            if path.is_empty() {
+                format!("{prefix}: {error}")
+            } else {
+                format!("{prefix}{path}: {error}")
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]

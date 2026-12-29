@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use crate::capability::NodeDescriptor;
 use crate::deployment::DeploymentState;
 use crate::event::{CycleId, EventRecord};
-use crate::provider::ProviderOrder;
+use crate::provider::IntegrationOrder;
 use crate::sync::SyncReport;
 use crate::time::Timestamp;
 
@@ -112,10 +112,10 @@ pub enum TriggerOutcome {
     Queued,
 }
 
-/// Outcome of one provider run.
+/// Outcome of one integration run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum ProviderRunOutcome {
+pub enum IntegrationRunOutcome {
     /// No changes were planned.
     Unchanged,
     /// A plan was produced without applying it.
@@ -124,7 +124,7 @@ pub enum ProviderRunOutcome {
     Applied,
     /// The policy refused the plan.
     Refused,
-    /// The provider or a change failed.
+    /// The integration, its adapter or a change failed.
     Failed,
     /// The run was deferred (for example lock contention).
     Deferred,
@@ -162,12 +162,12 @@ pub enum Activity {
         #[serde(default)]
         hosts: Vec<HostProgress>,
     },
-    /// A provider run is in progress.
-    Provider {
-        /// Provider name.
-        provider: String,
-        /// Provider ordering group.
-        order: ProviderOrder,
+    /// An integration run is in progress.
+    Integration {
+        /// Integration name.
+        integration: String,
+        /// Integration ordering group.
+        order: IntegrationOrder,
         /// When the run started.
         started_at: Timestamp,
     },
@@ -219,14 +219,14 @@ pub struct ScheduleSnapshot {
     pub backoff_rev: Option<String>,
 }
 
-/// Runtime view of one declared provider.
+/// Runtime view of one declared integration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ProviderRuntimeSnapshot {
-    /// Provider name.
-    pub name: String,
+pub struct IntegrationRuntimeSnapshot {
+    /// Integration name.
+    pub integration: String,
     /// Ordering group.
-    pub order: ProviderOrder,
-    /// Whether the daemon applies this provider.
+    pub order: IntegrationOrder,
+    /// Whether the daemon applies this integration.
     pub apply: bool,
     /// Cadence in seconds.
     pub interval_secs: u64,
@@ -237,12 +237,12 @@ pub struct ProviderRuntimeSnapshot {
     /// Current failure condition, when any.
     #[serde(default)]
     pub condition: Option<String>,
-    /// When the provider last ran.
+    /// When the integration last ran.
     #[serde(default)]
     pub last_run_at: Option<Timestamp>,
     /// Outcome of the last run.
     #[serde(default)]
-    pub last_outcome: Option<ProviderRunOutcome>,
+    pub last_outcome: Option<IntegrationRunOutcome>,
 }
 
 /// The scope a daemon owns.
@@ -350,12 +350,12 @@ pub struct RuntimeMetrics {
     /// Hosts that were unreachable during reconciliation cycles.
     #[serde(default)]
     pub hosts_unreachable: u64,
-    /// Provider runs finished.
+    /// Integration runs finished.
     #[serde(default)]
-    pub provider_runs: u64,
-    /// Provider runs that failed.
+    pub integration_runs: u64,
+    /// Integration runs that failed.
     #[serde(default)]
-    pub provider_failures: u64,
+    pub integration_failures: u64,
     /// Gate checks completed.
     #[serde(default)]
     pub gate_checks: u64,
@@ -478,9 +478,9 @@ pub struct RuntimeWorkersSnapshot {
     /// Whether the GitOps reconciliation worker is enabled.
     #[serde(default)]
     pub gitops: bool,
-    /// Whether the provider reconciliation loop is enabled.
+    /// Whether the integration reconciliation loop is enabled.
     #[serde(default)]
-    pub providers: bool,
+    pub integrations: bool,
     /// Whether the pull permit executor is enabled.
     #[serde(default)]
     pub pull: bool,
@@ -609,16 +609,16 @@ pub struct RuntimeSnapshot {
     pub started_at: Timestamp,
     /// Lifecycle phase.
     pub lifecycle: Lifecycle,
-    /// Whether sweeps and provider runs are paused.
+    /// Whether sweeps and integration runs are paused.
     pub paused: bool,
     /// Current activity.
     pub activity: Activity,
     /// Schedule deadlines and cadence (absent on runtime-only nodes).
     #[serde(default)]
     pub schedule: Option<ScheduleSnapshot>,
-    /// Declared providers.
+    /// Declared integrations.
     #[serde(default)]
-    pub providers: Vec<ProviderRuntimeSnapshot>,
+    pub integrations: Vec<IntegrationRuntimeSnapshot>,
     /// Last completed cycle.
     #[serde(default)]
     pub last_cycle: Option<CycleSnapshot>,
@@ -781,9 +781,9 @@ mod tests {
     }
 
     #[test]
-    fn provider_run_outcome_is_snake_case() {
+    fn integration_run_outcome_is_snake_case() {
         assert_eq!(
-            serde_json::to_string(&ProviderRunOutcome::Deferred).unwrap(),
+            serde_json::to_string(&IntegrationRunOutcome::Deferred).unwrap(),
             "\"deferred\""
         );
         assert_eq!(

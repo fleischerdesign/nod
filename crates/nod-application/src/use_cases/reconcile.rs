@@ -5,27 +5,28 @@
 //! a read-only provider may not change anything, and a destructive change on an
 //! unowned resource is refused no matter who proposed it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::derive;
 use crate::catalog::CapabilityId;
+use crate::desired_validation::{validate_derived, validate_desired};
 use crate::governance::{enforce_destructive, DestructiveCheck, PolicyPermit};
 use crate::provider_settings::validate_settings;
 use nod_domain::errors::NodError;
-use nod_domain::governance::ProviderPlanDigest;
+use nod_domain::governance::IntegrationPlanDigest;
 use nod_domain::policy::Policy;
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
-use nod_domain::ports::provider_runtime::ProviderFactoryPort;
+use nod_domain::ports::integration_runtime::ProviderFactoryPort;
 use nod_domain::provider::{
     AppliedChange, Change, ChangeKind, Condition, DesiredResource, Handshake, InverseChange,
     ObservedResource,
 };
 use nod_domain::time::Timestamp;
 
-/// Observer callback for provider reconcile progress steps.
+/// Observer callback for integration reconcile progress steps.
 pub type ReconcileObserver<'a> = &'a (dyn Fn(&str, Option<&str>) + Sync);
 
 /// What a reconcile run should do.
@@ -39,7 +40,7 @@ pub struct ReconcileOptions {
 /// consumes an approval after the provider planned and before any write.
 #[derive(Clone)]
 pub struct ReconcileGuard {
-    /// Policy permit for `provider_apply`.
+    /// Policy permit for `integration_apply`.
     pub permit: PolicyPermit,
     /// Approver patterns from the active policy.
     pub approvers: Vec<String>,
@@ -58,8 +59,8 @@ pub struct ReconcileGuard {
 /// What one reconcile run produced.
 #[derive(Debug, Clone)]
 pub struct ReconcileReport {
-    /// Provider name.
-    pub provider: String,
+    /// Integration name (declaration key, or the adapter name for an ad-hoc run).
+    pub integration: String,
     /// Provider implementation version.
     pub version: String,
     /// Resources the provider reported.
@@ -95,7 +96,7 @@ pub struct ReconcileReport {
     /// A condition is not an error: the provider can still observe and plan,
     /// but something about its credential or upstream limits needs attention.
     pub conditions: Vec<Condition>,
-    /// Inverse of what was applied, for `nod reconcile --rollback`.
+    /// Inverse of what was applied, for `nod integration rollback`.
     pub inverse: Vec<InverseChange>,
     /// All changes the provider proposed, in provider order.
     pub planned_changes: Vec<Change>,
@@ -336,6 +337,28 @@ pub async fn execute_guarded(
     .await
 }
 
+/// Runs one reconcile cycle with environment-file-backed credentials.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_with_env_files(
+    factory: &dyn ProviderFactoryPort,
+    command: &Path,
+    settings: &serde_json::Value,
+    desired: &Desired,
+    record: &nod_domain::ownership::Ownership,
+    sink: &dyn nod_domain::ownership::OwnershipSink,
+    options: ReconcileOptions,
+    policy: &Policy,
+    env: &[String],
+    env_files: &[PathBuf],
+    timeout: Duration,
+) -> Result<ReconcileReport, NodError> {
+    execute_guarded_with_observer_and_env_files(
+        factory, command, settings, desired, record, sink, options, policy, env, env_files,
+        timeout, None, None,
+    )
+    .await
+}
+
 /// Runs one reconcile cycle and reports its provider-level steps to an
 /// optional observer (used for operation progress events).
 #[allow(clippy::too_many_arguments)]
@@ -353,15 +376,51 @@ pub async fn execute_guarded_with_observer(
     guard: Option<&ReconcileGuard>,
     observer: Option<ReconcileObserver<'_>>,
 ) -> Result<ReconcileReport, NodError> {
-    let mut provider = factory.open(command, timeout, env).await?;
+    execute_guarded_with_observer_and_env_files(
+        factory,
+        command,
+        settings,
+        desired,
+        record,
+        sink,
+        options,
+        policy,
+        env,
+        &[],
+        timeout,
+        guard,
+        observer,
+    )
+    .await
+}
+
+/// Runs one reconcile cycle with environment files and an optional observer.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_guarded_with_observer_and_env_files(
+    factory: &dyn ProviderFactoryPort,
+    command: &Path,
+    settings: &serde_json::Value,
+    desired: &Desired,
+    record: &nod_domain::ownership::Ownership,
+    sink: &dyn nod_domain::ownership::OwnershipSink,
+    options: ReconcileOptions,
+    policy: &Policy,
+    env: &[String],
+    env_files: &[PathBuf],
+    timeout: Duration,
+    guard: Option<&ReconcileGuard>,
+    observer: Option<ReconcileObserver<'_>>,
+) -> Result<ReconcileReport, NodError> {
+    let mut provider = factory.open(command, timeout, env, env_files).await?;
     let handshake = provider.handshake().clone();
     let handshake_detail = format!("provider {}", handshake.provider);
     notify_reconcile_observer(observer, "handshake", Some(handshake_detail.as_str()));
     validate_settings(&handshake.settings_schema, settings)?;
+    validate_desired(&handshake, desired)?;
 
     notify_reconcile_observer(observer, "observe", None);
     let mut observed = provider.observe(settings).await?;
-    check_capabilities(&handshake, &observed.resources, &[])?;
+    check_kinds(&handshake, &observed.resources, &[])?;
 
     // An earlier attempt records what it is about to create before the provider
     // is asked to create it. If it died in between, that intent is still here:
@@ -369,9 +428,14 @@ pub async fn execute_guarded_with_observer(
     // the next run does not ask the same question again. A create the provider
     // does not report never happened - keeping it would claim a resource that is
     // not ours.
+    let integration = if record.integration.is_empty() {
+        handshake.provider.clone()
+    } else {
+        record.integration.clone()
+    };
     let mut record = record.clone();
-    if record.provider.is_empty() {
-        record.provider = handshake.provider.clone();
+    if record.integration.is_empty() {
+        record.integration = integration.clone();
     }
     if !record.pending.is_empty() {
         record.resolve_pending(|kind, id| {
@@ -394,6 +458,7 @@ pub async fn execute_guarded_with_observer(
     // A derivation reads a successful observation. A source or attribute that
     // is missing is a configuration error, never an empty set (ADR-036).
     let derived = derive::expand(&desired.derive, &observed.resources, &desired.resources)?;
+    validate_derived(&handshake, desired, &derived)?;
     check_not_also_absent(&desired.absent, &derived)?;
     let mut effective = desired.resources.clone();
     effective.extend(derived.iter().map(|entry| entry.resource.clone()));
@@ -402,7 +467,7 @@ pub async fn execute_guarded_with_observer(
     let plan = provider
         .plan(settings, &effective, &observed.resources)
         .await?;
-    check_capabilities(&handshake, &[], &plan.changes)?;
+    check_kinds(&handshake, &[], &plan.changes)?;
     merge_conditions(&mut conditions, &plan.conditions);
     let changed_before: Vec<(String, String)> = plan
         .changes
@@ -412,9 +477,10 @@ pub async fn execute_guarded_with_observer(
 
     let declared = declared(desired, &record);
     check_absent(&desired.absent, &observed.resources, &plan.changes)?;
-    let (approved, refused) = approve_declared(&handshake, &plan.changes, policy, &declared);
+    let (mut approved, refused) = approve_declared(&handshake, &plan.changes, policy, &declared);
+    annotate_expected(&mut approved, &observed.resources);
 
-    let plan_digest = ProviderPlanDigest::from_changes(&handshake.provider, &plan.changes);
+    let plan_digest = IntegrationPlanDigest::from_changes(&integration, &plan.changes);
     let plan_hash = plan_digest.hash();
     if options.apply {
         if let Some(guard) = guard {
@@ -422,7 +488,7 @@ pub async fn execute_guarded_with_observer(
                 audit.preflight().await?;
             }
             enforce_destructive(DestructiveCheck {
-                capability: CapabilityId::ProviderApply.as_str().to_string(),
+                capability: CapabilityId::IntegrationApply.as_str().to_string(),
                 permit: guard.permit.clone(),
                 approvers: guard.approvers.clone(),
                 computed_plan_hash: Some(plan_hash.clone()),
@@ -460,8 +526,8 @@ pub async fn execute_guarded_with_observer(
             .collect();
         if !creates.is_empty() {
             let mut write_ahead = record.clone();
-            if write_ahead.provider.is_empty() {
-                write_ahead.provider = handshake.provider.clone();
+            if write_ahead.integration.is_empty() {
+                write_ahead.integration = integration.clone();
             }
             write_ahead.mark_pending(&creates);
             sink.persist(&write_ahead)?;
@@ -475,7 +541,11 @@ pub async fn execute_guarded_with_observer(
         for change in &approved {
             let id = &change.resource.id;
             let key = (change.resource.kind.clone(), id.clone());
-            match result.applied.iter().find(|entry| &entry.id == id) {
+            match result
+                .applied
+                .iter()
+                .find(|entry| entry.kind == change.resource.kind && &entry.id == id)
+            {
                 Some(entry) if entry.ok => succeeded.push(change.clone()),
                 Some(entry) => {
                     failed.push(format!("{id}: {}", describe_failure(entry)));
@@ -495,7 +565,7 @@ pub async fn execute_guarded_with_observer(
     // failed create is not evidence of ownership, and recording it would let a
     // later run claim a foreign resource that happens to carry the id.
     let mut ownership = nod_domain::ownership::Ownership {
-        provider: handshake.provider.clone(),
+        integration: integration.clone(),
         // Evidence outlives the run that produced it: carry creations and
         // adoptions over, and let `prune` drop only what the provider no longer
         // reports (ADR-037, ADR-040).
@@ -627,7 +697,7 @@ pub async fn execute_guarded_with_observer(
         .count();
 
     Ok(ReconcileReport {
-        provider: handshake.provider.clone(),
+        integration,
         version: handshake.version.clone(),
         observed: observed.resources.len(),
         unowned: nod_domain::adoption::unowned(&observed.resources, &effective, &changed_before),
@@ -661,40 +731,58 @@ fn notify_reconcile_observer(
     }
 }
 
-/// Rejects a provider that reports outside its declared capabilities.
+/// Annotates Update/Delete changes with the observed state the core saw.
 ///
-/// An empty list means the provider declares nothing; enforcement is opt-in so
-/// an adapter without capabilities keeps working. A non-empty list is a
-/// promise, and the core is the only place that can check it.
-pub fn check_capabilities(
+/// Create has no expected state. Providers check `expected` before mutating and
+/// report a per-change `conflict` error when the resource changed.
+pub fn annotate_expected(changes: &mut [Change], observed: &[ObservedResource]) {
+    for change in changes {
+        change.expected = match change.kind {
+            ChangeKind::Create => None,
+            ChangeKind::Update | ChangeKind::Delete => observed
+                .iter()
+                .find(|resource| {
+                    resource.kind == change.resource.kind && resource.id == change.resource.id
+                })
+                .cloned(),
+        };
+    }
+}
+
+/// Rejects a provider that reports outside its declared kinds.
+///
+/// An empty kinds list means the provider is open (like the HTTP provider);
+/// a non-empty list is a promise, and the core is the one place that can check
+/// it.
+pub fn check_kinds(
     handshake: &Handshake,
     observed: &[ObservedResource],
     changes: &[Change],
 ) -> Result<(), NodError> {
-    if handshake.capabilities.is_empty() {
+    if handshake.kinds.is_empty() {
         return Ok(());
     }
-    let declared = |kind: &str| handshake.capabilities.iter().any(|entry| entry == kind);
+    let declared = |kind: &str| handshake.kinds.iter().any(|entry| entry.id == kind);
+    let declared_ids = handshake
+        .kinds
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
 
     for resource in observed {
         if !declared(&resource.kind) {
             return Err(NodError::provider(format!(
-                "provider {} declared capabilities [{}] but observed kind `{}` (resource `{}`)",
-                handshake.provider,
-                handshake.capabilities.join(", "),
-                resource.kind,
-                resource.id
+                "provider {} declared kinds [{}] but observed kind `{}` (resource `{}`)",
+                handshake.provider, declared_ids, resource.kind, resource.id
             )));
         }
     }
     for change in changes {
         if !declared(&change.resource.kind) {
             return Err(NodError::provider(format!(
-                "provider {} declared capabilities [{}] but proposed kind `{}` (resource `{}`)",
-                handshake.provider,
-                handshake.capabilities.join(", "),
-                change.resource.kind,
-                change.resource.id
+                "provider {} declared kinds [{}] but proposed kind `{}` (resource `{}`)",
+                handshake.provider, declared_ids, change.resource.kind, change.resource.id
             )));
         }
     }
@@ -714,8 +802,8 @@ pub(crate) fn describe_failure(entry: &AppliedChange) -> String {
 /// What a rollback run produced.
 #[derive(Debug, Clone)]
 pub struct RollbackReport {
-    /// Provider name.
-    pub provider: String,
+    /// Integration name (declaration key, or the adapter name for an ad-hoc run).
+    pub integration: String,
     /// Provider implementation version.
     pub version: String,
     /// Changes restored.
@@ -740,10 +828,30 @@ pub async fn rollback(
     env: &[String],
     timeout: Duration,
 ) -> Result<RollbackReport, NodError> {
+    rollback_with_env_files(factory, command, settings, plan, policy, env, &[], timeout).await
+}
+
+/// Applies the inverse of a recorded plan with environment-file credentials.
+#[allow(clippy::too_many_arguments)]
+pub async fn rollback_with_env_files(
+    factory: &dyn ProviderFactoryPort,
+    command: &Path,
+    settings: &serde_json::Value,
+    plan: &nod_domain::provider::RollbackPlan,
+    policy: &Policy,
+    env: &[String],
+    env_files: &[PathBuf],
+    timeout: Duration,
+) -> Result<RollbackReport, NodError> {
     use nod_domain::provider::matches_expected;
 
-    let mut provider = factory.open(command, timeout, env).await?;
+    let mut provider = factory.open(command, timeout, env, env_files).await?;
     let handshake = provider.handshake().clone();
+    let integration = if plan.integration.is_empty() {
+        handshake.provider.clone()
+    } else {
+        plan.integration.clone()
+    };
     validate_settings(&handshake.settings_schema, settings)?;
     let observed = provider.observe(settings).await?;
 
@@ -753,7 +861,7 @@ pub async fn rollback(
         let current = observed
             .resources
             .iter()
-            .find(|resource| &resource.id == id);
+            .find(|resource| resource.kind == entry.change.resource.kind && &resource.id == id);
         match (&entry.expected, current) {
             (Some(expected), Some(current)) if matches_expected(current, expected) => {}
             (Some(_), Some(_)) => refused.push(format!("{id}: changed since the apply")),
@@ -765,7 +873,7 @@ pub async fn rollback(
 
     if !refused.is_empty() {
         return Ok(RollbackReport {
-            provider: handshake.provider.clone(),
+            integration: integration.clone(),
             version: handshake.version.clone(),
             restored: 0,
             refused,
@@ -773,11 +881,12 @@ pub async fn rollback(
         });
     }
 
-    let changes: Vec<Change> = plan
+    let mut changes: Vec<Change> = plan
         .changes
         .iter()
         .map(|entry| entry.change.clone())
         .collect();
+    annotate_expected(&mut changes, &observed.resources);
     // A rollback is operator-initiated and undoes a recorded plan, so the
     // per-run deletion cap does not apply. The protect list still does: a name
     // we never delete is not deleted by a rollback either.
@@ -788,7 +897,7 @@ pub async fn rollback(
     let (approved, refused) = approve(&handshake, &changes, &relaxed);
     if !refused.is_empty() {
         return Ok(RollbackReport {
-            provider: handshake.provider.clone(),
+            integration: integration.clone(),
             version: handshake.version.clone(),
             restored: 0,
             refused,
@@ -804,7 +913,11 @@ pub async fn rollback(
     let mut failed = Vec::new();
     for change in &approved {
         let id = &change.resource.id;
-        match applied.applied.iter().find(|entry| &entry.id == id) {
+        match applied
+            .applied
+            .iter()
+            .find(|entry| entry.kind == change.resource.kind && &entry.id == id)
+        {
             Some(entry) if entry.ok => restored += 1,
             Some(entry) => failed.push(format!("{id}: {}", describe_failure(entry))),
             None => failed.push(format!("{id}: the provider reported no result")),
@@ -812,7 +925,7 @@ pub async fn rollback(
     }
 
     Ok(RollbackReport {
-        provider: handshake.provider.clone(),
+        integration,
         version: handshake.version.clone(),
         restored,
         refused: Vec::new(),
@@ -910,8 +1023,8 @@ mod tests {
         Handshake {
             provider: "fake".to_string(),
             version: "0.1.0".to_string(),
-            protocol: 1,
-            capabilities: Vec::new(),
+            protocol: 2,
+            kinds: Vec::new(),
             operations: Vec::new(),
             required_permissions: Vec::new(),
             ownership,
@@ -933,6 +1046,7 @@ mod tests {
                 id: id.to_string(),
                 attributes: serde_json::json!({}),
             },
+            expected: None,
         }
     }
 
@@ -1304,7 +1418,7 @@ mod tests {
     }
 
     #[test]
-    fn a_declared_deletion_the_provider_planned_is_accepted() {
+    fn a_declared_deletion_the_integration_planned_is_accepted() {
         let changes = vec![change_named(ChangeKind::Delete, "old", true, true)];
         assert!(check_absent(
             &declared(&[("dns.record", "old")]).entries,
@@ -1315,9 +1429,13 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_that_reports_outside_its_capabilities_is_rejected() {
+    fn a_provider_that_reports_outside_its_declared_kinds_is_rejected() {
         let mut handshake = handshake(OwnershipMode::Marker);
-        handshake.capabilities = vec!["dns.record".to_string()];
+        handshake.kinds = vec![nod_domain::provider::KindDescriptor {
+            id: "dns.record".to_string(),
+            description: String::new(),
+            attributes_schema: serde_json::json!({}),
+        }];
         let observed = vec![ObservedResource {
             kind: "mail.mailbox".to_string(),
             id: "inbox".to_string(),
@@ -1325,32 +1443,36 @@ mod tests {
             owned: true,
         }];
 
-        let error = check_capabilities(&handshake, &observed, &[])
+        let error = check_kinds(&handshake, &observed, &[])
             .expect_err("an undeclared kind must be a protocol violation");
         assert!(error.to_string().contains("mail.mailbox"), "{error}");
     }
 
     #[test]
-    fn an_empty_capability_list_is_not_enforced() {
+    fn an_empty_kinds_list_is_not_enforced() {
         let handshake = handshake(OwnershipMode::Marker);
-        assert!(handshake.capabilities.is_empty());
+        assert!(handshake.kinds.is_empty());
         let observed = vec![ObservedResource {
             kind: "anything".to_string(),
             id: "x".to_string(),
             attributes: serde_json::json!({}),
             owned: true,
         }];
-        check_capabilities(&handshake, &observed, &[]).unwrap();
+        check_kinds(&handshake, &observed, &[]).unwrap();
     }
 
     #[test]
-    fn a_change_outside_the_declared_capabilities_is_rejected() {
+    fn a_change_outside_the_declared_kinds_is_rejected() {
         let mut handshake = handshake(OwnershipMode::Marker);
-        handshake.capabilities = vec!["dns.record".to_string()];
+        handshake.kinds = vec![nod_domain::provider::KindDescriptor {
+            id: "dns.record".to_string(),
+            description: String::new(),
+            attributes_schema: serde_json::json!({}),
+        }];
         let mut proposal = change(ChangeKind::Create, true, false);
         proposal.resource.kind = "mail.mailbox".to_string();
 
-        let error = check_capabilities(&handshake, &[], &[proposal])
+        let error = check_kinds(&handshake, &[], &[proposal])
             .expect_err("a proposed undeclared kind must be a protocol violation");
         assert!(error.to_string().contains("proposed kind"), "{error}");
     }
@@ -1358,6 +1480,7 @@ mod tests {
     #[test]
     fn a_failure_is_described_by_its_class_and_message() {
         let entry = AppliedChange {
+            kind: "dns.record".to_string(),
             id: "web1".to_string(),
             ok: false,
             message: "legacy text".to_string(),
@@ -1373,6 +1496,7 @@ mod tests {
     #[test]
     fn an_unclassified_failure_falls_back_to_its_message() {
         let legacy = AppliedChange {
+            kind: "dns.record".to_string(),
             id: "web1".to_string(),
             ok: false,
             message: "quota exceeded".to_string(),
@@ -1381,12 +1505,38 @@ mod tests {
         assert_eq!(describe_failure(&legacy), "quota exceeded");
 
         let bare = AppliedChange {
+            kind: "dns.record".to_string(),
             id: "web1".to_string(),
             ok: false,
             message: String::new(),
             error: None,
         };
         assert_eq!(describe_failure(&bare), "apply failed");
+    }
+
+    #[test]
+    fn expected_state_is_annotated_from_the_observation_for_mutations_only() {
+        let observed = vec![ObservedResource {
+            kind: "dns.record".to_string(),
+            id: "a".to_string(),
+            attributes: serde_json::json!({ "content": "old" }),
+            owned: true,
+        }];
+        let mut changes = vec![
+            change_named(ChangeKind::Create, "new", true, false),
+            change_named(ChangeKind::Update, "a", true, false),
+            change_named(ChangeKind::Delete, "a", true, true),
+        ];
+        annotate_expected(&mut changes, &observed);
+        assert!(changes[0].expected.is_none());
+        assert_eq!(
+            changes[1].expected.as_ref().unwrap().attributes["content"],
+            serde_json::json!("old")
+        );
+        assert_eq!(
+            changes[2].expected.as_ref().unwrap().attributes["content"],
+            serde_json::json!("old")
+        );
     }
 
     #[test]

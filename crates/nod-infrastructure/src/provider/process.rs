@@ -14,7 +14,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use async_trait::async_trait;
 use nod_domain::errors::NodError;
-use nod_domain::ports::provider_runtime::{ProviderFactoryPort, ProviderSessionPort};
+use nod_domain::ports::integration_runtime::{ProviderFactoryPort, ProviderSessionPort};
 use nod_domain::provider::{
     ApplyRequest, ApplyResponse, Change, DesiredResource, Handshake, HandshakeRequest,
     ObserveRequest, ObserveResponse, ObservedResource, PlanRequest, PlanResponse, PROTOCOL_VERSION,
@@ -51,6 +51,7 @@ impl ProcessProvider {
         command: &Path,
         timeout: Duration,
         env: &[String],
+        env_files: &[PathBuf],
     ) -> Result<(Self, Handshake), NodError> {
         if !command.exists() {
             return Err(NodError::config(format!(
@@ -59,7 +60,7 @@ impl ProcessProvider {
             )));
         }
 
-        let inherited = child_environment(env)?;
+        let inherited = child_environment(env, env_files)?;
 
         let mut builder = Command::new(command);
         builder
@@ -448,8 +449,10 @@ impl ProviderFactoryPort for ProcessProviderFactory {
         command: &Path,
         timeout: Duration,
         env: &[String],
+        env_files: &[PathBuf],
     ) -> Result<Box<dyn ProviderSessionPort>, NodError> {
-        let (provider, _handshake) = ProcessProvider::open(command, timeout, env).await?;
+        let (provider, _handshake) =
+            ProcessProvider::open(command, timeout, env, env_files).await?;
         Ok(Box::new(provider))
     }
 }
@@ -460,18 +463,40 @@ impl Drop for ProcessProvider {
     }
 }
 
-/// Resolves the variables a provider inherits, by name.
+/// Resolves the allowlisted variables for a provider child process.
 ///
-/// Fails on an invalid name and on a declared variable that is not set: a
-/// provider that silently runs without its credential would report an empty
-/// world instead of an auth error.
-fn child_environment(names: &[String]) -> Result<Vec<(String, String)>, NodError> {
+/// Values come from the declared `env_files` first (later files override
+/// earlier ones), then from the core's own environment. Only names listed in
+/// `names` are forwarded; everything else is ignored even if present in an
+/// environment file. Invalid names and missing variables fail before the
+/// provider starts, with the variable named and its value never shown.
+fn child_environment(
+    names: &[String],
+    env_files: &[PathBuf],
+) -> Result<Vec<(String, String)>, NodError> {
+    let mut from_files = std::collections::BTreeMap::new();
+    for path in env_files {
+        let raw = std::fs::read_to_string(path).map_err(|error| {
+            NodError::config(format!(
+                "cannot read environment file {}: {error}",
+                path.display()
+            ))
+        })?;
+        let parsed = nod_domain::env_file::parse_env_file(&raw)
+            .map_err(|error| NodError::config(format!("{} in {}", error, path.display())))?;
+        from_files.extend(parsed);
+    }
+
     let mut values = Vec::new();
     for name in names {
         if name.is_empty() || name.contains('=') {
             return Err(NodError::config(format!(
                 "invalid environment variable name `{name}`"
             )));
+        }
+        if let Some(value) = from_files.get(name) {
+            values.push((name.clone(), value.clone()));
+            continue;
         }
         match std::env::var(name) {
             Ok(value) => values.push((name.clone(), value)),
@@ -510,12 +535,13 @@ mod tests {
     async fn handshake_and_observe_round_trip() {
         let _guard = SERIAL.lock().await;
         let (_dir, path) = fake_provider(
-            "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in\n    *protocol*) echo '{\"provider\":\"fake\",\"version\":\"0.1.0\",\"protocol\":1,\"capabilities\":[],\"ownership\":\"marker\",\"settings_schema\":{}}' ;;\n    *observe*) echo '{\"resources\":[],\"conditions\":[]}' ;;\n  esac\ndone\n",
+            "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in\n    *protocol*) echo '{\"provider\":\"fake\",\"version\":\"0.1.0\",\"protocol\":2,\"kinds\":[],\"ownership\":\"marker\",\"settings_schema\":{}}' ;;\n    *observe*) echo '{\"resources\":[],\"conditions\":[]}' ;;\n  esac\ndone\n",
         );
 
-        let (mut provider, handshake) = ProcessProvider::open(&path, Duration::from_secs(5), &[])
-            .await
-            .unwrap();
+        let (mut provider, handshake) =
+            ProcessProvider::open(&path, Duration::from_secs(5), &[], &[])
+                .await
+                .unwrap();
         assert_eq!(handshake.provider, "fake");
         let observed = provider.observe(&serde_json::json!({})).await.unwrap();
         assert!(observed.resources.is_empty());
@@ -526,13 +552,14 @@ mod tests {
         let _guard = SERIAL.lock().await;
         std::env::set_var("NOD_TEST_FORWARDED", "s3cret");
         let (_dir, path) = fake_provider(
-            "#!/bin/sh\nwhile read -r line; do\n  echo \"{\\\"provider\\\":\\\"fake\\\",\\\"version\\\":\\\"$NOD_TEST_FORWARDED\\\",\\\"protocol\\\":1,\\\"ownership\\\":\\\"marker\\\"}\"\ndone\n",
+            "#!/bin/sh\nwhile read -r line; do\n  echo \"{\\\"provider\\\":\\\"fake\\\",\\\"version\\\":\\\"$NOD_TEST_FORWARDED\\\",\\\"protocol\\\":2,\\\"ownership\\\":\\\"marker\\\"}\"\ndone\n",
         );
 
         let (_provider, handshake) = ProcessProvider::open(
             &path,
             Duration::from_secs(5),
             &["NOD_TEST_FORWARDED".to_string()],
+            &[],
         )
         .await
         .unwrap();
@@ -549,6 +576,7 @@ mod tests {
             &path,
             Duration::from_secs(5),
             &["NOD_TEST_ABSENT".to_string()],
+            &[],
         )
         .await
         .err()
@@ -563,7 +591,7 @@ mod tests {
         let (_dir, path) =
             fake_provider("#!/bin/sh\nread -r line\nhead -c 17000000 /dev/zero | tr '\\0' 'x'\n");
 
-        let error = ProcessProvider::open(&path, Duration::from_secs(20), &[])
+        let error = ProcessProvider::open(&path, Duration::from_secs(20), &[], &[])
             .await
             .err()
             .expect("a frame over the limit must fail");
@@ -574,24 +602,80 @@ mod tests {
     async fn a_wrong_protocol_version_is_rejected() {
         let _guard = SERIAL.lock().await;
         let (_dir, path) = fake_provider(
-            "#!/bin/sh\nwhile read -r line; do\n  echo '{\"provider\":\"fake\",\"version\":\"0.1.0\",\"protocol\":2,\"ownership\":\"marker\"}'\ndone\n",
+            "#!/bin/sh\nwhile read -r line; do\n  echo '{\"provider\":\"fake\",\"version\":\"0.1.0\",\"protocol\":3,\"ownership\":\"marker\"}'\ndone\n",
         );
 
-        let error = ProcessProvider::open(&path, Duration::from_secs(5), &[])
+        let error = ProcessProvider::open(&path, Duration::from_secs(5), &[], &[])
             .await
             .err()
             .expect("mismatch must fail");
-        assert!(error.to_string().contains("speaks protocol 2"));
+        assert!(error.to_string().contains("speaks protocol 3"));
+    }
+
+    #[tokio::test]
+    async fn an_env_file_supplies_only_allowlisted_names() {
+        let _guard = SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir.path().join("integration.env");
+        std::fs::write(
+            &env_file,
+            "NOD_TEST_FILE_SECRET='file secret value'\nNOD_TEST_NOT_ALLOWED=other secret\n",
+        )
+        .unwrap();
+        let (_provider_dir, path) = fake_provider(
+            "#!/bin/sh\nwhile read -r line; do\n  echo \"{\\\"provider\\\":\\\"fake\\\",\\\"version\\\":\\\"$NOD_TEST_FILE_SECRET|${NOD_TEST_NOT_ALLOWED:-absent}\\\",\\\"protocol\\\":2,\\\"kinds\\\":[],\\\"ownership\\\":\\\"marker\\\"}\"\ndone\n",
+        );
+        let (_provider, handshake) = ProcessProvider::open(
+            &path,
+            Duration::from_secs(5),
+            &["NOD_TEST_FILE_SECRET".to_string()],
+            &[env_file],
+        )
+        .await
+        .unwrap();
+        assert_eq!(handshake.version, "file secret value|absent");
+    }
+
+    #[tokio::test]
+    async fn a_missing_env_file_name_fails_before_spawn_without_leaking_values() {
+        let _guard = SERIAL.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir.path().join("integration.env");
+        std::fs::write(&env_file, "NOD_TEST_PRESENT=do-not-print-this\n").unwrap();
+        let marker = dir.path().join("spawned");
+        let (_provider_dir, path) =
+            fake_provider(&format!("#!/bin/sh\ntouch '{}'\n", marker.display()));
+        std::env::remove_var("NOD_TEST_MISSING_FILE_VAR");
+        let error = ProcessProvider::open(
+            &path,
+            Duration::from_secs(5),
+            &[
+                "NOD_TEST_PRESENT".to_string(),
+                "NOD_TEST_MISSING_FILE_VAR".to_string(),
+            ],
+            std::slice::from_ref(&env_file),
+        )
+        .await
+        .err()
+        .expect("a missing declared variable must fail");
+        assert!(matches!(error, NodError::Config { .. }));
+        let message = error.to_string();
+        assert!(message.contains("NOD_TEST_MISSING_FILE_VAR"), "{message}");
+        assert!(!message.contains("do-not-print-this"), "{message}");
+        assert!(
+            !marker.exists(),
+            "the provider must not start without its env"
+        );
     }
 
     #[tokio::test]
     async fn a_provider_that_logs_on_stdout_breaks_the_protocol() {
         let _guard = SERIAL.lock().await;
         let (_dir, path) = fake_provider(
-            "#!/bin/sh\necho 'starting up'\nwhile read -r line; do\n  echo '{\"provider\":\"fake\",\"version\":\"0.1.0\",\"protocol\":1,\"ownership\":\"marker\"}'\ndone\n",
+            "#!/bin/sh\necho 'starting up'\nwhile read -r line; do\n  echo '{\"provider\":\"fake\",\"version\":\"0.1.0\",\"protocol\":2,\"ownership\":\"marker\"}'\ndone\n",
         );
 
-        let error = ProcessProvider::open(&path, Duration::from_secs(5), &[])
+        let error = ProcessProvider::open(&path, Duration::from_secs(5), &[], &[])
             .await
             .err()
             .expect("invalid JSON must fail");

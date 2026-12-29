@@ -1,16 +1,317 @@
 {
   "name": "authentik",
   "version": "0.1.0",
-  "protocol": 1,
-  "capabilities": ["authentik.group", "authentik.user"],
-  "operations": ["adopt"],
+  "protocol": 2,
+  "kinds": [
+    {
+      "id": "authentik.group",
+      "description": "An Authentik group",
+      "attributes_schema": {
+        "type": "object",
+        "properties": {
+          "is_superuser": {
+            "type": "boolean",
+            "description": "Whether group members become superusers"
+          },
+          "description": {
+            "type": "string",
+            "description": "Group description stored in attributes"
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Member usernames; omit to keep UI-owned membership"
+          }
+        }
+      }
+    },
+    {
+      "id": "authentik.user",
+      "description": "An Authentik user seed",
+      "attributes_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Display name"
+          },
+          "email": {
+            "type": "string",
+            "description": "E-mail address"
+          }
+        }
+      }
+    },
+    {
+      "id": "authentik.application",
+      "description": "An Authentik application",
+      "attributes_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Display name"
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Provider name; empty or null detaches"
+          },
+          "meta_launch_url": {
+            "type": "string",
+            "description": "Launch URL"
+          },
+          "meta_description": {
+            "type": "string",
+            "description": "Description shown under the tile"
+          },
+          "meta_publisher": {
+            "type": "string",
+            "description": "Publisher shown under the tile"
+          },
+          "open_in_new_tab": {
+            "type": "boolean",
+            "description": "Open the launch URL in a new tab"
+          },
+          "policy_engine_mode": {
+            "type": "string",
+            "description": "Policy engine mode (any or all)"
+          },
+          "group": {
+            "type": "string",
+            "description": "UI group label"
+          },
+          "meta_hide": {
+            "type": "boolean",
+            "description": "Hide the tile from My applications"
+          },
+          "access_groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Group names allowed to launch the application"
+          }
+        }
+      }
+    },
+    {
+      "id": "authentik.provider.proxy",
+      "description": "An Authentik proxy provider",
+      "attributes_schema": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "description": "Proxy mode (forward_single or forward_domain)"
+          },
+          "external_host": {
+            "type": "string",
+            "description": "Public host proxied by the outpost"
+          },
+          "cookie_domain": {
+            "type": "string",
+            "description": "Cookie domain"
+          },
+          "authorization_flow": {
+            "type": "string",
+            "description": "Authorization flow slug"
+          },
+          "invalidation_flow": {
+            "type": "string",
+            "description": "Invalidation flow slug"
+          }
+        }
+      }
+    },
+    {
+      "id": "authentik.provider.oauth2",
+      "description": "An Authentik OAuth2 provider",
+      "attributes_schema": {
+        "type": "object",
+        "properties": {
+          "client_id": {
+            "type": "string",
+            "description": "Public OAuth2 client id"
+          },
+          "client_secret_env": {
+            "type": "string",
+            "description": "Environment variable holding the client secret (write-only, create only)"
+          },
+          "authorization_flow": {
+            "type": "string",
+            "description": "Authorization flow slug"
+          },
+          "invalidation_flow": {
+            "type": "string",
+            "description": "Invalidation flow slug"
+          },
+          "redirect_uris": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Registered redirect URIs"
+          },
+          "sub_mode": {
+            "type": "string",
+            "description": "Subject mode"
+          },
+          "include_claims_in_id_token": {
+            "type": "boolean",
+            "description": "Include claims in the id token"
+          },
+          "grant_types": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Granted OAuth2 flows"
+          },
+          "access_token_validity": {
+            "type": "string",
+            "description": "Access token lifetime expression"
+          },
+          "property_mappings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Scope keys or custom mapping names"
+          },
+          "signing_key": {
+            "type": "string",
+            "description": "Signing keypair name"
+          }
+        }
+      }
+    },
+    {
+      "id": "authentik.outpost",
+      "description": "An Authentik outpost",
+      "attributes_schema": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "Outpost type (proxy, ldap, radius or rac)"
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Provider names served by the outpost"
+          },
+          "config": {
+            "type": "object",
+            "description": "Connection settings",
+            "properties": {
+              "authentik_host": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Authentik base URL"
+              },
+              "authentik_host_browser": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Browser-facing base URL"
+              },
+              "authentik_host_insecure": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "Allow insecure HTTP"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "authentik.certificatekeypair",
+      "description": "An Authentik certificate/key pair",
+      "attributes_schema": {
+        "type": "object",
+        "properties": {
+          "certificate_path": {
+            "type": "string",
+            "description": "Path to the certificate PEM (write-only, create only)"
+          },
+          "private_key_path": {
+            "type": "string",
+            "description": "Path to the private key PEM (write-only, create only)"
+          }
+        }
+      }
+    },
+    {
+      "id": "authentik.scope_mapping",
+      "description": "A custom OAuth2 scope mapping",
+      "attributes_schema": {
+        "type": "object",
+        "properties": {
+          "scope_name": {
+            "type": "string",
+            "description": "Scope granted by the mapping"
+          },
+          "expression": {
+            "type": "string",
+            "description": "Python expression building the claims"
+          },
+          "description": {
+            "type": "string",
+            "description": "Description"
+          }
+        }
+      }
+    }
+  ],
+  "operations": [
+    "adopt"
+  ],
   "required_permissions": [
     "authentik_core.view_group",
     "authentik_core.view_user",
+    "authentik_core.view_application",
+    "authentik_core.view_provider",
     "authentik_core.change_group",
     "authentik_core.add_group",
     "authentik_core.add_user",
-    "authentik_core.change_user"
+    "authentik_core.change_user",
+    "authentik_core.add_application",
+    "authentik_core.change_application",
+    "authentik_core.delete_application",
+    "authentik_providers_proxy.view_proxyprovider",
+    "authentik_providers_proxy.add_proxyprovider",
+    "authentik_providers_proxy.change_proxyprovider",
+    "authentik_providers_proxy.delete_proxyprovider",
+    "authentik_flows.view_flow",
+    "authentik_outposts.view_outpost",
+    "authentik_outposts.add_outpost",
+    "authentik_outposts.change_outpost",
+    "authentik_outposts.delete_outpost",
+    "authentik_providers_oauth2.view_oauth2provider",
+    "authentik_providers_oauth2.add_oauth2provider",
+    "authentik_providers_oauth2.change_oauth2provider",
+    "authentik_providers_oauth2.delete_oauth2provider",
+    "authentik_providers_oauth2.view_scopemapping",
+    "authentik_providers_oauth2.add_scopemapping",
+    "authentik_providers_oauth2.change_scopemapping",
+    "authentik_providers_oauth2.delete_scopemapping",
+    "authentik_crypto.view_certificatekeypair",
+    "authentik_crypto.add_certificatekeypair",
+    "authentik_crypto.change_certificatekeypair",
+    "authentik_crypto.delete_certificatekeypair"
   ],
   "ownership": "marker",
   "description": "Authentik directory: users and groups, bounded by the core's deletion policy"

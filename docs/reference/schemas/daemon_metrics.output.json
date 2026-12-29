@@ -433,6 +433,20 @@
           "minimum": 0,
           "type": "integer"
         },
+        "integration_failures": {
+          "default": 0,
+          "description": "Integration runs that failed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "integration_runs": {
+          "default": 0,
+          "description": "Integration runs finished.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "last_cycle_duration_ms": {
           "default": null,
           "description": "Duration of the last completed reconciliation cycle, when measured.",
@@ -474,20 +488,6 @@
         "permits_sent": {
           "default": 0,
           "description": "Pull permits sent by this daemon's GitOps worker.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "provider_failures": {
-          "default": 0,
-          "description": "Provider runs that failed.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "provider_runs": {
-          "default": 0,
-          "description": "Provider runs finished.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"

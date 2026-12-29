@@ -172,44 +172,50 @@
         }
       ]
     },
-    "ProviderRollbackOutput": {
-      "description": "Output for a provider rollback run.",
+    "IntegrationCheckOutput": {
+      "description": "One checked integration. No observe or API write is performed.",
       "properties": {
-        "failed": {
-          "description": "Failed changes with reasons.",
+        "integrations": {
+          "description": "Checked integrations in name order.",
+          "items": {
+            "$ref": "#/$defs/IntegrationCheckRow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "integrations"
+      ],
+      "type": "object"
+    },
+    "IntegrationCheckRow": {
+      "description": "Result of one offline integration check.",
+      "properties": {
+        "integration": {
+          "description": "Integration name (declaration name, or the adapter name for ad-hoc).",
+          "type": "string"
+        },
+        "kinds": {
+          "description": "Kinds declared by the handshake.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "provider": {
-          "description": "Provider name.",
+          "description": "Provider adapter name from the handshake.",
           "type": "string"
         },
-        "refused": {
-          "description": "Refusals with reasons.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "restored": {
-          "description": "Changes restored.",
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer"
-        },
         "version": {
-          "description": "Provider implementation version.",
+          "description": "Provider adapter implementation version.",
           "type": "string"
         }
       },
       "required": [
+        "integration",
         "provider",
         "version",
-        "restored",
-        "refused",
-        "failed"
+        "kinds"
       ],
       "type": "object"
     },
@@ -217,7 +223,7 @@
       "description": "Success envelope body.",
       "properties": {
         "data": {
-          "$ref": "#/$defs/ProviderRollbackOutput",
+          "$ref": "#/$defs/IntegrationCheckOutput",
           "description": "Operation output."
         },
         "ok": {

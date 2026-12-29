@@ -61,19 +61,19 @@
           "type": "object"
         },
         {
-          "description": "A provider run is in progress.",
+          "description": "An integration run is in progress.",
           "properties": {
+            "integration": {
+              "description": "Integration name.",
+              "type": "string"
+            },
             "kind": {
-              "const": "provider",
+              "const": "integration",
               "type": "string"
             },
             "order": {
-              "$ref": "#/$defs/ProviderOrder",
-              "description": "Provider ordering group."
-            },
-            "provider": {
-              "description": "Provider name.",
-              "type": "string"
+              "$ref": "#/$defs/IntegrationOrder",
+              "description": "Integration ordering group."
             },
             "started_at": {
               "description": "When the run started.",
@@ -83,7 +83,7 @@
           },
           "required": [
             "kind",
-            "provider",
+            "integration",
             "order",
             "started_at"
           ],
@@ -1945,6 +1945,133 @@
       ],
       "type": "object"
     },
+    "IntegrationOrder": {
+      "description": "Where a provider runs relative to the host sweep (ADR-030).",
+      "oneOf": [
+        {
+          "const": "independent",
+          "description": "Runs whenever its own schedule is due.",
+          "type": "string"
+        },
+        {
+          "const": "before-hosts",
+          "description": "Runs immediately before a host sweep, on the sweep's cadence.",
+          "type": "string"
+        },
+        {
+          "const": "after-hosts",
+          "description": "Runs immediately after a host sweep, on the sweep's cadence.",
+          "type": "string"
+        }
+      ]
+    },
+    "IntegrationRunOutcome": {
+      "description": "Outcome of one integration run.",
+      "oneOf": [
+        {
+          "const": "unchanged",
+          "description": "No changes were planned.",
+          "type": "string"
+        },
+        {
+          "const": "planned",
+          "description": "A plan was produced without applying it.",
+          "type": "string"
+        },
+        {
+          "const": "applied",
+          "description": "Changes were applied.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The policy refused the plan.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The integration, its adapter or a change failed.",
+          "type": "string"
+        },
+        {
+          "const": "deferred",
+          "description": "The run was deferred (for example lock contention).",
+          "type": "string"
+        }
+      ]
+    },
+    "IntegrationRuntimeSnapshot": {
+      "description": "Runtime view of one declared integration.",
+      "properties": {
+        "apply": {
+          "description": "Whether the daemon applies this integration.",
+          "type": "boolean"
+        },
+        "condition": {
+          "default": null,
+          "description": "Current failure condition, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failures": {
+          "description": "Consecutive failures.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "integration": {
+          "description": "Integration name.",
+          "type": "string"
+        },
+        "interval_secs": {
+          "description": "Cadence in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "last_outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IntegrationRunOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Outcome of the last run."
+        },
+        "last_run_at": {
+          "default": null,
+          "description": "When the integration last ran.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "next_run_at": {
+          "description": "Next scheduled run.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "order": {
+          "$ref": "#/$defs/IntegrationOrder",
+          "description": "Ordering group."
+        }
+      },
+      "required": [
+        "integration",
+        "order",
+        "apply",
+        "interval_secs",
+        "next_run_at",
+        "failures"
+      ],
+      "type": "object"
+    },
     "IsolationPolicy": {
       "description": "Semantic isolation requirement.",
       "oneOf": [
@@ -2206,133 +2333,6 @@
     "PlatformLabel": {
       "description": "Open validated platform label identifier.",
       "type": "string"
-    },
-    "ProviderOrder": {
-      "description": "Where a provider runs relative to the host sweep (ADR-030).",
-      "oneOf": [
-        {
-          "const": "independent",
-          "description": "Runs whenever its own schedule is due.",
-          "type": "string"
-        },
-        {
-          "const": "before-hosts",
-          "description": "Runs immediately before a host sweep, on the sweep's cadence.",
-          "type": "string"
-        },
-        {
-          "const": "after-hosts",
-          "description": "Runs immediately after a host sweep, on the sweep's cadence.",
-          "type": "string"
-        }
-      ]
-    },
-    "ProviderRunOutcome": {
-      "description": "Outcome of one provider run.",
-      "oneOf": [
-        {
-          "const": "unchanged",
-          "description": "No changes were planned.",
-          "type": "string"
-        },
-        {
-          "const": "planned",
-          "description": "A plan was produced without applying it.",
-          "type": "string"
-        },
-        {
-          "const": "applied",
-          "description": "Changes were applied.",
-          "type": "string"
-        },
-        {
-          "const": "refused",
-          "description": "The policy refused the plan.",
-          "type": "string"
-        },
-        {
-          "const": "failed",
-          "description": "The provider or a change failed.",
-          "type": "string"
-        },
-        {
-          "const": "deferred",
-          "description": "The run was deferred (for example lock contention).",
-          "type": "string"
-        }
-      ]
-    },
-    "ProviderRuntimeSnapshot": {
-      "description": "Runtime view of one declared provider.",
-      "properties": {
-        "apply": {
-          "description": "Whether the daemon applies this provider.",
-          "type": "boolean"
-        },
-        "condition": {
-          "default": null,
-          "description": "Current failure condition, when any.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "failures": {
-          "description": "Consecutive failures.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "interval_secs": {
-          "description": "Cadence in seconds.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "last_outcome": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ProviderRunOutcome"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Outcome of the last run."
-        },
-        "last_run_at": {
-          "default": null,
-          "description": "When the provider last ran.",
-          "format": "date-time",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "name": {
-          "description": "Provider name.",
-          "type": "string"
-        },
-        "next_run_at": {
-          "description": "Next scheduled run.",
-          "format": "date-time",
-          "type": "string"
-        },
-        "order": {
-          "$ref": "#/$defs/ProviderOrder",
-          "description": "Ordering group."
-        }
-      },
-      "required": [
-        "name",
-        "order",
-        "apply",
-        "interval_secs",
-        "next_run_at",
-        "failures"
-      ],
-      "type": "object"
     },
     "PullPermitExecutionRecord": {
       "description": "Persisted result for one executed permit.",
@@ -2943,6 +2943,20 @@
           "minimum": 0,
           "type": "integer"
         },
+        "integration_failures": {
+          "default": 0,
+          "description": "Integration runs that failed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "integration_runs": {
+          "default": 0,
+          "description": "Integration runs finished.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "last_cycle_duration_ms": {
           "default": null,
           "description": "Duration of the last completed reconciliation cycle, when measured.",
@@ -2984,20 +2998,6 @@
         "permits_sent": {
           "default": 0,
           "description": "Pull permits sent by this daemon's GitOps worker.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "provider_failures": {
-          "default": 0,
-          "description": "Provider runs that failed.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "provider_runs": {
-          "default": 0,
-          "description": "Provider runs finished.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -3088,6 +3088,14 @@
           "description": "Daemon instance id (UUID v4).",
           "type": "string"
         },
+        "integrations": {
+          "default": [],
+          "description": "Declared integrations.",
+          "items": {
+            "$ref": "#/$defs/IntegrationRuntimeSnapshot"
+          },
+          "type": "array"
+        },
         "last_cycle": {
           "anyOf": [
             {
@@ -3154,14 +3162,14 @@
             "hosts_failed": 0,
             "hosts_rolled_back": 0,
             "hosts_unreachable": 0,
+            "integration_failures": 0,
+            "integration_runs": 0,
             "last_cycle_duration_ms": null,
             "permits_accepted": 0,
             "permits_executed": 0,
             "permits_failed": 0,
             "permits_rejected": 0,
             "permits_sent": 0,
-            "provider_failures": 0,
-            "provider_runs": 0,
             "rollout_resets": 0,
             "rollout_resumes": 0,
             "store_distribution": {
@@ -3208,7 +3216,7 @@
           "description": "Secret-free node descriptor with effective capabilities."
         },
         "paused": {
-          "description": "Whether sweeps and provider runs are paused.",
+          "description": "Whether sweeps and integration runs are paused.",
           "type": "boolean"
         },
         "pending_trigger": {
@@ -3228,14 +3236,6 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
-        },
-        "providers": {
-          "default": [],
-          "description": "Declared providers.",
-          "items": {
-            "$ref": "#/$defs/ProviderRuntimeSnapshot"
-          },
-          "type": "array"
         },
         "pull": {
           "anyOf": [
@@ -3317,7 +3317,7 @@
           "default": {
             "build": false,
             "gitops": false,
-            "providers": false,
+            "integrations": false,
             "pull": false
           },
           "description": "Which optional workers are configured."
@@ -3349,9 +3349,9 @@
           "description": "Whether the GitOps reconciliation worker is enabled.",
           "type": "boolean"
         },
-        "providers": {
+        "integrations": {
           "default": false,
-          "description": "Whether the provider reconciliation loop is enabled.",
+          "description": "Whether the integration reconciliation loop is enabled.",
           "type": "boolean"
         },
         "pull": {

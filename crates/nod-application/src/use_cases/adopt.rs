@@ -1,18 +1,20 @@
-//! `nod provider adopt`: take ownership of resources that already match the
+//! `nod integration adopt`: take ownership of resources that already match the
 //! declaration (ADR-032).
 //!
 //! The core decides eligibility; the provider only writes its own marker. A
 //! dry run is the default, and a conflicting resource is never taken over
 //! without naming it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::desired_validation::validate_desired;
 use crate::provider_settings::validate_settings;
-use crate::use_cases::reconcile::{check_capabilities, describe_failure};
+use crate::use_cases::reconcile::{check_kinds, describe_failure};
 use nod_domain::adoption::{decide, Decision};
+use nod_domain::desired::Desired;
 use nod_domain::errors::NodError;
-use nod_domain::ports::provider_runtime::ProviderFactoryPort;
+use nod_domain::ports::integration_runtime::ProviderFactoryPort;
 use nod_domain::provider::{AdoptResponse, DesiredResource, OwnershipMode};
 
 /// What an adoption run should do.
@@ -27,8 +29,8 @@ pub struct AdoptOptions {
 /// What one adoption run produced.
 #[derive(Debug, Clone, Default)]
 pub struct AdoptReport {
-    /// Provider name.
-    pub provider: String,
+    /// Integration name (declaration key, or the adapter name for an ad-hoc run).
+    pub integration: String,
     /// Provider implementation version.
     pub version: String,
     /// Resources the provider reported.
@@ -59,6 +61,31 @@ pub async fn execute(
     env: &[String],
     timeout: Duration,
 ) -> Result<AdoptReport, NodError> {
+    execute_with_env_files(
+        factory,
+        command,
+        settings,
+        desired,
+        options,
+        env,
+        &[],
+        timeout,
+    )
+    .await
+}
+
+/// Runs one adoption pass with environment-file-backed credentials.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_with_env_files(
+    factory: &dyn ProviderFactoryPort,
+    command: &Path,
+    settings: &serde_json::Value,
+    desired: &[DesiredResource],
+    options: AdoptOptions,
+    env: &[String],
+    env_files: &[PathBuf],
+    timeout: Duration,
+) -> Result<AdoptReport, NodError> {
     // A forced id that names nothing declared is a typo, not a no-op.
     for forced in &options.force {
         if !desired.iter().any(|want| &want.id == forced) {
@@ -68,9 +95,17 @@ pub async fn execute(
         }
     }
 
-    let mut provider = factory.open(command, timeout, env).await?;
+    let mut provider = factory.open(command, timeout, env, env_files).await?;
     let handshake = provider.handshake().clone();
     validate_settings(&handshake.settings_schema, settings)?;
+    validate_desired(
+        &handshake,
+        &Desired {
+            resources: desired.to_vec(),
+            absent: Vec::new(),
+            derive: Vec::new(),
+        },
+    )?;
 
     if handshake.ownership != OwnershipMode::Marker {
         return Err(NodError::config(format!(
@@ -91,7 +126,7 @@ pub async fn execute(
     }
 
     let observed = provider.observe(settings).await?;
-    check_capabilities(&handshake, &observed.resources, &[])?;
+    check_kinds(&handshake, &observed.resources, &[])?;
     // The provider's plan is the authority on whether a declaration is already
     // satisfied; attribute equality is not, because a seed's profile is history.
     let plan = provider
@@ -136,7 +171,11 @@ pub async fn execute(
             NodError::provider(format!("provider sent an invalid adopt response: {error}"))
         })?;
         for resource in &eligible {
-            match result.adopted.iter().find(|entry| entry.id == resource.id) {
+            match result
+                .adopted
+                .iter()
+                .find(|entry| entry.kind == resource.kind && entry.id == resource.id)
+            {
                 Some(entry) if entry.ok => {
                     adopted += 1;
                     adopted_resources.push((resource.kind.clone(), resource.id.clone()));
@@ -148,7 +187,7 @@ pub async fn execute(
     }
 
     Ok(AdoptReport {
-        provider: handshake.provider.clone(),
+        integration: handshake.provider.clone(),
         version: handshake.version.clone(),
         observed: observed.resources.len(),
         unowned: nod_domain::adoption::unowned(&observed.resources, desired, &changed),

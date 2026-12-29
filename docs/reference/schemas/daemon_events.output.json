@@ -714,15 +714,15 @@
           "properties": {
             "data": {
               "properties": {
-                "providers": {
-                  "description": "Number of providers loaded.",
+                "integrations": {
+                  "description": "Number of integrations loaded.",
                   "format": "uint32",
                   "minimum": 0,
                   "type": "integer"
                 }
               },
               "required": [
-                "providers"
+                "integrations"
               ],
               "type": "object"
             },
@@ -764,7 +764,7 @@
           "type": "object"
         },
         {
-          "description": "Daemon paused sweeps and provider runs.",
+          "description": "Daemon paused sweeps and integration runs.",
           "properties": {
             "data": {
               "type": "object"
@@ -832,7 +832,7 @@
           "type": "object"
         },
         {
-          "description": "A scheduled cycle or provider run was deferred by policy.",
+          "description": "A scheduled cycle or integration run was deferred by policy.",
           "properties": {
             "data": {
               "properties": {
@@ -1269,22 +1269,22 @@
           "type": "object"
         },
         {
-          "description": "Provider run started.",
+          "description": "Integration run started.",
           "properties": {
             "data": {
               "properties": {
-                "provider": {
-                  "description": "Provider name.",
+                "integration": {
+                  "description": "Integration name.",
                   "type": "string"
                 }
               },
               "required": [
-                "provider"
+                "integration"
               ],
               "type": "object"
             },
             "type": {
-              "const": "provider_started",
+              "const": "integration_started",
               "type": "string"
             }
           },
@@ -1295,7 +1295,7 @@
           "type": "object"
         },
         {
-          "description": "Provider run finished.",
+          "description": "Integration run finished.",
           "properties": {
             "data": {
               "properties": {
@@ -1306,23 +1306,23 @@
                     "null"
                   ]
                 },
-                "outcome": {
-                  "$ref": "#/$defs/ProviderRunOutcome",
-                  "description": "Terminal outcome."
-                },
-                "provider": {
-                  "description": "Provider name.",
+                "integration": {
+                  "description": "Integration name.",
                   "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/IntegrationRunOutcome",
+                  "description": "Terminal outcome."
                 }
               },
               "required": [
-                "provider",
+                "integration",
                 "outcome"
               ],
               "type": "object"
             },
             "type": {
-              "const": "provider_finished",
+              "const": "integration_finished",
               "type": "string"
             }
           },
@@ -4946,6 +4946,41 @@
       ],
       "type": "object"
     },
+    "IntegrationRunOutcome": {
+      "description": "Outcome of one integration run.",
+      "oneOf": [
+        {
+          "const": "unchanged",
+          "description": "No changes were planned.",
+          "type": "string"
+        },
+        {
+          "const": "planned",
+          "description": "A plan was produced without applying it.",
+          "type": "string"
+        },
+        {
+          "const": "applied",
+          "description": "Changes were applied.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The policy refused the plan.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The integration, its adapter or a change failed.",
+          "type": "string"
+        },
+        {
+          "const": "deferred",
+          "description": "The run was deferred (for example lock contention).",
+          "type": "string"
+        }
+      ]
+    },
     "IsolationPolicy": {
       "description": "Semantic isolation requirement.",
       "oneOf": [
@@ -5007,41 +5042,6 @@
     "PlatformLabel": {
       "description": "Open validated platform label identifier.",
       "type": "string"
-    },
-    "ProviderRunOutcome": {
-      "description": "Outcome of one provider run.",
-      "oneOf": [
-        {
-          "const": "unchanged",
-          "description": "No changes were planned.",
-          "type": "string"
-        },
-        {
-          "const": "planned",
-          "description": "A plan was produced without applying it.",
-          "type": "string"
-        },
-        {
-          "const": "applied",
-          "description": "Changes were applied.",
-          "type": "string"
-        },
-        {
-          "const": "refused",
-          "description": "The policy refused the plan.",
-          "type": "string"
-        },
-        {
-          "const": "failed",
-          "description": "The provider or a change failed.",
-          "type": "string"
-        },
-        {
-          "const": "deferred",
-          "description": "The run was deferred (for example lock contention).",
-          "type": "string"
-        }
-      ]
     },
     "RunId": {
       "description": "Identifier of one deployment run (UUID v4 string newtype).",

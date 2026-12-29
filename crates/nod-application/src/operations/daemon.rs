@@ -122,8 +122,8 @@ pub struct DaemonResumeOutput {
 /// Output for `daemon_reload`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonReloadOutput {
-    /// Number of providers loaded.
-    pub providers: u32,
+    /// Number of integrations loaded.
+    pub integrations: u32,
 }
 
 /// Output for `daemon_drain`.
@@ -469,7 +469,7 @@ pub async fn daemon_resume(
     Ok(DaemonResumeOutput { paused: false })
 }
 
-/// Reloads daemon providers and declaration.
+/// Reloads daemon integrations and declaration.
 pub async fn daemon_reload(
     ctx: &OperationsContext,
     input: DaemonTarget,
@@ -480,8 +480,8 @@ pub async fn daemon_reload(
         &[target_policy_host(ctx, &target)],
         now(),
     )?;
-    let providers = ctx.daemon()?.reload(&target).await?;
-    Ok(DaemonReloadOutput { providers })
+    let integrations = ctx.daemon()?.reload(&target).await?;
+    Ok(DaemonReloadOutput { integrations })
 }
 
 /// Drains and stops the daemon.
@@ -730,7 +730,7 @@ mod operation_tests {
                 backoff_until: None,
                 backoff_rev: None,
             }),
-            providers: Vec::new(),
+            integrations: Vec::new(),
             last_cycle: None,
             pending_trigger: None,
             last_gate: None,
@@ -915,7 +915,7 @@ mod operation_tests {
             daemon_reload(&ctx, DaemonTarget::default())
                 .await
                 .unwrap()
-                .providers,
+                .integrations,
             3
         );
         assert!(

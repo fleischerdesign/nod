@@ -21,6 +21,7 @@ pub mod coordinator;
 pub mod daemon_ownership;
 pub mod deployment;
 pub mod desired;
+pub mod env_file;
 pub mod errors;
 pub mod eval;
 pub mod event;

@@ -12,7 +12,8 @@ use nod::application::use_cases::reconcile::{execute, rollback, Desired, Reconci
 use nod::domain::errors::NodError;
 use nod::domain::ownership::{NoopSink, Ownership};
 use nod::domain::policy::Policy;
-use nod::domain::provider::{DesiredResource, RollbackPlan};
+use nod::domain::ports::integration_runtime::ProviderFactoryPort;
+use nod::domain::provider::{Change, ChangeKind, DesiredResource, ObservedResource, RollbackPlan};
 use nod::infrastructure::provider::process::ProcessProviderFactory;
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -351,7 +352,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
     );
 
     let rollback_plan = RollbackPlan {
-        provider: "http".to_string(),
+        integration: "http".to_string(),
         applied_at: 1,
         changes: updated.inverse.clone(),
     };
@@ -416,7 +417,7 @@ async fn http_provider_crud_round_trip_with_ownership_and_rollback() {
     assert_eq!(deleted.inverse.len(), 1);
 
     let delete_rollback = RollbackPlan {
-        provider: "http".to_string(),
+        integration: "http".to_string(),
         applied_at: 2,
         changes: deleted.inverse.clone(),
     };
@@ -715,6 +716,87 @@ async fn provider_test_command_runs_write_conformance_for_the_http_provider() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("settings/baseUrl"), "stderr: {stderr}");
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_provider_reports_conflict_when_the_remote_item_changed() {
+    let _guard = SERIAL.lock().await;
+    let server = TestServer::start().await;
+    let work = tempdir().unwrap();
+    let provider = copy_provider(work.path());
+    let settings = settings(server.port);
+    let policy = Policy {
+        protect: Vec::new(),
+        max_deletions: 1,
+    };
+
+    // Create the resource first.
+    let created = execute(
+        &ProcessProviderFactory::new(),
+        &provider,
+        &settings,
+        &desired("one", "v1"),
+        &Ownership::default(),
+        &NoopSink,
+        ReconcileOptions { apply: true },
+        &policy,
+        &[],
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.applied, 1);
+
+    let mut session = ProcessProviderFactory::new()
+        .open(&provider, Duration::from_secs(5), &[], &[])
+        .await
+        .unwrap();
+    let stale = Change {
+        kind: ChangeKind::Update,
+        owned: true,
+        destructive: false,
+        resource: DesiredResource {
+            kind: "http.item".to_string(),
+            id: "one".to_string(),
+            attributes: json!({ "value": "v2" }),
+        },
+        expected: Some(ObservedResource {
+            kind: "http.item".to_string(),
+            id: "one".to_string(),
+            attributes: json!({ "value": "v0" }),
+            owned: true,
+        }),
+    };
+    let response = session.apply(&settings, &[stale]).await.unwrap();
+    assert_eq!(response.applied.len(), 1);
+    assert!(!response.applied[0].ok);
+    assert_eq!(response.applied[0].kind, "http.item");
+    assert_eq!(
+        response.applied[0]
+            .error
+            .as_ref()
+            .map(|error| error.kind.as_str()),
+        Some("conflict")
+    );
+
+    // The remote item was not overwritten.
+    let still_v1 = execute(
+        &ProcessProviderFactory::new(),
+        &provider,
+        &settings,
+        &desired("one", "v1"),
+        &Ownership::default(),
+        &NoopSink,
+        ReconcileOptions { apply: false },
+        &policy,
+        &[],
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(still_v1.planned, 0);
 
     server.shutdown().await;
 }

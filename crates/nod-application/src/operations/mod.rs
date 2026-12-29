@@ -37,7 +37,7 @@ pub mod daemon;
 pub mod dispatch;
 pub mod fleet;
 pub mod inputs;
-pub mod provider;
+pub mod integration;
 pub mod store;
 pub mod sync;
 
@@ -52,8 +52,8 @@ pub struct OperationsContext {
     verbose: bool,
     daemon: Option<Arc<dyn DaemonControlPort>>,
     sync_defaults: SyncOptions,
-    provider_config: Option<PathBuf>,
-    provider_state_dir: PathBuf,
+    integration_config: Option<PathBuf>,
+    integration_state_dir: PathBuf,
     actor: Option<Actor>,
     principal: Option<Principal>,
     approval_assertion: Option<ApprovalAssertion>,
@@ -109,8 +109,8 @@ impl OperationsContext {
             verbose: false,
             daemon: None,
             sync_defaults: sync_defaults_for(&state_dir),
-            provider_config: None,
-            provider_state_dir: state_dir,
+            integration_config: None,
+            integration_state_dir: state_dir,
             system: Some(system),
             store_path_cancellation: None,
         }
@@ -125,8 +125,8 @@ impl OperationsContext {
             verbose: false,
             daemon: None,
             sync_defaults: sync_defaults_for(&state_dir),
-            provider_config: None,
-            provider_state_dir: state_dir.clone(),
+            integration_config: None,
+            integration_state_dir: state_dir.clone(),
             actor: None,
             principal: None,
             approval_assertion: None,
@@ -204,25 +204,25 @@ impl OperationsContext {
     }
 
     /// Overrides the provider configuration file path.
-    pub fn with_provider_config(mut self, config: Option<PathBuf>) -> Self {
-        self.provider_config = config;
+    pub fn with_integration_config(mut self, config: Option<PathBuf>) -> Self {
+        self.integration_config = config;
         self
     }
 
     /// The provider configuration file path, when one was given.
-    pub fn provider_config(&self) -> Option<&Path> {
-        self.provider_config.as_deref()
+    pub fn integration_config(&self) -> Option<&Path> {
+        self.integration_config.as_deref()
     }
 
     /// Sets the provider state directory.
-    pub fn with_provider_state_dir(mut self, state_dir: PathBuf) -> Self {
-        self.provider_state_dir = state_dir;
+    pub fn with_integration_state_dir(mut self, state_dir: PathBuf) -> Self {
+        self.integration_state_dir = state_dir;
         self
     }
 
     /// The provider state directory.
-    pub fn provider_state_dir(&self) -> &Path {
-        &self.provider_state_dir
+    pub fn integration_state_dir(&self) -> &Path {
+        &self.integration_state_dir
     }
 
     /// Sets the authenticated actor for policy, approvals and audit.
@@ -310,7 +310,7 @@ impl OperationsContext {
     /// so operations cannot accidentally read/write a different state root.
     pub fn with_state_dir(mut self, state_dir: PathBuf) -> Self {
         self.state_dir = state_dir.clone();
-        self.provider_state_dir = state_dir.clone();
+        self.integration_state_dir = state_dir.clone();
         self.sync_defaults.state_dir = state_dir;
         self
     }
@@ -481,11 +481,11 @@ mod tests {
     }
 
     #[test]
-    fn with_state_dir_aligns_governance_sync_and_provider_state() {
+    fn with_state_dir_aligns_governance_sync_and_integration_state() {
         let shared = PathBuf::from("/srv/shared-nod-state");
         let ctx = OperationsContext::bare("/flake").with_state_dir(shared.clone());
         assert_eq!(ctx.state_dir(), shared.as_path());
-        assert_eq!(ctx.provider_state_dir(), shared.as_path());
+        assert_eq!(ctx.integration_state_dir(), shared.as_path());
         assert_eq!(ctx.sync_defaults().state_dir, shared);
     }
 }

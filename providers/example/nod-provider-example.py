@@ -10,15 +10,30 @@ State lives in a JSON file so the example needs no API:
 
 Run it by hand:
 
-    echo '{"protocol":1}' | ./nod-provider-example.py
+    echo '{"protocol":2}' | ./nod-provider-example.py
 """
 
 import json
 import os
 import sys
 
-PROTOCOL = 1
+PROTOCOL = 2
 KIND = "example.record"
+KINDS = [
+    {
+        "id": KIND,
+        "description": "A record in the example JSON file",
+        "attributes_schema": {
+            "type": "object",
+            "properties": {
+                "value": {
+                    "type": "string",
+                    "description": "The record value",
+                }
+            },
+        },
+    }
+]
 
 
 def handshake():
@@ -26,7 +41,7 @@ def handshake():
         "provider": "example",
         "version": "0.1.0",
         "protocol": PROTOCOL,
-        "capabilities": ["example.record"],
+        "kinds": KINDS,
         "ownership": "marker",
         "settings_schema": {
             "type": "object",
@@ -105,20 +120,59 @@ def plan(config, desired):
     return {"changes": changes, "conditions": []}
 
 
+def conflict_entry(kind, resource_id, message):
+    return {
+        "kind": kind,
+        "id": resource_id,
+        "ok": False,
+        "message": message,
+        "error": {"kind": "conflict", "message": message},
+    }
+
+
+def check_expected(change, data):
+    """Refuses an update/delete whose current state differs from expected."""
+    resource = change["resource"]
+    kind = resource.get("kind", "")
+    record_id = resource.get("id", "")
+    expected = change.get("expected")
+    if not isinstance(expected, dict):
+        return conflict_entry(kind, record_id, "missing expected state for mutation")
+    if expected.get("kind") != kind or expected.get("id") != record_id:
+        return conflict_entry(kind, record_id, "expected state names another resource")
+    current = data.get(record_id)
+    if current is None:
+        return conflict_entry(kind, record_id, "resource vanished since observation")
+    if current != expected.get("attributes", {}):
+        return conflict_entry(kind, record_id, "resource changed since observation")
+    return None
+
+
 def apply(config, changes):
     path = state_path(config)
-    data = load(path)
     applied = []
 
     for change in changes:
-        record_id = change["resource"]["id"]
+        resource = change["resource"]
+        kind = resource.get("kind", KIND)
+        record_id = resource["id"]
+        if change["kind"] in ("update", "delete"):
+            # Re-read the file before every mutation: the check is against the
+            # current state, not an apply-start snapshot.
+            data = load(path)
+            conflict = check_expected(change, data)
+            if conflict is not None:
+                applied.append(conflict)
+                continue
+        else:
+            data = load(path)
         if change["kind"] == "delete":
             data.pop(record_id, None)
         else:
-            data[record_id] = change["resource"].get("attributes", {})
-        applied.append({"id": record_id, "ok": True})
+            data[record_id] = resource.get("attributes", {})
+        save(path, data)
+        applied.append({"kind": kind, "id": record_id, "ok": True})
 
-    save(path, data)
     return {"applied": applied, "conditions": []}
 
 

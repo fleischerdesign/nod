@@ -7,6 +7,7 @@
 mod api;
 mod model;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use api::{ApiError, Authentik};
 use model::{Marker, ObservedResource, Resource};
 
 /// Protocol major version this provider speaks.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 
 /// What the token must be allowed to do, in Authentik's own vocabulary.
 ///
@@ -106,22 +107,291 @@ fn main() {
     }
 }
 
+/// Resource kinds and their attribute schemas (protocol v2).
+fn kinds() -> Value {
+    json!([
+    {
+        "id": "authentik.group",
+        "description": "An Authentik group",
+        "attributes_schema": {
+            "type": "object",
+            "properties": {
+                "is_superuser": {
+                    "type": "boolean",
+                    "description": "Whether group members become superusers"
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Group description stored in attributes"
+                },
+                "users": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "description": "Member usernames; omit to keep UI-owned membership"
+                }
+            }
+        }
+    },
+    {
+        "id": "authentik.user",
+        "description": "An Authentik user seed",
+        "attributes_schema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Display name"
+                },
+                "email": {
+                    "type": "string",
+                    "description": "E-mail address"
+                }
+            }
+        }
+    },
+    {
+        "id": "authentik.application",
+        "description": "An Authentik application",
+        "attributes_schema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Display name"
+                },
+                "provider": {
+                    "type": [
+                        "string",
+                        "null"
+                    ],
+                    "description": "Provider name; empty or null detaches"
+                },
+                "meta_launch_url": {
+                    "type": "string",
+                    "description": "Launch URL"
+                },
+                "meta_description": {
+                    "type": "string",
+                    "description": "Description shown under the tile"
+                },
+                "meta_publisher": {
+                    "type": "string",
+                    "description": "Publisher shown under the tile"
+                },
+                "open_in_new_tab": {
+                    "type": "boolean",
+                    "description": "Open the launch URL in a new tab"
+                },
+                "policy_engine_mode": {
+                    "type": "string",
+                    "description": "Policy engine mode (any or all)"
+                },
+                "group": {
+                    "type": "string",
+                    "description": "UI group label"
+                },
+                "meta_hide": {
+                    "type": "boolean",
+                    "description": "Hide the tile from My applications"
+                },
+                "access_groups": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "description": "Group names allowed to launch the application"
+                }
+            }
+        }
+    },
+    {
+        "id": "authentik.provider.proxy",
+        "description": "An Authentik proxy provider",
+        "attributes_schema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "description": "Proxy mode (forward_single or forward_domain)"
+                },
+                "external_host": {
+                    "type": "string",
+                    "description": "Public host proxied by the outpost"
+                },
+                "cookie_domain": {
+                    "type": "string",
+                    "description": "Cookie domain"
+                },
+                "authorization_flow": {
+                    "type": "string",
+                    "description": "Authorization flow slug"
+                },
+                "invalidation_flow": {
+                    "type": "string",
+                    "description": "Invalidation flow slug"
+                }
+            }
+        }
+    },
+    {
+        "id": "authentik.provider.oauth2",
+        "description": "An Authentik OAuth2 provider",
+        "attributes_schema": {
+            "type": "object",
+            "properties": {
+                "client_id": {
+                    "type": "string",
+                    "description": "Public OAuth2 client id"
+                },
+                "client_secret_env": {
+                    "type": "string",
+                    "description": "Environment variable holding the client secret (write-only, create only)"
+                },
+                "authorization_flow": {
+                    "type": "string",
+                    "description": "Authorization flow slug"
+                },
+                "invalidation_flow": {
+                    "type": "string",
+                    "description": "Invalidation flow slug"
+                },
+                "redirect_uris": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "description": "Registered redirect URIs"
+                },
+                "sub_mode": {
+                    "type": "string",
+                    "description": "Subject mode"
+                },
+                "include_claims_in_id_token": {
+                    "type": "boolean",
+                    "description": "Include claims in the id token"
+                },
+                "grant_types": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "description": "Granted OAuth2 flows"
+                },
+                "access_token_validity": {
+                    "type": "string",
+                    "description": "Access token lifetime expression"
+                },
+                "property_mappings": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "description": "Scope keys or custom mapping names"
+                },
+                "signing_key": {
+                    "type": "string",
+                    "description": "Signing keypair name"
+                }
+            }
+        }
+    },
+    {
+        "id": "authentik.outpost",
+        "description": "An Authentik outpost",
+        "attributes_schema": {
+            "type": "object",
+            "properties": {
+                "type": {
+                    "type": "string",
+                    "description": "Outpost type (proxy, ldap, radius or rac)"
+                },
+                "providers": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "description": "Provider names served by the outpost"
+                },
+                "config": {
+                    "type": "object",
+                    "description": "Connection settings",
+                    "properties": {
+                        "authentik_host": {
+                            "type": [
+                                "string",
+                                "null"
+                            ],
+                            "description": "Authentik base URL"
+                        },
+                        "authentik_host_browser": {
+                            "type": [
+                                "string",
+                                "null"
+                            ],
+                            "description": "Browser-facing base URL"
+                        },
+                        "authentik_host_insecure": {
+                            "type": [
+                                "boolean",
+                                "null"
+                            ],
+                            "description": "Allow insecure HTTP"
+                        }
+                    }
+                }
+            }
+        }
+    },
+    {
+        "id": "authentik.certificatekeypair",
+        "description": "An Authentik certificate/key pair",
+        "attributes_schema": {
+            "type": "object",
+            "properties": {
+                "certificate_path": {
+                    "type": "string",
+                    "description": "Path to the certificate PEM (write-only, create only)"
+                },
+                "private_key_path": {
+                    "type": "string",
+                    "description": "Path to the private key PEM (write-only, create only)"
+                }
+            }
+        }
+    },
+    {
+        "id": "authentik.scope_mapping",
+        "description": "A custom OAuth2 scope mapping",
+        "attributes_schema": {
+            "type": "object",
+            "properties": {
+                "scope_name": {
+                    "type": "string",
+                    "description": "Scope granted by the mapping"
+                },
+                "expression": {
+                    "type": "string",
+                    "description": "Python expression building the claims"
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Description"
+                }
+            }
+        }
+    }
+])
+}
+
 /// The handshake answer.
 fn handshake() -> Value {
     json!({
         "provider": "authentik",
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL,
-        "capabilities": [
-            "authentik.group",
-            "authentik.user",
-            "authentik.application",
-            "authentik.provider.proxy",
-            "authentik.provider.oauth2",
-            "authentik.outpost",
-            "authentik.certificatekeypair",
-            "authentik.scope_mapping",
-        ],
+        "kinds": kinds(),
         "operations": ["adopt"],
         "required_permissions": REQUIRED_PERMISSIONS,
         "ownership": "marker",
@@ -520,6 +790,19 @@ fn apply(request: &Value) -> Value {
         key: settings.marker_key,
         value: settings.marker_value,
     };
+    let needed_kinds: BTreeSet<String> = changes
+        .iter()
+        .filter(|change| change.kind != "create")
+        .map(|change| change.resource.kind.clone())
+        .collect();
+    let snapshot = if needed_kinds.is_empty() {
+        BTreeMap::new()
+    } else {
+        match conflict_snapshot(&client, &marker, &groups, &users, &needed_kinds) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return api_error(&error),
+        }
+    };
     let mut applied = Vec::new();
     let mut providers: Option<Vec<api::ProviderSummary>> = None;
     let mut bindings: Option<Vec<api::Binding>> = None;
@@ -533,14 +816,54 @@ fn apply(request: &Value) -> Value {
 
     for change in &changes {
         let id = change.resource.id.clone();
+        let resource_kind = change.resource.kind.as_str();
 
         if !change.owned {
             applied.push(failed(
+                resource_kind,
                 &id,
                 "refusing to change an unowned resource",
                 "config",
             ));
             continue;
+        }
+
+        if change.kind != "create" {
+            let Some(expected) = change.expected.as_ref() else {
+                applied.push(failed(
+                    resource_kind,
+                    &id,
+                    "missing expected state for mutation",
+                    "conflict",
+                ));
+                continue;
+            };
+            if expected.kind != resource_kind || expected.id != id {
+                applied.push(failed(
+                    resource_kind,
+                    &id,
+                    "expected state names another resource",
+                    "conflict",
+                ));
+                continue;
+            }
+            let current = snapshot
+                .get(resource_kind)
+                .and_then(|resources| {
+                    resources
+                        .iter()
+                        .find(|resource| resource.kind == resource_kind && resource.id == id)
+                });
+            let matches = current.is_some_and(|current| current.attributes == expected.attributes);
+            if !matches {
+                let message = if current.is_none() {
+                    "resource vanished since observation"
+                } else {
+                    "resource changed since observation"
+                };
+                applied.push(failed(resource_kind, &id, message, "conflict"));
+                continue;
+            }
         }
 
         match (change.kind.as_str(), change.resource.kind.as_str()) {
@@ -553,9 +876,10 @@ fn apply(request: &Value) -> Value {
                         // A group in the same plan may name this user; resolve it
                         // against what now exists, not the opening snapshot.
                         users.push(user);
-                        applied.push(ok(&id));
+                        applied.push(ok(resource_kind, &id));
                     }
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(&error, "authentik_core.add_user"),
                         error.kind(),
@@ -563,11 +887,13 @@ fn apply(request: &Value) -> Value {
                 }
             }
             ("update", model::KIND_USER) => applied.push(failed(
+                resource_kind,
                 &id,
                 "a user is a seed and is never updated",
                 "config",
             )),
             ("delete", model::KIND_USER) => applied.push(failed(
+                resource_kind,
                 &id,
                 "a user is never deleted by the provider",
                 "config",
@@ -576,7 +902,7 @@ fn apply(request: &Value) -> Value {
                 let user_pks = match resolve_users(&change.resource.attributes, &users) {
                     Ok(pks) => pks,
                     Err(()) => {
-                        applied.push(failed(&id, "unknown user in the declaration", "config"));
+                        applied.push(failed(resource_kind, &id, "unknown user in the declaration", "config"));
                         continue;
                     }
                 };
@@ -588,8 +914,9 @@ fn apply(request: &Value) -> Value {
                     &attributes,
                     user_pks.as_deref(),
                 ) {
-                    Ok(()) => applied.push(ok(&id)),
+                    Ok(()) => applied.push(ok(resource_kind, &id)),
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(&error, "authentik_core.add_group"),
                         error.kind(),
@@ -598,13 +925,13 @@ fn apply(request: &Value) -> Value {
             }
             ("update", model::KIND_GROUP) => {
                 let Some(group) = groups.iter().find(|group| group.name == id) else {
-                    applied.push(failed(&id, "group not found", "config"));
+                    applied.push(failed(resource_kind, &id, "group not found", "config"));
                     continue;
                 };
                 let user_pks = match resolve_users(&change.resource.attributes, &users) {
                     Ok(pks) => pks,
                     Err(()) => {
-                        applied.push(failed(&id, "unknown user in the declaration", "config"));
+                        applied.push(failed(resource_kind, &id, "unknown user in the declaration", "config"));
                         continue;
                     }
                 };
@@ -615,8 +942,9 @@ fn apply(request: &Value) -> Value {
                     &attributes,
                     user_pks.as_deref(),
                 ) {
-                    Ok(()) => applied.push(ok(&id)),
+                    Ok(()) => applied.push(ok(resource_kind, &id)),
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(&error, "authentik_core.change_group"),
                         error.kind(),
@@ -625,12 +953,13 @@ fn apply(request: &Value) -> Value {
             }
             ("delete", model::KIND_GROUP) => {
                 let Some(group) = groups.iter().find(|group| group.name == id) else {
-                    applied.push(json!({ "id": id, "ok": true, "message": "already absent" }));
+                    applied.push(json!({ "kind": resource_kind, "id": id, "ok": true, "message": "already absent" }));
                     continue;
                 };
                 match client.delete_group(&group.pk) {
-                    Ok(()) => applied.push(ok(&id)),
+                    Ok(()) => applied.push(ok(resource_kind, &id)),
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(&error, "authentik_core.delete_group"),
                         error.kind(),
@@ -640,7 +969,7 @@ fn apply(request: &Value) -> Value {
             (kind @ ("create" | "update"), model::KIND_APPLICATION) => {
                 if kind == "create" && attribute_str(&change.resource.attributes, "name").is_empty()
                 {
-                    applied.push(failed(&id, "an application needs a `name`", "config"));
+                    applied.push(failed(resource_kind, &id, "an application needs a `name`", "config"));
                     continue;
                 }
 
@@ -651,6 +980,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => providers = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(&error, "authentik_core.view_provider"),
                                 error.kind(),
@@ -663,7 +993,7 @@ fn apply(request: &Value) -> Value {
                 let mut body = match application_body(&change.resource.attributes, known) {
                     Ok(body) => body,
                     Err(message) => {
-                        applied.push(failed(&id, &message, "config"));
+                        applied.push(failed(resource_kind, &id, &message, "config"));
                         continue;
                     }
                 };
@@ -677,7 +1007,7 @@ fn apply(request: &Value) -> Value {
                 let access = match declared_access_groups(&change.resource.attributes) {
                     Ok(access) => access,
                     Err(message) => {
-                        applied.push(failed(&id, &message, "config"));
+                        applied.push(failed(resource_kind, &id, &message, "config"));
                         continue;
                     }
                 };
@@ -700,13 +1030,14 @@ fn apply(request: &Value) -> Value {
                                             "{message}; the compensating delete also failed, the application stays unowned and open"
                                         )
                                     };
-                                    applied.push(failed(&id, &note, "config"));
+                                    applied.push(failed(resource_kind, &id, &note, "config"));
                                     continue;
                                 }
                             }
-                            applied.push(ok(&id));
+                            applied.push(ok(resource_kind, &id));
                         }
                         Err(error) => applied.push(failed(
+                            resource_kind,
                             &id,
                             &failure_message(&error, "authentik_core.add_application"),
                             error.kind(),
@@ -725,6 +1056,7 @@ fn apply(request: &Value) -> Value {
                                     Ok(list) => applications = Some(list),
                                     Err(error) => {
                                         applied.push(failed(
+                                            resource_kind,
                                             &id,
                                             &failure_message(
                                                 &error,
@@ -744,6 +1076,7 @@ fn apply(request: &Value) -> Value {
                                 .map(|application| application.pk.clone());
                             let Some(target) = target else {
                                 applied.push(failed(
+                                    resource_kind,
                                     &id,
                                     "application not found after the update",
                                     "config",
@@ -755,6 +1088,7 @@ fn apply(request: &Value) -> Value {
                                     Ok(list) => bindings = Some(list),
                                     Err(error) => {
                                         applied.push(failed(
+                                            resource_kind,
                                             &id,
                                             &failure_message(
                                                 &error,
@@ -770,13 +1104,14 @@ fn apply(request: &Value) -> Value {
                             if let Err(message) =
                                 reconcile_bindings(&client, &target, declared, &groups, known)
                             {
-                                applied.push(failed(&id, &message, "config"));
+                                applied.push(failed(resource_kind, &id, &message, "config"));
                                 continue;
                             }
                         }
-                        applied.push(ok(&id));
+                        applied.push(ok(resource_kind, &id));
                     }
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(&error, "authentik_core.change_application"),
                         error.kind(),
@@ -784,8 +1119,9 @@ fn apply(request: &Value) -> Value {
                 }
             }
             ("delete", model::KIND_APPLICATION) => match client.delete_application(&id) {
-                Ok(()) => applied.push(ok(&id)),
+                Ok(()) => applied.push(ok(resource_kind, &id)),
                 Err(error) => applied.push(failed(
+                    resource_kind,
                     &id,
                     &failure_message(&error, "authentik_core.delete_application"),
                     error.kind(),
@@ -797,6 +1133,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => flows = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(&error, "authentik_flows.view_flow"),
                                 error.kind(),
@@ -810,15 +1147,16 @@ fn apply(request: &Value) -> Value {
                 {
                     Ok(body) => body,
                     Err(message) => {
-                        applied.push(failed(&id, &message, "config"));
+                        applied.push(failed(resource_kind, &id, &message, "config"));
                         continue;
                     }
                 };
 
                 if kind == "create" {
                     match client.create_proxy_provider(&body) {
-                        Ok(()) => applied.push(ok(&id)),
+                        Ok(()) => applied.push(ok(resource_kind, &id)),
                         Err(error) => applied.push(failed(
+                            resource_kind,
                             &id,
                             &failure_message(&error, "authentik_providers_proxy.add_proxyprovider"),
                             error.kind(),
@@ -832,6 +1170,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => proxy_providers = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(
                                     &error,
@@ -851,6 +1190,7 @@ fn apply(request: &Value) -> Value {
                     .map(|provider| provider.pk);
                 let Some(pk) = pk else {
                     applied.push(failed(
+                        resource_kind,
                         &id,
                         "proxy provider not found after the update",
                         "config",
@@ -858,8 +1198,9 @@ fn apply(request: &Value) -> Value {
                     continue;
                 };
                 match client.update_proxy_provider(pk, &body) {
-                    Ok(()) => applied.push(ok(&id)),
+                    Ok(()) => applied.push(ok(resource_kind, &id)),
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(&error, "authentik_providers_proxy.change_proxyprovider"),
                         error.kind(),
@@ -872,6 +1213,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => proxy_providers = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(
                                     &error,
@@ -890,7 +1232,7 @@ fn apply(request: &Value) -> Value {
                     .find(|provider| provider.name == id)
                     .map(|provider| provider.pk);
                 let Some(pk) = pk else {
-                    applied.push(json!({ "id": id, "ok": true, "message": "already absent" }));
+                    applied.push(json!({ "kind": resource_kind, "id": id, "ok": true, "message": "already absent" }));
                     continue;
                 };
 
@@ -902,6 +1244,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => applications = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(&error, "authentik_core.view_application"),
                                 error.kind(),
@@ -928,6 +1271,7 @@ fn apply(request: &Value) -> Value {
                     });
                 if referenced {
                     applied.push(failed(
+                        resource_kind,
                         &id,
                         "still referenced by an application; delete the application first",
                         "config",
@@ -936,8 +1280,9 @@ fn apply(request: &Value) -> Value {
                 }
 
                 match client.delete_proxy_provider(pk) {
-                    Ok(()) => applied.push(ok(&id)),
+                    Ok(()) => applied.push(ok(resource_kind, &id)),
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(&error, "authentik_providers_proxy.delete_proxyprovider"),
                         error.kind(),
@@ -950,6 +1295,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => providers = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(&error, "authentik_core.view_provider"),
                                 error.kind(),
@@ -964,13 +1310,14 @@ fn apply(request: &Value) -> Value {
                     let body = match outpost_body(&id, &change.resource.attributes, known, None) {
                         Ok(body) => body,
                         Err(message) => {
-                            applied.push(failed(&id, &message, "config"));
+                            applied.push(failed(resource_kind, &id, &message, "config"));
                             continue;
                         }
                     };
                     match client.create_outpost(&body) {
-                        Ok(()) => applied.push(ok(&id)),
+                        Ok(()) => applied.push(ok(resource_kind, &id)),
                         Err(error) => applied.push(failed(
+                            resource_kind,
                             &id,
                             &failure_message(&error, "authentik_outposts.add_outpost"),
                             error.kind(),
@@ -984,6 +1331,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => outposts = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(&error, "authentik_outposts.view_outpost"),
                                 error.kind(),
@@ -998,7 +1346,7 @@ fn apply(request: &Value) -> Value {
                     .iter()
                     .find(|outpost| outpost.name == id);
                 let Some(observed) = observed else {
-                    applied.push(failed(&id, "outpost not found after the update", "config"));
+                    applied.push(failed(resource_kind, &id, "outpost not found after the update", "config"));
                     continue;
                 };
                 let body = match outpost_body(
@@ -1009,13 +1357,14 @@ fn apply(request: &Value) -> Value {
                 ) {
                     Ok(body) => body,
                     Err(message) => {
-                        applied.push(failed(&id, &message, "config"));
+                        applied.push(failed(resource_kind, &id, &message, "config"));
                         continue;
                     }
                 };
                 match client.update_outpost(&observed.pk, &body) {
-                    Ok(()) => applied.push(ok(&id)),
+                    Ok(()) => applied.push(ok(resource_kind, &id)),
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(&error, "authentik_outposts.change_outpost"),
                         error.kind(),
@@ -1028,6 +1377,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => outposts = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(&error, "authentik_outposts.view_outpost"),
                                 error.kind(),
@@ -1042,7 +1392,7 @@ fn apply(request: &Value) -> Value {
                     .iter()
                     .find(|outpost| outpost.name == id);
                 let Some(found) = found else {
-                    applied.push(json!({ "id": id, "ok": true, "message": "already absent" }));
+                    applied.push(json!({ "kind": resource_kind, "id": id, "ok": true, "message": "already absent" }));
                     continue;
                 };
                 if found
@@ -1051,6 +1401,7 @@ fn apply(request: &Value) -> Value {
                     .is_some_and(|managed| !managed.is_empty())
                 {
                     applied.push(failed(
+                        resource_kind,
                         &id,
                         "the embedded outpost is recreated by authentik; remove its providers instead",
                         "config",
@@ -1058,8 +1409,9 @@ fn apply(request: &Value) -> Value {
                     continue;
                 }
                 match client.delete_outpost(&found.pk) {
-                    Ok(()) => applied.push(ok(&id)),
+                    Ok(()) => applied.push(ok(resource_kind, &id)),
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(&error, "authentik_outposts.delete_outpost"),
                         error.kind(),
@@ -1083,6 +1435,7 @@ fn apply(request: &Value) -> Value {
                             .and_then(Value::as_str)
                         else {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &format!("creating a keypair needs `{attribute}`"),
                                 "config",
@@ -1092,6 +1445,7 @@ fn apply(request: &Value) -> Value {
                         };
                         let Ok(value) = std::fs::read_to_string(path) else {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &format!("cannot read `{attribute}` at `{path}`"),
                                 "config",
@@ -1101,6 +1455,7 @@ fn apply(request: &Value) -> Value {
                         };
                         if value.trim().is_empty() {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &format!("the file at `{path}` is empty"),
                                 "config",
@@ -1120,12 +1475,13 @@ fn apply(request: &Value) -> Value {
                     });
                     match client.create_certificate_keypair(&body) {
                         Ok(()) => {
-                            applied.push(ok(&id));
+                            applied.push(ok(resource_kind, &id));
                             // The providers later in this apply resolve the new
                             // keypair by name; a stale cache would refuse them.
                             certificate_keypairs = None;
                         }
                         Err(error) => applied.push(failed(
+                            resource_kind,
                             &id,
                             &failure_message(&error, "authentik_crypto.add_certificatekeypair"),
                             error.kind(),
@@ -1137,6 +1493,7 @@ fn apply(request: &Value) -> Value {
                 // The material is write-only, so an update could not verify
                 // what it replaces. Rotation is a new pair, not a rewrite.
                 applied.push(failed(
+                    resource_kind,
                     &id,
                     "a keypair is immutable; declare a new one and move the providers onto it",
                     "config",
@@ -1148,6 +1505,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => certificate_keypairs = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(&error, "authentik_crypto.view_certificatekeypair"),
                                 error.kind(),
@@ -1163,15 +1521,16 @@ fn apply(request: &Value) -> Value {
                     .find(|pair| pair.name == id)
                     .map(|pair| pair.pk.clone());
                 let Some(pk) = pk else {
-                    applied.push(json!({ "id": id, "ok": true, "message": "already absent" }));
+                    applied.push(json!({ "kind": resource_kind, "id": id, "ok": true, "message": "already absent" }));
                     continue;
                 };
                 match client.delete_certificate_keypair(&pk) {
                     Ok(()) => {
-                        applied.push(ok(&id));
+                        applied.push(ok(resource_kind, &id));
                         certificate_keypairs = None;
                     }
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(&error, "authentik_crypto.delete_certificatekeypair"),
                         error.kind(),
@@ -1182,14 +1541,15 @@ fn apply(request: &Value) -> Value {
                 let body = match scope_mapping_body(&id, &change.resource.attributes) {
                     Ok(body) => body,
                     Err(message) => {
-                        applied.push(failed(&id, &message, "config"));
+                        applied.push(failed(resource_kind, &id, &message, "config"));
                         continue;
                     }
                 };
                 if kind == "create" {
                     match client.create_scope_mapping(&body) {
-                        Ok(()) => applied.push(ok(&id)),
+                        Ok(()) => applied.push(ok(resource_kind, &id)),
                         Err(error) => applied.push(failed(
+                            resource_kind,
                             &id,
                             &failure_message(&error, "authentik_providers_oauth2.add_scopemapping"),
                             error.kind(),
@@ -1202,6 +1562,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => scope_mappings = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(
                                     &error,
@@ -1220,12 +1581,13 @@ fn apply(request: &Value) -> Value {
                     .find(|mapping| mapping.name == id)
                     .map(|mapping| mapping.pk.clone());
                 let Some(pk) = pk else {
-                    applied.push(failed(&id, "scope mapping not found", "config"));
+                    applied.push(failed(resource_kind, &id, "scope mapping not found", "config"));
                     continue;
                 };
                 match client.update_scope_mapping(&pk, &body) {
-                    Ok(()) => applied.push(ok(&id)),
+                    Ok(()) => applied.push(ok(resource_kind, &id)),
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(&error, "authentik_providers_oauth2.change_scopemapping"),
                         error.kind(),
@@ -1238,6 +1600,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => scope_mappings = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(
                                     &error,
@@ -1256,12 +1619,13 @@ fn apply(request: &Value) -> Value {
                     .find(|mapping| mapping.name == id)
                     .map(|mapping| mapping.pk.clone());
                 let Some(pk) = pk else {
-                    applied.push(json!({ "id": id, "ok": true, "message": "already absent" }));
+                    applied.push(json!({ "kind": resource_kind, "id": id, "ok": true, "message": "already absent" }));
                     continue;
                 };
                 match client.delete_scope_mapping(&pk) {
-                    Ok(()) => applied.push(ok(&id)),
+                    Ok(()) => applied.push(ok(resource_kind, &id)),
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(&error, "authentik_providers_oauth2.delete_scopemapping"),
                         error.kind(),
@@ -1274,6 +1638,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => flows = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(&error, "authentik_flows.view_flow"),
                                 error.kind(),
@@ -1287,6 +1652,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => scope_mappings = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(
                                     &error,
@@ -1305,6 +1671,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => certificate_keypairs = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(&error, "authentik_crypto.view_certificatekeypair"),
                                 error.kind(),
@@ -1325,6 +1692,7 @@ fn apply(request: &Value) -> Value {
                         .and_then(Value::as_str)
                     else {
                         applied.push(failed(
+                            resource_kind,
                             &id,
                             "creating an OAuth2 provider needs `client_secret_env`",
                             "config",
@@ -1333,6 +1701,7 @@ fn apply(request: &Value) -> Value {
                     };
                     let Ok(secret) = std::env::var(env_name) else {
                         applied.push(failed(
+                            resource_kind,
                             &id,
                             &format!("environment variable `{env_name}` is not set"),
                             "config",
@@ -1341,6 +1710,7 @@ fn apply(request: &Value) -> Value {
                     };
                     if secret.is_empty() {
                         applied.push(failed(
+                            resource_kind,
                             &id,
                             &format!("environment variable `{env_name}` is empty"),
                             "config",
@@ -1357,13 +1727,14 @@ fn apply(request: &Value) -> Value {
                     ) {
                         Ok(body) => body,
                         Err(message) => {
-                            applied.push(failed(&id, &message, "config"));
+                            applied.push(failed(resource_kind, &id, &message, "config"));
                             continue;
                         }
                     };
                     match client.create_oauth2_provider(&body) {
-                        Ok(()) => applied.push(ok(&id)),
+                        Ok(()) => applied.push(ok(resource_kind, &id)),
                         Err(error) => applied.push(failed(
+                            resource_kind,
                             &id,
                             &failure_message(
                                 &error,
@@ -1385,7 +1756,7 @@ fn apply(request: &Value) -> Value {
                 ) {
                     Ok(body) => body,
                     Err(message) => {
-                        applied.push(failed(&id, &message, "config"));
+                        applied.push(failed(resource_kind, &id, &message, "config"));
                         continue;
                     }
                 };
@@ -1394,6 +1765,7 @@ fn apply(request: &Value) -> Value {
                         Ok(types) => types,
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(&error, "authentik_core.view_provider"),
                                 error.kind(),
@@ -1405,6 +1777,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => oauth2_providers = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(
                                     &error,
@@ -1424,6 +1797,7 @@ fn apply(request: &Value) -> Value {
                     .map(|provider| provider.pk);
                 let Some(pk) = pk else {
                     applied.push(failed(
+                        resource_kind,
                         &id,
                         "OAuth2 provider not found after the update",
                         "config",
@@ -1431,8 +1805,9 @@ fn apply(request: &Value) -> Value {
                     continue;
                 };
                 match client.update_oauth2_provider(pk, &body) {
-                    Ok(()) => applied.push(ok(&id)),
+                    Ok(()) => applied.push(ok(resource_kind, &id)),
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(
                             &error,
@@ -1448,6 +1823,7 @@ fn apply(request: &Value) -> Value {
                         Ok(types) => types,
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(&error, "authentik_core.view_provider"),
                                 error.kind(),
@@ -1459,6 +1835,7 @@ fn apply(request: &Value) -> Value {
                         Ok(list) => oauth2_providers = Some(list),
                         Err(error) => {
                             applied.push(failed(
+                                resource_kind,
                                 &id,
                                 &failure_message(
                                     &error,
@@ -1477,12 +1854,13 @@ fn apply(request: &Value) -> Value {
                     .find(|provider| provider.name == id)
                     .map(|provider| provider.pk);
                 let Some(pk) = pk else {
-                    applied.push(json!({ "id": id, "ok": true, "message": "already absent" }));
+                    applied.push(json!({ "kind": resource_kind, "id": id, "ok": true, "message": "already absent" }));
                     continue;
                 };
                 match client.delete_oauth2_provider(pk) {
-                    Ok(()) => applied.push(ok(&id)),
+                    Ok(()) => applied.push(ok(resource_kind, &id)),
                     Err(error) => applied.push(failed(
+                        resource_kind,
                         &id,
                         &failure_message(
                             &error,
@@ -1493,6 +1871,7 @@ fn apply(request: &Value) -> Value {
                 }
             }
             (other, _) => applied.push(failed(
+                resource_kind,
                 &id,
                 &format!("unsupported change kind: {other}"),
                 "protocol",
@@ -1501,6 +1880,94 @@ fn apply(request: &Value) -> Value {
     }
 
     json!({ "applied": applied, "conditions": [] })
+}
+
+
+/// Fetches the provider's current resources for kinds that have update/delete
+/// changes before any mutation is attempted.
+///
+/// Authentik's apply runs against this snapshot rather than an atomic
+/// per-object refetch: the check is current at apply start, but a concurrent
+/// change between the refetch and the write is not detected. The provider
+/// reports `conflict` for any mismatch against the core's `expected` state.
+fn conflict_snapshot(
+    client: &Authentik,
+    marker: &Marker,
+    groups: &[model::Group],
+    users: &[api::User],
+    needed: &BTreeSet<String>,
+) -> Result<BTreeMap<String, Vec<model::ObservedResource>>, ApiError> {
+    let mut snapshot = BTreeMap::new();
+    for kind in needed {
+        let resources: Vec<model::ObservedResource> = match kind.as_str() {
+            model::KIND_GROUP => groups
+                .iter()
+                .map(|group| model::to_resource(group, marker))
+                .collect(),
+            model::KIND_USER => users
+                .iter()
+                .map(|user| model::user_resource(user, marker))
+                .collect(),
+            model::KIND_APPLICATION => {
+                let applications = client.applications()?;
+                let bindings = if applications.is_empty() {
+                    Vec::new()
+                } else {
+                    client.bindings()?
+                };
+                applications
+                    .iter()
+                    .map(|application| {
+                        let access = model::access_groups(&bindings, &application.pk, groups);
+                        model::application_resource(application, access)
+                    })
+                    .collect()
+            }
+            model::KIND_PROVIDER_PROXY => {
+                let flows = client.flows()?;
+                client
+                    .proxy_providers()?
+                    .iter()
+                    .map(|provider| model::proxy_provider_resource(provider, &flows))
+                    .collect()
+            }
+            model::KIND_OUTPOST => {
+                let providers = client.providers()?;
+                client
+                    .outposts()?
+                    .iter()
+                    .map(|outpost| model::outpost_resource(outpost, &providers))
+                    .collect()
+            }
+            model::KIND_PROVIDER_OAUTH2 => {
+                let providers = client.providers()?;
+                let oauth2 = client.oauth2_providers(&providers)?;
+                let flows = client.flows()?;
+                let scopes = client.scope_mappings()?;
+                let keys = client.certificate_keypairs()?;
+                oauth2
+                    .iter()
+                    .map(|provider| {
+                        model::oauth2_provider_resource(provider, &flows, &scopes, &keys)
+                    })
+                    .collect()
+            }
+            model::KIND_CERTIFICATE_KEYPAIR => client
+                .certificate_keypairs()?
+                .iter()
+                .map(model::certificate_keypair_resource)
+                .collect(),
+            model::KIND_SCOPE_MAPPING => client
+                .scope_mappings()?
+                .iter()
+                .filter(|mapping| mapping.managed.is_none())
+                .map(model::scope_mapping_resource)
+                .collect(),
+            _ => Vec::new(),
+        };
+        snapshot.insert(kind.clone(), resources);
+    }
+    Ok(snapshot)
 }
 
 /// Returns the provider type map, read once per apply.
@@ -1517,16 +1984,17 @@ fn ensure_providers<'a>(
     Ok(cache.as_deref().unwrap_or(&[]))
 }
 
-fn ok(id: &str) -> Value {
-    json!({ "id": id, "ok": true, "message": "" })
+fn ok(kind: &str, id: &str) -> Value {
+    json!({ "kind": kind, "id": id, "ok": true, "message": "" })
 }
 
-fn failed(id: &str, message: &str, kind: &str) -> Value {
+fn failed(kind: &str, id: &str, message: &str, error_kind: &str) -> Value {
     json!({
+        "kind": kind,
         "id": id,
         "ok": false,
         "message": message,
-        "error": { "kind": kind, "message": message }
+        "error": { "kind": error_kind, "message": message }
     })
 }
 
@@ -2035,6 +2503,7 @@ fn adopt(request: &Value) -> Value {
             model::KIND_GROUP => {
                 let Some(group) = groups.iter().find(|group| group.name == resource.id) else {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": false,
                         "message": "group not found",
@@ -2046,11 +2515,13 @@ fn adopt(request: &Value) -> Value {
                 let attributes = marker.stamp(&group.attributes);
                 match client.patch_group(&group.pk, &attributes) {
                     Ok(()) => adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": true,
                         "message": ""
                     })),
                     Err(error) => adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": false,
                         "message": error.message(),
@@ -2065,6 +2536,7 @@ fn adopt(request: &Value) -> Value {
             model::KIND_USER => {
                 let Some(user) = users.iter().find(|user| user.username == resource.id) else {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": false,
                         "message": "user not found",
@@ -2078,11 +2550,13 @@ fn adopt(request: &Value) -> Value {
                 let attributes = marker.stamp(&user.attributes);
                 match client.patch_user(user.pk, &attributes) {
                     Ok(()) => adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": true,
                         "message": ""
                     })),
                     Err(error) => adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": false,
                         "message": error.message(),
@@ -2100,12 +2574,14 @@ fn adopt(request: &Value) -> Value {
                     .any(|mapping| mapping.name == resource.id)
                 {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": true,
                         "message": "no marker field; the core records ownership"
                     }));
                 } else {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": false,
                         "message": "scope mapping not found",
@@ -2116,12 +2592,14 @@ fn adopt(request: &Value) -> Value {
             model::KIND_CERTIFICATE_KEYPAIR => {
                 if certificate_keypairs.iter().any(|pair| pair.name == resource.id) {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": true,
                         "message": "the material is write-only; the core records ownership"
                     }));
                 } else {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": false,
                         "message": "keypair not found",
@@ -2135,12 +2613,14 @@ fn adopt(request: &Value) -> Value {
                     .any(|provider| provider.name == resource.id)
                 {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": true,
                         "message": ""
                     }));
                 } else {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": false,
                         "message": "OAuth2 provider not found",
@@ -2151,12 +2631,14 @@ fn adopt(request: &Value) -> Value {
             model::KIND_OUTPOST => {
                 if outposts.iter().any(|outpost| outpost.name == resource.id) {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": true,
                         "message": ""
                     }));
                 } else {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": false,
                         "message": "outpost not found",
@@ -2170,12 +2652,14 @@ fn adopt(request: &Value) -> Value {
                     .any(|provider| provider.name == resource.id)
                 {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": true,
                         "message": ""
                     }));
                 } else {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": false,
                         "message": "proxy provider not found",
@@ -2189,12 +2673,14 @@ fn adopt(request: &Value) -> Value {
                     .any(|application| application.slug == resource.id)
                 {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": true,
                         "message": "no marker field; the core records ownership"
                     }));
                 } else {
                     adopted.push(json!({
+                        "kind": resource.kind,
                         "id": resource.id,
                         "ok": false,
                         "message": "application not found",
@@ -2203,6 +2689,7 @@ fn adopt(request: &Value) -> Value {
                 }
             }
             other => adopted.push(json!({
+                "kind": resource.kind,
                 "id": resource.id,
                 "ok": false,
                 "message": format!("unsupported kind: {other}"),
@@ -2219,13 +2706,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_handshake_declares_the_group_capability() {
+    fn the_handshake_declares_kinds_and_protocol_v2() {
         let handshake = handshake();
-        assert_eq!(handshake["capabilities"][0], json!("authentik.group"));
-        assert!(handshake["capabilities"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("authentik.application")));
+        assert_eq!(handshake["protocol"], json!(2));
+        let kinds = handshake["kinds"].as_array().expect("kinds");
+        assert_eq!(kinds.len(), 8);
+        assert_eq!(kinds[0]["id"], json!("authentik.group"));
+        assert!(kinds.iter().any(|kind| kind["id"] == json!("authentik.application")));
         assert_eq!(handshake["ownership"], json!("marker"));
         assert_eq!(handshake["operations"][0], json!("adopt"));
     }

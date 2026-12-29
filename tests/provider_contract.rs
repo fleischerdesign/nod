@@ -14,6 +14,7 @@ use nod::application::use_cases::reconcile::{execute, rollback, Desired, Reconci
 use nod::domain::errors::NodError;
 use nod::domain::ownership::{NoopSink, OwnedId, Ownership, OwnershipSink};
 use nod::domain::policy::Policy;
+use nod::domain::ports::integration_runtime::ProviderFactoryPort;
 use nod::domain::provider::{Change, ChangeKind, DesiredResource, InverseChange, RollbackPlan};
 use nod::infrastructure::provider::process::ProcessProviderFactory;
 
@@ -53,7 +54,7 @@ const HALF_FAILING: &str = r#"
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":["dns.record"],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[{"id":"dns.record"}],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[],"conditions":[]}'
@@ -62,7 +63,7 @@ while IFS= read -r line; do
       echo '{"changes":[{"kind":"create","owned":true,"destructive":false,"resource":{"kind":"dns.record","id":"a"}},{"kind":"create","owned":true,"destructive":false,"resource":{"kind":"dns.record","id":"b"}}],"conditions":[]}'
       ;;
     *'"op":"apply"'*)
-      echo '{"applied":[{"id":"a","ok":true},{"id":"b","ok":false,"error":{"kind":"auth","message":"token expired"}}],"conditions":[]}'
+      echo '{"applied":[{"kind":"dns.record","id":"a","ok":true},{"kind":"dns.record","id":"b","ok":false,"error":{"kind":"auth","message":"token expired"}}],"conditions":[]}'
       ;;
   esac
 done
@@ -113,7 +114,7 @@ async fn a_missing_result_is_not_a_success() {
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[],"conditions":[]}'
@@ -161,13 +162,13 @@ async fn a_failed_undo_is_reported_and_never_counted_as_restored() {
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[{"kind":"dns.record","id":"a","attributes":{"content":"1"},"owned":true}],"conditions":[]}'
       ;;
     *'"op":"apply"'*)
-      echo '{"applied":[{"id":"a","ok":false,"error":{"kind":"auth","message":"token expired"}}],"conditions":[]}'
+      echo '{"applied":[{"kind":"dns.record","id":"a","ok":false,"error":{"kind":"auth","message":"token expired"}}],"conditions":[]}'
       ;;
   esac
 done
@@ -180,7 +181,7 @@ done
         attributes: serde_json::json!({ "content": "1" }),
     };
     let plan = RollbackPlan {
-        provider: "fake".to_string(),
+        integration: "fake".to_string(),
         applied_at: 1,
         changes: vec![InverseChange {
             change: Change {
@@ -188,6 +189,7 @@ done
                 owned: true,
                 destructive: true,
                 resource: resource.clone(),
+                expected: None,
             },
             expected: Some(resource),
         }],
@@ -224,7 +226,7 @@ async fn adoption_is_a_dry_run_until_asked_and_stamps_only_eligible_resources() 
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"operations":["adopt"],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"operations":["adopt"],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[{"kind":"dns.record","id":"a","attributes":{"content":"1","record_id":"cf-1"},"owned":false}],"conditions":[]}'
@@ -234,7 +236,7 @@ while IFS= read -r line; do
       ;;
     *'"op":"adopt"'*)
       touch @MARKER@
-      echo '{"adopted":[{"id":"a","ok":true}],"conditions":[]}'
+      echo '{"adopted":[{"kind":"dns.record","id":"a","ok":true}],"conditions":[]}'
       ;;
   esac
 done
@@ -295,7 +297,7 @@ async fn a_conflict_needs_an_explicit_force_naming_the_resource() {
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"operations":["adopt"],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"operations":["adopt"],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[{"kind":"dns.record","id":"a","attributes":{"content":"2","record_id":"cf-1"},"owned":false}],"conditions":[]}'
@@ -305,7 +307,7 @@ while IFS= read -r line; do
       ;;
     *'"op":"adopt"'*)
       touch @MARKER@
-      echo '{"adopted":[{"id":"a","ok":true}],"conditions":[]}'
+      echo '{"adopted":[{"kind":"dns.record","id":"a","ok":true}],"conditions":[]}'
       ;;
   esac
 done
@@ -365,7 +367,7 @@ async fn a_provider_without_the_adopt_operation_is_refused() {
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"ownership":"marker","settings_schema":{}}'
       ;;
   esac
 done
@@ -394,7 +396,7 @@ async fn a_provider_that_stops_answering_is_killed_at_the_declared_timeout() {
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       sleep 30
@@ -430,7 +432,7 @@ async fn a_provider_that_observes_an_undeclared_kind_is_rejected() {
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":["dns.record"],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[{"id":"dns.record"}],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[{"kind":"mail.mailbox","id":"inbox","owned":true}],"conditions":[]}'
@@ -485,7 +487,7 @@ async fn a_derivation_reaches_the_provider_and_is_recorded() {
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[{"kind":"authentik.group","id":"ai-users","attributes":{"users":["ada","zoe"]},"owned":true}],"conditions":[]}'
@@ -551,7 +553,7 @@ async fn a_recorded_derivation_is_owned_without_a_marker() {
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[{"kind":"authentik.group","id":"ai-users","attributes":{"users":["ada"]},"owned":true},{"kind":"authentik.application","id":"app-ada","attributes":{},"owned":false}],"conditions":[]}'
@@ -638,7 +640,7 @@ async fn a_derived_removal_over_its_budget_refuses_the_plan() {
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[{"kind":"authentik.group","id":"ai-users","attributes":{"users":["zoe"]},"owned":true},{"kind":"authentik.group","id":"per-ada","attributes":{"description":"ada"},"owned":true}],"conditions":[]}'
@@ -713,7 +715,7 @@ fi
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":["authentik.application"],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[{"id":"authentik.application"}],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       printf '{"resources":%s,"conditions":[]}\n' "$observed"
@@ -723,7 +725,7 @@ while IFS= read -r line; do
       ;;
     *'"op":"apply"'*)
       touch @STATE@
-      echo '{"applied":[{"id":"canary","ok":true,"message":""}],"conditions":[]}'
+      echo '{"applied":[{"kind":"authentik.application","id":"canary","ok":true,"message":""}],"conditions":[]}'
       ;;
   esac
 done
@@ -802,7 +804,7 @@ const IDLE: &str = r#"
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":["dns.record"],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[{"id":"dns.record"}],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[],"conditions":[]}'
@@ -818,7 +820,7 @@ const CREATING: &str = r#"
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":["dns.record"],"ownership":"marker","settings_schema":{}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[{"id":"dns.record"}],"ownership":"marker","settings_schema":{}}'
       ;;
     *'"op":"observe"'*)
       echo '{"resources":[],"conditions":[]}'
@@ -827,7 +829,7 @@ while IFS= read -r line; do
       echo '{"changes":[{"kind":"create","owned":true,"destructive":false,"resource":{"kind":"dns.record","id":"a"}}],"conditions":[]}'
       ;;
     *'"op":"apply"'*)
-      echo '{"applied":[{"id":"a","ok":true}],"conditions":[]}'
+      echo '{"applied":[{"kind":"dns.record","id":"a","ok":true}],"conditions":[]}'
       ;;
   esac
 done
@@ -861,10 +863,10 @@ async fn a_create_is_recorded_before_the_provider_performs_it() {
         "one write-ahead and one finished record, got {writes:#?}"
     );
     assert_eq!(
-        writes[0].provider, "fake",
+        writes[0].integration, "fake",
         "a fresh ownership record carries the provider name before the first persist"
     );
-    assert_eq!(writes[1].provider, "fake");
+    assert_eq!(writes[1].integration, "fake");
     assert_eq!(
         writes[0].pending.len(),
         1,
@@ -930,7 +932,7 @@ const SCHEMA_CHECKING: &str = r#"
 while IFS= read -r line; do
   case "$line" in
     *'"protocol"'*)
-      echo '{"provider":"fake","version":"0.1.0","protocol":1,"capabilities":[],"ownership":"marker","settings_schema":{"type":"object","required":["state"],"properties":{"state":{"type":"string"},"retries":{"type":"integer","minimum":1}}}}'
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"ownership":"marker","settings_schema":{"type":"object","required":["state"],"properties":{"state":{"type":"string"},"retries":{"type":"integer","minimum":1}}}}'
       ;;
     *'"op":"observe"'*)
       touch @OBSERVED@
@@ -1018,7 +1020,7 @@ async fn rollback_validates_settings_before_observing() {
     let observed = work.path().join("observed");
     let (_dir, path) = script(SCHEMA_CHECKING.replace("@OBSERVED@", observed.to_str().unwrap()));
     let plan = RollbackPlan {
-        provider: "fake".to_string(),
+        integration: "fake".to_string(),
         applied_at: 1,
         changes: Vec::new(),
     };
@@ -1083,4 +1085,341 @@ fn provider_test_command_rejects_invalid_settings_and_accepts_valid_ones() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("settings    ok"), "stdout: {stdout}");
     assert!(stdout.contains("PASS"), "stdout: {stdout}");
+}
+
+#[tokio::test]
+async fn core_annotates_expected_state_and_matches_results_by_kind_and_id() {
+    let _guard = SERIAL.lock().await;
+    let work = tempfile::tempdir().unwrap();
+    let request = work.path().join("apply-request.json");
+    let (_dir, path) = script(
+        r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"protocol"'*)
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"ownership":"marker","settings_schema":{}}'
+      ;;
+    *'"op":"observe"'*)
+      echo '{"resources":[{"kind":"dns.record","id":"a","attributes":{"content":"old"},"owned":true}],"conditions":[]}'
+      ;;
+    *'"op":"plan"'*)
+      echo '{"changes":[{"kind":"update","owned":true,"destructive":false,"resource":{"kind":"dns.record","id":"a","attributes":{"content":"new"}}}],"conditions":[]}'
+      ;;
+    *'"op":"apply"'*)
+      printf '%s\n' "$line" > @REQUEST@
+      echo '{"applied":[{"kind":"other.kind","id":"a","ok":true}],"conditions":[]}'
+      ;;
+  esac
+done
+"#
+        .replace("@REQUEST@", request.to_str().unwrap()),
+    );
+
+    let declaration = Desired {
+        resources: vec![DesiredResource {
+            kind: "dns.record".to_string(),
+            id: "a".to_string(),
+            attributes: serde_json::json!({ "content": "new" }),
+        }],
+        absent: Vec::new(),
+        derive: Vec::new(),
+    };
+
+    let report = execute(
+        &ProcessProviderFactory::new(),
+        Path::new(&path),
+        &serde_json::json!({}),
+        &declaration,
+        &Ownership::default(),
+        &NoopSink,
+        ReconcileOptions { apply: true },
+        &Policy::default(),
+        &[],
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        report.applied, 0,
+        "a result with another kind is not a match"
+    );
+    assert!(
+        report
+            .failed
+            .iter()
+            .any(|failure| failure.contains("no result")),
+        "{:?}",
+        report.failed
+    );
+    assert!(report.inverse.is_empty());
+
+    let sent: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&request).unwrap()).unwrap();
+    let change = &sent["changes"][0];
+    assert_eq!(change["expected"]["kind"], "dns.record");
+    assert_eq!(change["expected"]["id"], "a");
+    assert_eq!(change["expected"]["attributes"]["content"], "old");
+}
+
+#[tokio::test]
+async fn a_per_change_conflict_is_reported_as_a_failure_not_a_condition() {
+    let _guard = SERIAL.lock().await;
+    let (_dir, path) = script(
+        r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"protocol"'*)
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[],"ownership":"marker","settings_schema":{}}'
+      ;;
+    *'"op":"observe"'*)
+      echo '{"resources":[{"kind":"dns.record","id":"a","attributes":{"content":"old"},"owned":true}],"conditions":[]}'
+      ;;
+    *'"op":"plan"'*)
+      echo '{"changes":[{"kind":"update","owned":true,"destructive":false,"resource":{"kind":"dns.record","id":"a","attributes":{"content":"new"}}}],"conditions":[]}'
+      ;;
+    *'"op":"apply"'*)
+      echo '{"applied":[{"kind":"dns.record","id":"a","ok":false,"message":"changed","error":{"kind":"conflict","message":"resource changed since observation"}}],"conditions":[]}'
+      ;;
+  esac
+done
+"#,
+    );
+
+    let declaration = Desired {
+        resources: vec![DesiredResource {
+            kind: "dns.record".to_string(),
+            id: "a".to_string(),
+            attributes: serde_json::json!({ "content": "new" }),
+        }],
+        absent: Vec::new(),
+        derive: Vec::new(),
+    };
+
+    let report = execute(
+        &ProcessProviderFactory::new(),
+        Path::new(&path),
+        &serde_json::json!({}),
+        &declaration,
+        &Ownership::default(),
+        &NoopSink,
+        ReconcileOptions { apply: true },
+        &Policy::default(),
+        &[],
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.applied, 0);
+    assert!(
+        report
+            .failed
+            .iter()
+            .any(|failure| failure.contains("conflict: resource changed since observation")),
+        "{:?}",
+        report.failed
+    );
+    assert!(report.inverse.is_empty());
+}
+
+#[tokio::test]
+async fn invalid_desired_state_fails_before_the_provider_is_observed() {
+    let _guard = SERIAL.lock().await;
+    let work = tempfile::tempdir().unwrap();
+    let observed = work.path().join("observed");
+    let (_dir, path) = script(
+        r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"protocol"'*)
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[{"id":"dns.record","description":"A record","attributes_schema":{"type":"object","properties":{"content":{"type":"string"}}}}],"ownership":"marker","settings_schema":{}}'
+      ;;
+    *'"op":"observe"'*)
+      touch @OBSERVED@
+      echo '{"resources":[],"conditions":[]}'
+      ;;
+  esac
+done
+"#
+        .replace("@OBSERVED@", observed.to_str().unwrap()),
+    );
+
+    let invalid = Desired {
+        resources: vec![DesiredResource {
+            kind: "dns.record".to_string(),
+            id: "a".to_string(),
+            attributes: serde_json::json!({ "content": 7 }),
+        }],
+        absent: Vec::new(),
+        derive: Vec::new(),
+    };
+    let error = execute(
+        &ProcessProviderFactory::new(),
+        Path::new(&path),
+        &serde_json::json!({}),
+        &invalid,
+        &Ownership::default(),
+        &NoopSink,
+        ReconcileOptions { apply: false },
+        &Policy::default(),
+        &[],
+        Duration::from_secs(5),
+    )
+    .await
+    .expect_err("attributes must satisfy the kind schema");
+    assert!(matches!(error, NodError::Config { .. }), "{error:?}");
+    let message = error.to_string();
+    assert!(
+        message.contains("desired.resources[0] (dns.record/a).attributes/content"),
+        "{message}"
+    );
+    assert!(
+        !observed.exists(),
+        "invalid desired state must fail before observe is called"
+    );
+
+    let undeclared = Desired {
+        resources: vec![DesiredResource {
+            kind: "mail.mailbox".to_string(),
+            id: "inbox".to_string(),
+            attributes: serde_json::json!({}),
+        }],
+        absent: Vec::new(),
+        derive: Vec::new(),
+    };
+    let error = execute(
+        &ProcessProviderFactory::new(),
+        Path::new(&path),
+        &serde_json::json!({}),
+        &undeclared,
+        &Ownership::default(),
+        &NoopSink,
+        ReconcileOptions { apply: false },
+        &Policy::default(),
+        &[],
+        Duration::from_secs(5),
+    )
+    .await
+    .expect_err("an undeclared kind must fail before observe");
+    assert!(error.to_string().contains("mail.mailbox"), "{error}");
+    assert!(!observed.exists());
+}
+
+#[test]
+fn provider_test_enforces_strict_manifest_handshake_equality() {
+    let work = tempfile::tempdir().unwrap();
+    let provider = work.path().join("fake-provider.sh");
+    std::fs::write(
+        &provider,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"protocol"'*)
+      echo '{"provider":"fake","version":"0.1.0","protocol":2,"kinds":[{"id":"dns.record","description":"A record","attributes_schema":{"type":"object"}}],"ownership":"marker","settings_schema":{}}'
+      ;;
+    *'"op":"observe"'*)
+      echo '{"resources":[],"conditions":[]}'
+      ;;
+    *'"op":"plan"'*)
+      echo '{"changes":[],"conditions":[]}'
+      ;;
+    *'"op":"apply"'*)
+      echo '{"applied":[],"conditions":[]}'
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&provider).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&provider, permissions).unwrap();
+
+    let manifest_path = work.path().join("provider.json");
+    let matching = serde_json::json!({
+        "name": "fake",
+        "version": "0.1.0",
+        "protocol": 2,
+        "kinds": [{"id": "dns.record", "description": "A record", "attributes_schema": {"type": "object"}}],
+        "ownership": "marker"
+    });
+    std::fs::write(&manifest_path, serde_json::to_vec(&matching).unwrap()).unwrap();
+    let ok = std::process::Command::new(env!("CARGO_BIN_EXE_nod"))
+        .args(["provider", "test", provider.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let mut mismatched = matching;
+    mismatched["kinds"][0]["description"] = serde_json::json!("Different");
+    std::fs::write(&manifest_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+    let failed = std::process::Command::new(env!("CARGO_BIN_EXE_nod"))
+        .args(["provider", "test", provider.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("kinds"), "stderr: {stderr}");
+}
+
+#[tokio::test]
+async fn the_example_provider_reports_a_conflict_when_its_world_changed() {
+    let work = tempfile::tempdir().unwrap();
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("providers/example");
+    let script = work.path().join("nod-provider-example.py");
+    std::fs::copy(source.join("nod-provider-example.py"), &script).unwrap();
+    let command = work.path().join("nod-provider-example");
+    std::fs::write(
+        &command,
+        format!("#!/bin/sh\nexec python3 '{}' \"$@\"\n", script.display()),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&command).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&command, permissions).unwrap();
+
+    let state = work.path().join("state.json");
+    std::fs::write(&state, r#"{"one":{"value":"v1"}}"#).unwrap();
+    let settings = serde_json::json!({ "state": state.to_str().unwrap() });
+    let factory = ProcessProviderFactory::new();
+    let mut session = factory
+        .open(&command, Duration::from_secs(5), &[], &[])
+        .await
+        .unwrap();
+    let change = nod::domain::provider::Change {
+        kind: ChangeKind::Update,
+        owned: true,
+        destructive: false,
+        resource: DesiredResource {
+            kind: "example.record".to_string(),
+            id: "one".to_string(),
+            attributes: serde_json::json!({ "value": "v2" }),
+        },
+        expected: Some(nod::domain::provider::ObservedResource {
+            kind: "example.record".to_string(),
+            id: "one".to_string(),
+            attributes: serde_json::json!({ "value": "stale" }),
+            owned: true,
+        }),
+    };
+    let response = session.apply(&settings, &[change]).await.unwrap();
+    assert_eq!(response.applied.len(), 1);
+    assert!(!response.applied[0].ok);
+    assert_eq!(response.applied[0].kind, "example.record");
+    assert_eq!(
+        response.applied[0]
+            .error
+            .as_ref()
+            .map(|error| error.kind.as_str()),
+        Some("conflict")
+    );
+    let world: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(world["one"]["value"], "v1", "a conflict must not mutate");
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::process::Command;
 
-use crate::config::toml_config::{TomlConfigStore, TomlProvider};
+use crate::config::toml_config::{TomlConfigStore, TomlIntegration};
 use nod_domain::desired::{self, Desired, DesiredSource};
 use nod_domain::errors::NodError;
 
@@ -26,13 +26,13 @@ pub enum FleetSource {
     File(Option<PathBuf>),
 }
 
-/// The provider declarations of one fleet.
+/// The integration declarations of one fleet.
 #[derive(Debug, Clone)]
 pub struct Fleet {
     /// Where the declaration came from.
     pub source: FleetSource,
-    /// Providers by name.
-    pub providers: BTreeMap<String, TomlProvider>,
+    /// Integrations by name.
+    pub integrations: BTreeMap<String, TomlIntegration>,
 }
 
 /// The shape of the `nod` flake output.
@@ -41,60 +41,126 @@ pub struct Fleet {
 struct FlakeFleet {
     schema: u32,
     #[serde(default)]
-    providers: BTreeMap<String, TomlProvider>,
+    integrations: BTreeMap<String, TomlIntegration>,
+    /// Retired `providers` key, parsed only so the error names `integrations`.
+    #[serde(default, rename = "providers")]
+    legacy_providers: Option<serde_json::Value>,
 }
 
 /// Loads the fleet, enforcing the one-source rule.
 pub async fn load(flake_path: &Path, store: &TomlConfigStore) -> Result<Fleet, NodError> {
     let from_flake = read_flake(flake_path).await?;
-    let from_file: BTreeMap<String, TomlProvider> = store
-        .providers()
-        .map(|(name, provider)| (name.clone(), provider.clone()))
+    let from_file: BTreeMap<String, TomlIntegration> = store
+        .integrations()
+        .map(|(name, integration)| (name.clone(), integration.clone()))
         .collect();
 
-    match (from_flake, from_file.is_empty()) {
-        (Some(_), false) => Err(NodError::config(format!(
-            "providers are declared twice: in the `nod` flake output and in the configuration file under {}",
-            store
-                .base_dir()
-                .map(|base| base.display().to_string())
-                .unwrap_or_else(|| "the discovered .nod.toml".to_string())
-        ))),
-        (Some(flake), true) => Ok(Fleet {
+    let fleet = match (from_flake, from_file.is_empty()) {
+        (Some(_), false) => {
+            return Err(NodError::config(format!(
+                "integrations are declared twice: in the `nod` flake output and in the configuration file under {}",
+                store
+                    .base_dir()
+                    .map(|base| base.display().to_string())
+                    .unwrap_or_else(|| "the discovered .nod.toml".to_string())
+            )))
+        }
+        (Some(flake), true) => Fleet {
             source: FleetSource::Flake,
-            providers: flake.providers,
-        }),
-        (None, _) => Ok(Fleet {
+            integrations: flake.integrations,
+        },
+        (None, _) => Fleet {
             source: FleetSource::File(store.base_dir().map(Path::to_path_buf)),
-            providers: resolve_relative(from_file, store.base_dir()),
-        }),
-    }
+            integrations: resolve_relative(from_file, store.base_dir()),
+        },
+    };
+    validate_dependencies(&fleet.integrations)?;
+    Ok(fleet)
 }
 
-/// Resolves provider paths that come from a file against the file's directory.
+/// Rejects unknown `depends_on` names and dependency cycles.
+fn validate_dependencies(integrations: &BTreeMap<String, TomlIntegration>) -> Result<(), NodError> {
+    for (name, integration) in integrations {
+        for dependency in &integration.depends_on {
+            if !integrations.contains_key(dependency) {
+                return Err(NodError::config(format!(
+                    "integration `{name}` depends on unknown integration `{dependency}`"
+                )));
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mark {
+        Visiting,
+        Done,
+    }
+    fn visit(
+        name: &str,
+        integrations: &BTreeMap<String, TomlIntegration>,
+        marks: &mut BTreeMap<String, Mark>,
+        stack: &mut Vec<String>,
+    ) -> Result<(), NodError> {
+        if marks.get(name) == Some(&Mark::Done) {
+            return Ok(());
+        }
+        if marks.get(name) == Some(&Mark::Visiting) {
+            let start = stack.iter().position(|entry| entry == name).unwrap_or(0);
+            let mut cycle = stack[start..].to_vec();
+            cycle.push(name.to_string());
+            return Err(NodError::config(format!(
+                "integration dependency cycle: {}",
+                cycle.join(" -> ")
+            )));
+        }
+        marks.insert(name.to_string(), Mark::Visiting);
+        stack.push(name.to_string());
+        if let Some(integration) = integrations.get(name) {
+            for dependency in &integration.depends_on {
+                visit(dependency, integrations, marks, stack)?;
+            }
+        }
+        stack.pop();
+        marks.insert(name.to_string(), Mark::Done);
+        Ok(())
+    }
+    let mut marks = BTreeMap::new();
+    let mut stack = Vec::new();
+    for name in integrations.keys() {
+        visit(name, integrations, &mut marks, &mut stack)?;
+    }
+    Ok(())
+}
+
+/// Resolves integration paths that come from a file against the file's directory.
 ///
 /// A path in a configuration file is relative to that file, never to the
 /// directory the process happens to run in.
 fn resolve_relative(
-    providers: BTreeMap<String, TomlProvider>,
+    integrations: BTreeMap<String, TomlIntegration>,
     base: Option<&Path>,
-) -> BTreeMap<String, TomlProvider> {
+) -> BTreeMap<String, TomlIntegration> {
     let Some(base) = base else {
-        return providers;
+        return integrations;
     };
 
-    providers
+    integrations
         .into_iter()
-        .map(|(name, mut provider)| {
-            if provider.command.is_relative() {
-                provider.command = base.join(&provider.command);
+        .map(|(name, mut integration)| {
+            if integration.command.is_relative() {
+                integration.command = base.join(&integration.command);
             }
-            if let Some(DesiredSource::Path(path)) = &mut provider.desired {
+            if let Some(DesiredSource::Path(path)) = &mut integration.desired {
                 if path.is_relative() {
                     *path = base.join(&*path);
                 }
             }
-            (name, provider)
+            for path in &mut integration.env_files {
+                if path.is_relative() {
+                    *path = base.join(&*path);
+                }
+            }
+            (name, integration)
         })
         .collect()
 }
@@ -147,6 +213,11 @@ async fn read_flake(flake_path: &Path) -> Result<Option<FlakeFleet>, NodError> {
             "invalid `nod` flake output in {reference}: {error}"
         ))
     })?;
+    if parsed.legacy_providers.is_some() {
+        return Err(NodError::config(
+            "the `nod` flake output key `providers` was renamed; declare integrations under `integrations`",
+        ));
+    }
 
     if parsed.schema > SCHEMA {
         return Err(NodError::config(format!(
@@ -156,10 +227,10 @@ async fn read_flake(flake_path: &Path) -> Result<Option<FlakeFleet>, NodError> {
     }
     // An inline declaration is schema 2; a schema-1 output predates it.
     if parsed.schema < 2 {
-        for (name, provider) in &parsed.providers {
-            if matches!(provider.desired, Some(DesiredSource::Inline(_))) {
+        for (name, integration) in &parsed.integrations {
+            if matches!(integration.desired, Some(DesiredSource::Inline(_))) {
                 return Err(NodError::config(format!(
-                    "provider `{name}` declares an inline desired state, which requires the `nod` output schema 2"
+                    "integration `{name}` declares an inline desired state, which requires the `nod` output schema 2"
                 )));
             }
         }
@@ -192,48 +263,67 @@ mod tests {
     fn the_flake_output_uses_the_same_field_names_as_the_file() {
         let raw = r#"{
             "schema": 1,
-            "providers": {
+            "integrations": {
                 "cloudflare": {
                     "command": "/nix/store/x/bin/nod-provider-cloudflare",
                     "settings": {"zone": "example.com"},
                     "desired": "/nix/store/y/desired.json",
                     "apply": false,
                     "interval_secs": 300,
-                    "order": "before-hosts"
+                    "order": "before-hosts",
+                    "env_files": ["/etc/nod/cloudflare.env"],
+                    "depends_on": ["base"]
                 }
             }
         }"#;
 
         let parsed: FlakeFleet = serde_json::from_str(raw).unwrap();
         assert_eq!(parsed.schema, 1);
-        let provider = parsed.providers.get("cloudflare").unwrap();
+        let integration = parsed.integrations.get("cloudflare").unwrap();
         assert_eq!(
-            provider.command,
+            integration.command,
             PathBuf::from("/nix/store/x/bin/nod-provider-cloudflare")
         );
-        assert_eq!(provider.interval_secs, Some(300));
+        assert_eq!(integration.interval_secs, Some(300));
+        assert_eq!(
+            integration.env_files,
+            vec![PathBuf::from("/etc/nod/cloudflare.env")]
+        );
+        assert_eq!(integration.depends_on, vec!["base".to_string()]);
+    }
+
+    #[test]
+    fn the_old_providers_flake_key_is_rejected_naming_integrations() {
+        let raw = r#"{"schema": 2, "providers": {"p": {"command": "/x"}}}"#;
+        let parsed: Result<FlakeFleet, _> = serde_json::from_str(raw);
+        assert!(
+            parsed.is_ok(),
+            "legacy key is parsed so the error can be explicit"
+        );
+        let parsed = parsed.unwrap();
+        assert!(parsed.legacy_providers.is_some());
+        assert!(parsed.integrations.is_empty());
     }
 
     #[test]
     fn an_inline_desired_state_is_a_value() {
-        let raw =
-            r#"{"schema": 2, "providers": {"p": {"command": "/x", "desired": {"resources": []}}}}"#;
+        let raw = r#"{"schema": 2, "integrations": {"p": {"command": "/x", "desired": {"resources": []}}}}"#;
         let parsed: FlakeFleet = serde_json::from_str(raw).unwrap();
         assert!(matches!(
-            parsed.providers.get("p").unwrap().desired,
+            parsed.integrations.get("p").unwrap().desired,
             Some(DesiredSource::Inline(_))
         ));
     }
 
     #[test]
     fn an_unknown_schema_is_rejected() {
-        let raw = r#"{"schema": 99, "providers": {}}"#;
+        let raw = r#"{"schema": 99, "integrations": {}}"#;
         let parsed: FlakeFleet = serde_json::from_str(raw).unwrap();
         assert_ne!(parsed.schema, SCHEMA);
     }
 
-    fn provider() -> TomlProvider {
-        TomlProvider {
+    fn integration() -> TomlIntegration {
+        TomlIntegration {
             command: PathBuf::from("bin/provider"),
             settings: None,
             desired: Some(DesiredSource::Path(PathBuf::from("desired.json"))),
@@ -242,42 +332,81 @@ mod tests {
             order: None,
             policy: None,
             env: Vec::new(),
+            env_files: vec![PathBuf::from("secrets.env")],
+            depends_on: Vec::new(),
             timeout_secs: None,
         }
     }
 
     #[test]
     fn file_paths_resolve_against_the_file_directory() {
-        let mut providers = BTreeMap::new();
-        providers.insert("example".to_string(), provider());
+        let mut integrations = BTreeMap::new();
+        integrations.insert("example".to_string(), integration());
 
-        let resolved = resolve_relative(providers, Some(Path::new("/etc/nod")));
-        let provider = resolved.get("example").unwrap();
-        assert_eq!(provider.command, PathBuf::from("/etc/nod/bin/provider"));
+        let resolved = resolve_relative(integrations, Some(Path::new("/etc/nod")));
+        let integration = resolved.get("example").unwrap();
+        assert_eq!(integration.command, PathBuf::from("/etc/nod/bin/provider"));
         assert_eq!(
-            provider.desired,
+            integration.desired,
             Some(DesiredSource::Path(PathBuf::from("/etc/nod/desired.json")))
+        );
+        assert_eq!(
+            integration.env_files,
+            vec![PathBuf::from("/etc/nod/secrets.env")]
         );
     }
 
     #[test]
     fn absolute_paths_survive_the_resolution() {
-        let mut providers = BTreeMap::new();
-        let mut provider = provider();
-        provider.command = PathBuf::from("/nix/store/x/bin/provider");
-        provider.desired = Some(DesiredSource::Path(PathBuf::from(
+        let mut integrations = BTreeMap::new();
+        let mut integration = integration();
+        integration.command = PathBuf::from("/nix/store/x/bin/provider");
+        integration.desired = Some(DesiredSource::Path(PathBuf::from(
             "/nix/store/y/desired.json",
         )));
-        providers.insert("example".to_string(), provider);
+        integration.env_files = vec![PathBuf::from("/etc/nod/secrets.env")];
+        integrations.insert("example".to_string(), integration);
 
-        let resolved = resolve_relative(providers, Some(Path::new("/etc/nod")));
-        let provider = resolved.get("example").unwrap();
-        assert_eq!(provider.command, PathBuf::from("/nix/store/x/bin/provider"));
+        let resolved = resolve_relative(integrations, Some(Path::new("/etc/nod")));
+        let integration = resolved.get("example").unwrap();
         assert_eq!(
-            provider.desired,
+            integration.command,
+            PathBuf::from("/nix/store/x/bin/provider")
+        );
+        assert_eq!(
+            integration.desired,
             Some(DesiredSource::Path(PathBuf::from(
                 "/nix/store/y/desired.json"
             )))
         );
+        assert_eq!(
+            integration.env_files,
+            vec![PathBuf::from("/etc/nod/secrets.env")]
+        );
+    }
+
+    #[test]
+    fn unknown_and_cyclic_dependencies_are_rejected() {
+        let mut integrations = BTreeMap::new();
+        let mut entry = integration();
+        entry.depends_on = vec!["missing".to_string()];
+        integrations.insert("a".to_string(), entry);
+        let error = validate_dependencies(&integrations).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown integration `missing`"),
+            "{error}"
+        );
+
+        let mut integrations = BTreeMap::new();
+        let mut a = integration();
+        a.depends_on = vec!["b".to_string()];
+        let mut b = integration();
+        b.depends_on = vec!["a".to_string()];
+        integrations.insert("a".to_string(), a);
+        integrations.insert("b".to_string(), b);
+        let error = validate_dependencies(&integrations).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("cycle"), "{message}");
+        assert!(message.contains("a") && message.contains("b"), "{message}");
     }
 }

@@ -992,8 +992,10 @@ async fn dispatch_request(
         }
         "reload" => {
             ensure_no_params(request.params.clone())?;
-            let providers = handle.reload().await.map_err(RequestError::Application)?;
-            Ok(DispatchOutcome::value(json!({ "providers": providers })))
+            let integrations = handle.reload().await.map_err(RequestError::Application)?;
+            Ok(DispatchOutcome::value(
+                json!({ "integrations": integrations }),
+            ))
         }
         "drain" => {
             ensure_no_params(request.params.clone())?;

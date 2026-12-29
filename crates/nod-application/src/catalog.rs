@@ -39,9 +39,10 @@ use crate::operations::fleet::{
     RollbackApplyInput, RollbackOutput,
 };
 use crate::operations::inputs::{DaemonTarget, SyncRunInput, TargetScope};
-use crate::operations::provider::{
-    ProviderApplyInput, ProviderPlanInput, ProviderReconcileOutput, ProviderRollbackInput,
-    ProviderRollbackOutput, ProviderStatusInput, ProviderStatusOutput,
+use crate::operations::integration::{
+    IntegrationApplyInput, IntegrationCheckInput, IntegrationCheckOutput, IntegrationPlanInput,
+    IntegrationReconcileOutput, IntegrationRollbackInput, IntegrationRollbackOutput,
+    IntegrationStatusInput, IntegrationStatusOutput,
 };
 use crate::operations::store::{
     CacheServeInput, CacheServeOutput, StorePullInput, StorePullReport, StoreServeInput,
@@ -401,7 +402,7 @@ define_catalog! {
     DaemonPause => "daemon_pause", {
         approval: ApprovalTargetPolicy::unsupported(),
         title: "Daemon pause",
-        description: "Pause new sweeps and provider runs.",
+        description: "Pause new sweeps and integration runs.",
         group: CapabilityGroup::Daemon,
         effect: Effect::StateChanging,
         scope: ScopeRequirement::None,
@@ -433,7 +434,7 @@ define_catalog! {
     DaemonReload => "daemon_reload", {
         approval: ApprovalTargetPolicy::unsupported(),
         title: "Daemon reload",
-        description: "Reload the daemon's providers and fleet declaration.",
+        description: "Reload the daemon's integrations and fleet declaration.",
         group: CapabilityGroup::Daemon,
         effect: Effect::StateChanging,
         scope: ScopeRequirement::None,
@@ -526,11 +527,11 @@ define_catalog! {
         input_schema: || schema_of::<CoordinatorLeasesInput>(),
         output_schema: || envelope_schema::<CoordinatorLeasesOutput>(),
     }, handler: crate::operations::coordinator::coordinator_leases, input: CoordinatorLeasesInput, output: CoordinatorLeasesOutput;
-    ProviderStatus => "provider_status", {
+    IntegrationStatus => "integration_status", {
         approval: ApprovalTargetPolicy::unsupported(),
-        title: "Provider status",
-        description: "Summarise every declared provider without applying changes.",
-        group: CapabilityGroup::Provider,
+        title: "Integration status",
+        description: "Summarise every declared integration without applying changes.",
+        group: CapabilityGroup::Integration,
         effect: Effect::ReadOnly,
         scope: ScopeRequirement::None,
         idempotency: Idempotency::Pure,
@@ -539,14 +540,14 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["provider.run"],
-        input_schema: || schema_of::<ProviderStatusInput>(),
-        output_schema: || envelope_schema::<ProviderStatusOutput>(),
-    }, handler: crate::operations::provider::provider_status, input: ProviderStatusInput, output: ProviderStatusOutput;
-    ProviderPlan => "provider_plan", {
+        input_schema: || schema_of::<IntegrationStatusInput>(),
+        output_schema: || envelope_schema::<IntegrationStatusOutput>(),
+    }, handler: crate::operations::integration::integration_status, input: IntegrationStatusInput, output: IntegrationStatusOutput;
+    IntegrationPlan => "integration_plan", {
         approval: ApprovalTargetPolicy::unsupported(),
-        title: "Provider plan",
-        description: "Observe and plan one declared provider without applying changes.",
-        group: CapabilityGroup::Provider,
+        title: "Integration plan",
+        description: "Observe and plan one declared integration without applying changes.",
+        group: CapabilityGroup::Integration,
         effect: Effect::ReadOnly,
         scope: ScopeRequirement::None,
         idempotency: Idempotency::Pure,
@@ -555,14 +556,14 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["provider.run"],
-        input_schema: || schema_of::<ProviderPlanInput>(),
-        output_schema: || envelope_schema::<ProviderReconcileOutput>(),
-    }, handler: crate::operations::provider::provider_plan, input: ProviderPlanInput, output: ProviderReconcileOutput;
-    ProviderApply => "provider_apply", {
+        input_schema: || schema_of::<IntegrationPlanInput>(),
+        output_schema: || envelope_schema::<IntegrationReconcileOutput>(),
+    }, handler: crate::operations::integration::integration_plan, input: IntegrationPlanInput, output: IntegrationReconcileOutput;
+    IntegrationApply => "integration_apply", {
         approval: ApprovalTargetPolicy::plan_required(),
-        title: "Provider apply",
-        description: "Converge one declared provider to its declared desired state.",
-        group: CapabilityGroup::Provider,
+        title: "Integration apply",
+        description: "Converge one declared integration to its declared desired state.",
+        group: CapabilityGroup::Integration,
         effect: Effect::Destructive,
         scope: ScopeRequirement::None,
         idempotency: Idempotency::Idempotent,
@@ -571,14 +572,14 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["provider.run"],
-        input_schema: || schema_of::<ProviderApplyInput>(),
-        output_schema: || envelope_schema::<ProviderReconcileOutput>(),
-    }, handler: crate::operations::provider::provider_apply, input: ProviderApplyInput, output: ProviderReconcileOutput;
-    ProviderRollback => "provider_rollback", {
+        input_schema: || schema_of::<IntegrationApplyInput>(),
+        output_schema: || envelope_schema::<IntegrationReconcileOutput>(),
+    }, handler: crate::operations::integration::integration_apply, input: IntegrationApplyInput, output: IntegrationReconcileOutput;
+    IntegrationRollback => "integration_rollback", {
         approval: ApprovalTargetPolicy::plan_forbidden(),
-        title: "Provider rollback",
-        description: "Undo the last recorded plan for one declared provider.",
-        group: CapabilityGroup::Provider,
+        title: "Integration rollback",
+        description: "Undo the last recorded plan for one declared integration.",
+        group: CapabilityGroup::Integration,
         effect: Effect::Destructive,
         scope: ScopeRequirement::None,
         idempotency: Idempotency::NonIdempotent,
@@ -587,9 +588,25 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["provider.run"],
-        input_schema: || schema_of::<ProviderRollbackInput>(),
-        output_schema: || envelope_schema::<ProviderRollbackOutput>(),
-    }, handler: crate::operations::provider::provider_rollback, input: ProviderRollbackInput, output: ProviderRollbackOutput;
+        input_schema: || schema_of::<IntegrationRollbackInput>(),
+        output_schema: || envelope_schema::<IntegrationRollbackOutput>(),
+    }, handler: crate::operations::integration::integration_rollback, input: IntegrationRollbackInput, output: IntegrationRollbackOutput;
+    IntegrationCheck => "integration_check", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Integration check",
+        description: "Check declarations, handshake, settings, desired state and env presence offline.",
+        group: CapabilityGroup::Integration,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["provider.run"],
+        input_schema: || schema_of::<IntegrationCheckInput>(),
+        output_schema: || envelope_schema::<IntegrationCheckOutput>(),
+    }, handler: crate::operations::integration::integration_check, input: IntegrationCheckInput, output: IntegrationCheckOutput;
     AuditList => "audit_list", {
         approval: ApprovalTargetPolicy::unsupported(),
         title: "Audit list",
@@ -1134,7 +1151,7 @@ pub enum CapabilityGroup {
     Sync,
     Daemon,
     Coordinator,
-    Provider,
+    Integration,
     Audit,
     Approval,
     Store,
@@ -1330,7 +1347,7 @@ pub mod cli_ops {
     pub const PROVIDER_INSPECT: &str = "provider_inspect";
     pub const PROVIDER_SCHEMA: &str = "provider_schema";
     pub const PROVIDER_TEST: &str = "provider_test";
-    pub const PROVIDER_ADOPT: &str = "provider_adopt";
+    pub const INTEGRATION_ADOPT: &str = "integration_adopt";
     pub const CONFIG: &str = "config";
     pub const STORE_OPTIMIZE: &str = "store_optimize";
     pub const STORE_PUSH: &str = "store_push";
@@ -1631,11 +1648,11 @@ static CLI_OPERATIONS: &[CliOperationSpec] = &[
         Effect::ReadOnly
     ),
     cli_operation!(
-        cli_ops::PROVIDER_ADOPT,
-        "cli_provider",
+        cli_ops::INTEGRATION_ADOPT,
+        "cli_integration",
         "cli_policy",
-        "Adopt provider resources",
-        "Adopt existing provider resources into fleet ownership.",
+        "Adopt integration resources",
+        "Adopt existing integration resources into fleet ownership.",
         CapabilityGroup::Cli,
         Effect::ReadOnly
     ),
@@ -1775,14 +1792,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 58);
+        assert_eq!(entries.len(), 59);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 58);
+        assert_eq!(unique.len(), 59);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -1818,7 +1835,7 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            57
+            58
         );
     }
 
@@ -1859,6 +1876,7 @@ mod tests {
     fn open_world_matches_the_design() {
         let closed: HashSet<CapabilityId> = [
             CapabilityId::CapabilitiesList,
+            CapabilityId::IntegrationCheck,
             CapabilityId::AuditList,
             CapabilityId::ApprovalRequest,
             CapabilityId::CoordinatorStatus,
@@ -1916,8 +1934,8 @@ mod tests {
                 CapabilityId::RollbackApply,
                 CapabilityId::SyncPlan,
                 CapabilityId::SyncApply,
-                CapabilityId::ProviderPlan,
-                CapabilityId::ProviderApply,
+                CapabilityId::IntegrationPlan,
+                CapabilityId::IntegrationApply,
                 CapabilityId::StorePull,
                 CapabilityId::StoreServe,
                 CapabilityId::CachePush,
@@ -1932,7 +1950,7 @@ mod tests {
         );
         assert!(!spec(CapabilityId::DaemonEvents).streaming_events);
         assert!(!spec(CapabilityId::FleetStatus).streaming_events);
-        assert!(!spec(CapabilityId::ProviderStatus).streaming_events);
+        assert!(!spec(CapabilityId::IntegrationStatus).streaming_events);
     }
 
     #[test]
@@ -2024,7 +2042,7 @@ mod tests {
             cli_ops::PROVIDER_INSPECT,
             cli_ops::PROVIDER_SCHEMA,
             cli_ops::PROVIDER_TEST,
-            cli_ops::PROVIDER_ADOPT,
+            cli_ops::INTEGRATION_ADOPT,
             cli_ops::CONFIG,
             cli_ops::STORE_OPTIMIZE,
             cli_ops::STORE_PUSH,
@@ -2146,7 +2164,7 @@ mod tests {
         };
         assert!(required(CapabilityId::FleetPlan).contains(&"exec.eval".to_string()));
         assert!(required(CapabilityId::DeployApply).contains(&"exec.activate".to_string()));
-        assert!(required(CapabilityId::ProviderApply).contains(&"provider.run".to_string()));
+        assert!(required(CapabilityId::IntegrationApply).contains(&"provider.run".to_string()));
         assert!(required(CapabilityId::AuditList).contains(&"sign.audit".to_string()));
         assert!(required(CapabilityId::ApprovalRequest).contains(&"approvals.mediate".to_string()));
         assert!(required(CapabilityId::StorePull).contains(&"store.pull".to_string()));

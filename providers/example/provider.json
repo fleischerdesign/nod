@@ -1,8 +1,22 @@
 {
   "name": "example",
   "version": "0.1.0",
-  "protocol": 1,
-  "capabilities": ["example.record"],
+  "protocol": 2,
+  "kinds": [
+    {
+      "id": "example.record",
+      "description": "A record in the example JSON file",
+      "attributes_schema": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "string",
+            "description": "The record value"
+          }
+        }
+      }
+    }
+  ],
   "ownership": "marker",
   "description": "A minimal provider over a JSON file, for learning the protocol",
   "sandbox": {

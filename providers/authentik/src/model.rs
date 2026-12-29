@@ -148,6 +148,9 @@ pub struct Change {
     pub destructive: bool,
     /// The resource the change addresses.
     pub resource: Resource,
+    /// Observed state the core expects before mutation (protocol v2).
+    #[serde(default)]
+    pub expected: Option<ObservedResource>,
 }
 
 /// Maps a group to the resource the core sees.
@@ -486,6 +489,7 @@ pub fn plan(desired: &[Resource], observed: &[ObservedResource]) -> Vec<Change> 
                 owned: true,
                 destructive: false,
                 resource: want.clone(),
+                expected: None,
             });
         }
     }
@@ -517,6 +521,7 @@ pub fn plan(desired: &[Resource], observed: &[ObservedResource]) -> Vec<Change> 
                     owned: true,
                     destructive: false,
                     resource: want.clone(),
+                    expected: None,
                 }),
                 Some(current) if !current.owned => {}
                 Some(current) if differs(&want.attributes, &current.attributes) => {
@@ -525,6 +530,7 @@ pub fn plan(desired: &[Resource], observed: &[ObservedResource]) -> Vec<Change> 
                         owned: true,
                         destructive: false,
                         resource: want.clone(),
+                        expected: None,
                     })
                 }
                 Some(_) => {}
@@ -558,6 +564,7 @@ pub fn plan(desired: &[Resource], observed: &[ObservedResource]) -> Vec<Change> 
                         id: current.id.clone(),
                         attributes: current.attributes.clone(),
                     },
+                    expected: None,
                 });
             }
         }

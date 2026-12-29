@@ -35,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PROTOCOL = 1
+PROTOCOL = 2
 
 SETTINGS_SCHEMA = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -110,7 +110,7 @@ def handshake():
         "provider": "http",
         "version": "0.1.0",
         "protocol": PROTOCOL,
-        "capabilities": [],
+        "kinds": [],
         "ownership": "marker",
         "settings_schema": SETTINGS_SCHEMA,
     }
@@ -353,6 +353,30 @@ def extract_list(payload, list_field):
     return payload
 
 
+def resource_from_item(kind, config, item):
+    if not isinstance(item, dict):
+        raise HttpError("protocol", f"kind `{kind}`: list item is not an object")
+    raw_id = get_path(item, config["id_field"])
+    if raw_id is None or isinstance(raw_id, (dict, list)):
+        raise HttpError(
+            "protocol",
+            f"kind `{kind}`: item is missing id field `{config['id_field']}`",
+        )
+    resource_id = str(raw_id)
+    attributes = copy.deepcopy(item)
+    remove_path(attributes, config["id_field"])
+    owned = False
+    if config["owned_field"]:
+        remove_path(attributes, config["owned_field"])
+        owned = get_path(item, config["owned_field"]) == config["owned_value"]
+    return {
+        "kind": kind,
+        "id": resource_id,
+        "attributes": attributes,
+        "owned": owned,
+    }
+
+
 def observe(request):
     settings = parse_settings(request)
     resources = []
@@ -362,30 +386,20 @@ def observe(request):
         payload = request_json(settings, list_op["method"], list_op["path"])
         items = extract_list(payload, config["list_field"])
         for item in items:
-            if not isinstance(item, dict):
-                raise HttpError("protocol", f"kind `{kind}`: list item is not an object")
-            raw_id = get_path(item, config["id_field"])
-            if raw_id is None or isinstance(raw_id, (dict, list)):
-                raise HttpError(
-                    "protocol",
-                    f"kind `{kind}`: item is missing id field `{config['id_field']}`",
-                )
-            resource_id = str(raw_id)
-            attributes = copy.deepcopy(item)
-            remove_path(attributes, config["id_field"])
-            owned = False
-            if config["owned_field"]:
-                remove_path(attributes, config["owned_field"])
-                owned = get_path(item, config["owned_field"]) == config["owned_value"]
-            resources.append(
-                {
-                    "kind": kind,
-                    "id": resource_id,
-                    "attributes": attributes,
-                    "owned": owned,
-                }
-            )
+            resources.append(resource_from_item(kind, config, item))
     return {"resources": resources, "conditions": []}
+
+
+def fetch_current(settings, kind, resource_id):
+    config = settings["resources"][kind]
+    list_op = config["list"]
+    payload = request_json(settings, list_op["method"], list_op["path"])
+    items = extract_list(payload, config["list_field"])
+    for item in items:
+        resource = resource_from_item(kind, config, item)
+        if resource["id"] == resource_id:
+            return resource
+    return None
 
 
 def parse_resources(value, field):
@@ -465,8 +479,9 @@ def plan(request):
     return {"changes": changes, "conditions": []}
 
 
-def failed_entry(resource_id, error):
+def failed_entry(resource_kind, resource_id, error):
     return {
+        "kind": resource_kind,
         "id": resource_id,
         "ok": False,
         "message": error.message,
@@ -497,6 +512,7 @@ def apply(request):
         if not change.get("owned", False):
             applied.append(
                 failed_entry(
+                    resource_kind,
                     resource_id,
                     HttpError("config", "refusing to change an unowned resource"),
                 )
@@ -507,6 +523,7 @@ def apply(request):
         if config is None:
             applied.append(
                 failed_entry(
+                    resource_kind,
                     resource_id,
                     HttpError(
                         "config",
@@ -517,6 +534,31 @@ def apply(request):
             continue
 
         try:
+            if kind in ("update", "delete"):
+                # Refetch the current resource before every mutation. A change
+                # since the core's observation is a per-change conflict and the
+                # provider writes nothing for it.
+                expected = change.get("expected")
+                if not isinstance(expected, dict):
+                    raise HttpError(
+                        "conflict", "missing expected state for mutation"
+                    )
+                if (
+                    expected.get("kind") != resource_kind
+                    or expected.get("id") != resource_id
+                ):
+                    raise HttpError(
+                        "conflict", "expected state names another resource"
+                    )
+                current = fetch_current(settings, resource_kind, resource_id)
+                if current is None:
+                    raise HttpError(
+                        "conflict", "resource vanished since observation"
+                    )
+                if current.get("attributes", {}) != expected.get("attributes", {}):
+                    raise HttpError(
+                        "conflict", "resource changed since observation"
+                    )
             if kind == "delete":
                 operation = config["delete"]
                 request_json(
@@ -548,9 +590,11 @@ def apply(request):
                     body,
                     resource_id,
                 )
-            applied.append({"id": resource_id, "ok": True, "message": ""})
+            applied.append(
+                {"kind": resource_kind, "id": resource_id, "ok": True, "message": ""}
+            )
         except HttpError as error:
-            applied.append(failed_entry(resource_id, error))
+            applied.append(failed_entry(resource_kind, resource_id, error))
             if error.kind in ("auth", "rate-limited"):
                 if not any(
                     condition["kind"] == error.kind

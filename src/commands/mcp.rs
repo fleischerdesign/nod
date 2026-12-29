@@ -761,7 +761,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ctx.state_dir(), shared.as_path());
-        assert_eq!(ctx.provider_state_dir(), shared.as_path());
+        assert_eq!(ctx.integration_state_dir(), shared.as_path());
         assert_eq!(ctx.sync_defaults().state_dir, shared);
     }
 }

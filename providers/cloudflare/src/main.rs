@@ -15,7 +15,7 @@ use cf::{CfError, Cloudflare};
 use model::{Desired, Resource};
 
 /// Protocol major version this provider speaks.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 
 fn main() {
     let stdin = io::stdin();
@@ -62,13 +62,47 @@ fn main() {
     }
 }
 
+/// Resource kinds and their attribute schemas (protocol v2).
+fn kinds() -> Value {
+    json!([
+        {
+            "id": "dns.record",
+            "description": "A DNS record in the zone",
+            "attributes_schema": {
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "minLength": 1, "description": "Record type, e.g. A, CNAME or TXT" },
+                    "name": { "type": "string", "minLength": 1, "description": "Record name" },
+                    "content": { "type": "string", "description": "Record content" },
+                    "ttl": { "type": "integer", "minimum": 1, "description": "TTL in seconds; 1 means automatic" },
+                    "proxied": { "type": "boolean", "description": "Whether Cloudflare proxies the record" },
+                    "record_id": { "type": "string", "description": "Cloudflare record id (bookkeeping)" },
+                    "comment": { "type": ["string", "null"], "description": "Record comment carrying the ownership marker" }
+                }
+            }
+        },
+        {
+            "id": "zone.settings",
+            "description": "Zone edge settings singleton",
+            "attributes_schema": {
+                "type": "object",
+                "properties": {
+                    "ssl": { "type": "string", "enum": ["off", "flexible", "full", "strict"] },
+                    "always_use_https": { "type": "string", "enum": ["on", "off"] },
+                    "min_tls_version": { "type": "string", "enum": ["1.0", "1.1", "1.2", "1.3"] }
+                }
+            }
+        }
+    ])
+}
+
 /// The handshake answer.
 fn handshake() -> Value {
     json!({
         "provider": "cloudflare",
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL,
-        "capabilities": ["dns.record", "zone.settings"],
+        "kinds": kinds(),
         "operations": ["adopt"],
         "ownership": "marker",
         "settings_schema": {
@@ -234,6 +268,11 @@ fn apply(request: &Value) -> Value {
     for change in changes {
         let kind = change.get("kind").and_then(Value::as_str).unwrap_or("");
         let resource = change.get("resource").cloned().unwrap_or_else(|| json!({}));
+        let resource_kind = resource
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let id = resource
             .get("id")
             .and_then(Value::as_str)
@@ -244,10 +283,19 @@ fn apply(request: &Value) -> Value {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
+        if kind == "update" || kind == "delete" {
+            if let Err(message) =
+                check_expected(&client, &zone_id, change, &resource_kind, &id)
+            {
+                applied.push(conflict(&resource_kind, &id, &message));
+                continue;
+            }
+        }
+
         let result = match kind {
             "create" => create_record(&client, &zone_id, &attributes),
             "update" => {
-                if resource.get("kind").and_then(Value::as_str) == Some(model::SETTINGS_KIND) {
+                if resource_kind == model::SETTINGS_KIND {
                     update_zone_settings(&client, &zone_id, &attributes)
                 } else {
                     update_record(&client, &zone_id, &attributes)
@@ -258,14 +306,89 @@ fn apply(request: &Value) -> Value {
         };
 
         applied.push(match result {
-            Ok(()) => json!({ "id": id, "ok": true }),
+            Ok(()) => json!({ "kind": resource_kind, "id": id, "ok": true }),
             Err(error) => {
-                json!({ "id": id, "ok": false, "message": error.detail() })
+                let error_kind = error.condition_kind();
+                json!({
+                    "kind": resource_kind,
+                    "id": id,
+                    "ok": false,
+                    "message": error.detail(),
+                    "error": { "kind": error_kind, "message": error.detail() }
+                })
             }
         });
     }
 
     json!({ "applied": applied, "conditions": [] })
+}
+
+fn conflict(resource_kind: &str, id: &str, message: &str) -> Value {
+    json!({
+        "kind": resource_kind,
+        "id": id,
+        "ok": false,
+        "message": message,
+        "error": { "kind": "conflict", "message": message }
+    })
+}
+
+/// Verifies the resource still matches the state the core observed.
+///
+/// Cloudflare refetches the record list or zone settings immediately before
+/// each mutating change. The check and the subsequent PATCH/DELETE are two API
+/// calls rather than one atomic transaction, so a concurrent change in the
+/// window between them is not detectable by the provider.
+fn check_expected(
+    client: &Cloudflare,
+    zone_id: &str,
+    change: &Value,
+    resource_kind: &str,
+    id: &str,
+) -> Result<(), String> {
+    let expected = change
+        .get("expected")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| "missing expected state for mutation".to_string())?;
+    let expected_kind = expected.get("kind").and_then(Value::as_str).unwrap_or("");
+    let expected_id = expected.get("id").and_then(Value::as_str).unwrap_or("");
+    if expected_kind != resource_kind || expected_id != id {
+        return Err("expected state names another resource".to_string());
+    }
+    let expected_attributes = expected
+        .get("attributes")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    match resource_kind {
+        model::RECORD_KIND => {
+            let records = client
+                .list_records(zone_id)
+                .map_err(|error| format!("cannot verify current state: {}", error.detail()))?;
+            let current = records.iter().find(|record| {
+                let (resource, _) = model::to_resource(record);
+                resource.id == id
+            });
+            let Some(record) = current else {
+                return Err("resource vanished since observation".to_string());
+            };
+            let (resource, _) = model::to_resource(record);
+            if resource.attributes != expected_attributes {
+                return Err("resource changed since observation".to_string());
+            }
+        }
+        model::SETTINGS_KIND => {
+            let settings = client
+                .zone_settings(zone_id)
+                .map_err(|error| format!("cannot verify current state: {}", error.detail()))?;
+            let resource = model::settings_resource(&settings);
+            if resource.attributes != expected_attributes {
+                return Err("resource changed since observation".to_string());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Attributes as strings/numbers, with the defaults Cloudflare expects.
@@ -387,9 +510,19 @@ fn adopt(request: &Value) -> Value {
             .cloned()
             .unwrap_or_else(|| json!({}));
 
+        let resource_kind = resource
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or(model::RECORD_KIND);
         adopted.push(match stamp_record(&client, &zone_id, &attributes) {
-            Ok(()) => json!({ "id": id, "ok": true }),
-            Err(error) => json!({ "id": id, "ok": false, "message": error.detail() }),
+            Ok(()) => json!({ "kind": resource_kind, "id": id, "ok": true }),
+            Err(error) => json!({
+                "kind": resource_kind,
+                "id": id,
+                "ok": false,
+                "message": error.detail(),
+                "error": { "kind": error.condition_kind(), "message": error.detail() }
+            }),
         });
     }
 
@@ -405,4 +538,21 @@ fn stamp_record(client: &Cloudflare, zone_id: &str, attributes: &Value) -> Resul
         ));
     }
     client.patch_comment(zone_id, &record_id, MARKER_COMMENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_manifest_matches_the_handshake() {
+        let manifest: Value =
+            serde_json::from_str(include_str!("../provider.json")).expect("manifest parses");
+        let handshake = handshake();
+        assert_eq!(manifest["name"], handshake["provider"]);
+        assert_eq!(manifest["protocol"], handshake["protocol"]);
+        assert_eq!(manifest["kinds"], handshake["kinds"]);
+        assert_eq!(manifest["operations"], handshake["operations"]);
+        assert_eq!(manifest["ownership"], handshake["ownership"]);
+    }
 }
