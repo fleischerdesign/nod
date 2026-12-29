@@ -989,6 +989,7 @@
             fileset = pkgs.lib.fileset.unions [
               ./providers/cloudflare/Cargo.toml
               ./providers/cloudflare/Cargo.lock
+              ./providers/cloudflare/provider.json
               ./providers/cloudflare/src
             ];
           };
@@ -1007,6 +1008,7 @@
             fileset = pkgs.lib.fileset.unions [
               ./providers/authentik/Cargo.toml
               ./providers/authentik/Cargo.lock
+              ./providers/authentik/provider.json
               ./providers/authentik/src
             ];
           };
