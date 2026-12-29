@@ -37,7 +37,9 @@ the host profile, not to free-form roles/tags:
   JSON defaults to `always-on`);
 - optional per-host override `[hosts.<name>] availability` in `.nod.toml`
   (`HostOverrides.availability`), applied by the config store like
-  `roles`/`tags`;
+  `roles`/`tags` through one shared discovery helper on every sync,
+  reconciler, rollback, `sync status --drift` and startup self-check path
+  (so the ADR-004 cascade holds: CLI > `.nod.toml` > flake > defaults);
 - no `[fleet]`/`FleetDefaults` default: like roles and tags, availability is
   a property of the machine, not a fleet-wide knob.
 
@@ -83,11 +85,16 @@ settled. Consequently:
 
 The reconciler fast path (unchanged revision, proven applied, not recovered)
 still probes offline hosts on their backoff schedule so a returning host
-triggers a full check. When none came back and verification is due it refreshes
-stale reachable hosts and re-evaluates the availability-aware marker even with
-offline intermittent hosts; a blocking always-on/misconfigured host still
-yields `verified=false`. An idle cycle that observes nothing preserves the
-marker and never creates one.
+triggers a full check. A selected host with no probe memory is treated as
+unobserved/due and its reachability is probed before any health claim (an
+unreachable intermittent host becomes pending absence, not a fake reachable
+`Unverified` defect); stale non-reachable memory for retired/unselected hosts
+is pruned so it cannot force discovery/probing every cycle. When none came back
+and verification is due it refreshes stale reachable hosts and re-evaluates the
+availability-aware marker even with offline intermittent hosts; a blocking
+always-on/misconfigured host still yields `verified=false` and does not call
+`record_deployed`/`record_success` (backoff/failure memory is preserved). An
+idle cycle that observes nothing preserves the marker and never creates one.
 
 ### 4. Integration snapshots stay verified-revision gated
 
@@ -120,14 +127,20 @@ declared closures:
   that persists only the returning hosts' entries/permits/watermark while
   preserving the completed rollout's phase/plan; crash mid-catch-up resumes
   from the saved host state on the next cycle;
-- on success the host's health is recorded and `record_deployed(head)` plus
-  the verified predicate run (`record_success` updates the same verified
-  revision without duplicating history). A late success or failure never
-  rewinds `last_verified_rev`/`verified_history`, never auto-rolls back
-  always-on hosts, and never turns the completed rollout record into a failed
-  or in-progress rollout. On failure the cycle records failure/backoff, reports
-  the failed host, and records the failed/rolled-back host entry; there is no
-  integration rollback path.
+- on settled success the host's health is recorded and `record_deployed(head)`
+  plus the verified predicate run (`record_success` updates the same verified
+  revision without duplicating history); if another selected host keeps the
+  fleet unsettled (for example an offline always-on host), the deploy does not
+  claim applied/verified, leaves the in-progress retry marker set and clears
+  nothing. A late success or failure never rewinds
+  `last_verified_rev`/`verified_history`, never auto-rolls back always-on
+  hosts, and never turns the completed rollout record into a failed or
+  in-progress rollout. On failure the cycle records failure/backoff, reports
+  the failed host, records the failed/rolled-back host entry, and re-establishes
+  the durable `in_progress` retry marker so the fast path cannot report a
+  false applied/verified result after backoff expires; the next cycle retries
+  full reconciliation/catch-up, and success or a new head clears the marker.
+  There is no integration rollback path.
 
 Non-intermittent drift or a changed revision uses the normal rollout path.
 
@@ -183,8 +196,14 @@ from the current host profile, not persisted in state.
 - Late catch-up failure does not roll back always-on hosts or integrations
   that already completed for the verified revision; it backs off and retries.
 - A saved completed rollout with a mismatched/absent host entry deploys the
-  host without touching rollout state (pull permit sequence reuse then relies
-  on the existing target-side monotonicity contract on the next normal
-  rollout).
+  host without touching rollout state. For a pull-executed target, no
+  coordinator-side watermark is persisted in that case: the target may accept
+  the catch-up permit sequence (for example 1) while the next normal rollout
+  starts from saved watermark 0, so the target can reject one permit with
+  `gitops.permit_stale_sequence`. That failed rollout persists the advanced
+  watermark and the following retry issues the next sequence and succeeds.
+  This is bounded to one normal-rollout retry cycle and never creates or
+  corrupts a rollout entry; hosts with a matching saved entry keep their
+  watermark across catch-up.
 - `gone_after_secs` no longer waives anything; operators relying on it to
   hide long-offline servers must select/reclassify them explicitly.

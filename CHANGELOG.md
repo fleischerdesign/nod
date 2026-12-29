@@ -55,6 +55,34 @@ GitOps fleet verification and late client-host convergence
   always-on/misconfigured and failed hosts. Catalog/protocol schema snapshots
   regenerated; older JSON remains accepted via serde defaults. `SyncState`
   schema stays v3 (availability is read from the current host profile).
+- **Recovery and cascade fixes**:
+  - A failed late catch-up records failure/backoff and re-establishes the
+    durable `state.in_progress` retry marker after `record_failure`, so once
+    backoff expires the next cycle retries full reconciliation/catch-up instead
+    of the fast path reporting `applied: true, verified: true`; the marker is
+    cleared on success or a new head. `--fail-fast` pre-deployment failure at a
+    verified head with drifted hosts preserves the same retry marker.
+  - Fast-path verification no longer calls `record_deployed`/`record_success`
+    when the fleet is unsettled (always-on outage/misconfigured observed
+    defect); failure/backoff memory and `last_verification_at` behavior remain
+    sensible. Catch-up success with another unsettled host makes no
+    applied/verified claim, preserves the retry marker and does not reset
+    failure/backoff state.
+  - Selected hosts with no probe memory are treated as due in the fast path and
+    probed for reachability before any health claim, so an offline missing-memory
+    intermittent host becomes pending absence rather than a reachable
+    `Unverified` blocker; stale non-reachable memory for unselected/retired
+    hosts is pruned.
+  - `.nod.toml` `[hosts.<name>] availability` and other host overrides are now
+    applied through one shared discovery helper on sync/reconciler, rollback,
+    `sync status --drift` and startup self-check paths, honoring the ADR-004
+    cascade (CLI > `.nod.toml` > flake > defaults).
+  - Pull-executed no-record catch-up caveat: no coordinator permit watermark is
+    persisted for a host missing/mismatched in the saved rollout, so one
+    subsequent normal rollout can be rejected once with
+    `gitops.permit_stale_sequence` and its failed rollout state carries the
+    watermark forward for the following retry (restored/persisted on the
+    completed record never changes).
 - **Compatibility**: older coordinators reject a nixfiles revision that sets
   `config.nod.availability` because `NodConfig` rejects unknown fields; upgrade
   the coordinator/daemon before rolling out nixfiles using the new option.

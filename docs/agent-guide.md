@@ -54,7 +54,9 @@ Open taxonomies are data or validated ids, not closed lists:
   host-profile field (`options.nod.availability` or `[hosts.<name>]
   availability`), not a role/tag: it decides whether offline/missing memory is
   pending absence or blocking verification, while observed defects always
-  block (ADR-090).
+  block (ADR-090). `.nod.toml` host overrides apply on sync/reconciler,
+  rollback, `sync status --drift` and startup self-check discovery via the
+  shared config-applying discovery helper.
 - **Secret backends** are open `SecretBackendDescriptor` records (detection
   paths/globs, secret globs, check/rekey argv templates with `{file}`, env
   names, settings). Built-in `sops` and `agenix` descriptors are ordinary
@@ -879,9 +881,15 @@ unchanged, `last_verified_rev == head` and a completed rollout exists for
 `head`, a late returning intermittent host is caught up to head's declarations
 without new before/after-host integration phases, a new rollout state, plan
 hash or authority epoch: the completed record stays completed and only the
-returning host's entry (and pull sequence watermark) is updated; verified
-history is never rewound on late success or failure and always-on hosts are
-not rolled back. `nod sync status` shows per-host availability and
+returning host's entry (and pull sequence watermark when the host already has
+a matching saved entry) is updated; a no-entry/mismatched catch-up pull target
+persists no watermark, so one later normal rollout can hit
+`gitops.permit_stale_sequence` and its failed rollout state carries the
+watermark into the following retry. A failed catch-up re-establishes the
+durable in-progress retry marker after backoff so the next cycle retries; an
+unsettled catch-up preserves that marker and makes no applied/verified claim.
+Verified history is never rewound on late success or failure and always-on
+hosts are not rolled back. `nod sync status` shows per-host availability and
 pending/absent vs blocking/failed state (`SyncHostStatus`/`HostStateEntry`
 carry defaulted `availability`/`pending` fields). A changed source/plan
 emits `RolloutReset` with `gitops.plan_changed`, marks the saved rollout

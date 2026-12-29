@@ -442,6 +442,52 @@ impl SyncReconcilerUseCase {
                     None => select_hosts().await?.into(),
                 };
                 let hosts = selection.targets.clone();
+                let selected_names: BTreeSet<&str> =
+                    hosts.iter().map(|host| host.name.as_str()).collect();
+                // Retired/unselected hosts are probe memory only; drop their
+                // stale non-reachable entries so they cannot force every cycle
+                // through host discovery/probing.
+                state.hosts.retain(|name, memory| {
+                    selected_names.contains(name.as_str())
+                        || memory.condition == HostCondition::Reachable
+                });
+                let selected_has_away = state.hosts.iter().any(|(name, memory)| {
+                    selected_names.contains(name.as_str())
+                        && memory.condition != HostCondition::Reachable
+                });
+                let selected_missing_memory = hosts
+                    .iter()
+                    .any(|host| !state.hosts.contains_key(&host.name));
+                if !verification_due && !selected_has_away && !selected_missing_memory {
+                    // The away memory belonged to hosts outside the current
+                    // selection. Behave like the idle fast path.
+                    let verified =
+                        state.last_verified_rev.as_deref() == Some(local_before.as_str());
+                    let report = SyncReport {
+                        revision: local_before.clone(),
+                        previous_revision: Some(local_before.clone()),
+                        applied: true,
+                        verified,
+                        hosts: Vec::new(),
+                        refused: None,
+                        error: None,
+                        backoff_secs: 0,
+                        plan: Vec::new(),
+                        plan_hash: None,
+                        gitops_plan: None,
+                        integrations: Default::default(),
+                        fetch_ms,
+                        evaluate_ms: None,
+                        deploy_ms: None,
+                        total_ms: Some(elapsed_ms(cycle_started)),
+                    };
+                    if !options.dry_run {
+                        state.record_deployed(local_before);
+                        state_store.save(&state).await?;
+                        self.notify(&report, options).await;
+                    }
+                    return Ok(report);
+                }
                 if evaluated.is_none() {
                     let policy_now = nod_domain::time::now();
                     let permit = evaluate_policy(
@@ -462,7 +508,11 @@ impl SyncReconcilerUseCase {
                     let due = match state.host(&host.name).map(|m| &m.condition) {
                         Some(HostCondition::Offline { next_probe_at, .. }) => *next_probe_at <= now,
                         Some(HostCondition::Misconfigured { .. }) => true,
-                        Some(HostCondition::Reachable) | None => false,
+                        Some(HostCondition::Reachable) => false,
+                        // A selected host with no probe memory is unobserved:
+                        // probe reachability before any health claim can turn
+                        // a missing intermittent host into a fake defect.
+                        None => true,
                     };
                     if !due {
                         continue;
@@ -491,18 +541,21 @@ impl SyncReconcilerUseCase {
                         let problems = VerifyFleetUseCase::new(self.ctx.clone())
                             .observe_stale(&hosts, &mut state, now)
                             .await?;
-                        state.last_verification_at = Some(now);
                         for problem in problems {
                             if !report_hosts.iter().any(|entry| entry.host == problem.host) {
                                 report_hosts.push(problem);
                             }
                         }
+                        state.last_verification_at = Some(now);
                         let applied = Self::fleet_settled(&report_hosts, &hosts);
-                        let verified =
-                            state.mark_verified_when_all_healthy(&local_before, &hosts, now);
-                        state.record_deployed(local_before.clone());
-                        if verified {
-                            state.record_success(local_before.clone());
+                        let mut verified = false;
+                        if applied {
+                            verified =
+                                state.mark_verified_when_all_healthy(&local_before, &hosts, now);
+                            state.record_deployed(local_before.clone());
+                            if verified {
+                                state.record_success(local_before.clone());
+                            }
                         }
                         let report = SyncReport {
                             revision: local_before.clone(),
@@ -1288,13 +1341,24 @@ impl SyncReconcilerUseCase {
             let report = Self::pre_deployment_failure(
                 &mut state,
                 reports,
-                head,
-                Some(local_before),
+                head.clone(),
+                Some(local_before.clone()),
                 Some(computed_plan_hash),
                 Some(gitops_plan.clone()),
                 fetch_ms,
                 evaluate_ms,
             );
+            if !rollback_mode
+                && head == local_before
+                && state.last_verified_rev.as_deref() == Some(head.as_str())
+                && !changed_hosts.is_empty()
+            {
+                state.begin_progress(
+                    head,
+                    changed_hosts.iter().map(|host| host.name.clone()).collect(),
+                    now,
+                );
+            }
             state_store.save(&state).await?;
             self.notify(&report, options).await;
             return Ok(report);
@@ -1444,13 +1508,22 @@ impl SyncReconcilerUseCase {
                 });
                 report.error = Some(error);
                 report.applied = false;
+                // `record_failure` cleared in_progress; keep a durable retry
+                // marker so once backoff expires the fast path cannot skip the
+                // still-drifted host (ADR-090).
+                state.begin_progress(head.clone(), changed_names, now);
+            } else if !settled {
+                // A host was caught up while another selected host kept the
+                // fleet unsettled (e.g. always-on offline). Preserve the
+                // in_progress retry marker written before activation and make
+                // no applied/verified claim.
             } else {
                 // A late returning intermittent host is caught up to the
                 // already-verified head without a new rollout record or a
                 // verified-history rewind (ADR-090).
                 state.record_deployed(head.clone());
                 let mut problems = Vec::new();
-                if settled && state.verification_is_due(now) {
+                if state.verification_is_due(now) {
                     problems = VerifyFleetUseCase::new(self.ctx.clone())
                         .observe_stale(&hosts, &mut state, now)
                         .await?;
@@ -2491,9 +2564,11 @@ mod tests {
     use mockall::mock;
     use nod_domain::actor::Actor;
     use nod_domain::closure::{ClosureRequest, DeclaredClosure, RealizedClosure, TargetResult};
+    use nod_domain::config::{FleetDefaults, HostOverrides};
     use nod_domain::governance::PolicyDocument;
     use nod_domain::health::DeploymentReport;
     use nod_domain::host::BuilderHost;
+    use nod_domain::ports::config_store::ConfigStorePort;
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::git::GitPort;
@@ -6916,6 +6991,673 @@ effect = "deny"
         assert_eq!(stored.hosts["b"].state, GitOpsHostRolloutState::Deployed);
         let stored_state = saved_state.lock().unwrap().clone().unwrap();
         assert_eq!(stored_state.last_verified_rev.as_deref(), Some("bbb"));
+    }
+
+    struct AvailabilityConfigStore {
+        host: String,
+    }
+
+    #[async_trait]
+    impl ConfigStorePort for AvailabilityConfigStore {
+        async fn host_overrides(&self, _name: &str) -> Result<HostOverrides, NodError> {
+            Ok(HostOverrides::default())
+        }
+
+        async fn fleet_defaults(&self) -> Result<FleetDefaults, NodError> {
+            Ok(FleetDefaults::default())
+        }
+
+        async fn apply_to(&self, mut host: HostEntity) -> Result<HostEntity, NodError> {
+            if host.name == self.host {
+                host.nod_config.availability = HostAvailability::Intermittent;
+            }
+            Ok(host)
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_cycle_applies_toml_availability_override_before_verification() {
+        let now = now_secs();
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        state.record_deployed("bbb");
+        state.last_verification_at = None;
+        state.observe_reachable("server", now);
+        state.record_health("server", HealthVerdict::Healthy, now);
+        let policy = RetryPolicy {
+            base_secs: 60,
+            max_secs: 1800,
+            gone_after_secs: 86_400,
+        };
+        state.observe_offline("client", now.saturating_sub(10), &policy);
+        state.hosts.get_mut("client").unwrap().condition = HostCondition::Offline {
+            since: 1,
+            attempts: 1,
+            next_probe_at: u64::MAX,
+        };
+        let saved = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_write = saved.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+
+        // The flake declares both hosts as default always-on; only the config
+        // store override makes `client` intermittent.
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_discover_hosts()
+            .times(1)
+            .returning(move |_, _| {
+                Ok(vec![
+                    host_at(now, "server", HostAvailability::AlwaysOn),
+                    host_at(now, "client", HostAvailability::AlwaysOn),
+                ])
+            });
+        evaluator.expect_build_toplevel().times(0);
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(evaluator),
+                Arc::new(MockDeployer::new()),
+                Arc::new(MockDeployer::new()),
+            )
+            .with_git_port(Arc::new(git))
+            .with_sync_state(Arc::new(store))
+            .with_config_store(Arc::new(AvailabilityConfigStore {
+                host: "client".into(),
+            })),
+        );
+        let options = SyncOptions {
+            targets: vec!["server".into(), "client".into()],
+            ..Default::default()
+        };
+        let report = crate::use_cases::sync_cycle::cycle(
+            &ctx,
+            Path::new("/repo"),
+            &options,
+            TriggerKind::Manual,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(report.applied, "{report:?}");
+        assert!(report.verified, "{report:?}");
+        let stored = saved.lock().unwrap().clone().expect("saved state");
+        assert_eq!(stored.last_verified_rev.as_deref(), Some("bbb"));
+    }
+
+    #[tokio::test]
+    async fn fast_path_unsettled_cycle_preserves_failure_and_backoff_memory() {
+        let now = now_secs();
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("bbb");
+        state.consecutive_failures = 2;
+        state.backoff_until = Some(1);
+        state.backoff_rev = Some("bbb".into());
+        state.last_verification_at = None;
+        state.observe_reachable("server", now);
+        state.record_health("server", HealthVerdict::Healthy, now);
+        state.hosts.insert(
+            "client".to_string(),
+            nod_domain::sync::HostMemory {
+                condition: HostCondition::Offline {
+                    since: 1,
+                    attempts: 1,
+                    next_probe_at: u64::MAX,
+                },
+                last_seen: 0,
+                health: None,
+                health_at: None,
+            },
+        );
+        let saved = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_write = saved.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator.expect_build_toplevel().times(0);
+        let ctx = context(git, store, evaluator, MockDeployer::new());
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![
+                    host_at(now, "server", HostAvailability::AlwaysOn),
+                    host_at(now, "client", HostAvailability::AlwaysOn),
+                ])
+            })
+            .await
+            .unwrap();
+        assert!(!report.applied, "{report:?}");
+        assert!(!report.verified, "{report:?}");
+        let stored = saved.lock().unwrap().clone().expect("saved state");
+        assert_eq!(stored.consecutive_failures, 2);
+        assert_eq!(stored.backoff_until, Some(1));
+        assert_eq!(stored.backoff_rev.as_deref(), Some("bbb"));
+    }
+
+    #[tokio::test]
+    async fn fast_path_prunes_stale_unselected_away_memory_without_probing() {
+        let now = now_secs();
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("bbb");
+        state.last_verification_at = Some(now);
+        state.observe_reachable("server", now);
+        state.record_health("server", HealthVerdict::Healthy, now);
+        state.hosts.insert(
+            "retired".to_string(),
+            nod_domain::sync::HostMemory {
+                condition: HostCondition::Offline {
+                    since: 1,
+                    attempts: 1,
+                    next_probe_at: 1,
+                },
+                last_seen: 0,
+                health: None,
+                health_at: None,
+            },
+        );
+        let saved = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_write = saved.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator.expect_build_toplevel().times(0);
+        let ctx = context(git, store, evaluator, MockDeployer::new());
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![host_at(now, "server", HostAvailability::AlwaysOn)])
+            })
+            .await
+            .unwrap();
+        assert!(report.applied, "{report:?}");
+        assert!(report.verified, "{report:?}");
+        assert!(report.hosts.is_empty());
+        let stored = saved.lock().unwrap().clone().expect("saved state");
+        assert!(stored.host("retired").is_none());
+    }
+
+    #[tokio::test]
+    async fn fast_path_probes_missing_memory_intermittent_host_as_pending_absence() {
+        let now = now_secs();
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        state.record_deployed("bbb");
+        state.last_verification_at = None;
+        state.observe_reachable("server", now);
+        state.record_health("server", HealthVerdict::Healthy, now);
+        // No memory entry at all for the intermittent client.
+        assert!(state.host("client").is_none());
+        let saved = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_write = saved.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+
+        let mut evaluator = MockEvaluator::new();
+        evaluator.expect_build_toplevel().times(0);
+        let mut local = MockDeployer::new();
+        local.expect_check_reachability().times(0);
+        let mut remote = MockDeployer::new();
+        remote
+            .expect_check_reachability()
+            .times(1)
+            .returning(|_| Ok(false));
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(store)),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![
+                    host_at(now, "server", HostAvailability::AlwaysOn),
+                    host_at(now, "client", HostAvailability::Intermittent),
+                ])
+            })
+            .await
+            .unwrap();
+        assert!(report.applied, "{report:?}");
+        assert!(report.verified, "{report:?}");
+        let stored = saved.lock().unwrap().clone().expect("saved state");
+        assert_eq!(stored.last_verified_rev.as_deref(), Some("bbb"));
+        let client = stored.host("client").expect("client probed");
+        assert!(matches!(client.condition, HostCondition::Offline { .. }));
+        assert!(client.health.is_none());
+
+        // Reachable missing-memory intermittent host: the reachability probe
+        // triggers the normal inspection/convergence path.
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("aaa");
+        state.record_deployed("bbb");
+        state.last_verification_at = None;
+        state.observe_reachable("server", now);
+        state.record_health("server", HealthVerdict::Healthy, now);
+        let saved = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_write = saved.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .returning(|_, requests, _, _| Ok(distinct_realized(requests)));
+        evaluator.expect_build_toplevel().times(0);
+        let mut local = MockDeployer::new();
+        local
+            .expect_check_reachability()
+            .times(1)
+            .returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/server-new"))));
+        local.expect_deploy_and_activate().times(0);
+        let mut remote = MockDeployer::new();
+        remote
+            .expect_check_reachability()
+            .times(2)
+            .returning(|_| Ok(true));
+        remote
+            .expect_current_closure()
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        remote
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(store)),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![
+                    host_at(now, "server", HostAvailability::AlwaysOn),
+                    host_at(now, "client", HostAvailability::Intermittent),
+                ])
+            })
+            .await
+            .unwrap();
+        assert!(report.applied, "{report:?}");
+        assert!(report.verified, "{report:?}");
+        assert!(report
+            .hosts
+            .iter()
+            .any(|host| host.host == "client" && host.result == SyncHostResult::Deployed));
+    }
+
+    async fn run_catch_up_cycle(
+        rollout_store: Arc<MemoryRolloutStore>,
+        state: SyncState,
+        fail_deploy: bool,
+        fast_probe: bool,
+    ) -> (SyncReport, Option<SyncState>, Vec<String>) {
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        let saved_state = Arc::new(StdMutex::new(None::<SyncState>));
+        let saved_state_write = saved_state.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *saved_state_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .returning(|_, requests, _, _| Ok(distinct_realized(requests)));
+        evaluator.expect_build_toplevel().times(0);
+        let deployed = Arc::new(StdMutex::new(Vec::new()));
+        let mut local = MockDeployer::new();
+        local
+            .expect_check_reachability()
+            .times(1)
+            .returning(|_| Ok(true));
+        local
+            .expect_current_closure()
+            .times(1)
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/a-new"))));
+        local.expect_deploy_and_activate().times(0);
+        let deployed_remote = deployed.clone();
+        let mut remote = MockDeployer::new();
+        remote
+            .expect_check_reachability()
+            .times(if fast_probe { 2 } else { 1 })
+            .returning(|_| Ok(true));
+        remote
+            .expect_current_closure()
+            .times(1)
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        remote
+            .expect_deploy_and_activate()
+            .times(1)
+            .withf(|host, closure, _, _| {
+                host.name == "b" && closure == Path::new("/nix/store/b-new")
+            })
+            .returning(move |host, _, _, _| {
+                deployed_remote.lock().unwrap().push(host.name.clone());
+                if fail_deploy {
+                    Err(NodError::deployment("switch failed"))
+                } else {
+                    Ok(DeploymentReport::healthy())
+                }
+            });
+        if fail_deploy {
+            remote.expect_rollback().times(1).returning(|_| Ok(()));
+        } else {
+            remote.expect_rollback().times(0);
+        }
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(store))
+                .with_gitops_rollout(rollout_store),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &two_host_options(), || async {
+                Ok(intermittent_pair())
+            })
+            .await
+            .unwrap();
+        let stored = saved_state.lock().unwrap().clone();
+        let deployed = deployed.lock().unwrap().clone();
+        (report, stored, deployed)
+    }
+
+    fn returning_catch_up_state(now: u64) -> SyncState {
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("bbb");
+        state.last_verification_at = Some(now);
+        state.observe_reachable("a", now);
+        state.record_health("a", HealthVerdict::Healthy, now);
+        let policy = RetryPolicy {
+            base_secs: 60,
+            max_secs: 1800,
+            gone_after_secs: 86_400,
+        };
+        state.observe_offline("b", now.saturating_sub(120), &policy);
+        state
+    }
+
+    #[tokio::test]
+    async fn failed_catch_up_keeps_a_durable_retry_marker_until_retry_succeeds() {
+        let now = now_secs();
+        let options = two_host_options();
+        let plan = compute_two_host_plan(&options).await;
+        let mut saved = GitOpsRolloutState::from_plan(&plan, nod_domain::time::now());
+        saved.mark_completed(nod_domain::time::now());
+        let rollout_store = MemoryRolloutStore::new(Some(saved.clone()));
+        let state = returning_catch_up_state(now);
+
+        let (report, stored, deployed) =
+            run_catch_up_cycle(rollout_store.clone(), state, true, true).await;
+        assert!(!report.applied, "{report:?}");
+        assert!(!report.verified, "{report:?}");
+        assert!(report.error.is_some());
+        assert_eq!(deployed, vec!["b".to_string()]);
+        let stored = stored.expect("saved state");
+        assert!(
+            stored.in_progress.is_some(),
+            "failed catch-up must keep a durable retry marker"
+        );
+        assert_eq!(stored.last_verified_rev.as_deref(), Some("bbb"));
+        assert_eq!(stored.verified_history, vec!["bbb"]);
+        assert_eq!(stored.consecutive_failures, 1);
+        let rollout = rollout_store.get().expect("completed rollout");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Completed);
+        assert!(matches!(
+            rollout.hosts["b"].state,
+            GitOpsHostRolloutState::Failed | GitOpsHostRolloutState::RolledBack
+        ));
+
+        // While backing off, the next cycle refuses without claiming success.
+        let mut git = MockGit::new();
+        git.expect_is_dirty().times(0);
+        let mut store = MockState::new();
+        let stored_for_backoff = stored.clone();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(stored_for_backoff.clone())));
+        store.expect_save().times(0);
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(MockEvaluator::new()),
+                Arc::new(MockDeployer::new()),
+                Arc::new(MockDeployer::new()),
+            )
+            .with_git_port(Arc::new(git))
+            .with_sync_state(Arc::new(store))
+            .with_gitops_rollout(rollout_store.clone()),
+        );
+        let refused = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async {
+                Ok(intermittent_pair())
+            })
+            .await
+            .unwrap();
+        assert!(refused.refused.is_some(), "{refused:?}");
+        assert!(!refused.applied);
+        assert!(!refused.verified);
+
+        // Backoff expired, host still fails: catch-up is retried and still
+        // reports no applied/verified claim.
+        let mut retry_state = stored.clone();
+        retry_state.backoff_until = Some(0);
+        let (failed_again, retry_stored, deployed) =
+            run_catch_up_cycle(rollout_store.clone(), retry_state, true, false).await;
+        assert!(!failed_again.applied, "{failed_again:?}");
+        assert!(!failed_again.verified, "{failed_again:?}");
+        assert_eq!(deployed, vec!["b".to_string()]);
+        let retry_stored = retry_stored.expect("retry state");
+        assert!(retry_stored.in_progress.is_some());
+        assert_eq!(retry_stored.last_verified_rev.as_deref(), Some("bbb"));
+
+        // Backoff expired again, host now succeeds: only now applied/verified.
+        let mut success_state = retry_stored;
+        success_state.backoff_until = Some(0);
+        let (success, success_stored, deployed) =
+            run_catch_up_cycle(rollout_store.clone(), success_state, false, false).await;
+        assert!(success.applied, "{success:?}");
+        assert!(success.verified, "{success:?}");
+        assert_eq!(deployed, vec!["b".to_string()]);
+        let success_stored = success_stored.expect("success state");
+        assert!(success_stored.in_progress.is_none());
+        assert_eq!(success_stored.last_verified_rev.as_deref(), Some("bbb"));
+        assert_eq!(success_stored.verified_history, vec!["bbb"]);
+        let rollout = rollout_store.get().expect("completed rollout");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(rollout.hosts["b"].state, GitOpsHostRolloutState::Deployed);
+    }
+
+    #[tokio::test]
+    async fn catch_up_with_an_offline_always_on_host_makes_no_applied_or_verified_claim() {
+        let now = now_secs();
+        let options = two_host_options();
+        let plan = compute_two_host_plan(&options).await;
+        let mut saved = GitOpsRolloutState::from_plan(&plan, nod_domain::time::now());
+        saved.mark_completed(nod_domain::time::now());
+        let rollout_store = MemoryRolloutStore::new(Some(saved.clone()));
+
+        let mut git = MockGit::new();
+        git.expect_is_dirty().returning(|_| Ok(false));
+        git.expect_local_head().returning(|_| Ok("bbb".into()));
+        git.expect_remote_head()
+            .returning(|_, _, _| Ok("bbb".into()));
+        let mut state = SyncState::new("origin/main", "main");
+        state.record_success("bbb");
+        state.verified_at = Some(123);
+        state.consecutive_failures = 1;
+        state.backoff_until = Some(0);
+        state.backoff_rev = Some("bbb".into());
+        state.last_verification_at = Some(now);
+        let policy = RetryPolicy {
+            base_secs: 60,
+            max_secs: 1800,
+            gone_after_secs: 86_400,
+        };
+        state.observe_offline("a", now.saturating_sub(120), &policy);
+        state.observe_offline("b", now.saturating_sub(120), &policy);
+        let saved_state = Arc::new(StdMutex::new(None::<SyncState>));
+        let save_write = saved_state.clone();
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(move || Ok(Some(state.clone())));
+        store.expect_save().returning(move |next| {
+            *save_write.lock().unwrap() = Some(next.clone());
+            Ok(())
+        });
+        let mut evaluator = MockEvaluator::new();
+        evaluator
+            .expect_resolve_closures()
+            .times(1)
+            .returning(|_, requests, _| Ok(distinct_resolved(requests)));
+        evaluator
+            .expect_realize_closures()
+            .times(1)
+            .returning(|_, requests, _, _| Ok(distinct_realized(requests)));
+        evaluator.expect_build_toplevel().times(0);
+        let mut local = MockDeployer::new();
+        local
+            .expect_check_reachability()
+            .times(1)
+            .returning(|_| Ok(false));
+        local.expect_current_closure().times(0);
+        local.expect_deploy_and_activate().times(0);
+        let mut remote = MockDeployer::new();
+        remote
+            .expect_check_reachability()
+            .times(2)
+            .returning(|_| Ok(true));
+        remote
+            .expect_current_closure()
+            .times(1)
+            .returning(|_| Ok(Some(PathBuf::from("/nix/store/old"))));
+        remote
+            .expect_deploy_and_activate()
+            .times(1)
+            .returning(|_, _, _, _| Ok(DeploymentReport::healthy()));
+        let ctx = Arc::new(
+            AppContext::new(Arc::new(evaluator), Arc::new(local), Arc::new(remote))
+                .with_git_port(Arc::new(git))
+                .with_sync_state(Arc::new(store))
+                .with_gitops_rollout(rollout_store.clone()),
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .reconcile_once(Path::new("/repo"), &options, || async {
+                Ok(intermittent_pair())
+            })
+            .await
+            .unwrap();
+        assert!(!report.applied, "{report:?}");
+        assert!(!report.verified, "{report:?}");
+        assert!(report.error.is_none(), "{report:?}");
+        let stored = saved_state.lock().unwrap().clone().expect("saved state");
+        assert!(
+            stored.in_progress.is_some(),
+            "unsettled catch-up must preserve the retry marker"
+        );
+        assert_eq!(stored.consecutive_failures, 1);
+        assert_eq!(stored.backoff_until, Some(0));
+        assert_eq!(stored.backoff_rev.as_deref(), Some("bbb"));
+        assert_eq!(stored.verified_at, Some(123));
+        assert_eq!(stored.last_verified_rev.as_deref(), Some("bbb"));
+        let rollout = rollout_store.get().expect("completed rollout");
+        assert_eq!(rollout.phase, GitOpsRolloutPhase::Completed);
+        assert_eq!(rollout.hosts["b"].state, GitOpsHostRolloutState::Deployed);
+    }
+
+    #[tokio::test]
+    async fn no_record_catch_up_does_not_carry_a_permit_watermark_into_next_rollout() {
+        let options = two_host_options();
+        let plan = compute_two_host_plan(&options).await;
+        let mut saved = GitOpsRolloutState::from_plan(&plan, nod_domain::time::now());
+        saved.mark_completed(nod_domain::time::now());
+        saved.hosts.remove("b");
+        let now = nod_domain::time::now();
+        let next = GitOpsRolloutState::from_plan_after(&plan, Some(&saved), now);
+        assert_eq!(
+            next.hosts["b"].last_permit_sequence, 0,
+            "no-record catch-up persists no rollout watermark for b"
+        );
+        // The first normal rollout after a target accepted sequence 1 may be
+        // rejected once with gitops.permit_stale_sequence; its failed rollout
+        // state carries watermark 1 forward and the retry issues sequence 2.
+        let mut rejected = next;
+        rejected.mark_failed("gitops.permit_stale_sequence", now);
+        rejected.hosts.get_mut("b").unwrap().last_permit_sequence = 1;
+        let retry = GitOpsRolloutState::from_plan_after(&plan, Some(&rejected), now);
+        assert_eq!(retry.hosts["b"].last_permit_sequence, 1);
     }
 
     fn rollback_state() -> SyncState {
