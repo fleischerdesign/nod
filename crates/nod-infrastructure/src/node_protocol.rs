@@ -323,10 +323,34 @@ impl NodeProtocolServer {
         transport: Arc<dyn TransportPort>,
         config: NodeConfig,
         keypair: Arc<NodeKeypair>,
+        descriptor: NodeDescriptor,
+        executor: Arc<dyn CapabilityExecutorPort>,
+        security: Arc<NodeProtocolSecurity>,
+        store_path: Option<Arc<dyn StorePathServePort>>,
+    ) -> Result<Self, NodError> {
+        Self::start_with_store_path_and_idle_timeout(
+            transport,
+            config,
+            keypair,
+            descriptor,
+            executor,
+            security,
+            store_path,
+            CONNECTION_STREAM_IDLE_TIMEOUT,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_store_path_and_idle_timeout(
+        transport: Arc<dyn TransportPort>,
+        config: NodeConfig,
+        keypair: Arc<NodeKeypair>,
         mut descriptor: NodeDescriptor,
         executor: Arc<dyn CapabilityExecutorPort>,
         security: Arc<NodeProtocolSecurity>,
         store_path: Option<Arc<dyn StorePathServePort>>,
+        connection_stream_idle_timeout: Duration,
     ) -> Result<Self, NodError> {
         if descriptor.node_id.is_empty() {
             descriptor.node_id = keypair.node_id().to_hex();
@@ -375,7 +399,7 @@ impl NodeProtocolServer {
                                             }
                                         }
                                         stream = tokio::time::timeout(
-                                            CONNECTION_STREAM_IDLE_TIMEOUT,
+                                            connection_stream_idle_timeout,
                                             connection.accept_stream(),
                                         ) => match stream {
                                             Ok(Ok(stream)) => {
@@ -409,8 +433,11 @@ impl NodeProtocolServer {
                                                 continue;
                                             }
                                             Ok(Err(_)) => break,
-                                            Err(_) if streams_active => continue,
-                                            Err(_) => break,
+                                            Err(_) if streams_active || connection.active_streams() > 0 => continue,
+                                            Err(_) => {
+                                                let _ = connection.close().await;
+                                                break;
+                                            }
                                         },
                                         Some(result) = streams.join_next(), if !streams.is_empty() => { let _ = result; }
                                     }
@@ -2411,6 +2438,468 @@ mod tests {
         );
         descriptor.node_id = keypair.node_id().to_hex();
         descriptor
+    }
+
+    fn test_policy(
+        peer_ids: &[NodeId],
+        capabilities: &[&str],
+    ) -> nod_domain::governance::PolicySet {
+        nod_domain::governance::PolicySet::from_document(nod_domain::governance::PolicyDocument {
+            version: 1,
+            default: nod_domain::governance::PolicyEffect::Deny,
+            approvers: Vec::new(),
+            rules: peer_ids
+                .iter()
+                .map(|peer| nod_domain::governance::PolicyRule {
+                    id: format!("peer-{}", peer.to_hex()),
+                    actors: vec![format!("node:{}", peer.to_hex())],
+                    capabilities: capabilities
+                        .iter()
+                        .map(|value| (*value).to_string())
+                        .collect(),
+                    scope: None,
+                    effect: nod_domain::governance::PolicyEffect::Allow,
+                    require_plan: false,
+                    max_hosts: None,
+                    windows: Vec::new(),
+                    canary_hold_secs: None,
+                    require_canary_healthy: false,
+                })
+                .collect(),
+        })
+    }
+
+    async fn start_test_protocol_server(
+        keypair: Arc<NodeKeypair>,
+        config: NodeConfig,
+        transport: Arc<IrohTransport>,
+        trusted_peers: &[NodeId],
+        capabilities: &[&str],
+        executor: Arc<dyn CapabilityExecutorPort>,
+        idle_timeout: Duration,
+    ) -> (NodeProtocolServer, tempfile::TempDir) {
+        let descriptor = descriptor(&config, &keypair);
+        let state = tempfile::tempdir().unwrap();
+        use nod_domain::ports::identity::IdentityStateStorePort;
+        let identity_store = Arc::new(crate::identity_store::FileIdentityStateStore::for_state(
+            state.path(),
+        ));
+        let identity_state = nod_domain::identity::IdentityState {
+            trust: nod_domain::identity::TrustState::new(
+                Some("acme".into()),
+                Some("default".into()),
+                &TrustAnchors::new(trusted_peers.iter().copied()),
+            ),
+            ..Default::default()
+        };
+        identity_store.save(&identity_state).unwrap();
+        let assertions = Arc::new(crate::state::PrivateApprovalStore::new(state.path()));
+        let authority = Arc::new(crate::state::PrivateAuthorityStore::new(state.path()));
+        let platform = Arc::new(crate::state::PrivatePlatformPolicyStore::new(state.path()));
+        let policy = Arc::new(test_policy(trusted_peers, capabilities));
+        let policy_slot = Arc::new(std::sync::RwLock::new(Some(policy)));
+        let service = Arc::new(
+            nod_application::remote_security::RemoteSecurityService::new(
+                identity_store,
+                authority,
+                assertions,
+                platform,
+                None,
+                &config,
+            )
+            .unwrap(),
+        );
+        let security = nod_application::remote_security::RemoteSecurityService::protocol_context(
+            service,
+            policy_slot,
+            None,
+            None,
+        );
+        let server = NodeProtocolServer::start_with_store_path_and_idle_timeout(
+            transport,
+            config,
+            keypair,
+            descriptor,
+            executor,
+            security,
+            None,
+            idle_timeout,
+        )
+        .await
+        .unwrap();
+        (server, state)
+    }
+
+    struct ReverseCall {
+        config: NodeConfig,
+        keypair: Arc<NodeKeypair>,
+        transport: Arc<IrohTransport>,
+        coordinator: NodePeer,
+        coordinator_id: NodeId,
+        timeout: Duration,
+        evicted: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct SlowReverseExecutor {
+        descriptor: NodeDescriptor,
+        reverse: std::sync::OnceLock<ReverseCall>,
+    }
+
+    #[async_trait]
+    impl CapabilityExecutorPort for SlowReverseExecutor {
+        async fn execute_capability(
+            &self,
+            request: CapabilityRequest,
+            progress: Option<CapabilityProgressCallback>,
+        ) -> Result<CapabilityResult, NodError> {
+            if request.capability.as_str() != builtin::EXEC_PROBE {
+                return Err(NodError::capability(
+                    "capability.unavailable",
+                    "slow test executor only supports exec.probe",
+                ));
+            }
+            if !request
+                .arguments
+                .get("slow")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Ok(CapabilityResult {
+                    result: json!({"reachable": true}),
+                    duration_ms: None,
+                });
+            }
+            // Stay active longer than the short connection accept-loop idle
+            // timeout used by the test, emitting progress frames meanwhile.
+            for tick in 1..=6u8 {
+                if let Some(callback) = &progress {
+                    callback("slow", Some("working"), Some(tick * 10));
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            let reverse = self.reverse.get().expect("reverse call configured");
+            let client = IrohRemoteNodePort::new_with_transport(
+                reverse.config.clone(),
+                reverse.keypair.clone(),
+                reverse.transport.clone(),
+            );
+            let reverse_request = CapabilityRequest::new(
+                NodeCapabilityId::parse(builtin::EXEC_PROBE).unwrap(),
+                "coordinator",
+                json!({"reverse": true}),
+            );
+            let reverse_result = tokio::time::timeout(
+                reverse.timeout,
+                client.execute_capability(&reverse.coordinator, reverse_request, None),
+            )
+            .await;
+            let reverse_result = match reverse_result {
+                Ok(Ok(result)) => result.result,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    // Reproduce the stale reused connection eviction a client
+                    // performs after its handshake attempt times out.
+                    reverse
+                        .evicted
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    reverse.transport.evict_connection(reverse.coordinator_id);
+                    return Err(NodError::timeout(
+                        "reverse operation stream was not accepted before timeout",
+                    ));
+                }
+            };
+            Ok(CapabilityResult {
+                result: json!({"slow": true, "reverse": reverse_result}),
+                duration_ms: Some(500),
+            })
+        }
+
+        fn descriptor(&self) -> NodeDescriptor {
+            self.descriptor.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn active_operation_stream_keeps_connection_accepting_reverse_streams_past_idle_timeout()
+    {
+        // Regression: the connection accept loop must account for explicitly
+        // initiated (outbound) streams on a reused connection. Otherwise a
+        // long operation whose connection is quiet on the accept side lets the
+        // accept loop stop after the idle timeout, a reused store-path/peer
+        // stream is never accepted, and the client evicts the connection,
+        // killing the coordinator's in-flight operation stream.
+        let coordinator_key = Arc::new(NodeKeypair::from_secret_bytes([101; 32]));
+        let target_key = Arc::new(NodeKeypair::from_secret_bytes([102; 32]));
+        let coordinator_id = coordinator_key.node_id();
+        let target_id = target_key.node_id();
+        let idle_timeout = Duration::from_millis(100);
+
+        let mut coordinator_config = iroh_config();
+        coordinator_config.trust.trust_anchors = vec![target_id.to_hex()];
+        let mut target_config = iroh_config();
+        target_config.trust.trust_anchors = vec![coordinator_id.to_hex()];
+
+        let coordinator_transport =
+            IrohTransport::bind(&coordinator_config.transport.iroh, &coordinator_key)
+                .await
+                .unwrap();
+        let target_transport = IrohTransport::bind(&target_config.transport.iroh, &target_key)
+            .await
+            .unwrap();
+        let coordinator_ticket = coordinator_transport.ticket().unwrap().encode().unwrap();
+        let target_ticket = target_transport.ticket().unwrap().encode().unwrap();
+
+        let evicted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow_executor = Arc::new(SlowReverseExecutor {
+            descriptor: descriptor(&target_config, &target_key),
+            reverse: std::sync::OnceLock::new(),
+        });
+        assert!(slow_executor
+            .reverse
+            .set(ReverseCall {
+                config: target_config.clone(),
+                keypair: target_key.clone(),
+                transport: target_transport.clone(),
+                coordinator: NodePeer {
+                    host: "coordinator".into(),
+                    node_id: Some(coordinator_id),
+                    endpoint: Some(coordinator_ticket.clone()),
+                    expected_capabilities: Vec::new(),
+                },
+                coordinator_id,
+                timeout: Duration::from_secs(2),
+                evicted: evicted.clone(),
+            })
+            .is_ok());
+
+        let (coordinator_server, _coordinator_state) = start_test_protocol_server(
+            coordinator_key.clone(),
+            coordinator_config.clone(),
+            coordinator_transport.clone(),
+            &[target_id],
+            &[builtin::EXEC_PROBE],
+            Arc::new(EchoExecutor {
+                descriptor: descriptor(&coordinator_config, &coordinator_key),
+                calls: Mutex::new(Vec::new()),
+            }),
+            idle_timeout,
+        )
+        .await;
+        let (target_server, _target_state) = start_test_protocol_server(
+            target_key.clone(),
+            target_config.clone(),
+            target_transport.clone(),
+            &[coordinator_id],
+            &[builtin::EXEC_PROBE],
+            slow_executor.clone(),
+            idle_timeout,
+        )
+        .await;
+
+        let client = IrohRemoteNodePort::new_with_transport(
+            coordinator_config,
+            coordinator_key.clone(),
+            coordinator_transport.clone(),
+        );
+        let target_peer = NodePeer {
+            host: "target".into(),
+            node_id: Some(target_id),
+            endpoint: Some(target_ticket),
+            expected_capabilities: Vec::new(),
+        };
+        let progress_steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = progress_steps.clone();
+        let progress: Option<CapabilityProgressCallback> = Some(Arc::new(
+            move |step: &str, _message: Option<&str>, _percent: Option<u8>| {
+                captured
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(step.to_string());
+            },
+        ));
+        let result = client
+            .execute_capability(
+                &target_peer,
+                CapabilityRequest::new(
+                    NodeCapabilityId::parse(builtin::EXEC_PROBE).unwrap(),
+                    "target",
+                    json!({"slow": true}),
+                ),
+                progress,
+            )
+            .await
+            .expect("long active operation must complete while the connection stays acceptable");
+        assert_eq!(result.result["slow"], true);
+        assert_eq!(result.result["reverse"]["echo"]["reverse"], true);
+        assert!(
+            !evicted.load(std::sync::atomic::Ordering::SeqCst),
+            "reverse stream must be accepted on the reused connection without eviction"
+        );
+        assert!(!progress_steps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+
+        target_server.shutdown().await;
+        coordinator_server.shutdown().await;
+        let _ = target_transport.close().await;
+        let _ = coordinator_transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn completely_idle_connection_is_still_reaped_after_idle_timeout() {
+        let server_key = Arc::new(NodeKeypair::from_secret_bytes([103; 32]));
+        let client_key = Arc::new(NodeKeypair::from_secret_bytes([104; 32]));
+        let server_id = server_key.node_id();
+        let client_id = client_key.node_id();
+        let mut server_config = iroh_config();
+        server_config.trust.trust_anchors = vec![client_id.to_hex()];
+        let mut client_config = iroh_config();
+        client_config.trust.trust_anchors = vec![server_id.to_hex()];
+        let server_transport = IrohTransport::bind(&server_config.transport.iroh, &server_key)
+            .await
+            .unwrap();
+        let server_ticket = server_transport.ticket().unwrap().encode().unwrap();
+        let (server, _state) = start_test_protocol_server(
+            server_key.clone(),
+            server_config.clone(),
+            server_transport.clone(),
+            &[client_id],
+            &[builtin::EXEC_PROBE],
+            Arc::new(EchoExecutor {
+                descriptor: descriptor(&server_config, &server_key),
+                calls: Mutex::new(Vec::new()),
+            }),
+            Duration::from_millis(80),
+        )
+        .await;
+        let client_transport = IrohTransport::bind(&client_config.transport.iroh, &client_key)
+            .await
+            .unwrap();
+        let connection = client_transport
+            .connect(&nod_domain::ports::transport::TransportEndpoint::new(
+                server_ticket,
+            ))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !connection.is_closed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            connection.is_closed(),
+            "a completely idle connection with no streams must still be reaped"
+        );
+        server.shutdown().await;
+        let _ = client_transport.close().await;
+        let _ = server_transport.close().await;
+    }
+
+    struct HangingExecutor {
+        descriptor: NodeDescriptor,
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl CapabilityExecutorPort for HangingExecutor {
+        async fn execute_capability(
+            &self,
+            _request: CapabilityRequest,
+            _progress: Option<CapabilityProgressCallback>,
+        ) -> Result<CapabilityResult, NodError> {
+            self.started.notify_one();
+            std::future::pending::<Result<CapabilityResult, NodError>>().await
+        }
+
+        fn descriptor(&self) -> NodeDescriptor {
+            self.descriptor.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn dead_peer_still_fails_an_active_operation_stream() {
+        let coordinator_key = Arc::new(NodeKeypair::from_secret_bytes([105; 32]));
+        let target_key = Arc::new(NodeKeypair::from_secret_bytes([106; 32]));
+        let coordinator_id = coordinator_key.node_id();
+        let target_id = target_key.node_id();
+        let mut coordinator_config = iroh_config();
+        coordinator_config.trust.trust_anchors = vec![target_id.to_hex()];
+        let mut target_config = iroh_config();
+        target_config.trust.trust_anchors = vec![coordinator_id.to_hex()];
+        let coordinator_transport =
+            IrohTransport::bind(&coordinator_config.transport.iroh, &coordinator_key)
+                .await
+                .unwrap();
+        let target_transport = IrohTransport::bind(&target_config.transport.iroh, &target_key)
+            .await
+            .unwrap();
+        let target_ticket = target_transport.ticket().unwrap().encode().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (coordinator_server, _coordinator_state) = start_test_protocol_server(
+            coordinator_key.clone(),
+            coordinator_config.clone(),
+            coordinator_transport.clone(),
+            &[target_id],
+            &[builtin::EXEC_PROBE],
+            Arc::new(EchoExecutor {
+                descriptor: descriptor(&coordinator_config, &coordinator_key),
+                calls: Mutex::new(Vec::new()),
+            }),
+            Duration::from_secs(10),
+        )
+        .await;
+        let (target_server, _target_state) = start_test_protocol_server(
+            target_key.clone(),
+            target_config.clone(),
+            target_transport.clone(),
+            &[coordinator_id],
+            &[builtin::EXEC_PROBE],
+            Arc::new(HangingExecutor {
+                descriptor: descriptor(&target_config, &target_key),
+                started: started.clone(),
+            }),
+            Duration::from_secs(10),
+        )
+        .await;
+        let client = IrohRemoteNodePort::new_with_transport(
+            coordinator_config,
+            coordinator_key.clone(),
+            coordinator_transport.clone(),
+        );
+        let target_peer = NodePeer {
+            host: "target".into(),
+            node_id: Some(target_id),
+            endpoint: Some(target_ticket),
+            expected_capabilities: Vec::new(),
+        };
+        let operation = tokio::spawn(async move {
+            client
+                .execute_capability(
+                    &target_peer,
+                    CapabilityRequest::new(
+                        NodeCapabilityId::parse(builtin::EXEC_PROBE).unwrap(),
+                        "target",
+                        json!({}),
+                    ),
+                    None,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), started.notified())
+            .await
+            .expect("operation must start on the target");
+        target_transport.close().await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(3), operation)
+            .await
+            .expect("dead peer must not hang the operation stream")
+            .unwrap();
+        assert!(
+            matches!(outcome, Err(NodError::Transport { .. })),
+            "dead peer must produce a transport error, got {outcome:?}"
+        );
+        target_server.shutdown().await;
+        coordinator_server.shutdown().await;
+        let _ = coordinator_transport.close().await;
     }
 
     #[tokio::test]

@@ -94,6 +94,17 @@ pub trait ConnectionPort: Send + Sync {
     /// Whether the connection is closed.
     fn is_closed(&self) -> bool;
 
+    /// Number of streams currently active on this connection in either
+    /// direction, when the transport tracks it.
+    ///
+    /// Servers use this for idle accounting so an open stream initiated by
+    /// the local side (for example a long-running operation request) keeps the
+    /// connection accept loop alive. Transports that cannot report it return
+    /// `0`.
+    fn active_streams(&self) -> usize {
+        0
+    }
+
     /// Authenticated peer node id, when the transport provides one.
     fn peer_identity(&self) -> Option<NodeId> {
         None

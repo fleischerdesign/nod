@@ -398,6 +398,10 @@ impl ConnectionPort for TlsFallbackConnection {
     fn is_closed(&self) -> bool {
         self.inner.is_closed()
     }
+
+    fn active_streams(&self) -> usize {
+        DEFAULT_TLS_MAX_STREAMS.saturating_sub(self.inner.stream_slots.available_permits())
+    }
 }
 
 /// One framed bidirectional stream over an HTTP/2 stream pair.

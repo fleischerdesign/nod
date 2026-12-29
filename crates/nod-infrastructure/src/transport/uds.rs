@@ -401,6 +401,14 @@ impl ConnectionPort for UdsConnection {
     fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::SeqCst)
     }
+
+    fn active_streams(&self) -> usize {
+        self.inner
+            .streams
+            .lock()
+            .map(|streams| streams.len())
+            .unwrap_or(0)
+    }
 }
 
 struct UdsStream {

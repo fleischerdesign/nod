@@ -1012,6 +1012,10 @@ impl IrohConnectionInner {
         self.closed.load(Ordering::SeqCst) || self.connection.close_reason().is_some()
     }
 
+    fn active_streams(&self) -> usize {
+        (self.max_streams as usize).saturating_sub(self.stream_slots.available_permits())
+    }
+
     fn close_sync(&self) {
         if self.closed.swap(true, Ordering::SeqCst) {
             return;
@@ -1111,6 +1115,10 @@ impl ConnectionPort for IrohConnection {
 
     fn is_closed(&self) -> bool {
         self.inner.is_closed()
+    }
+
+    fn active_streams(&self) -> usize {
+        self.inner.active_streams()
     }
 
     fn peer_identity(&self) -> Option<NodeId> {
