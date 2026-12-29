@@ -36,7 +36,7 @@ are not accepted.
 | `[defaults]` | optional `flake` and `policy` paths (relative to the config file directory) |
 | `[fleet]` | optional `description`, `build`, `rollout`, `health_checks`, `hooks` defaults |
 | `[hosts.<name>]` | optional `peer_endpoint`, `node_id`, `expected_capabilities`, `description`, `roles`, `tags`, `build`, `rollout`, `health_checks`, `hooks` |
-| `[integrations.<name>]` | required `command` (provider adapter executable); optional `settings`, `desired`, `apply`, `interval_secs`, `timeout_secs`, `order`, `env`, `env_files`, `policy`, `depends_on`; retired `[providers.<name>]` is rejected naming `integrations` |
+| `[integrations.<name>]` | required `command` (provider adapter executable); optional `settings`, `desired`, `apply`, `interval_secs`, `timeout_secs`, `order`, `env`, `env_files`, `policy`, `depends_on`, `failure_policy` (`abort` default or `continue`), `runs_on` (hostname placement); retired `[providers.<name>]` is rejected naming `integrations` |
 | `[secrets.backends.<id>]` | optional `detection_paths`, `secret_globs`, `check_command`, `rekey_command`, `env`, `settings` |
 | `[runtime]` | optional `flake`, `state_dir`, `log`, `json` |
 
@@ -188,7 +188,7 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[transport.tls_fallback]` | optional `enabled` (default false), `endpoint` (`https://...`, required when enabled), optional `server_name`, `trust_anchor` (CA file path), `timeout_secs` (>0) |
 | `[state]` | `root` (absolute, default `/var/lib/nod`), optional absolute `private_dir`, `shared_dir` |
 | `[policy]` | `trust_anchors` (unique 64-hex anchors permitted to sign platform policy layers); policy file paths are not node configuration |
-| `[integrations]` | optional `reconcile` (bool, default false): daemon integration reconciliation loop; old `providers.reconcile` is rejected |
+| `[integrations]` | optional `reconcile` (bool, default false): daemon integration reconciliation loop; `max_parallel` (default 2, range 1..=16): concurrent integration workers; old `providers.reconcile` is rejected |
 | `[providers]` | provider adapter plugin runners: optional `config_dir`, `enabled` entries `{name, command?, settings_file?, capabilities, capability_descriptors}` (unique names/capabilities/descriptors) |
 | `[gitops]` | optional coordinator/pull worker: `remote`/`branch` (`origin`/`main`), `flake_path` (absolute), `interval_secs` (>=15, default 60), `gate_interval_secs` (0 or >=5, default 15), `offline_backoff_secs` (>=1, default 60), `offline_backoff_max_secs` (>=backoff, default 1800), `gone_after_secs` (default 86400; 0 disables), `jitter_percent` (0..=50, default 10), normalized scope `targets`/`all`/`tag`/`role` (`targets=["all"]` → `all=true`; `all`+`targets` and mixed `"all"` rejected; `tag`/`role` alone valid), `strategy` (`all`\|`canary`\|`batch`, default `batch`), `batch_size` (>=1, default 1), `concurrency` (>=1, default 4), `fail_fast` (false), `auto_rollback` (true), `canary_hold_secs` (0), `require_canary_healthy` (false), `allow_downgrade` (false), `require_signature` (false), `last_hosts`, `build` (`[gitops.build]`), `pull` (`[gitops.pull]`). A scope or enabled pull requires `desired.gitops` in `[capabilities].enabled`; pull requires `[authority]`, Iroh/identity, `store.pull` and local action capabilities (artifacts are not required); an empty `[gitops]` is invalid. Detailed validation below. |
 | `[coordinator]` | optional `enabled`, `node_id` (required when enabled), `addresses`, `trust_anchor` |
@@ -276,7 +276,8 @@ GitOps/build/pull files and state:
 
 - `[integrations].reconcile` (bool, default false) runs integration
   reconciliation independently of GitOps (CLI `--reconcile-integrations`
-  overrides); it requires
+  overrides); `[integrations].max_parallel` bounds concurrent worker tasks
+  (default 2, range 1..=16); it requires
   a flake path for flake `nod` output or a `--config` file.
 - Coordinator rollout state: `<state>/shared/gitops-rollout.json` (`0660`,
   schema version 2, atomic); target private pull-permit state:
@@ -409,8 +410,11 @@ The separate fleet module (`nixosModules.fleet`) exposes
 `services.nod.integrations.<name>` with `provider` (a Nix package derivation
 resolved through `lib.getExe`, or a string path), `settings`, `desired`
 (inline document or path), `apply`, `interval`, `timeout`, `order`, `env`,
-`environmentFiles` (projected as `env_files`), `policy` and `dependsOn`
-(projected as `depends_on`; unknown names and cycles fail evaluation). The
+`environmentFiles` (projected as `env_files`), `policy`, `dependsOn`
+(projected as `depends_on`; unknown names, cycles, independent integrations
+with dependencies or being depended on, and backward phase edges fail
+evaluation), `failurePolicy` (projected as `failure_policy`) and `runsOn`
+(projected as `runs_on`, null schedules on every host). The
 `nod` output projects `integrations.<name>.command` and the module adds
 provider derivation packages to `nod-daemon`'s PATH and checks
 `environmentFiles` and file-backed `desired` paths in its `preStart`. The
@@ -429,7 +433,8 @@ retired `[providers.<name>]` / `providers` keys are rejected naming
 verification}` and `pull {enabled, actions}`), distributed builder config under
 `options.nod.node.build` (camelCase mirror of `[build]`; options and defaults
 listed in the distributed build subsection above), and integration loop
-reconciliation under `options.nod.node.integrations.reconcile`; the module appends
+reconciliation under `options.nod.node.integrations.reconcile` and
+`options.nod.node.integrations.maxParallel` (default 2, range 1..=16); the module appends
 `desired.gitops` to rendered node capabilities when `node.gitops` is set,
 appends `build.execute`/`store.serve`/`store.pull` when `node.build` is set and
 never puts GitOps sync/selection flags or `--reconcile-integrations` on the unit

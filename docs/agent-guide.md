@@ -84,8 +84,11 @@ rejected:
   `node_id`, `expected_capabilities`, `roles`, `tags`, build/rollout/
   health_checks/hooks; `[integrations.<name>]` declares an integration's
   provider adapter `command`, settings, desired state, apply, interval,
-  timeout, order, allowlisted `env`, `env_files`, deletion policy and
-  `depends_on`; the retired `[providers.<name>]` section is rejected with an
+  timeout, order, allowlisted `env`, `env_files`, deletion policy,
+  `depends_on` (phased dependencies only: independent integrations cannot
+  declare or be depended on, and a dependency cannot run in a later phase),
+  `failure_policy` (`abort` default or `continue`) and `runs_on` (hostname
+  placement); the retired `[providers.<name>]` section is rejected with an
   error naming `integrations`; `[secrets.backends.<id>]` declares secret
   backend descriptors; `[runtime]` accepts operational defaults. Legacy
   `nod.toml` and `[nod]` or SSH sections are not recognized.
@@ -104,7 +107,8 @@ rejected:
   `private_dir`/`shared_dir`); `[policy]` (`trust_anchors` pins
   platform-policy signers; policy file paths are not selected by node
   configuration); `[integrations]` (`reconcile` default false: the daemon
-  integration loop), `[providers]` (`config_dir`, `enabled` provider adapter
+  integration loop; `max_parallel` default 2, range 1..=16: concurrent
+  integration workers), `[providers]` (`config_dir`, `enabled` provider adapter
   plugin runners with `name`, `command`, `settings_file`, `capabilities`,
   `capability_descriptors`; the old `providers.reconcile` key is rejected);
   optional `[gitops]` (complete worker/build/pull
@@ -1563,6 +1567,12 @@ with comments/quotes, falling back to the core environment; missing declared
 names fail before spawn naming the variable, values never logged). Ownership
 records, rollback plans and locks are keyed by declaration name under
 `shared/integrations/` with legacy `shared/providers/` read/migration.
+`failure_policy` controls rollout-coupled node failures (`abort` fails the
+rollout, `continue` records the failure visibly and lets hosts proceed);
+`runs_on` limits daemon/sync scheduling to the named host; GitOps rollout
+plans carry sorted integration nodes and the daemon runs up to
+`[integrations].max_parallel` workers concurrently against the last verified
+revision snapshot (local digest `local:<sha256 prefix>` without GitOps).
 `provider.json` may also carry `secret_backends` descriptors and
 `capability_descriptors` for node capabilities.
 

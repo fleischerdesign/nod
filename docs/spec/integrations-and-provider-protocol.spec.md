@@ -39,13 +39,18 @@ Feature: Declared integrations are named and validated consistently
     And a statically named derive template colliding with another integration is rejected the same way
     And a `{member}` derive template is only checked after expansion
 
-  Scenario: dependsOn validates names and cycles
+  Scenario: dependsOn validates names, cycles and phase rules
     Given integration `a` dependsOn `missing`
     When declarations are loaded in Rust
     Then a configuration error names the unknown integration
     Given `a` dependsOn `b` and `b` dependsOn `a`
     Then the error reports a dependency cycle
     And the NixOS fleet module rejects unknown names and cycles at Nix eval
+    Given an independent integration declares dependsOn or is depended on
+    Then a configuration error names the independent integration
+    Given a before-hosts integration dependsOn an after-hosts integration
+    Then a configuration error rejects the backward phase edge
+    And same-phase dependencies and after-hosts depending on before-hosts are accepted
 
   Scenario: NixOS module wiring
     Given `services.nod.integrations.example.provider` is a provider package
@@ -54,11 +59,14 @@ Feature: Declared integrations are named and validated consistently
     And the provider package is appended to `nod-daemon`'s PATH via mkAfter
     And `environmentFiles` projects to `env_files`
     And `dependsOn` projects to `depends_on`
+    And `failurePolicy` projects to `failure_policy`
+    And `runsOn` projects to `runs_on`
     And missing environmentFiles and file-backed desired paths fail the unit preStart check
 
   Scenario: node-config integration loop is separate from adapter runners
     Given a node config with `[integrations] reconcile = true`
     Then the daemon integration loop is enabled
+    And `[integrations] max_parallel` defaults to 2 and validates 1..=16
     And `[providers]` still describes provider adapter plugin runners
     And `[providers] reconcile = true` is rejected as unknown
 ```
@@ -244,6 +252,58 @@ Feature: Provider child environments use allowlisted env_files values
     When integration plan, apply, rollback, adopt or check runs
     Then the provider child receives only its allowlisted values
     And the daemon's systemd EnvironmentFile is not required for those secrets
+```
+
+---
+
+## Feature: Integration rollout coupling, revision pinning and workers (Phase B1)
+
+```gherkin
+@integration @gitops @workers
+Feature: Integrations follow verified revisions and run concurrently
+
+  Scenario: declaration placement and rollout policy
+    Given integrations with failure_policy abort/continue and runs_on host names
+    Then daemon scheduling and sync rollout graphs include only matching hosts
+    And explicit one-shot CLI integration commands ignore runs_on
+    And declaration digests change with declared fields but exclude env values and env-file contents
+    And independent integrations are not rollout graph nodes
+
+  Scenario: revision pinning
+    Given a GitOps daemon with a persisted last_verified_rev
+    When the checkout is not at that revision at startup
+    Then no integration snapshot is scheduled until a verified rollout
+    When a sweep reports verified=true for a new revision and the checkout matches
+    Then the declaration snapshot is reloaded from flake_path and swapped atomically
+    When the checkout does not match the verified revision
+    Then the snapshot is not swapped and the load retries safely
+    And sync rollout before/after nodes always load declarations from the pinned source snapshot path
+
+  Scenario: rollout ordering and failure policies
+    Given before-hosts integration nodes with dependencies
+    When sync applies a rollout
+    Then before-hosts nodes run in topological order before any host activation
+    And an abort failure skips host activation and fails the rollout
+    And a continue failure is recorded visibly while hosts deploy
+    When hosts succeed
+    Then after-hosts nodes run in topological order
+    And apply=false nodes with planned changes fail with explicit detail
+    And dry-run previews mark nodes skipped without provider calls
+
+  Scenario: concurrent workers and lifecycle
+    Given [integrations] max_parallel = 2 and multiple declarations
+    When the daemon runs due integrations
+    Then at most two runs are active at once
+    And sweep, gate and reload can run concurrently with integration runs
+    And reload swaps the snapshot without cancelling in-flight runs
+    And pause stops new starts while in-flight runs finish
+    And drain/shutdown aborts runs within the bounded shutdown window and releases locks
+
+  Scenario: rollout state schema 3
+    Given a persisted rollout state schema 2 with no integrations
+    When it is loaded and saved
+    Then it loads with empty integration nodes and persists as schema 3
+    And a changed integration node or digest changes the plan hash and refuses stale resume
 ```
 
 ---

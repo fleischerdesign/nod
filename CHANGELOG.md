@@ -10,6 +10,42 @@ All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
 
 ## Unreleased
 
+### Integration rollout coupling and concurrent workers (Phase B1)
+
+- **Declarations**: integrations accept `failure_policy` (`abort` default,
+  `continue`) and `runs_on` host placement (TOML `failure_policy`/`runs_on`,
+  Nix `failurePolicy`/`runsOn`). `depends_on` validation now also rejects
+  independent integrations with or as dependencies and backward phase edges.
+  Node config `[integrations].max_parallel` (Nix `maxParallel`) defaults to 2
+  and is validated 1..=16.
+- **Daemon workers**: integration runs no longer occupy the single active
+  activity slot. A worker supervisor runs up to `max_parallel` integrations
+  concurrently (including multiple instances of one adapter) alongside sweeps,
+  gates and reloads; reload swaps snapshots atomically without cancelling
+  in-flight runs, pause stops new starts, and drain/shutdown abort tasks within
+  the bounded shutdown window and release locks. Snapshots carry revision,
+  running state, running-since and last plan hash; events carry revision and
+  plan hash.
+- **Revision pinning**: GitOps daemons load integration declarations only from
+  a checkout at the persisted verified revision and refresh the snapshot after
+  a verified rollout (retrying safely until the checkout matches). Sync rollout
+  nodes load declarations from the pinned source snapshot path at the rollout
+  revision. Without GitOps the snapshot revision is a deterministic
+  `local:<sha256 prefix>` declaration/desired digest. Rollback plans record the
+  revision, and shared integration runs record revision and plan hash in audit
+  and status.
+- **Rollout coupling**: deterministic sorted before/after-host integration
+  nodes (declaration digests exclude secret values and env-file contents) are
+  included in GitOps plans and hashes, while independent integrations stay off
+  the graph. Before-hosts nodes run topologically before host deployment;
+  after-hosts nodes run after host success; `abort` failures stop/fail the
+  rollout and `continue` failures remain visible. `apply=false` nodes fail if
+  changes are planned. Rollout state schema bumps to 3 with per-node states
+  (pending/running/succeeded/failed/skipped/rolled_back), phase, revision, plan
+  hash, policy, detail, timestamps and counts; schema 2 loads with defaults
+  and persists as 3. Dry-run previews mark nodes skipped without provider
+  calls. `nod sync status` and daemon status include integration node states.
+
 ### Breaking changes — Integrations and Provider Protocol v2 (ADR-088)
 
 - **Integration and provider terminology**: the declared fleet instance is now
