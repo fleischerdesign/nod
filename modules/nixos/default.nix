@@ -383,8 +383,10 @@ let
     policy = {
       trust_anchors = node.policy.trustAnchors;
     };
+    integrations = {
+      reconcile = node.integrations.reconcile;
+    };
     providers = {
-      reconcile = node.providers.reconcile;
       config_dir = node.providers.configDir;
       enabled = map (provider: {
         name = provider.name;
@@ -1005,10 +1007,10 @@ in
       default = { };
       description = ''
         Node runtime daemon service and process options. GitOps worker
-        configuration lives under `options.nod.node.gitops`; provider loop
-        reconciliation under `options.nod.node.providers.reconcile`. Endpoint
-        metadata (`enable`, `socket`) is also emitted in `config.nod.daemon`
-        for fleet inventory queries.
+        configuration lives under `options.nod.node.gitops`; integration loop
+        reconciliation under `options.nod.node.integrations.reconcile`.
+        Endpoint metadata (`enable`, `socket`) is also emitted in
+        `config.nod.daemon` for fleet inventory queries.
       '';
     };
 
@@ -2686,22 +2688,35 @@ in
               Policy trust anchors.
             '';
           };
-          providers = lib.mkOption {
+          integrations = lib.mkOption {
             type = lib.types.submodule {
               options = {
                 reconcile = lib.mkOption {
                   type = lib.types.bool;
                   default = false;
                   description = ''
-                    Reconcile provider declarations in the daemon loop,
+                    Reconcile declared integrations in the daemon loop,
                     independently of the GitOps worker.
                   '';
                 };
+              };
+            };
+            default = { };
+            description = ''
+              Integration reconciliation loop configuration. Declared
+              integrations live under `services.nod.integrations`; provider
+              adapter plugin runners live under `node.providers`.
+            '';
+          };
+          providers = lib.mkOption {
+            type = lib.types.submodule {
+              options = {
                 configDir = lib.mkOption {
                   type = lib.types.nullOr lib.types.str;
                   default = null;
                   description = ''
-                    Directory holding provider manifests/configurations.
+                    Directory holding provider adapter plugin manifests and
+                    configurations.
                   '';
                 };
                 enabled = lib.mkOption {
@@ -2711,28 +2726,28 @@ in
                         name = lib.mkOption {
                           type = lib.types.str;
                           description = ''
-                            Provider name.
+                            Provider adapter plugin name.
                           '';
                         };
                         command = lib.mkOption {
                           type = lib.types.nullOr lib.types.str;
                           default = null;
                           description = ''
-                            Provider executable path.
+                            Provider adapter executable path.
                           '';
                         };
                         settingsFile = lib.mkOption {
                           type = lib.types.nullOr lib.types.str;
                           default = null;
                           description = ''
-                            Provider settings file path.
+                            Provider adapter settings file path.
                           '';
                         };
                         capabilities = lib.mkOption {
                           type = lib.types.listOf capabilityIdType;
                           default = [ ];
                           description = ''
-                            Capabilities this provider offers.
+                            Capabilities this provider adapter plugin offers.
                           '';
                         };
                       };
@@ -2740,14 +2755,15 @@ in
                   );
                   default = [ ];
                   description = ''
-                    Explicitly enabled provider runners.
+                    Explicitly enabled provider adapter plugin runners.
                   '';
                 };
               };
             };
             default = { };
             description = ''
-              Provider runner configuration.
+              Provider adapter plugin runner configuration (node capability
+              plugins, not declared fleet integrations).
             '';
           };
           build = lib.mkOption {
@@ -3385,8 +3401,8 @@ in
         message = "options.nod.node.gitops.pull.enabled requires options.nod.node.authority";
       }
       {
-        assertion = !node.providers.reconcile || cfg.flakePath != null || cfg.configFile != null;
-        message = "options.nod.node.providers.reconcile requires options.nod.daemon.flakePath or options.nod.daemon.configFile";
+        assertion = !node.integrations.reconcile || cfg.flakePath != null || cfg.configFile != null;
+        message = "options.nod.node.integrations.reconcile requires options.nod.daemon.flakePath or options.nod.daemon.configFile";
       }
       {
         assertion = !node.cache.peer.enabled || node.cache.peer.namespaces != [ ];

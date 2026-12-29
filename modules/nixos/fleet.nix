@@ -5,10 +5,11 @@
 # the flake output `nod = config.services.nod.fleet` is what the daemon reads,
 # either as a value (this module) or from a `.nod.toml` file (other users).
 #
-# The option names are the Nix names (`interval`, `maxDeletions`); `fleet`
-# projects them onto the protocol names (`interval_secs`, `max_deletions`) in
-# exactly one place. Nothing here knows a provider, a kind or a fleet.
-{ config, lib, ... }:
+# An integration is the user-facing declared instance (provider adapter +
+# settings + desired state + policy + schedule/credentials). The option names
+# are the Nix names (`interval`, `maxDeletions`); `fleet` projects them onto the
+# protocol names (`interval_secs`, `max_deletions`) in exactly one place.
+{ config, lib, options, ... }:
 let
   cfg = config.services.nod;
 
@@ -89,11 +90,14 @@ let
     };
   };
 
-  provider = lib.types.submodule {
+  integration = lib.types.submodule {
     options = {
-      command = lib.mkOption {
-        type = lib.types.str;
-        description = "Provider executable.";
+      provider = lib.mkOption {
+        type = lib.types.either lib.types.package (lib.types.either lib.types.str lib.types.path);
+        description = ''
+          Provider adapter package derivation or executable path. A package is
+          resolved with `lib.getExe` and added to `nod-daemon`'s PATH.
+        '';
       };
       settings = lib.mkOption {
         type = lib.types.attrs;
@@ -133,12 +137,20 @@ let
           "independent"
         ];
         default = "independent";
-        description = "Where the provider runs relative to the host sweep.";
+        description = "Where the integration runs relative to the host sweep.";
       };
       env = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "Environment variable names the provider inherits.";
+        description = "Environment variable names the provider adapter receives.";
+      };
+      environmentFiles = lib.mkOption {
+        type = lib.types.listOf (lib.types.either lib.types.path lib.types.str);
+        default = [ ];
+        description = ''
+          Environment files holding KEY=VALUE secrets for the names in `env`.
+          The daemon reads them for the provider child and validates they exist.
+        '';
       };
       policy = lib.mkOption {
         type = lib.types.submodule {
@@ -156,7 +168,12 @@ let
           };
         };
         default = { };
-        description = "What the core allows this provider's runs to delete.";
+        description = "What the core allows this integration's runs to delete.";
+      };
+      dependsOn = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Other integration names that must reconcile before this one.";
       };
     };
   };
@@ -166,6 +183,56 @@ let
   projectDesired =
     desired:
     if builtins.isAttrs desired && (desired ? resources) then desired else toString desired;
+
+  providerCommand =
+    provider:
+    if lib.isDerivation provider then lib.getExe provider else toString provider;
+
+  dependencyErrors =
+    integrations:
+    let
+      names = builtins.attrNames integrations;
+      unknown = lib.concatMap (
+        name:
+        map (dep: "integration `${name}` depends on unknown integration `${dep}`") (
+          builtins.filter (dep: !(builtins.elem dep names)) integrations.${name}.dependsOn
+        )
+      ) names;
+      reaches =
+        start: current: visited:
+        let deps = integrations.${current}.dependsOn;
+        in builtins.any (
+          dep: dep == start || (!(builtins.elem dep visited) && reaches start dep (visited ++ [ dep ]))
+        ) deps;
+      cycles =
+        if unknown != [ ] then
+          [ ]
+        else
+          map (name: "integration dependency cycle involving `${name}`") (
+            builtins.filter (name: reaches name name [ name ]) names
+          );
+    in
+    unknown ++ cycles;
+
+  pathChecks = lib.concatStringsSep "\n" (
+    lib.mapAttrsToList (
+      _name: entry:
+      let
+        desiredPath =
+          if builtins.isAttrs entry.desired && (entry.desired ? resources) then null
+          else toString entry.desired;
+        paths = lib.filter (path: path != null) ([ desiredPath ] ++ map toString entry.environmentFiles);
+      in
+      lib.concatMapStringsSep "\n" (
+        path:
+        "test -e ${lib.escapeShellArg path} || { echo ${lib.escapeShellArg "nod-daemon: missing file ${path}"} >&2; exit 1; }"
+      ) paths
+    ) cfg.integrations
+  );
+
+  providerPackages = lib.filter lib.isDerivation (
+    lib.mapAttrsToList (_name: entry: entry.provider) cfg.integrations
+  );
 in
 {
   options.services.nod = {
@@ -175,10 +242,10 @@ in
       description = "Schema version of the fleet output.";
     };
 
-    providers = lib.mkOption {
-      type = lib.types.attrsOf provider;
+    integrations = lib.mkOption {
+      type = lib.types.attrsOf integration;
       default = { };
-      description = "Providers the reconciler manages, by name.";
+      description = "Integrations the reconciler manages, by name.";
     };
 
     fleet = lib.mkOption {
@@ -189,20 +256,44 @@ in
         `nod = config.services.nod.fleet`; the Nix option names are mapped to the
         protocol names here, and nowhere else.
       '';
-      default = {
-        inherit (cfg) schema;
-        providers = lib.mapAttrs (_: entry: {
-          inherit (entry) command settings apply env;
-          desired = projectDesired entry.desired;
-          interval_secs = entry.interval;
-          timeout_secs = entry.timeout;
-          inherit (entry) order;
-          policy = {
-            inherit (entry.policy) protect;
-            max_deletions = entry.policy.maxDeletions;
+      default =
+        let
+          errors = dependencyErrors cfg.integrations;
+        in
+        if errors != [ ] then
+          throw "nod fleet declaration error: ${lib.concatStringsSep "; " errors}"
+        else
+          {
+            inherit (cfg) schema;
+            integrations = lib.mapAttrs (_: entry: {
+              command = providerCommand entry.provider;
+              inherit (entry) settings apply env;
+              desired = projectDesired entry.desired;
+              env_files = map toString entry.environmentFiles;
+              depends_on = entry.dependsOn;
+              interval_secs = entry.interval;
+              timeout_secs = entry.timeout;
+              inherit (entry) order;
+              policy = {
+                inherit (entry.policy) protect;
+                max_deletions = entry.policy.maxDeletions;
+              };
+            }) cfg.integrations;
           };
-        }) cfg.providers;
-      };
     };
   };
+
+  config =
+    lib.optionalAttrs (options ? assertions) {
+      assertions = map (message: {
+        assertion = false;
+        message = message;
+      }) (dependencyErrors cfg.integrations);
+    }
+    // lib.optionalAttrs (options ? systemd) {
+      systemd.services."nod-daemon" = lib.mkIf (config.nod.daemon.enable or false) {
+        path = lib.mkAfter providerPackages;
+        preStart = lib.mkAfter pathChecks;
+      };
+    };
 }
