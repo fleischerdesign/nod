@@ -250,6 +250,7 @@ Hexagonal architecture in workspace crates:
 - [Changelog](CHANGELOG.md) — release history and migration notes (including the 6.0.0 store-path breaking changes and 6.0.1/6.0.2/6.0.3/6.0.4 fixes)
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
+- [Nix augmentation architecture and planning](docs/architecture/nix-augmentation.md) — proposed planning only (not implemented): vision and eight proposed direction specs
 - [Core store-path distribution operations guide](docs/operations/store-distribution.md) and [spec](docs/spec/store-path-distribution.spec.md)
 - [Self-hosted cache operations guide](docs/operations/cache.md)
 - [Cache comparison and limits](docs/architecture/cache-positioning.md)

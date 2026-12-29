@@ -456,3 +456,23 @@
   operations guide, benchmark), distributed build specs/ADRs 080–083, D0 spike
   and D4 benchmark baseline are listed in [README.md](../../README.md),
   [overview.md](overview.md) and [verification-matrix.md](../verification-matrix.md).
+
+### Proposed Nix-augmentation directions (planning only, not committed)
+
+The [Nix augmentation architecture and planning](nix-augmentation.md) document
+(Status: Proposed — planning only; no implementation claimed, 2026-12-29)
+captures the long-term vision of `nod` as a distributed, trusted
+operations/augmentation layer for Nix/NixOS and a backlog of eight proposed
+directions. None of these are active work, committed roadmap items or
+implementation claims; existing status and limits above are unchanged. Each
+direction links its alignment with implemented capabilities, guardrails,
+proposed phases/proof and open decisions:
+
+- [Supply-chain provenance](../spec/supply-chain-provenance.spec.md)
+- [Agent-native Nix operations](../spec/agent-operations.spec.md)
+- [Store over Iroh and remote environments](../spec/store-over-iroh-and-remote-environments.spec.md)
+- [Attested secrets and workload identity](../spec/attested-secrets-workload-identity.spec.md)
+- [Generation checkpoints and disaster recovery](../spec/generation-checkpoints-disaster-recovery.spec.md)
+- [Nix SBOM and impact analysis](../spec/nix-sbom-and-impact-analysis.spec.md)
+- [Elastic federated builders](../spec/elastic-federated-builders.spec.md)
+- [Nix evolution adoption](../spec/nix-evolution-adoption.spec.md)
