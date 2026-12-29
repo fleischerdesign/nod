@@ -19,7 +19,7 @@ nix profile install github:fleischerdesign/nod#default
 nix build github:fleischerdesign/nod#default
 ```
 
-Releases are tagged `v6.x`; `v6.0.4` is the current release and `v4.0.0` is the first public tagged release (see [CHANGELOG.md](CHANGELOG.md)). From a checkout, `nix build .#default` builds `result/bin/nod` and `nix develop` enters the development shell with the verification toolchain.
+Releases are tagged `v7.x`; `v7.0.0` is the current release and `v4.0.0` is the first public tagged release (see [CHANGELOG.md](CHANGELOG.md)). 7.0.0 is a breaking integration release: `services.nod.integrations` replaces `services.nod.providers`, `.nod.toml`/flake `nod` output use `integrations`, provider protocol v2 replaces `capabilities` with `kinds`, and integration state/locks/plans are keyed by integration name with legacy state migration (ADR-088/089). From a checkout, `nix build .#default` builds `result/bin/nod` and `nix develop` enters the development shell with the verification toolchain.
 
 Provider packages are separate flake package outputs: `nod-provider-http`, `nod-provider-cloudflare`, `nod-provider-authentik` and `nod-provider-example` (for example, `nix build github:fleischerdesign/nod#nod-provider-http`). No binary cache, hosted service or cloud account is required.
 
@@ -165,12 +165,27 @@ nix flake check
 
 `nix build .#default` builds the release `nod` binary with `doCheck = false`
 (the full test suite runs through `cargo test --no-fail-fast --offline`; the
-package avoids recompiling every test binary in the Nix sandbox). At the 6.0.4
-release commit (2026-12-28) the full gate recorded 1682 passed, 0 failed,
-14 ignored (5 ignored release benchmarks pass separately); `nix build .#default
---no-link --print-out-paths` produced `...-nod-6.0.4` (`bin/nod --version`
-reports `nod 6.0.4`) and `nix flake check --offline -L` passed all 15 checks
-(`providers`, `module-eval` and 13 VMs). The 6.0.4 patch fixes the issues
+package avoids recompiling every test binary in the Nix sandbox). At the 7.0.0
+release commit (2026-12-29, product code matching `7a1114c`, versions/docs
+changed) the full gate recorded 1774 passed, 0 failed, 14 ignored (5 ignored
+release benchmarks pass separately); `nix build .#default --no-link
+--print-out-paths` produced `...-nod-7.0.0` (`bin/nod --version` reports
+`nod 7.0.0`). All 15 flake checks (`providers`, `module-eval` and 13 VMs) were
+built and passed individually at `7a1114c`; `module-eval` and `providers` were
+rebuilt and passed at the 7.0.0 release commit, while the 13 VM checks were
+not rerun there. A single-process `nix flake check` was not run on `mob-nb-01`
+(it exceeds the host's 10 GiB cap and was OOM-killed), so no full
+single-process `nix flake check` pass is claimed for 7.0.0. The 7.0.0 release
+is the breaking Integration + Provider protocol v2 release: `services.nod.integrations`
+replaces `services.nod.providers`, `.nod.toml` and flake `nod` output use
+`integrations`, provider protocol v2 uses `kinds` descriptors with strict
+manifest/handshake checks and desired-state validation, integration state,
+locks and plans are keyed by integration name (legacy `shared/providers/`
+read/migrated), GitOps rollout/sync state is schema 3 with integration nodes
+and verified-history `nod sync rollback`, and daemon integration workers run
+concurrently up to `[integrations].max_parallel` with rollout coupling,
+auto-rollback and `runsOn` single-writer placement (ADR-088/089). The 6.0.4
+patch fixes the issues
 surfaced by the real 6.0.3 rollout (ADR-087): `store.pull` forwards bounded
 progress via `OperationProgress` and Iroh derives a default keepalive from the
 idle timeout when unset (explicit override wins); SIGTERM/SIGINT performs a
@@ -249,7 +264,7 @@ Hexagonal architecture in workspace crates:
 
 ## Documentation
 
-- [Changelog](CHANGELOG.md) — release history and migration notes (including the 6.0.0 store-path breaking changes and 6.0.1/6.0.2/6.0.3/6.0.4 fixes)
+- [Changelog](CHANGELOG.md) — release history and migration notes (including the 6.0.0 store-path breaking changes, 6.0.1/6.0.2/6.0.3/6.0.4 fixes and the 7.0.0 integration/provider protocol v2 breaking changes)
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
 - [Nix augmentation architecture and planning](docs/architecture/nix-augmentation.md) — proposed planning only (not implemented): vision and proposed direction specs

@@ -1,16 +1,37 @@
 # Changelog
 
-All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
-`v6.0.4` is the current release and `v4.0.0` is the first public tagged release.
+All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
+`v7.0.0` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (Unreleased):** 60 catalog operations, 59 MCP
+> **Current machine surface (7.0.0):** 60 catalog operations, 59 MCP
 > tools, 30 read-only tools, 18 streaming operations. Release 6.0.4 had 58
 > catalog operations, 57 MCP tools and 29 read-only tools; counts cited in
 > older release sections below are historical for those releases.
 
-## Unreleased
+## 7.0.0 — 2026-12-29
 
-### Revision-convergent integration rollback and sync rollback (Phase B2, ADR-089)
+Breaking release introducing the **Integration + Provider protocol v2** machine
+and configuration surface ([ADR-088](docs/adr/088-integrations-and-provider-protocol-v2.md))
+with rollout-coupled concurrent integration workers and revision-convergent
+rollback ([ADR-089](docs/adr/089-integration-rollout-workers-and-revision-convergent-rollback.md)).
+`services.nod.integrations` replaces `services.nod.providers`; `.nod.toml` and
+the flake `nod` output use `integrations` and reject legacy `providers` keys
+with an error naming `integrations`; node config separates
+`[integrations] reconcile` from provider adapter runners (`[providers]`).
+Provider protocol v2 (`PROTOCOL_VERSION = 2`) replaces `capabilities` with
+`kinds` descriptors carrying attribute schemas and requires strict
+manifest/handshake equality, kind-aware apply results and expected-state
+conflict checks. Identity, ownership, rollback plans, locks and state are
+keyed by integration name under `shared/integrations/` (legacy
+`shared/providers/` is read and migrated on save), so existing plan/apply/
+rollback approval hashes change and old plan state must be regenerated.
+GitOps rollout state is schema 3 with integration node states, sync state is
+schema 3 with bounded verified history (`nod sync rollback`), and the machine
+surface is 60 catalog operations (59 MCP tools, 30 read-only, 18 streaming):
+`provider_*` became `integration_*`, and `integration_check` and
+`sync_rollback` were added. See ADR-088/089 and the detailed subsections below.
+
+### Revision-convergent integration rollback and sync rollback (Phase B2, [ADR-089](docs/adr/089-integration-rollout-workers-and-revision-convergent-rollback.md))
 
 - **Verified declaration history**: successful verified applied integration
   runs record bounded per-integration history at
@@ -55,7 +76,7 @@ All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
   tools, 30 read-only, 18 streaming); schema snapshots regenerated. State
   layout docs, ADR-088 §7 and ADR-089 updated.
 
-### Integration rollout coupling and concurrent workers (Phase B1)
+### Integration rollout coupling and concurrent workers (Phase B1, [ADR-089](docs/adr/089-integration-rollout-workers-and-revision-convergent-rollback.md))
 
 - **Declarations**: integrations accept `failure_policy` (`abort` default,
   `continue`) and `runs_on` host placement (TOML `failure_policy`/`runs_on`,
@@ -91,7 +112,7 @@ All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
   and persists as 3. Dry-run previews mark nodes skipped without provider
   calls. `nod sync status` and daemon status include integration node states.
 
-### Breaking changes — Integrations and Provider Protocol v2 (ADR-088)
+### Breaking changes — Integrations and Provider Protocol v2 ([ADR-088](docs/adr/088-integrations-and-provider-protocol-v2.md))
 
 - **Integration and provider terminology**: the declared fleet instance is now
   an **integration**; **provider** means the executable adapter/plugin.
@@ -132,6 +153,34 @@ All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
   missing declared variables fail before spawn naming the variable, and values
   are never logged. Existing plan/apply/rollback approval hashes change because
   the plan digest is integration-named.
+
+### Verification
+
+Verified at the 7.0.0 release commit (2026-12-29) on Linux x86_64 (`mob-nb-01`);
+the release commit changes package versions and release documentation, with
+product code matching `7a1114c`:
+
+- `nix develop --offline --command cargo fmt --all -- --check` — passed.
+- `nix develop --offline --command cargo clippy --offline --workspace --all-targets -- -D warnings` — passed.
+- Full workspace tests isolated in a mount namespace masking `/etc/nod` and
+  `/var/lib/nod` with capabilities dropped
+  (`cargo test --workspace --offline --no-fail-fast`) — **1774 passed,
+  0 failed, 14 ignored**.
+- `cargo test --offline --test schema_snapshots` — 2 passed against committed
+  files with no diff (main and protocol suites).
+- `git diff --check` — passed.
+- `nix build --offline --no-link --print-out-paths .#default` — produced
+  `...-nod-7.0.0`; `bin/nod --version` reports `nod 7.0.0`.
+- `.#checks.x86_64-linux.module-eval` and `.#checks.x86_64-linux.providers`
+  built and passed at the 7.0.0 release commit. All 15 flake checks
+  (`providers`, `module-eval` and 13 offline NixOS VM checks) were built and
+  passed individually at `7a1114c` (same product code); the 13 VM checks were
+  not rerun at the release commit. A single-process `nix flake check` was not
+  run on `mob-nb-01`: it exceeds the host's 10 GiB memory cap and was
+  OOM-killed, so no full single-process `nix flake check` pass is claimed for
+  7.0.0.
+
+Logs: `/tmp/opencode/release-7.0.0-{fmt,clippy,workspace-tests,schema-snapshots,diff-check,nix-build-default,module-eval,providers}.log`.
 
 ## 6.0.4 — 2026-12-28
 

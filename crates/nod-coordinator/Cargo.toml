@@ -1,6 +1,6 @@
 [package]
 name = "nod-coordinator"
-version = "6.0.4"
+version = "7.0.0"
 edition = "2021"
 description = "nod coordinator worker library: node registry, desired-state queue, leases and fleet routing over node transports"
 license = "MIT OR Apache-2.0"

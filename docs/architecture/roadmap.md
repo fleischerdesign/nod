@@ -1,25 +1,25 @@
 # nod — Architecture Roadmap
 
-> **Status:** Current — implemented `nod` v6 capabilities: I1–I10 engineering,
+> **Status:** Current — implemented `nod` v7 capabilities: I1–I10 engineering,
 > local security hardening (H1–H6), the Iroh-only transport migration, the
 > complete self-hosted namespace cache/peer mesh, GitOps 2.0 (ADRs 075–079),
 > Distributed Build D0–D4 (ADRs 080–083), core store-path distribution
 > (ADR-084), restart-safe activation/rollback, journal recovery and stale
 > rollout recovery (ADR-085), retryable failed `store.pull` journal records
-> under the same idempotency key (ADR-086), and bounded service shutdown,
+> under the same idempotency key (ADR-086), bounded service shutdown,
 > persistent activation records, pull progress/default keepalive and resumed
-> health/rollout reconciliation (ADR-087), with documentation synchronized on
-> `develop` and 6.0.4 release/migration notes in `CHANGELOG.md`. Historical
+> health/rollout reconciliation (ADR-087), and the Integration + Provider
+> protocol v2 surface with rollout-coupled concurrent integration workers and
+> revision-convergent rollback (ADR-088/089), with documentation synchronized
+> on `develop` and 7.0.0 release/migration notes in `CHANGELOG.md`. Historical
 > SSH/agentless entries in older ADRs/specs are annotated as superseded.
 >
-> **Next:** `nod` 6.0.4 is released (2026-12-28), including the fixes from the
-> real 6.0.3 rollout (ADRs 086/087) after the 6.0.4 release-commit full gate
-> (see `docs/verification-matrix.md`).
-> Nixfiles migration to the current
-> `nod.node.gitops`/runtime-only/worker module options is in progress as a
-> consumer follow-up outside this repository; next features (F5→F9) remain
-> planned and not started. Nothing beyond the completed capabilities below is
-> claimed.
+> **Next:** `nod` 7.0.0 is released (2026-12-29), a breaking integration
+> release (ADR-088/089) after the 7.0.0 release-commit gate (see
+> `docs/verification-matrix.md`). Nixfiles migration to
+> `services.nod.integrations` with single-writer Authentik is prepared in the
+> consumer repository with this release; next features (F5→F9) remain planned
+> and not started. Nothing beyond the completed capabilities below is claimed.
 
 ## Implemented capabilities
 
@@ -338,8 +338,12 @@
   rollout/build-through/fleet flows, policy/approvals/agent auth/audit and
   no-SSH package checks. The optional >8 GiB `vm-store-path-heavy` check is
   under `legacyPackages.<system>` and excluded from the default gate.
-  Last recorded full gate at the 6.0.4 release commit (2026-12-28):
-  1682 passed, 0 failed, 14 ignored; the earlier 6.0.3 release gate
+  Last recorded full gate at the 7.0.0 release commit (2026-12-29):
+  1774 passed, 0 failed, 14 ignored; all 15 flake checks were built and passed
+  individually at `7a1114c` (`module-eval` and `providers` rebuilt at the
+  release commit; single-process `nix flake check` OOMed under the host's
+  10 GiB cap and is not claimed); the earlier 6.0.4 release gate
+  (1682 passed, 0 failed, 14 ignored), 6.0.3 release gate
   (1673 passed, 0 failed, 14 ignored), 6.0.2 release gate
   (1667 passed, 0 failed, 14 ignored), 6.0.1 release gate (1644 passed, 0
   failed, 14 ignored), 6.0.0 release gate (1640 passed, 0 failed, 14
@@ -360,40 +364,47 @@
   `docs/performance/cache-benchmark.md` and
   `docs/performance/distributed-build-benchmark.md` (plus D0 spike in
   `docs/performance/distributed-build-d0-spike.md`).
-- Documentation handoff: ADRs 058–087, authoritative subsystem specs
-  (including store-path distribution, cache engine/tiers/trust specs, four
-  GitOps 2.0 specs, distributed build core, adapter contract, GitOps
-  integration, RebuildVerify and federation specs),
-  `docs/reference/configuration.md`, core store-path distribution and
+- Documentation handoff: ADRs 058–089, authoritative subsystem specs
+  (including store-path distribution, integrations/provider protocol v2,
+  cache engine/tiers/trust specs, four GitOps 2.0 specs, distributed build
+  core, adapter contract, GitOps integration, RebuildVerify and federation
+  specs), `docs/reference/configuration.md`, core store-path distribution and
   self-hosted cache operations guides, cache positioning/limits, GitOps 2.0
-  and distributed build release notes plus 6.0.0 store-path migration and
-  6.0.1/6.0.2/6.0.3/6.0.4 fix notes in `CHANGELOG.md`, updated
-  README/architecture/agent guide and verification matrix.
+  and distributed build release notes plus 6.0.0 store-path migration,
+  6.0.1/6.0.2/6.0.3/6.0.4 fix notes and 7.0.0 integration/provider protocol
+  v2 migration notes in `CHANGELOG.md`, updated README/architecture/agent
+  guide and verification matrix.
 
 ## Deferred / future roadmap
 
-- **Current release status**: `nod` 6.0.4 (2026-12-28) includes the 6.0.0
-  core store-path distribution (`store-path-v1`, ADR-084) together with GitOps
-  2.0 and Distributed Build D0–D4 plus the 6.0.1 local closure
-  deriver-provenance fix, the 6.0.2 store-path busy backoff/requeue,
-  restart-safe activation/rollback with durable records and journal recovery,
-  remote activation reconciliation and stale terminal rollout supersession
-  fixes (ADR-085), the 6.0.3 failed `store.pull` journal retry fix (ADR-086),
-  and the 6.0.4 real-rollout fixes: pull progress/default keepalive, bounded
-  service shutdown without self-activation deadlock, persistent `/run/nod`
-  activation records, fresh resumed/idempotent health probes and resumed
-  rollout host/verified-marker reconciliation (ADR-087). It includes the 5.0.1
-  zstd packaging fix, the 5.0.2
+- **Current release status**: `nod` 7.0.0 (2026-12-29) is the breaking
+  Integration + Provider protocol v2 release (ADR-088/089): integration
+  declarations (`services.nod.integrations`/`integrations`), provider protocol
+  v2 (`kinds` descriptors with attribute schemas, strict manifest/handshake
+  equality, desired validation and expected-state conflicts), integration-name
+  keyed state/locks/plans with legacy `shared/providers/` migration, rollout-
+  coupled concurrent integration workers, `runsOn` single-writer placement,
+  revision history with `nod integration rollback`, rollout auto-rollback,
+  schema-3 rollout/sync state and `nod sync rollback`. It includes the 7.0.0
+  machine surface (60 catalog operations, 59 MCP tools, 30 read-only, 18
+  streaming) and all earlier 6.x capabilities: the 6.0.0 core store-path
+  distribution (`store-path-v1`, ADR-084) together with GitOps 2.0 and
+  Distributed Build D0–D4 plus the 6.0.1 local closure deriver-provenance fix,
+  the 6.0.2 store-path busy backoff/requeue, restart-safe activation/rollback
+  with durable records and journal recovery, remote activation reconciliation
+  and stale terminal rollout supersession fixes (ADR-085), the 6.0.3 failed
+  `store.pull` journal retry fix (ADR-086), the 6.0.4 real-rollout fixes (pull
+  progress/default keepalive, bounded service shutdown without self-activation
+  deadlock, persistent `/run/nod` activation records, fresh
+  resumed/idempotent health probes and resumed rollout host/verified-marker
+  reconciliation, ADR-087), the 5.0.1 zstd packaging fix, the 5.0.2
   NixOS-module metadata deserialization fix, the 5.0.3 CppNix/Lix
   source-snapshot materialization fix and the 6.0.0 store-path
-  protocol/config/CLI/state breaking changes. Nixfiles
-  migration to the current `nod.node.gitops`/runtime-only/worker module options
-  is in progress as a consumer follow-up outside this repository; next features
-  (F5→F9) remain planned and not started. Do not treat the items below as
-  committed work.
-- **GitOps 2.0 follow-ups**: consuming Nixfiles migration to
-  `nod.node.gitops` and runtime-only/worker module options is in progress as a
-  consumer follow-up outside this repository. Multi-writer consensus/leader
+  protocol/config/CLI/state breaking changes. Nixfiles migration to
+  `services.nod.integrations` with single-writer Authentik is prepared in the
+  consumer repository with this release; next features (F5→F9) remain planned
+  and not started. Do not treat the items below as committed work.
+- **GitOps 2.0 follow-ups**: Multi-writer consensus/leader
   election and shared rollout authority remain explicitly out of scope; a
   closure's derivation DAG can now
   be distributed across builders via Distributed Build, while one atomic step

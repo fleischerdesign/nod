@@ -1,7 +1,7 @@
 # nod — Architecture Overview
 
-> **Status:** Current — describes the hexagonal architecture of `nod` v6 with
-> the unified node runtime and optional GitOps/provider/pull/build workers,
+> **Status:** Current — describes the hexagonal architecture of `nod` v7 with
+> the unified node runtime and optional GitOps/integration/pull/build workers,
 > capability catalog, Iroh-only node transport, signed audit/policy/authority
 > foundation, coordinator worker library, the completed I10 self-hosted
 > namespace cache/peer mesh (ADRs 072–074), GitOps 2.0 (ADRs 075–079), the
@@ -9,9 +9,11 @@
 > store-path distribution (`store-path-v1`, ADR-084) shared with cache, GitOps
 > and build, restart-safe activation/rollback, journal recovery and stale
 > rollout supersession (ADR-085), retryable failed `store.pull` journal
-> records under the same idempotency key (ADR-086), and bounded service
-> shutdown, persistent activation records, pull progress/default keepalive and
-> resumed health/rollout reconciliation (ADR-087).
+> records under the same idempotency key (ADR-086), bounded service shutdown,
+> persistent activation records, pull progress/default keepalive and resumed
+> health/rollout reconciliation (ADR-087), and the Integration + Provider
+> protocol v2 surface with rollout-coupled concurrent integration workers and
+> revision-convergent rollback (ADR-088/089).
 
 ## Purpose
 
@@ -25,7 +27,7 @@ and reports fleet state. Domain and application logic stay independent of Nix
 CLI calls, storage, the Iroh/TLS transport, the local daemon and presentation
 adapters. There is no SSH transport, agentless execute path or SaaS product
 logic in the core: every managed machine runs the same node runtime (with
-GitOps/provider/pull/build workers optional), and multi-tenant control plane
+GitOps/integration/pull/build workers optional), and multi-tenant control plane
 services remain a separate future consumer of generic ports.
 
 ## Layers and workspace crates
@@ -124,7 +126,10 @@ Test support:   crates/nod-testkit (transport conformance, loopback TLS gateway,
   rollout persistence/resume (`rollout.rs`), stale terminal-failure
   supersession and resumed host reconciliation/fresh verification (ADR-087),
   pull permits/target worker (`pull.rs`) with replay after journal recovery,
-  integration reconciliation, generic artifact export/pull/import, namespace
+  integration reconciliation and rollout-coupled concurrent workers with
+  name-keyed identity, desired validation, revision history/rollback and
+  `sync rollback` (`use_cases/integration_execution.rs`,
+  `operations/integration.rs`), generic artifact export/pull/import, namespace
   cache engine and tier/peer orchestration (`cache.rs`, `cache_peer/`),
   distributed build planning/fallback (`build.rs`), campaign coordination
   (`build_campaign.rs`), builder worker and protocol handlers
@@ -153,7 +158,7 @@ Adapters implement the domain ports:
 | Store path distribution | `LocalStorePathNix`, `LocalStorePathGcRoots`, `LocalStorePathStaging`, `FileStorePathState`, `FileStorePathLocks`, `StorePathIrohClient`, `StorePathServeRouter` | shared Nix/NAR/FastCDC/GC/staging state machine, persistent staging/state under `shared/store`, `store-path-v1` Iroh client/server (core and cache scope); independent of cache/artifacts |
 | Generic artifacts | `LocalArtifactCache`, `IrohArtifactDataPlane`, `HttpArtifactCache` | content-addressed opaque cache, `iroh-blobs`, optional HTTP cache; graph documents and non-Nix adapter payloads only (no Nix closure semantics) |
 | Build | `NixBuildAdapter` (`NixBuildPlanner`/`NixBuildExecutor`/`NixBuildVerifier`), `LocalBuildArtifactTransfer`, `RemoteBuildArtifactTransfer`, `JsonBuildCampaignStore`, `FileBuildCampaignLock`, `PrivateBuildBuilderStateStore`, `LocalNixStoreAdapter` | Nix derivation graph extraction/local sandbox execution/canonical NAR verification; `BuildContentRef` store-closure transfer via core store-path distribution plus generic graph/opaque artifacts; content-addressed build graph/blob store; shared campaign state/lock; private builder lease/fencing/result state; explicit GC-root lease/release |
-| GitOps/build state | `JsonSyncStateStore`, `JsonGitOpsRolloutStore`, `PrivatePullPermitStore`, build stores above | shared `state.json` schema v3 (0660, bounded `verified_history`), shared `gitops-rollout.json` schema v3 (0660, schema 2 migrated, integration node states), private `pull-permits.json` schema v2 (0600), shared `build-campaigns/<id>.json`+lock schema v2 (0660), private `build/state.json` schema v2 (0600) |
+| GitOps/build/integration state | `JsonSyncStateStore`, `JsonGitOpsRolloutStore`, `PrivatePullPermitStore`, integration state stores, build stores above | shared `state.json` schema v3 (0660, bounded `verified_history`), shared `gitops-rollout.json` schema v3 (0660, schema 2 migrated, integration node states), shared `integrations/` ownership/plan/lock and `<name>.revisions.json` verified declaration history schema v1 (legacy `shared/providers/` read/migrated), private `pull-permits.json` schema v2 (0600), shared `build-campaigns/<id>.json`+lock schema v2 (0660), private `build/state.json` schema v2 (0600) |
 | Locks | `FileRuntimeLock`, `FileSyncLock` | `shared/runtime.lock` for any daemon; `shared/sync.lock` for GitOps writers/one-shot apply |
 | Namespace cache | `CacheService`/`CachePeerService` over `LocalCacheStorage`, `RedbCacheIndex`, `LocalCacheNixExport`, shared `LocalStorePathNix`/staging/GC primitives, `FileCacheSigner`/`FileCacheKeyStateStore`, `HttpBinaryCacheServer`, `LocalCacheStaging`, `LocalPeerCache`, `IrohCachePeerClient`, `HttpUpstreamCache`, `S3ObjectBackend` | local sharded objects or optional S3-compatible objects, embedded redb index schema v2, shared `StorePathManifest`, NAR export/import + GC roots via shared adapter, opt-in Nix HTTP frontend, `store-path-v1` cache scope, key lifecycle |
 | Config | `TomlConfigStore`, node config loader | `.nod.toml`, flake metadata, strict node TOML |
@@ -242,8 +247,10 @@ read-only catalog operations and the CLI.
   outbox with acknowledged batches.
 - **State**: root `0750`; daemon-private `private/` `0700`/`0600` (including
   `pull-permits.json` v2 and `build/state.json` v2); shared operational state
-  `shared/` `2770`/`0660` (including `gitops-rollout.json` v2 with host
-  `current_closure_digest`/`current_store_sources` provenance, core
+  `shared/` `2770`/`0660` (including `gitops-rollout.json` v3 with host
+  `current_closure_digest`/`current_store_sources` provenance and integration
+  node states, `integrations/` name-keyed ownership/plan/lock/revision
+  history with legacy `providers/` read/migrated, core
   `shared/store/` staging/chunks/ops (owner/pid/expiry records plus
   `.lock`)/tmp/leases/roots/locks (`root-*`, `path-*`, `published.lock`)/
   `published.json` with non-destructive dead-pid/TTL cleanup
@@ -372,4 +379,4 @@ infrastructure. No vendor or SaaS product logic lives in `domain/` or
 - [Cache comparison and limits](cache-positioning.md)
 - [Verification matrix](../verification-matrix.md)
 - [Store-path benchmark](../performance/store-path-benchmark.md), [Iroh performance baseline](../performance/iroh-baseline.md), [cache benchmark baseline](../performance/cache-benchmark.md) and [distributed build D0 spike](../performance/distributed-build-d0-spike.md)/[D4 benchmark](../performance/distributed-build-benchmark.md)
-- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084, restart-safe activation/stale rollout recovery ADR-085, failed `store.pull` journal retry ADR-086 and bounded shutdown/persistent activation/resumed rollout ADR-087) and [specifications](../spec/)
+- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084, restart-safe activation/stale rollout recovery ADR-085, failed `store.pull` journal retry ADR-086, bounded shutdown/persistent activation/resumed rollout ADR-087, integrations/provider protocol v2 ADR-088 and integration rollout workers/revision-convergent rollback ADR-089) and [specifications](../spec/)
