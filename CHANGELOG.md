@@ -3,12 +3,57 @@
 All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
 `v6.0.4` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (Unreleased):** 59 catalog operations, 58 MCP
-> tools, 30 read-only tools, 17 streaming operations. Release 6.0.4 had 58
+> **Current machine surface (Unreleased):** 60 catalog operations, 59 MCP
+> tools, 30 read-only tools, 18 streaming operations. Release 6.0.4 had 58
 > catalog operations, 57 MCP tools and 29 read-only tools; counts cited in
 > older release sections below are historical for those releases.
 
 ## Unreleased
+
+### Revision-convergent integration rollback and sync rollback (Phase B2, ADR-089)
+
+- **Verified declaration history**: successful verified applied integration
+  runs record bounded per-integration history at
+  `<state_dir>/shared/integrations/<name>.revisions.json` (schema v1, atomic,
+  shared `0660`, limit 20). Entries carry revision, verified timestamp and the
+  declaration fields needed to re-run it; credential values and env-file
+  contents are never stored. Same-revision runs update the newest entry; a new
+  revision pushes.
+- **Integration rollback convergence**: `nod integration rollback NAME` now
+  converges to the newest non-active verified declaration with the current
+  env-file contents, lock, ownership, audit and that snapshot's protect and
+  max_deletions policy (never relaxed), reports from/to revision, plan hash
+  and counts, and truncates history on verified success. Refusal/failure leaves
+  history unchanged and is a typed error. The legacy inverse-plan fallback
+  remains only when no revision history exists (pre-B2 state).
+- **Rollout auto-rollback**: abort failures of rollout-coupled integration
+  nodes with `auto_rollback = true` converge nodes applied in that run back to
+  their previous verified declarations in reverse topological order; success
+  records `rolled_back`, rollback failures record `failed` with detail, nodes
+  outside the run or plan-only are untouched, and `auto_rollback = false`
+  records that rollback was not attempted. The rollout stays failed.
+- **Sync verified history and `nod sync rollback`**: `SyncState` schema 3 adds
+  bounded `verified_history` (schema 2 loads, seeds from `last_verified_rev`
+  when present and saves as 3); `nod sync status` exposes it. New catalog/MCP
+  operation `sync_rollback` and CLI `nod sync rollback` (destructive, required
+  scope, optional plan hash/approval/audit like `sync_apply`, `--dry-run`
+  preview) converge hosts and rollout-coupled integrations to the previous
+  verified revision from a Git-pinned target source snapshot, verify commit
+  availability/signature policy, allow downgrade for the rollback, run the same
+  before/after integration graph, and pop verified history on verified success;
+  fewer than two verified revisions or an unavailable target refuse closed.
+- **NixOS module and single-writer placement**: package providers resolve via
+  `meta.mainProgram`, land on `nod-daemon`'s PATH, and file-backed desired and
+  `environmentFiles` are checked in `preStart` with their store context in the
+  unit closure. `runsOn` is honored by daemon workers and sync rollout nodes;
+  one-shot CLI integration commands ignore it. The deployment migration uses
+  `services.nod.integrations` with per-integration environment files and a
+  single Authentik writer on the edge host (`runsOn = "cld-edge-01"`, persistent
+  `/var/lib/nod` lock/state, 300 s timer, provider config generated from the
+  fleet declaration).
+- **Catalog and schemas**: `sync_rollback` added (60 catalog operations, 59 MCP
+  tools, 30 read-only, 18 streaming); schema snapshots regenerated. State
+  layout docs, ADR-088 §7 and ADR-089 updated.
 
 ### Integration rollout coupling and concurrent workers (Phase B1)
 
@@ -60,8 +105,8 @@ All notable changes to `nod` are documented here. Releases are tagged `v6.x`;
   `[providers]`; `providers.reconcile` is rejected. CLI is
   `nod integration status|plan|apply|rollback|adopt|check` (adapter commands
   stay `nod provider list|inspect|schema|test`); catalog/MCP operations are
-  `integration_status|plan|apply|rollback|check` (59 catalog operations,
-  58 MCP tools, 30 read-only, 17 streaming). Declaration/state/use-case types
+  `integration_status|plan|apply|rollback|check` (then 59 catalog operations;
+  now 60 with B2 `sync_rollback`, 59 MCP tools, 30 read-only, 18 streaming). Declaration/state/use-case types
   use `Integration*`.
 - **Provider protocol v2**: `PROTOCOL_VERSION = 2`; `capabilities` is replaced
   by `kinds: Vec<KindDescriptor>` (`id`, `description`, `attributes_schema`,

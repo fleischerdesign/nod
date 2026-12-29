@@ -67,6 +67,7 @@ Feature: Every CLI leaf is classified for policy before dispatch
       | build --cancel --campaign c1 | catalog_operation  |
       | reconcile           | catalog_operation  |
       | reconcile --apply   | catalog_operation  |
+      | sync rollback       | catalog_operation  |
       | integration rollback <name> | catalog_operation |
       | integration status  | catalog_operation  |
       | coordinator status  | catalog_operation  |
@@ -164,7 +165,7 @@ Feature: MCP tools, schemas and annotations derive from the catalog
 
   Scenario: tool list exposes all mcp-exposed catalog operations
     When the MCP client calls `tools/list`
-    Then there are 58 tools in deterministic catalog order
+    Then there are 59 tools in deterministic catalog order
     And every catalog operation except `capabilities_list` is present
     And `capabilities_list` and unknown names are invalid-params errors
 

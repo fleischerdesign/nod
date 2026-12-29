@@ -34,7 +34,7 @@ Feature: Approvals are policy-authorized, capability/plan-bound and expiring
     Then it fails with `invalid_ttl`
 
   Scenario: capability metadata decides plan binding
-    Given `deploy_apply`, `sync_apply` or `integration_apply`
+    Given `deploy_apply`, `sync_apply`, `sync_rollback` or `integration_apply`
     Then a non-empty plan hash is required (`plan_required` otherwise)
     Given `rollback_apply` or `integration_rollback`
     Then a supplied plan hash is rejected (`plan_unsupported`)
@@ -205,11 +205,14 @@ Feature: The state directory has one enforced private/shared layout
     And `<state-dir>/audit.pub` is published at 0644
 
   Scenario: shared operational state lives under shared
-    Then the layout holds `state.json`, `gitops-rollout.json` (persisted
-      GitOps rollout state, schema v2, including host
-      `current_closure_digest`/`current_store_sources` provenance),
-      `sync.lock` (GitOps writer),
-      `runtime.lock` (daemon runtime), `events.jsonl` (rotated), `integrations/` (legacy `shared/providers/` migrated),
+    Then the layout holds `state.json` (schema v3, including bounded
+      `verified_history`), `gitops-rollout.json` (persisted GitOps rollout
+      state, schema v3, including host
+      `current_closure_digest`/`current_store_sources` provenance and
+      per-integration node states), `sync.lock` (GitOps writer),
+      `runtime.lock` (daemon runtime), `events.jsonl` (rotated), `integrations/`
+      (ownership, rollback plan, lock and `<name>.revisions.json` verified
+      declaration history schema v1 bounded to 20; legacy `shared/providers/` migrated),
       `coordinator-state.json`, the generic opaque artifact cache (`artifacts/`),
       the core store-path distribution state under `store/` (`staging/` with
       `chunks/<scope>/<2 hex>/<blake3>`, `ops/` owner/pid/expiry/needs/touched

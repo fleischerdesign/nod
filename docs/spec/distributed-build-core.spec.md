@@ -209,7 +209,7 @@ digest/verification/phase.
 
 Catalog operations (single source in `nod-application/src/catalog.rs`):
 `build_plan`, `build_status`, `build_cancel`, `build_builders`, `build_queue`,
-`build_leases` (catalog total 59 operations, 58 MCP tools, 30 read-only tools;
+`build_leases` (catalog total 60 operations, 59 MCP tools, 30 read-only tools;
 `build_plan` is the 17th streaming catalog operation). `nod build` adds
 `--distributed`, `--plan`, `--status`, `--cancel`, `--campaign`, `--verification`,
 `--node-config`, `--adapter`, `--pool`, `--approval-id` and `--reason`:

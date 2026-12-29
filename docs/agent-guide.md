@@ -182,7 +182,9 @@ rejected:
   `options.nod.node.gitops` (1:1 with `NodeConfig.gitops`, camelCase),
   distributed builder config under `options.nod.node.build` (distinct from
   the flake per-host `options.nod.build`) and the integration loop under
-  `options.nod.node.integrations.reconcile`; the module appends `desired.gitops`
+  `options.nod.node.integrations.reconcile`/`maxParallel`; the fleet module
+  exposes `services.nod.integrations` with package providers, `runsOn`,
+  `failurePolicy`, PATH wiring and preStart closure checks; the module appends `desired.gitops`
   when `node.gitops` is set, appends `build.execute`/`store.serve`/`store.pull`
   when `node.build` is set and emits no GitOps sync flags on the unit. It
   renders one `nod-daemon` systemd unit with
@@ -329,12 +331,12 @@ root are rejected.
 | `private/build/state.json` | `0600` | builder lease/fencing/nonce/result replay state (schema v2, bounded histories) |
 | `<state-dir>/audit.pub` | `0644` | public audit verification key |
 | `<state-dir>/shared` | `2770` (setgid) | group-writable operational shared state (`0660` files) |
-| `shared/state.json` | `0660` | reconciler state document (internal memory) |
-| `shared/gitops-rollout.json` | `0660` | persisted GitOps rollout state (schema v2; revision, plan hash, phase/wave, hosts/builds including `current_closure_digest`/`current_store_sources` provenance, permits) |
+| `shared/state.json` | `0660` | reconciler state document (schema v3; internal memory including bounded `verified_history` for `nod sync rollback`) |
+| `shared/gitops-rollout.json` | `0660` | persisted GitOps rollout state (schema v3; revision, plan hash, phase/wave, hosts/builds including `current_closure_digest`/`current_store_sources` provenance, permit and integration node states) |
 | `shared/runtime.lock` | `0660` | single daemon runtime PID lock (any `nod daemon`) |
 | `shared/sync.lock` | `0660` | GitOps writer PID lock (GitOps daemons and one-shot apply/sync) |
 | `shared/events.jsonl` (+ `.1..3`) | `0660` | event journal rotated at 8 MiB |
-| `shared/integrations/` | `2770` | integration state/ownership/lock files keyed by declaration name (legacy `shared/providers/` files are read and migrated on save) |
+| `shared/integrations/` | `2770` | integration ownership, rollback plan, lock and `<name>.revisions.json` verified declaration history (schema v1, bounded 20) keyed by declaration name (legacy `shared/providers/` files are read and migrated on save) |
 | `shared/coordinator-state.json` | `0660` | coordinator observation snapshot |
 | `shared/artifacts/` | shared | default generic content-addressed artifact cache (`iroh-blobs` opaque content only) |
 | `shared/store/` | `2770` dirs / `0660` files | core store-path distribution state: `staging/chunks/<scope>/<2 hex>/<blake3>`, `staging/ops/` (owner/pid/expiry/needs/touched records), `staging/.lock`, `staging/tmp/`, `tmp/`, pid-labeled temporary `leases/`, persistent `roots/<sha256(root)>.root`, `locks/root-*.lock`/`locks/path-*.lock`/`locks/published.lock` and `published.json`; cleanup is non-destructive by dead pid/TTL (`staging.ttl_secs`, `cleanup.temp_ttl_secs`, `cleanup.stale_lease_ttl_secs`, `cleanup.published_root_ttl_secs`); independent of cache/artifacts (optional `[store].state_dir`) |
@@ -357,9 +359,9 @@ root are rejected.
   committed under `docs/reference/schemas/`; regenerate with
   `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`.
 
-The v1 catalog contains **59 operations**: `capabilities_list`, `fleet_status`,
+The v1 catalog contains **60 operations**: `capabilities_list`, `fleet_status`,
 `fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`,
-`sync_status`, `pull_status`, `sync_plan`, `sync_apply`, `daemon_status`, `daemon_metrics`,
+`sync_status`, `pull_status`, `sync_plan`, `sync_apply`, `sync_rollback`, `daemon_status`, `daemon_metrics`,
 `daemon_fleet_status`, `daemon_ownership`, `daemon_events`, `daemon_trigger`,
 `daemon_pause`, `daemon_resume`, `daemon_reload`, `daemon_drain`,
 `coordinator_status`, `coordinator_nodes`, `coordinator_queue`,
@@ -372,8 +374,8 @@ The v1 catalog contains **59 operations**: `capabilities_list`, `fleet_status`,
 `cache_keys`, `cache_key_rotate`, `cache_key_retire`, `cache_key_revoke`,
 `cache_scrub`, `cache_repair`, `build_plan`, `build_status`, `build_cancel`,
 `build_builders`, `build_queue` and `build_leases`. They are also the MCP tool
-names except `capabilities_list` (58 MCP tools; 30 read-only with
-`--read-only`; 17 declare `streaming_events: true` including `build_plan`).
+names except `capabilities_list` (59 MCP tools; 30 read-only with
+`--read-only`; 18 declare `streaming_events: true` including `build_plan`).
 `open_world` is true for operations that may interact with external entities —
 node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
 and false for purely local metadata, audit, approval-request or coordinator
@@ -505,9 +507,9 @@ not on message text.
 - `--json` prints one envelope on stdout for success and failure; the exit
   code is still set. Without `--json`, human output goes to stdout and errors
   to stderr.
-- `--json-stream` prints NDJSON for the seventeen streaming operations
+- `--json-stream` prints NDJSON for the eighteen streaming operations
   (`fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`,
-  `rollback_apply`, `sync_plan`, `sync_apply`, `integration_plan`,
+  `rollback_apply`, `sync_plan`, `sync_apply`, `sync_rollback`, `integration_plan`,
   `integration_apply`, `store_pull`, `store_serve`, `cache_push`, `cache_verify`,
   `cache_gc`, `cache_fetch`, `cache_prefetch`, `build_plan`) and for the
   CLI-only `nod daemon events --follow` mode; `daemon_events` itself has
@@ -616,9 +618,10 @@ policy grant in every matching document; policy defaults alone never grant it.
 
 **Approvals.** Destructive operations accept plan binding and approvals:
 
-- `deploy_apply`, `sync_apply` and `integration_apply` take optional `plan_hash`
-  and `approval_id`; `rollback_apply` and `integration_rollback` take only
-  `approval_id`.
+- `deploy_apply`, `sync_apply`, `sync_rollback` and `integration_apply` take
+  optional `plan_hash` and `approval_id`; `rollback_apply` and
+  `integration_rollback` take only `approval_id`. `nod sync rollback --dry-run`
+  returns the rollback plan hash for this binding.
 - `fleet_plan` returns `plan_hash` and the full `gitops_plan`; `sync_plan`
   returns `plan_hash` and `gitops_plan` on the report; `integration_plan` returns
   `plan_hash`. The GitOps `plan_hash` is a deterministic `sha256:<hex>` over
@@ -642,8 +645,8 @@ nod approvals [--socket PATH] [--state-dir PATH]
 `--ttl` accepts `<n>s|m|h|d`, default 900 s, valid 1..=604800 s. `approve`
 requires a loaded policy whose `approvers` match the current actor; plan
 binding comes from the catalog descriptor (`deploy_apply`, `sync_apply`,
-`integration_apply` require a plan hash; `rollback_apply`, `integration_rollback`
-forbid one; open/plugin ids accept optional plan hash). `--request ID` approves
+`sync_rollback`, `integration_apply` require a plan hash; `rollback_apply`,
+`integration_rollback` forbid one; open/plugin ids accept optional plan hash). `--request ID` approves
 a pending request created through the `approval_request` catalog operation
 (MCP tool; no dedicated CLI leaf), checking approver policy, pending/unexpired
 state, scope match and distinct identity. An approval is single-use, bound to its capability and
@@ -715,7 +718,13 @@ under `options.nod.node.audit.forward`.
 `sync.lock`, `events.jsonl`, `approvals.json`, `approvals.lock`, `providers/`
 or `shared/approvals.json`/`shared/approvals.lock` are rejected at layout
 preparation. Legacy `shared/providers/` integration state is read and migrated on next save. `state.json` is internal reconciler memory, not the public
-observation contract; deleting it costs one drift check.
+observation contract; deleting it costs one drift check, while deleting
+`shared/integrations/<name>.revisions.json` removes verified rollback history
+and falls back to a recorded inverse plan only for pre-B2 state. `nod sync
+rollback` converges hosts and rollout-coupled integrations to the previous
+verified revision, pops newer `verified_history` entries on verified success,
+and does not move the local checkout (the next normal cycle still follows the
+remote head).
 
 ## Safe workflow
 
@@ -731,7 +740,8 @@ observation contract; deleting it costs one drift check.
    `build_plan` (`nod build --plan`).
 3. **Apply** only after the preview matches intent:
    `deploy_apply` (`nod switch|test|boot`), `rollback_apply` (`nod rollback`),
-   `sync_apply` (`nod sync --once`), `integration_apply`
+   `sync_apply` (`nod sync --once`), `sync_rollback`
+   (`nod sync rollback [TARGET...]`, preview with `--dry-run`), `integration_apply`
    (`nod integration apply <name>`), `integration_rollback`
    (`nod integration rollback <name>`), `approval_request` (request an
    approval), `build_cancel` (`nod build
@@ -832,10 +842,15 @@ the first activation. Resolution/build/placement/distribution failures end
 on any pre-deployment failure.
 
 Each GitOps rollout persists `<state-dir>/shared/gitops-rollout.json`
-(schema version 2, revision, plan hash, scope, authority epoch, phase/wave,
+(schema version 3, revision, plan hash, scope, authority epoch, phase/wave,
 build groups/results, per-host state/closures including
 `current_closure_digest`/`current_store_sources` provenance exposed in sync
-status, pending pull permits and last error). An interrupted rollout resumes after a daemon restart only when the
+status, rollout-coupled integration node states and last error).`sync status`
+shows integration nodes and the bounded `verified_history`; `nod sync rollback`
+converges to the previous verified revision with plan/approval/audit, while a
+failed abort rollout auto-rolls back applied integration nodes to their
+previous verified declarations in reverse topological order when
+`auto_rollback` is enabled. An interrupted rollout resumes after a daemon restart only when the
 recomputed plan matches the saved plan snapshot semantically: completed hosts
 are skipped, successful build results are reused and the authority epoch and
 per-target permit sequence watermarks carry forward. On resume, every saved
@@ -1376,9 +1391,9 @@ global flags):
 - Catalog/MCP read-only inspection: `build_plan`, `build_status`,
   `build_builders`, `build_queue`, `build_leases` (no duplicate CLI leaf for
   the last three; `build_builders`/`build_queue`/`build_leases` are MCP-only
-  read-only tools). `build_cancel` is destructive/open approval. Catalog is 59
-  operations, 58 MCP tools, 30 read-only tools, 17 streaming operations
-  (`build_plan`). `--node-config` binds the configured `state.root` for
+  read-only tools). `build_cancel` is destructive/open approval. Catalog is 60
+  operations, 59 MCP tools, 30 read-only tools, 18 streaming operations
+  (`build_plan`, `sync_rollback`). `--node-config` binds the configured `state.root` for
   build/store/artifact CLI paths rather than relying on the ambient default
   state.
 
@@ -1573,6 +1588,19 @@ rollout, `continue` records the failure visibly and lets hosts proceed);
 plans carry sorted integration nodes and the daemon runs up to
 `[integrations].max_parallel` workers concurrently against the last verified
 revision snapshot (local digest `local:<sha256 prefix>` without GitOps).
+Successful verified applied runs record bounded declaration history at
+`shared/integrations/<name>.revisions.json` (schema v1, limit 20, no secret
+values). `nod integration rollback NAME` converges on the newest non-active
+verified declaration with current env-file contents, that snapshot's protect
+and max_deletions policy unchanged, updates ownership/plan, and truncates
+history on verified success; refusal/failure leaves history unchanged and is
+a typed error. Without revision history, the pre-B2 inverse-plan fallback
+still runs (protect preserved, deletion cap relaxed because it undoes an
+applied inverse). Rollout abort failures auto-roll back nodes applied in the
+run in reverse topological order when `auto_rollback` is enabled. The NixOS
+module resolves package providers through `meta.mainProgram`, appends them to
+the daemon PATH, and interpolates file-backed desired/environmentFiles into
+`preStart` so they remain in the unit closure.
 `provider.json` may also carry `secret_backends` descriptors and
 `capability_descriptors` for node capabilities.
 
@@ -1847,7 +1875,7 @@ call: the policy is reloaded atomically (invalid policy fails closed before
 the operation) and `NOD_AGENT_TOKEN` is resolved per call through the local
 daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 
-- **Tools**: all catalog operations except `capabilities_list` (58 tools; 30
+- **Tools**: all catalog operations except `capabilities_list` (59 tools; 30
   remain with `--read-only`), in deterministic order, with the operation id as
   the tool name. `capabilities_list` is not a tool: calling it returns an
   unknown-tool JSON-RPC invalid params error. Input and output schemas match

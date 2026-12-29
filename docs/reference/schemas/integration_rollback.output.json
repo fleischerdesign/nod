@@ -175,6 +175,20 @@
     "IntegrationRollbackOutput": {
       "description": "Output for an integration rollback run.",
       "properties": {
+        "applied": {
+          "default": 0,
+          "description": "Changes applied by the convergence run.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "approved": {
+          "default": 0,
+          "description": "Changes the policy approved.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "failed": {
           "description": "Failed changes with reasons.",
           "items": {
@@ -182,9 +196,29 @@
           },
           "type": "array"
         },
+        "from_revision": {
+          "default": null,
+          "description": "Revision the rollback started from, when history is available.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "integration": {
           "description": "Integration name.",
           "type": "string"
+        },
+        "plan_hash": {
+          "default": "",
+          "description": "Plan hash of the convergence run, when a plan was produced.",
+          "type": "string"
+        },
+        "planned": {
+          "default": 0,
+          "description": "Changes the convergence run proposed.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         },
         "refused": {
           "description": "Refusals with reasons.",
@@ -194,7 +228,22 @@
           "type": "array"
         },
         "restored": {
-          "description": "Changes restored.",
+          "description": "Changes restored (legacy plan fallback) or applied (convergence).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "to_revision": {
+          "default": null,
+          "description": "Revision the rollback converged to, when history is available.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verified": {
+          "default": 0,
+          "description": "Desired resources verified after convergence.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"

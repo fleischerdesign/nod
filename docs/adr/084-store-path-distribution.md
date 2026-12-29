@@ -548,7 +548,7 @@ published.json                           published root registrations
   digest/NAR stream without importing it into the coordinator store and
   compares canonical content/NAR digests, never timestamped manifest hashes.
 - `nod build`/catalog/MCP operations remain six `build_*` operations; catalog
-  total stays 59 operations, 58 MCP tools, 30 read-only and 17 streaming.
+  total stays 60 operations, 59 MCP tools, 30 read-only and 18 streaming.
 
 ### 9. Cache reuse and optionality
 

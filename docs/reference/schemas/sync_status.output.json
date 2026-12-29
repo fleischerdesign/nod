@@ -2908,6 +2908,14 @@
             "null"
           ]
         },
+        "verified_history": {
+          "default": [],
+          "description": "Bounded verified revision history, oldest first (rollback targets).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "verified_revision": {
           "default": null,
           "description": "Revision where every host was activated **and** verified healthy.\n`None` says no cycle has proven the fleet healthy at a revision yet.",

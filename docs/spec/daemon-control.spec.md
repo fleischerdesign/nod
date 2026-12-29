@@ -555,9 +555,13 @@ Feature: The UDS speaks newline-delimited JSON-RPC 2.0
       authority state, platform policy, `pull-permits.json` schema v2 and
       builder `build/state.json` schema v2)
     And `S/audit.pub` is `0644`
-    And `S/shared` is `2770` with `0660` files (`state.json`,
-      `gitops-rollout.json` schema v2, `sync.lock`, `runtime.lock`,
-      `events.jsonl`, `integrations/` (legacy `shared/providers/` read/migrated), `coordinator-state.json`, generic
+    And `S/shared` is `2770` with `0660` files (`state.json` schema v3 with
+      bounded `verified_history`, `gitops-rollout.json` schema v3 with
+      integration node states (schema 2 loads and migrates on save),
+      `sync.lock`, `runtime.lock`, `events.jsonl`, `integrations/` (ownership,
+      plan, lock and `<name>.revisions.json` verified declaration history schema
+      v1 bounded to 20; legacy `shared/providers/` read/migrated),
+      `coordinator-state.json`, generic
       `artifacts/`, core `store/{staging,tmp,leases,roots,locks,published.json}`
       (staging includes `.lock` and owner/pid/expiry/needs/touched operation
       records; locks include `root-*`/`path-*`/`published.lock`; leases are

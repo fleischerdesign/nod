@@ -215,6 +215,7 @@
         "pull_status",
         "sync_plan",
         "sync_apply",
+        "sync_rollback",
         "daemon_status",
         "daemon_metrics",
         "daemon_fleet_status",

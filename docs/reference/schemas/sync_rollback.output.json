@@ -1,0 +1,2053 @@
+{
+  "$defs": {
+    "AuthorityId": {
+      "description": "Open validated authority id identifier.",
+      "type": "string"
+    },
+    "BuildAuthorityPolicy": {
+      "additionalProperties": false,
+      "description": "Authority identity and scope policy bound into a plan.",
+      "properties": {
+        "authority_id": {
+          "$ref": "#/$defs/AuthorityId",
+          "description": "Authority identifier (open token; for example a coordinator node id)."
+        },
+        "scope": {
+          "default": [],
+          "description": "Authority scope labels/selectors (unordered set).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "authority_id"
+      ],
+      "type": "object"
+    },
+    "BuildBatchingPolicy": {
+      "additionalProperties": false,
+      "description": "Batching policy for grouping small ready steps into one lease/builder run.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Whether batching is enabled.",
+          "type": "boolean"
+        },
+        "max_steps_per_batch": {
+          "default": 16,
+          "description": "Maximum steps in one batch.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_total_slots": {
+          "default": 8,
+          "description": "Maximum total slots consumed by one batch.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "BuildCandidate": {
+      "additionalProperties": false,
+      "description": "One declared builder candidate and its capability profile.",
+      "properties": {
+        "adapters": {
+          "description": "Adapter ids the candidate can execute.",
+          "items": {
+            "$ref": "#/$defs/BuildSystemId"
+          },
+          "type": "array"
+        },
+        "candidate_id": {
+          "$ref": "#/$defs/CandidateId",
+          "description": "Stable candidate id (host/candidate name)."
+        },
+        "features": {
+          "default": [],
+          "description": "Open feature labels the candidate advertises.",
+          "items": {
+            "$ref": "#/$defs/FeatureLabel"
+          },
+          "type": "array"
+        },
+        "isolation": {
+          "description": "Isolation policies the candidate supports.",
+          "items": {
+            "$ref": "#/$defs/IsolationPolicy"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "default": null,
+          "description": "Open candidate origin label (for example `pool_host`, `configured`,\n`local`, `target`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "local": {
+          "default": false,
+          "description": "Whether the candidate runs in the coordinator's local store.",
+          "type": "boolean"
+        },
+        "max_slots": {
+          "description": "Maximum concurrent slots advertised by the builder.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Open bounded candidate metadata.",
+          "type": "object"
+        },
+        "network_policies": {
+          "description": "Network policies the candidate supports.",
+          "items": {
+            "$ref": "#/$defs/NetworkPolicy"
+          },
+          "type": "array"
+        },
+        "node_id": {
+          "default": null,
+          "description": "Pinned builder node identity, when known.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "platforms": {
+          "description": "Open platform labels the candidate supports.",
+          "items": {
+            "$ref": "#/$defs/PlatformLabel"
+          },
+          "type": "array"
+        },
+        "selector": {
+          "default": null,
+          "description": "Open selector that produced this candidate, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verification_modes": {
+          "description": "Verification modes the candidate/builder supports.",
+          "items": {
+            "$ref": "#/$defs/VerificationMode"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "candidate_id",
+        "adapters",
+        "platforms",
+        "verification_modes",
+        "isolation",
+        "network_policies",
+        "max_slots"
+      ],
+      "type": "object"
+    },
+    "BuildPlan": {
+      "additionalProperties": false,
+      "description": "Complete deterministic distributed build plan.",
+      "properties": {
+        "adapter_id": {
+          "$ref": "#/$defs/BuildSystemId",
+          "description": "Adapter id."
+        },
+        "adapter_version": {
+          "description": "Adapter version label.",
+          "type": "string"
+        },
+        "authority": {
+          "$ref": "#/$defs/BuildAuthorityPolicy",
+          "description": "Authority identity and scope policy."
+        },
+        "candidates": {
+          "default": [],
+          "description": "Deterministically ordered builder candidate/eligibility policy.",
+          "items": {
+            "$ref": "#/$defs/BuildCandidate"
+          },
+          "type": "array"
+        },
+        "descriptor_schema_version": {
+          "description": "Descriptor schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "graph_digest": {
+          "$ref": "#/$defs/GraphDigest",
+          "description": "Content digest of the planned graph."
+        },
+        "limits": {
+          "$ref": "#/$defs/BuildPlanLimits",
+          "description": "Deterministic limits/policies."
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Open bounded plan metadata.",
+          "type": "object"
+        },
+        "plan_hash": {
+          "$ref": "#/$defs/BuildPlanHash",
+          "description": "Canonical deterministic plan hash (`sha256:<hex>`)."
+        },
+        "plan_id": {
+          "default": "",
+          "description": "Derived stable plan id (excluded from the hash).",
+          "type": "string"
+        },
+        "pool_selectors": {
+          "default": [],
+          "description": "Normalized builder pool selectors (unordered set, sorted).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schema_version": {
+          "description": "Plan schema version (must be [`BUILD_PLAN_SCHEMA_VERSION`]).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source": {
+          "$ref": "#/$defs/SourcePin",
+          "description": "Pinned source identity."
+        },
+        "targets": {
+          "description": "Top-level target outputs (unordered set, sorted/deduplicated).",
+          "items": {
+            "$ref": "#/$defs/OutputRef"
+          },
+          "type": "array"
+        },
+        "trust": {
+          "$ref": "#/$defs/BuildTrustPolicy",
+          "description": "Trust and distribution requirements for builders/final outputs."
+        },
+        "verification": {
+          "$ref": "#/$defs/VerificationMode",
+          "description": "Effective verification policy (required mode)."
+        }
+      },
+      "required": [
+        "schema_version",
+        "plan_hash",
+        "source",
+        "adapter_id",
+        "adapter_version",
+        "descriptor_schema_version",
+        "graph_digest",
+        "targets",
+        "verification",
+        "trust",
+        "authority",
+        "limits"
+      ],
+      "type": "object"
+    },
+    "BuildPlanHash": {
+      "description": "Canonical SHA-256 build plan hash (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "BuildPlanLimits": {
+      "additionalProperties": false,
+      "description": "Deterministic plan limits/policies (never measured durations or live load).",
+      "properties": {
+        "batching": {
+          "$ref": "#/$defs/BuildBatchingPolicy",
+          "default": {
+            "enabled": false,
+            "max_steps_per_batch": 16,
+            "max_total_slots": 8
+          },
+          "description": "Batching policy."
+        },
+        "lease_ttl_secs": {
+          "description": "Build lease TTL in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_parallel": {
+          "description": "Maximum parallel steps in a campaign.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_retries": {
+          "description": "Retry budget per step.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "step_timeout_ms": {
+          "default": null,
+          "description": "Default per-step timeout in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "max_parallel",
+        "max_retries",
+        "lease_ttl_secs"
+      ],
+      "type": "object"
+    },
+    "BuildSystemId": {
+      "description": "Open validated build system id identifier.",
+      "type": "string"
+    },
+    "BuildTrustPolicy": {
+      "additionalProperties": false,
+      "description": "Declared trust policy for builders and final output distribution.",
+      "properties": {
+        "allow_untrusted_verified_builders": {
+          "default": false,
+          "description": "Allow untrusted builders for content-addressed/rebuild verification\nmodes; trusted-builder mode always requires explicit trust.",
+          "type": "boolean"
+        },
+        "distribution_trusted_nodes": {
+          "default": [],
+          "description": "Explicitly trusted distribution target node ids (unordered set).",
+          "items": {
+            "description": "Ed25519 node public key encoded as 64 lowercase hex characters.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "require_signed_outputs": {
+          "default": false,
+          "description": "Require signed output evidence/artifacts.",
+          "type": "boolean"
+        },
+        "trust_local": {
+          "default": true,
+          "description": "Trust the local executor/candidate by default.",
+          "type": "boolean"
+        },
+        "trusted_builder_node_ids": {
+          "default": [],
+          "description": "Explicitly trusted builder node ids (unordered set).",
+          "items": {
+            "description": "Ed25519 node public key encoded as 64 lowercase hex characters.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "CandidateId": {
+      "description": "Open validated builder candidate id identifier.",
+      "type": "string"
+    },
+    "CanonicalDigest": {
+      "description": "Canonical content or NAR digest (`<algorithm>:<lowercase hex>`).\n\nUsed for output identities, input digests and provenance. Never a\ntimestamped artifact manifest hash.",
+      "type": "string"
+    },
+    "DistributedBuildMode": {
+      "description": "Distributed build execution mode.",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Distributed build disabled; keep the existing single-builder path.",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "Try distributed graph build; deterministically fall back before build\nwhen the graph/policy/candidates cannot be distributed.",
+          "type": "string"
+        },
+        {
+          "const": "required",
+          "description": "Require distributed graph build; fail typed instead of falling back.",
+          "type": "string"
+        }
+      ]
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "FeatureLabel": {
+      "description": "Open validated feature label identifier.",
+      "type": "string"
+    },
+    "GitOpsAuthority": {
+      "description": "Rollout authority identity recorded in the plan.",
+      "properties": {
+        "authority_epoch": {
+          "default": null,
+          "description": "Rollout authority epoch, when known.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "coordinator_node_id": {
+          "default": null,
+          "description": "Coordinator node id, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "default": null,
+          "description": "Authority kind (`platform`, `coordinator`, `local_gitops`), when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GitOpsBuildCandidate": {
+      "description": "One ordered builder candidate.",
+      "properties": {
+        "host": {
+          "default": null,
+          "description": "Builder host name when remote/target-self.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/GitOpsBuildCandidateKind",
+          "description": "Candidate kind."
+        },
+        "local": {
+          "default": false,
+          "description": "Whether the build runs in the executor's local store.",
+          "type": "boolean"
+        },
+        "node_id": {
+          "default": null,
+          "description": "Builder pinned node id when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peer_endpoint": {
+          "description": "Peer endpoint/ticket when known (execution only; not serialized in plans).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "writeOnly": true
+        },
+        "selector": {
+          "default": null,
+          "description": "Pool/CLI selector that produced this candidate, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "GitOpsBuildCandidateKind": {
+      "description": "Kind of build candidate in the ordered fallback list.",
+      "oneOf": [
+        {
+          "const": "explicit_cli",
+          "description": "Explicit CLI `--builder` override.",
+          "type": "string"
+        },
+        {
+          "const": "configured_build_host",
+          "description": "Explicit configured `buildHost` (base or `.nod.toml`).",
+          "type": "string"
+        },
+        {
+          "const": "pool_host",
+          "description": "Host expanded from a pool selector.",
+          "type": "string"
+        },
+        {
+          "const": "pool_local",
+          "description": "Pool `local` selector (executor local build).",
+          "type": "string"
+        },
+        {
+          "const": "target_self",
+          "description": "Target's own advertised `exec.build`.",
+          "type": "string"
+        },
+        {
+          "const": "local_fallback",
+          "description": "Executor local fallback.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsBuildGroup": {
+      "description": "One deterministic builder group.",
+      "properties": {
+        "candidates": {
+          "description": "Ordered fallback candidates (including primary first).",
+          "items": {
+            "$ref": "#/$defs/GitOpsBuildCandidate"
+          },
+          "type": "array"
+        },
+        "primary": {
+          "$ref": "#/$defs/GitOpsBuildCandidate",
+          "description": "Primary builder candidate."
+        },
+        "targets": {
+          "description": "Targets assigned to this group.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "primary",
+        "candidates",
+        "targets"
+      ],
+      "type": "object"
+    },
+    "GitOpsDeclaredClosure": {
+      "description": "Declared closure recorded in a plan.",
+      "properties": {
+        "drv_path": {
+          "description": "Derivation path.",
+          "type": "string"
+        },
+        "out_path": {
+          "description": "Declared output path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "drv_path",
+        "out_path"
+      ],
+      "type": "object"
+    },
+    "GitOpsDistributedBuild": {
+      "description": "Distributed build policy and per-target plans attached to a GitOps plan\nwhen `gitops.build.distributed` is enabled.",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/DistributedBuildMode",
+          "description": "Configured distributed build mode."
+        },
+        "targets": {
+          "default": [],
+          "description": "Per-target distributed build plans/fallback decisions, sorted by host.",
+          "items": {
+            "$ref": "#/$defs/GitOpsDistributedBuildTarget"
+          },
+          "type": "array"
+        },
+        "verification": {
+          "$ref": "#/$defs/VerificationMode",
+          "description": "Configured verification policy."
+        }
+      },
+      "required": [
+        "mode",
+        "verification"
+      ],
+      "type": "object"
+    },
+    "GitOpsDistributedBuildStatus": {
+      "description": "Distributed build status for one GitOps target.",
+      "oneOf": [
+        {
+          "const": "distributed",
+          "description": "A deterministic distributed graph plan is ready for this target.",
+          "type": "string"
+        },
+        {
+          "const": "fallback",
+          "description": "`auto` mode selected the deterministic single-builder fallback before\nany build started.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsDistributedBuildTarget": {
+      "description": "Distributed build plan summary for one GitOps target.",
+      "properties": {
+        "closure_attr": {
+          "default": "",
+          "description": "Flake closure attribute used as the build target selector.",
+          "type": "string"
+        },
+        "fallback_reason": {
+          "description": "Bounded deterministic fallback reason when status is `fallback`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Target host name.",
+          "type": "string"
+        },
+        "plan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuildPlan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Full deterministic build plan (includes graph digest, plan hash,\nverification mode, pool selectors, ordered candidates, trust policy and\nlimits). Present when status is `distributed`."
+        },
+        "status": {
+          "$ref": "#/$defs/GitOpsDistributedBuildStatus",
+          "description": "Distributed/fallback status."
+        }
+      },
+      "required": [
+        "host",
+        "status"
+      ],
+      "type": "object"
+    },
+    "GitOpsDistribution": {
+      "description": "Planned distribution order for one target.",
+      "properties": {
+        "builder": {
+          "default": null,
+          "description": "Primary builder host when remote/self, `None` for local executor.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "builder_node_id": {
+          "default": null,
+          "description": "Primary builder node id, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Target host.",
+          "type": "string"
+        },
+        "sources": {
+          "description": "Ordered source kinds and trust requirements.",
+          "items": {
+            "$ref": "#/$defs/GitOpsDistributionSource"
+          },
+          "type": "array"
+        },
+        "target_closure": {
+          "description": "Target closure path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "host",
+        "target_closure",
+        "sources"
+      ],
+      "type": "object"
+    },
+    "GitOpsDistributionSource": {
+      "description": "One ordered distribution step/source in a target plan.",
+      "properties": {
+        "detail": {
+          "default": null,
+          "description": "Optional human-readable detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/GitOpsDistributionSourceKind",
+          "description": "Source kind."
+        },
+        "node_id": {
+          "default": null,
+          "description": "Node providing the artifact (builder or executor).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requires_trust": {
+          "default": [],
+          "description": "Nodes that must trust the source (trust requirements).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "GitOpsDistributionSourceKind": {
+      "description": "Source kind in the ordered distribution plan for a target.",
+      "oneOf": [
+        {
+          "const": "target_existing",
+          "description": "Already present on the target.",
+          "type": "string"
+        },
+        {
+          "const": "local_existing",
+          "description": "Already present on the executor/local store.",
+          "type": "string"
+        },
+        {
+          "const": "executor_serve",
+          "description": "Executor serves its local store to the target (`store.serve` -> `store.pull`).",
+          "type": "string"
+        },
+        {
+          "const": "builder_store",
+          "description": "Target pulls directly from the builder's published store closure (`store.pull`).",
+          "type": "string"
+        },
+        {
+          "const": "executor_pull_from_builder",
+          "description": "Executor pulls the builder store closure into its own store (`store.pull`).",
+          "type": "string"
+        },
+        {
+          "const": "earlier_wave_store",
+          "description": "Optional fallback source served by an earlier-wave peer's store.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsExecutionKind": {
+      "description": "How a target executes activation (push capability or pull permit).",
+      "oneOf": [
+        {
+          "const": "capability",
+          "description": "Push capability routing (`exec.activate`/`exec.health`).",
+          "type": "string"
+        },
+        {
+          "const": "pull",
+          "description": "Target-side signed permit execution (`gitops.pull`).",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsIntegrationNode": {
+      "description": "One rollout-coupled integration node in a GitOps plan.",
+      "properties": {
+        "declaration_digest": {
+          "description": "Canonical digest of the declaration.",
+          "type": "string"
+        },
+        "depends_on": {
+          "description": "Other integration nodes that must complete first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "failure_policy": {
+          "$ref": "#/$defs/IntegrationFailurePolicy",
+          "default": "abort",
+          "description": "Failure policy for this node."
+        },
+        "name": {
+          "description": "Integration declaration name.",
+          "type": "string"
+        },
+        "phase": {
+          "$ref": "#/$defs/GitOpsIntegrationPhase",
+          "description": "Rollout phase."
+        },
+        "revision": {
+          "description": "Pinned revision of the declaration snapshot.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "phase",
+        "revision",
+        "declaration_digest"
+      ],
+      "type": "object"
+    },
+    "GitOpsIntegrationPhase": {
+      "description": "Rollout phase of one integration node.",
+      "oneOf": [
+        {
+          "const": "before_hosts",
+          "description": "Run before host deployment.",
+          "type": "string"
+        },
+        {
+          "const": "after_hosts",
+          "description": "Run after host deployment succeeds.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsIntegrationRollout": {
+      "description": "Persisted rollout state of one integration node.",
+      "properties": {
+        "applied": {
+          "default": 0,
+          "description": "Changes applied by the last run.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "detail": {
+          "default": null,
+          "description": "Operator-facing detail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure_policy": {
+          "$ref": "#/$defs/IntegrationFailurePolicy",
+          "default": "abort",
+          "description": "Failure policy for this node."
+        },
+        "finished_at": {
+          "default": null,
+          "description": "When the node reached a terminal state.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Integration name.",
+          "type": "string"
+        },
+        "phase": {
+          "$ref": "#/$defs/GitOpsIntegrationPhase",
+          "description": "Rollout phase."
+        },
+        "plan_hash": {
+          "default": null,
+          "description": "Integration plan hash produced by the last run, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "planned": {
+          "default": 0,
+          "description": "Changes planned by the last run.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "description": "Pinned revision the node ran against.",
+          "type": "string"
+        },
+        "started_at": {
+          "default": null,
+          "description": "When the node started running.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/GitOpsIntegrationRolloutState",
+          "description": "Current node state."
+        },
+        "updated_at": {
+          "default": null,
+          "description": "Last transition time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "phase",
+        "state",
+        "revision"
+      ],
+      "type": "object"
+    },
+    "GitOpsIntegrationRolloutState": {
+      "description": "State of one rollout-coupled integration node.",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Not started yet.",
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "Reconcile run in progress.",
+          "type": "string"
+        },
+        {
+          "const": "succeeded",
+          "description": "Reconciled successfully.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Failed visibly (abort failed the rollout, continue kept it visible).",
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "Skipped (preview, abort, or host rollout failure).",
+          "type": "string"
+        },
+        {
+          "const": "rolled_back",
+          "description": "Rolled back by a later rollback.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsPlan": {
+      "description": "Complete deterministic GitOps plan.",
+      "properties": {
+        "action": {
+          "description": "Deployment action name (`switch`, `test`, `boot`, ...).",
+          "type": "string"
+        },
+        "authority": {
+          "$ref": "#/$defs/GitOpsAuthority",
+          "description": "Rollout authority identity."
+        },
+        "build_groups": {
+          "default": [],
+          "description": "Ordered builder groups.",
+          "items": {
+            "$ref": "#/$defs/GitOpsBuildGroup"
+          },
+          "type": "array"
+        },
+        "distributed_build": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitOpsDistributedBuild"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Distributed build policy and deterministic per-target build plans,\npresent only when `gitops.build.distributed` is `auto` or `required`.\nOmitted from serialization when disabled so `off` plans/hashes stay\nunchanged."
+        },
+        "distribution": {
+          "default": [],
+          "description": "Ordered distribution plan per target.",
+          "items": {
+            "$ref": "#/$defs/GitOpsDistribution"
+          },
+          "type": "array"
+        },
+        "integrations": {
+          "description": "Rollout-coupled integration nodes, sorted by name. Omitted when empty\nso existing plans with no integrations keep identical plan hashes.",
+          "items": {
+            "$ref": "#/$defs/GitOpsIntegrationNode"
+          },
+          "type": "array"
+        },
+        "plan_hash": {
+          "default": "",
+          "description": "Canonical deterministic plan hash (`sha256:<hex>`).",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Revision the plan reconciles.",
+          "type": "string"
+        },
+        "schema_version": {
+          "description": "Schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scope": {
+          "$ref": "#/$defs/ScopeSummary",
+          "description": "Normalized selection scope."
+        },
+        "source": {
+          "$ref": "#/$defs/GitOpsSource",
+          "description": "Source identity."
+        },
+        "targets": {
+          "default": [],
+          "description": "Selected targets, sorted by host.",
+          "items": {
+            "$ref": "#/$defs/GitOpsTargetPlan"
+          },
+          "type": "array"
+        },
+        "waves": {
+          "$ref": "#/$defs/GitOpsWaves",
+          "description": "Rollout waves and gate options."
+        }
+      },
+      "required": [
+        "schema_version",
+        "action",
+        "revision",
+        "source",
+        "scope",
+        "waves",
+        "authority"
+      ],
+      "type": "object"
+    },
+    "GitOpsSource": {
+      "description": "Source identity recorded in a GitOps plan.",
+      "properties": {
+        "branch": {
+          "description": "Git branch.",
+          "type": "string"
+        },
+        "digest": {
+          "default": null,
+          "description": "Optional source digest.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pinned": {
+          "default": false,
+          "description": "Whether the source path is pinned in the store.",
+          "type": "boolean"
+        },
+        "remote": {
+          "description": "Git remote name.",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Resolved revision.",
+          "type": "string"
+        },
+        "source_path": {
+          "description": "Source path used for evaluation/build.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "remote",
+        "branch",
+        "revision",
+        "source_path"
+      ],
+      "type": "object"
+    },
+    "GitOpsTargetPlan": {
+      "description": "Planned state for one selected target.",
+      "properties": {
+        "candidates": {
+          "default": [],
+          "description": "Ordered build candidates for this target.",
+          "items": {
+            "$ref": "#/$defs/GitOpsBuildCandidate"
+          },
+          "type": "array"
+        },
+        "closure_attr": {
+          "default": null,
+          "description": "Flake closure attribute.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "current_closure": {
+          "default": null,
+          "description": "Current closure when observed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "declared": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitOpsDeclaredClosure"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Declared closure when evaluated."
+        },
+        "depends_on": {
+          "default": [],
+          "description": "Declared host dependencies.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "detail": {
+          "default": null,
+          "description": "Reachability/skip detail, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "drifted": {
+          "default": false,
+          "description": "Whether the target drifted from its declared closure.",
+          "type": "boolean"
+        },
+        "execution": {
+          "$ref": "#/$defs/GitOpsExecutionKind",
+          "description": "Execution modality."
+        },
+        "host": {
+          "description": "Target host name.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/GitOpsTargetStatus",
+          "description": "Target status in this plan."
+        },
+        "target_closure": {
+          "default": null,
+          "description": "Target closure when declared.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "wave": {
+          "default": null,
+          "description": "Rollout wave index when planned.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host",
+        "status",
+        "execution"
+      ],
+      "type": "object"
+    },
+    "GitOpsTargetStatus": {
+      "description": "Resulting state of one target in a plan.",
+      "oneOf": [
+        {
+          "const": "planned",
+          "description": "Target drifted and is planned for build/rollout.",
+          "type": "string"
+        },
+        {
+          "const": "unchanged",
+          "description": "Target already matches the declared closure.",
+          "type": "string"
+        },
+        {
+          "const": "unreachable",
+          "description": "Target was unreachable/deferred.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Target evaluation failed.",
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "Target was skipped (dry run, abort, inventory target).",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsWaves": {
+      "description": "Rollout wave and gate plan.",
+      "properties": {
+        "auto_rollback": {
+          "description": "Auto rollback on activation failure.",
+          "type": "boolean"
+        },
+        "batch_size": {
+          "description": "Batch size.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "canary_hold_secs": {
+          "default": 0,
+          "description": "Effective canary hold seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "canary_host": {
+          "default": null,
+          "description": "Canary host, when the strategy has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "concurrency": {
+          "description": "Maximum in-flight hosts.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fail_fast": {
+          "description": "Abort on first failure.",
+          "type": "boolean"
+        },
+        "last_hosts": {
+          "default": [],
+          "description": "Hosts deployed last.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "require_canary_healthy": {
+          "default": false,
+          "description": "Effective require-canary-healthy flag.",
+          "type": "boolean"
+        },
+        "strategy": {
+          "description": "Rollout strategy.",
+          "type": "string"
+        },
+        "waves": {
+          "default": [],
+          "description": "Ordered waves of host names.",
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "strategy",
+        "batch_size",
+        "concurrency",
+        "fail_fast",
+        "auto_rollback"
+      ],
+      "type": "object"
+    },
+    "GraphDigest": {
+      "description": "Canonical SHA-256 graph digest (`sha256:<64 lowercase hex>`).",
+      "type": "string"
+    },
+    "HealthVerdict": {
+      "description": "What a deployment concludes about one host.",
+      "oneOf": [
+        {
+          "description": "Every problem the snapshot shows is new, and there are none.",
+          "properties": {
+            "verdict": {
+              "const": "healthy",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "At least one problem appeared that the baseline did not have. This is\nthe deployment's own damage and the only verdict that may roll back.",
+          "properties": {
+            "problems": {
+              "description": "Problems that regressed, ordered.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "verdict": {
+              "const": "degraded",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "problems"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Problems exist, but every one of them was already there before the\nactivation. Reported, never punished.",
+          "properties": {
+            "problems": {
+              "description": "Problems that were already degraded, ordered.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "verdict": {
+              "const": "degraded-pre-existing",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "problems"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The deployment could not be observed: checks are disabled, or the probe\nitself failed. Never reported as healthy, never rolled back.",
+          "properties": {
+            "reason": {
+              "description": "Why no observation was possible.",
+              "type": "string"
+            },
+            "verdict": {
+              "const": "unverified",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The new configuration needs a reboot before it takes effect.",
+          "properties": {
+            "verdict": {
+              "const": "pending-reboot",
+              "type": "string"
+            }
+          },
+          "required": [
+            "verdict"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IntegrationFailurePolicy": {
+      "description": "What a rollout-coupled integration node does when it fails.",
+      "oneOf": [
+        {
+          "const": "abort",
+          "description": "Fail the rollout and stop host activation (before-hosts) or mark the\nrollout failed (after-hosts).",
+          "type": "string"
+        },
+        {
+          "const": "continue",
+          "description": "Record the node failure visibly and let the host rollout continue.",
+          "type": "string"
+        }
+      ]
+    },
+    "IsolationPolicy": {
+      "description": "Semantic isolation requirement.",
+      "oneOf": [
+        {
+          "const": "sandboxed",
+          "description": "Build must run inside the adapter's local sandbox.",
+          "type": "string"
+        },
+        {
+          "const": "unsandboxed",
+          "description": "Requested unsandboxed execution; adapters must reject this typed.",
+          "type": "string"
+        }
+      ]
+    },
+    "NetworkPolicy": {
+      "description": "Semantic step network requirement/policy.",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "No network access; sandboxed build only.",
+          "type": "string"
+        },
+        {
+          "const": "fixed_output",
+          "description": "Fixed-output step allowed to fetch network content with hash\nverification; no other network access.",
+          "type": "string"
+        },
+        {
+          "const": "allowed",
+          "description": "Explicitly allowed general network access (still sandboxed).",
+          "type": "string"
+        }
+      ]
+    },
+    "OutputName": {
+      "description": "Open validated output name identifier.",
+      "type": "string"
+    },
+    "OutputRef": {
+      "additionalProperties": false,
+      "description": "Reference to one step output in a graph.",
+      "properties": {
+        "output": {
+          "$ref": "#/$defs/OutputName",
+          "description": "Output name on that step."
+        },
+        "step_id": {
+          "$ref": "#/$defs/StepId",
+          "description": "Producing step id."
+        }
+      },
+      "required": [
+        "step_id",
+        "output"
+      ],
+      "type": "object"
+    },
+    "PlatformLabel": {
+      "description": "Open validated platform label identifier.",
+      "type": "string"
+    },
+    "ScopeSummary": {
+      "description": "The scope a daemon owns.",
+      "properties": {
+        "all": {
+          "description": "Whether every discovered host is targeted.",
+          "type": "boolean"
+        },
+        "role": {
+          "default": null,
+          "description": "Role filter, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "default": null,
+          "description": "Tag filter, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "targets": {
+          "default": [],
+          "description": "Explicit target names/globs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "all"
+      ],
+      "type": "object"
+    },
+    "SourcePin": {
+      "additionalProperties": false,
+      "description": "Pinned source identity used for deterministic planning and resumption.",
+      "properties": {
+        "digest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CanonicalDigest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Canonical content digest of the pinned source, when available."
+        },
+        "locator": {
+          "default": null,
+          "description": "Opaque adapter-owned pinned source locator (for example a snapshot\nreference); the core never interprets it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pinned": {
+          "default": false,
+          "description": "Whether the source was resolved to an immutable pinned snapshot.",
+          "type": "boolean"
+        },
+        "revision": {
+          "description": "Source revision/commit identifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "revision"
+      ],
+      "type": "object"
+    },
+    "StepId": {
+      "description": "Open validated step id identifier.",
+      "type": "string"
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SyncReport",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    },
+    "SyncHostReport": {
+      "description": "One host's result within a cycle.",
+      "properties": {
+        "detail": {
+          "description": "Failure detail, when the outcome is not settled.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "default": null,
+          "description": "Wall-clock duration for this host in milliseconds, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "health": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HealthVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What health verification concluded, when it ran (ADR-029)."
+        },
+        "host": {
+          "description": "Host name.",
+          "type": "string"
+        },
+        "result": {
+          "$ref": "#/$defs/SyncHostResult",
+          "description": "Outcome."
+        }
+      },
+      "required": [
+        "host",
+        "result"
+      ],
+      "type": "object"
+    },
+    "SyncHostResult": {
+      "description": "What happened to one host in a cycle.",
+      "oneOf": [
+        {
+          "const": "deployed",
+          "description": "Activated successfully.",
+          "type": "string"
+        },
+        {
+          "const": "unchanged",
+          "description": "Closure already matched; nothing was activated.",
+          "type": "string"
+        },
+        {
+          "const": "rolled_back",
+          "description": "Activation failed and the host returned to its previous generation.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Activation failed and the host stayed failed.",
+          "type": "string"
+        },
+        {
+          "const": "unreachable",
+          "description": "The host did not answer; retried next cycle.",
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "Selected but not attempted (dry run, or the cycle aborted).",
+          "type": "string"
+        }
+      ]
+    },
+    "SyncPlanEntry": {
+      "description": "One host's entry in a deployment plan.",
+      "properties": {
+        "current": {
+          "description": "Closure the host runs now, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Host name.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Closure the host would run.",
+          "type": "string"
+        },
+        "units": {
+          "default": null,
+          "description": "Units the activation would start, restart or stop, when the closure is\navailable locally (`switch-to-configuration dry-activate`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host",
+        "target"
+      ],
+      "type": "object"
+    },
+    "SyncReport": {
+      "description": "The outcome of one reconciliation cycle.",
+      "properties": {
+        "applied": {
+          "description": "`true` only when every selected host is settled and none failed.",
+          "type": "boolean"
+        },
+        "backoff_secs": {
+          "description": "Seconds the reconciler will wait before the next attempt.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deploy_ms": {
+          "default": null,
+          "description": "Time spent deploying changed hosts, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error": {
+          "description": "Why the cycle failed, when it did.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evaluate_ms": {
+          "default": null,
+          "description": "Time spent probing and evaluating hosts, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "fetch_ms": {
+          "default": null,
+          "description": "Time spent checking/fetching/integrating the revision, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "gitops_plan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitOpsPlan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Full deterministic GitOps plan (source, targets, groups, distribution,\nwaves, authority), when computed."
+        },
+        "hosts": {
+          "description": "Per-host outcomes.",
+          "items": {
+            "$ref": "#/$defs/SyncHostReport"
+          },
+          "type": "array"
+        },
+        "integrations": {
+          "additionalProperties": {
+            "$ref": "#/$defs/GitOpsIntegrationRollout"
+          },
+          "description": "Rollout-coupled integration node states for this cycle, when any.",
+          "type": "object"
+        },
+        "plan": {
+          "default": [],
+          "description": "What a plan would do per host; only populated for dry-run and plan mode.",
+          "items": {
+            "$ref": "#/$defs/SyncPlanEntry"
+          },
+          "type": "array"
+        },
+        "plan_hash": {
+          "default": null,
+          "description": "Deterministic digest of the dry-run/apply plan, when computed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "previous_revision": {
+          "description": "Revision the cycle started at, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "refused": {
+          "description": "Why the cycle refused to act, when it did.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "description": "Revision the cycle ended at (the local head after integration).",
+          "type": "string"
+        },
+        "total_ms": {
+          "default": null,
+          "description": "Total cycle duration in milliseconds, when measured.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "verified": {
+          "default": false,
+          "description": "`true` only when every selected host is settled **and** verified\nhealthy. A deployment that merely ran is not a verification.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "revision",
+        "applied",
+        "hosts",
+        "backoff_secs"
+      ],
+      "type": "object"
+    },
+    "VerificationMode": {
+      "description": "Requested or effective output verification mode.",
+      "oneOf": [
+        {
+          "const": "trusted-builder",
+          "description": "Trust the explicitly trusted builder's signed provenance and declared\noutput identities.",
+          "type": "string"
+        },
+        {
+          "const": "content-addressed",
+          "description": "Verify outputs against content identities/hashes supplied by the\nadapter before the build (for example fixed-output content hashes).",
+          "type": "string"
+        },
+        {
+          "const": "rebuild-verify",
+          "description": "Rebuild the step on an independent builder and compare canonical\ncontent/NAR output digests.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

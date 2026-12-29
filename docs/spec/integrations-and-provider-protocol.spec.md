@@ -308,6 +308,94 @@ Feature: Integrations follow verified revisions and run concurrently
 
 ---
 
+## Feature: Revision-convergent rollback, rollout auto-rollback and single-writer placement (Phase B2)
+
+```gherkin
+@integration @gitops @rollback @workers @adr-089
+Feature: Integrations converge on verified declarations and roll back honestly
+
+  Scenario: module package providers, closure checks and placement
+    Given a NixOS fleet integration declares `provider = package`
+    When the module evaluates the fleet and daemon unit
+    Then the projected command is the package mainProgram executable
+    And the package is appended to `nod-daemon`'s PATH
+    And file-backed `desired` and `environmentFiles` are checked in `preStart`
+      and included in the unit closure
+    And `runsOn` filters daemon scheduling and sync rollout nodes by hostname
+    And one-shot CLI integration commands ignore `runsOn`
+
+  Scenario: verified declaration history
+    Given `<state_dir>/shared/integrations/<name>.revisions.json`
+    Then it is versioned, atomic, shared-permissioned and bounded to 20 entries
+    And entries store command, settings, desired, apply, interval, timeout,
+      order, env names, env_file paths, policy, depends_on, failure_policy,
+      runs_on, revision and verified_at
+    And no environment values or env-file contents are stored
+    When a successful verified applied run occurs
+    Then the newest entry is replaced for the same revision and a new revision pushes
+    And apply=false, refused changes, failed changes or incomplete verification
+      do not record a snapshot
+
+  Scenario: integration rollback converges on the previous verified declaration
+    Given verified revisions rev1 and rev2 for an integration
+    When `nod integration rollback NAME` runs
+    Then it applies the rev1 declaration with current credentials and credentials
+      from the recorded env_file paths
+    And it uses rev1's protect and max_deletions policy without relaxing the cap
+    And on verified success history truncates to rev1 and plan/ownership update
+    And the output reports from_revision=rev2, to_revision=rev1, plan_hash and counts
+    Given a protected or over-budget rollback plan
+    Then the rollback is refused with a typed error and history is unchanged
+    Given a missing declared environment variable
+    Then the rollback fails before provider spawn and history is unchanged
+    Given a pre-B2 inverse plan with no revision history
+    Then the legacy inverse-plan fallback runs and still preserves protect
+
+  Scenario: rollout failure auto-rollback
+    Given a failed abort rollout after earlier applied integration nodes
+    When `auto_rollback = true`
+    Then applied nodes converge to their previous verified declarations in reverse
+      topological order
+    And successful nodes become `rolled_back` and rollback failures become `failed`
+      with detail
+    And skipped and plan-only nodes are not rolled back
+    And the rollout remains failed
+    When `auto_rollback = false`
+    Then applied nodes remain and node detail plus report error record that
+      rollback was not attempted
+
+  Scenario: verified revision history and `nod sync rollback`
+    Given persisted SyncState schema 2 with a last_verified_rev
+    When it loads
+    Then verified_history is seeded and the state saves as schema 3
+    And new verified revisions push, the same newest revision updates, and an
+      explicit rollback pops newer entries
+
+    Given fewer than two verified revisions
+    When `nod sync rollback` runs
+    Then it refuses closed
+    Given a target verified revision that is unavailable or fails signature policy
+    Then the rollback refuses closed
+    Given verified revisions aaa and bbb
+    When `nod sync rollback --dry-run` runs
+    Then the plan targets aaa with a deterministic rollback plan hash and no mutation
+    And before/after integration nodes pin aaa and load from aaa's source snapshot
+    And host closures target aaa
+    When the rollback applies and verifies
+    Then hosts and rollout-coupled integrations converge to aaa and verified
+      history pops bbb
+    And the plan hash/approval/policy/audit follow sync_apply rules
+
+  Scenario: Authentik single writer
+    Given the edge Authentik declaration has runsOn = "cld-edge-01"
+    Then the coordinator daemon and rollout skip Authentik
+    And the edge unit renders its provider config from the fleet declaration
+    And it is the only writer with persistent /var/lib/nod state and a 300s timer
+    And the unit EnvironmentFile still resolves all allowlisted env names
+```
+
+---
+
 ## Feature: Verification mapping
 
 ```gherkin
@@ -315,10 +403,11 @@ Feature: Integrations follow verified revisions and run concurrently
 Feature: The change is covered by automated checks
 
   Scenario: core and provider tests
-    Then `crates/nod-domain` tests cover the env parser, protocol v2 types, manifest agreement and state aliases
-    And `crates/nod-application` tests cover desired validation, expected annotation, kind/id matching and conflicts
-    And `crates/nod-infrastructure` tests cover config rejection, dependency validation, env isolation, legacy state read/migration
-    And `tests/provider_contract.rs`, `http_provider_contract.rs`, `integration_contract.rs`, `cli_contract.rs`, `mcp_server.rs`, `streaming_cli.rs` cover the public surface
+    Then `crates/nod-domain` tests cover the env parser, protocol v2 types, manifest agreement, state aliases, verified revision history and sync history migration/bounds
+    And `crates/nod-application` tests cover desired validation, expected annotation, kind/id matching, conflicts, verified apply predicates, rollback convergence, rollout auto-rollback, sync rollback target/refusal/pinning and policy enforcement
+    And `crates/nod-infrastructure` tests cover config rejection, dependency validation, env isolation, legacy state read/migration, revision history storage and sync state schema 3 upgrade
+    And `tests/provider_contract.rs`, `http_provider_contract.rs`, `integration_contract.rs`, `cli_contract.rs`, `mcp_server.rs`, `streaming_cli.rs` cover the public surface including multi-revision rollback, refusal/missing-env failures and legacy fallback
+    And Nix module evaluation covers package providers, PATH, preStart closure checks and placement
     And provider crate tests cover Authentik and Cloudflare kind/manifest agreement
-    And schema snapshots are regenerated for the renamed and added operations
+    And schema snapshots are regenerated for the renamed and added operations (`sync_rollback` included)
 ```

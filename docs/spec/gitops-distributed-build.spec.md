@@ -141,8 +141,8 @@ existing event bus bridge and Prometheus rendering (`nod_build_*_total`,
 usage counters update `build_bytes_in`/`build_bytes_out` and campaign usage.
 CLI plan/sync human output and machine JSON expose the distributed policy,
 target statuses, plan hashes and graph digests; catalog/CLI/MCP expose six
-build operations (catalog total 59 operations, 58 MCP tools, 30 read-only,
-17 streaming including `build_plan`) with schema snapshots; no duplicate
+build operations (catalog total 60 operations, 59 MCP tools, 30 read-only,
+18 streaming including `build_plan`) with schema snapshots; no duplicate
 operations are added.
 
 ## Tests and VM coverage

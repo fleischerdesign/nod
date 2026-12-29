@@ -42,7 +42,7 @@ Feature: Tools are derived from the capability catalog
 
   Scenario: the server exposes all catalog tools except capabilities_list
     When the client calls `tools/list`
-    Then there are 58 tools
+    Then there are 59 tools
     And no tool is named `capabilities_list`
 
   Scenario: tool order is deterministic
@@ -72,6 +72,7 @@ Feature: Tools are derived from the capability catalog
       | deploy_apply        | false     | true        | false      | true       |
       | rollback_apply      | false     | true        | false      | true       |
       | sync_apply          | false     | true        | true       | true       |
+      | sync_rollback       | false     | true        | false      | true       |
       | daemon_fleet_status | true      | false       | true       | true       |
       | daemon_metrics      | true      | false       | true       | true       |
       | daemon_ownership    | true      | false       | true       | true       |
@@ -176,8 +177,8 @@ Feature: --read-only restricts the server to observation tools
     Given `nod mcp --read-only`
     When the client calls `tools/list`
     Then only tools with effect `read_only` are listed
-    And there are 29 tools
-    And `deploy_apply`, `rollback_apply`, `sync_apply`, `integration_apply`,
+    And there are 30 tools
+    And `deploy_apply`, `rollback_apply`, `sync_apply`, `sync_rollback`, `integration_apply`,
       `integration_rollback`, `approval_request`, `store_pull`, `store_serve`,
       `cache_serve`, `cache_push`, `cache_gc`, `cache_pin`, `cache_unpin`,
       `cache_export`, `cache_delete`, `cache_rebuild_index`, `cache_fetch`,
@@ -228,7 +229,7 @@ Feature: The server exposes guide and capabilities resources
   Scenario: the capabilities resource returns the catalog JSON
     When the client reads resource `nod://capabilities`
     Then the content is JSON containing the capability catalog
-    And it lists the 59 catalog operations in deterministic order
+    And it lists the 60 catalog operations in deterministic order
 
   Scenario: no resource subscriptions or prompts exist in v1
     When the client lists resource templates and prompts

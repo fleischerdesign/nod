@@ -128,6 +128,11 @@
         "null"
       ]
     },
+    "dry_run": {
+      "default": false,
+      "description": "Preview `sync_rollback` without converging; ignored by `sync_plan` and\n`sync_apply` (they already choose preview/apply explicitly).",
+      "type": "boolean"
+    },
     "fail_fast": {
       "default": null,
       "description": "Abort on the first failed host.",

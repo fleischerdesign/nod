@@ -111,11 +111,12 @@ grant catalog `store_pull` / `store_serve` (and node `store.pull` /
 serving node id and each server grants the receiver
 `[peers.<name>].store_serve = true`. Cache and artifacts are not required.
 
-Each real GitOps rollout persists `<state>/shared/gitops-rollout.json` (plan
-hash, revision, scope, authority epoch, phase/wave, build groups/results,
-per-host state/closures including `current_closure_digest` and
-`current_store_sources` provenance exposed in sync status, pending permits,
-last error, plan snapshot). A matching interrupted rollout resumes after
+Each real GitOps rollout persists `<state>/shared/gitops-rollout.json`
+(schema version 3: plan hash, revision, scope, authority epoch, phase/wave,
+build groups/results, per-host state/closures including
+`current_closure_digest` and `current_store_sources` provenance exposed in
+sync status, rollout-coupled integration node states, pending permits, last
+error, plan snapshot; schema 2 loads with defaults and saves as 3). A matching interrupted rollout resumes after
 restart (completed hosts skipped, successful build results reused, authority
 epoch/permit-sequence watermarks carried forward); a changed plan emits
 `RolloutReset` with
@@ -277,11 +278,35 @@ GitOps/build/pull files and state:
 - `[integrations].reconcile` (bool, default false) runs integration
   reconciliation independently of GitOps (CLI `--reconcile-integrations`
   overrides); `[integrations].max_parallel` bounds concurrent worker tasks
-  (default 2, range 1..=16); it requires
-  a flake path for flake `nod` output or a `--config` file.
+  (default 2, range 1..=16); it requires a flake path for flake `nod` output
+  or a `--config` file. `runs_on` limits daemon scheduling and sync rollout
+  nodes to the matching hostname; one-shot CLI integration commands ignore it.
+- Verified integration history lives at
+  `<state>/shared/integrations/<name>.revisions.json` (schema version 1,
+  atomic, bounded 20; declaration fields only, never credential values).
+  `nod integration rollback NAME` converges on the newest non-active verified
+  declaration using that snapshot's protect/max_deletions policy and the
+  current env-file contents, reports from/to revision, plan hash and counts,
+  and truncates history on verified success; refusal/failure leaves history
+  unchanged. Legacy inverse-plan fallback is used only when no revision history
+  exists. An abort rollout failure with `auto_rollback` true converges applied
+  integration nodes back to their previous verified declarations in reverse
+  topological order; `auto_rollback=false` records that rollback was not
+  attempted; the rollout remains failed.
+- `nod sync rollback` (catalog/MCP `sync_rollback`, destructive, required
+  scope, plan/approval/audit like `sync_apply`, `--dry-run` preview) converges
+  hosts and rollout-coupled integrations to the previous verified revision
+  (`SyncState.verified_history`, schema 3 bounded 20). It verifies target
+  commit availability/signature policy, pins the target source snapshot and
+  before/after integration graph, allows downgrade for this rollback, and pops
+  newer verified history on verified success. It fails closed with fewer than
+  two verified revisions or an unavailable target; it does not move the local
+  checkout, so normal sync continues to track the remote head.
 - Coordinator rollout state: `<state>/shared/gitops-rollout.json` (`0660`,
-  schema version 2, atomic); target private pull-permit state:
-  `<state>/private/pull-permits.json` (`0600`, schema version 2, atomic).
+  schema version 3, atomic); reconciler state: `<state>/shared/state.json`
+  (`0660`, schema version 3 with bounded `verified_history`); target private
+  pull-permit state: `<state>/private/pull-permits.json` (`0600`, schema
+  version 2, atomic).
 - Build/pull details and policy examples are in the section above and in
   [gitops-v2-model-and-plan.spec.md](../spec/gitops-v2-model-and-plan.spec.md),
   [gitops-builder-placement-and-distribution.spec.md](../spec/gitops-builder-placement-and-distribution.spec.md),
@@ -408,16 +433,17 @@ Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
 `rollout`, `healthChecks`, `hooks`, `daemon`, `node`).
 The separate fleet module (`nixosModules.fleet`) exposes
 `services.nod.integrations.<name>` with `provider` (a Nix package derivation
-resolved through `lib.getExe`, or a string path), `settings`, `desired`
-(inline document or path), `apply`, `interval`, `timeout`, `order`, `env`,
-`environmentFiles` (projected as `env_files`), `policy`, `dependsOn`
+resolved through `lib.getExe`/`meta.mainProgram`, or a string path), `settings`,
+`desired` (inline document or path), `apply`, `interval`, `timeout`, `order`,
+`env`, `environmentFiles` (projected as `env_files`), `policy`, `dependsOn`
 (projected as `depends_on`; unknown names, cycles, independent integrations
 with dependencies or being depended on, and backward phase edges fail
 evaluation), `failurePolicy` (projected as `failure_policy`) and `runsOn`
-(projected as `runs_on`, null schedules on every host). The
-`nod` output projects `integrations.<name>.command` and the module adds
-provider derivation packages to `nod-daemon`'s PATH and checks
-`environmentFiles` and file-backed `desired` paths in its `preStart`. The
+(projected as `runs_on`, null schedules on every host). The `nod` output
+projects `integrations.<name>.command`, adds provider derivation packages to
+`nod-daemon`'s PATH, and checks `environmentFiles` and file-backed `desired`
+paths in its `preStart` using interpolated paths so they remain in the unit
+closure. The
 retired `[providers.<name>]` / `providers` keys are rejected naming
 `integrations`.
 
@@ -524,11 +550,14 @@ Root `<state-dir>` (default `NOD_STATE_DIR` or `/var/lib/nod`) has mode
 `platform-policy.json`, `pull-permits.json` (schema version 2),
 `build/state.json` (schema version 2)), public
 `audit.pub` (`0644`), and
-`shared/` `2770` setgid with `0660` files (`state.json`,
-`gitops-rollout.json`, `sync.lock` for GitOps writers, `runtime.lock` for any
-daemon runtime, `events.jsonl` plus `.1..3` rotated at 8 MiB,
-`integrations/` (integration state keyed by declaration name; legacy
-`shared/providers/` is read and migrated on save), `coordinator-state.json`, generic artifact cache `artifacts/`, build graph/blob
+`shared/` `2770` setgid with `0660` files (`state.json` schema version 3 with
+bounded `verified_history`, `gitops-rollout.json` schema version 3 with
+integration node states, `sync.lock` for GitOps writers, `runtime.lock` for
+any daemon runtime, `events.jsonl` plus `.1..3` rotated at 8 MiB,
+`integrations/` (ownership, rollback plan, lock and
+`<name>.revisions.json` verified declaration history schema version 1 bounded
+to 20, keyed by declaration name; legacy `shared/providers/` is read and
+migrated on save), `coordinator-state.json`, generic artifact cache `artifacts/`, build graph/blob
 store `build-artifacts/{graphs,blobs}`, campaign documents/locks
 `build-campaigns/<campaign-id>.{json,lock}`, core store-path state
 `store/{staging,tmp,leases,roots,locks,published.json}` and default namespace
@@ -586,8 +615,8 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
 
 ## Operation surface
 
-- 59 catalog operations, documented and described by `nod capabilities --json`
-  and `docs/reference/schemas/`. MCP exposes 58 tools (all except
+- 60 catalog operations, documented and described by `nod capabilities --json`
+  and `docs/reference/schemas/`. MCP exposes 59 tools (all except
   `capabilities_list`), 30 read-only tools under `--read-only`; no shell/exec/
   SSH/repl/dashboard tools, no MCP Tasks, no HTTP/SSE transport. GitOps
   operations include `sync_status`, `pull_status` (local target pull queue/

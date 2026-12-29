@@ -57,7 +57,7 @@
   distribution (`builder_store` direct pull, executor pull-and-serve fallback,
   optional trusted `earlier_wave_store` peers); typed trust/precondition
   refusals before activation. Existing plan hashes/approvals are invalid.
-- Persistent rollout state (`shared/gitops-rollout.json`, schema v2) with
+- Persistent rollout state (`shared/gitops-rollout.json`, schema v3; schema 2 loads and migrates on save, including rollout-coupled integration node states) with
   semantic resume (including settling saved hosts observed at target closure
   with fresh health and setting `last_verified_rev` immediately once all are
   healthy; ADR-087), changed-plan reset/refusal (`gitops.plan_changed`) and
@@ -117,7 +117,7 @@
   --campaign/--verification/--adapter/--pool/--node-config/--approval-id/
   --reason`, six catalog/MCP operations (`build_plan`, `build_status`,
   `build_cancel`, `build_builders`, `build_queue`, `build_leases`; catalog
-  total 58, MCP 58 tools, 30 read-only, 17 streaming), NixOS `nod.node.build`/
+  total 60, MCP 59 tools, 30 read-only, 18 streaming), NixOS `nod.node.build`/
   `nod.node.gitops.build.distributed|verification`, events/audit/usage/
   Prometheus `nod_build_*` metrics and daemon build snapshot fields.
 - D4 hardening/proof/benchmarks: failure-injection/crash-consistency matrices,
@@ -287,11 +287,11 @@
 - Exhaustive CLI leaf policy classification from one metadata registry;
   CLI-only `cli_*` capabilities (host-agnostic evaluation, approval refusal,
   mutating CLI audit) and catalog/control already-enforced mapping.
-- Catalog-driven MCP: 59 catalog operations, 58 tools, 30 read-only tools
+- Catalog-driven MCP: 60 catalog operations, 59 tools, 30 read-only tools
   (including `pull_status` and read-only build inspection), schema/annotation
   derivation, resources `nod://guide` and `nod://capabilities`, progress
   tokens, per-call policy reload and agent token resolution; no shell/exec/SSH/
-  repl/dashboard tools, MCP Tasks or HTTP/SSE transport. 17 streaming catalog
+  repl/dashboard tools, MCP Tasks or HTTP/SSE transport. 18 streaming catalog
   operations including `build_plan`; `nod build --plan/--status/--cancel` map
   to catalog build operations.
 
@@ -305,8 +305,8 @@
   observation CLI.
 
 ### Machine interface and operations
-- One catalog of 59 operations exposed through CLI and MCP (58 MCP tools, 29
-  read-only, 17 streaming), standard envelopes, deterministic exit codes 0–4
+- One catalog of 60 operations exposed through CLI and MCP (59 MCP tools, 30
+  read-only, 18 streaming), standard envelopes, deterministic exit codes 0–4
   and committed JSON Schema snapshots (main and protocol suites, including
   `build_*` operations, store-path and `store_pull`/`store_serve` schemas, and
   `store-path-v1`/`gitops-permit-v2`/`build-graph-v2` protocol messages).

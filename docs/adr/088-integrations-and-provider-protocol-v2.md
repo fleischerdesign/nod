@@ -178,11 +178,14 @@ for the child.
 
 ### 7. Rollout/revision direction
 
-`dependsOn` is declared and validated now, but using it to couple integration
-runs with rollout/revision ordering (ordering integrations relative to
-hosts/other integrations, revision-bound execution) is Phase B work. This ADR
-does not claim runtime rollout coupling beyond the existing `order` scheduling
-metadata; the module and declaration surface are ready for it.
+`dependsOn` was declared and validated in Phase A; runtime coupling to
+rollout/revision ordering, revision-pinned concurrent workers, verified
+declaration history, convergent integration rollback, `nod sync rollback`
+across hosts and integrations, and the single-writer placement are implemented
+by Phase B and documented in
+[ADR-089](089-integration-rollout-workers-and-revision-convergent-rollback.md).
+This ADR's declaration and protocol surface remains the foundation for that
+work.
 
 ## Consequences
 

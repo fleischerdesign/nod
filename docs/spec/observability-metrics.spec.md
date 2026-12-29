@@ -87,6 +87,7 @@ Feature: Long-running operations emit operation events and stream them over --js
       | rollback_apply |
       | sync_plan      |
       | sync_apply     |
+      | sync_rollback  |
       | integration_plan  |
       | integration_apply |
       | store_pull     |

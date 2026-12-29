@@ -140,47 +140,53 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(value["ok"], true);
     assert_eq!(value["operation"], "capabilities_list");
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 59);
+    assert_eq!(operations.len(), 60);
     assert_eq!(operations[0]["id"], "capabilities_list");
-    assert_eq!(operations[28]["id"], "integration_rollback");
-    assert_eq!(operations[28]["effect"], "destructive");
-    assert_eq!(operations[28]["scope"], "none");
-    assert_eq!(operations[28]["idempotency"], "non_idempotent");
-    assert_eq!(operations[28]["open_world"], true);
-    assert_eq!(operations[28]["mcp_exposed"], true);
-    assert_eq!(operations[29]["id"], "integration_check");
-    assert_eq!(operations[29]["effect"], "read_only");
-    assert_eq!(operations[29]["open_world"], false);
+    assert_eq!(operations[11]["id"], "sync_rollback");
+    assert_eq!(operations[11]["effect"], "destructive");
+    assert_eq!(operations[11]["scope"], "required");
+    assert_eq!(operations[11]["idempotency"], "non_idempotent");
+    assert_eq!(operations[11]["open_world"], true);
+    assert_eq!(operations[11]["mcp_exposed"], true);
+    assert_eq!(operations[29]["id"], "integration_rollback");
+    assert_eq!(operations[29]["effect"], "destructive");
+    assert_eq!(operations[29]["scope"], "none");
+    assert_eq!(operations[29]["idempotency"], "non_idempotent");
+    assert_eq!(operations[29]["open_world"], true);
     assert_eq!(operations[29]["mcp_exposed"], true);
-    assert_eq!(operations[30]["id"], "audit_list");
-    assert_eq!(operations[31]["id"], "approval_request");
-    assert_eq!(operations[31]["effect"], "state_changing");
-    assert_eq!(operations[31]["scope"], "none");
-    assert_eq!(operations[31]["idempotency"], "non_idempotent");
-    assert_eq!(operations[31]["open_world"], false);
-    assert_eq!(operations[31]["mcp_exposed"], true);
-    assert_eq!(operations[32]["id"], "store_pull");
+    assert_eq!(operations[30]["id"], "integration_check");
+    assert_eq!(operations[30]["effect"], "read_only");
+    assert_eq!(operations[30]["open_world"], false);
+    assert_eq!(operations[30]["mcp_exposed"], true);
+    assert_eq!(operations[31]["id"], "audit_list");
+    assert_eq!(operations[32]["id"], "approval_request");
     assert_eq!(operations[32]["effect"], "state_changing");
-    assert_eq!(operations[32]["open_world"], true);
+    assert_eq!(operations[32]["scope"], "none");
+    assert_eq!(operations[32]["idempotency"], "non_idempotent");
+    assert_eq!(operations[32]["open_world"], false);
     assert_eq!(operations[32]["mcp_exposed"], true);
-    assert_eq!(operations[33]["id"], "store_serve");
+    assert_eq!(operations[33]["id"], "store_pull");
     assert_eq!(operations[33]["effect"], "state_changing");
     assert_eq!(operations[33]["open_world"], true);
     assert_eq!(operations[33]["mcp_exposed"], true);
-    assert_eq!(operations[34]["id"], "cache_serve");
-    assert_eq!(operations[33]["effect"], "state_changing");
-    assert_eq!(operations[33]["open_world"], true);
-    assert_eq!(operations[33]["mcp_exposed"], true);
+    assert_eq!(operations[34]["id"], "store_serve");
+    assert_eq!(operations[34]["effect"], "state_changing");
+    assert_eq!(operations[34]["open_world"], true);
+    assert_eq!(operations[34]["mcp_exposed"], true);
+    assert_eq!(operations[35]["id"], "cache_serve");
+    assert_eq!(operations[35]["effect"], "state_changing");
+    assert_eq!(operations[35]["open_world"], true);
+    assert_eq!(operations[35]["mcp_exposed"], true);
     for (index, id) in [
-        (35, "cache_status"),
-        (36, "cache_push"),
-        (37, "cache_verify"),
-        (38, "cache_gc"),
-        (39, "cache_pin"),
-        (40, "cache_unpin"),
-        (41, "cache_export"),
-        (42, "cache_delete"),
-        (43, "cache_rebuild_index"),
+        (36, "cache_status"),
+        (37, "cache_push"),
+        (38, "cache_verify"),
+        (39, "cache_gc"),
+        (40, "cache_pin"),
+        (41, "cache_unpin"),
+        (42, "cache_export"),
+        (43, "cache_delete"),
+        (44, "cache_rebuild_index"),
     ] {
         assert_eq!(operations[index]["id"], id);
         assert_eq!(operations[index]["mcp_exposed"], true);
@@ -188,7 +194,7 @@ fn capabilities_json_is_one_valid_envelope() {
     assert_eq!(operations[0]["mcp_exposed"], false);
     assert_eq!(operations[1]["mcp_exposed"], true);
     assert_eq!(operations[1]["open_world"], true);
-    assert_eq!(operations[29]["open_world"], false);
+    assert_eq!(operations[30]["open_world"], false);
     assert_eq!(operations[8]["id"], "pull_status");
     assert_eq!(operations[8]["mcp_exposed"], true);
     assert_eq!(operations[8]["effect"], "read_only");
