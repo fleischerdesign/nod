@@ -808,6 +808,107 @@ impl NixCliEvaluator {
 }
 
 impl NixCliEvaluator {
+    /// Resolves a flake reference to a pinned source snapshot.
+    ///
+    /// Normal checkouts fall back to the checkout path when Nix metadata is
+    /// unavailable (preserving offline/tests behavior). Historical revision
+    /// resolution is fail-closed: an unavailable target must never silently
+    /// evaluate the current checkout instead.
+    async fn resolve_flake_reference(
+        &self,
+        reference: &str,
+        canonical: &Path,
+        fallback_revision: &str,
+        flake_path: &Path,
+        fail_closed: bool,
+    ) -> Result<SourceSnapshot, NodError> {
+        let fallback = Self::source_fallback_revision(None, fallback_revision, canonical);
+        let checkout = || SourceSnapshot::checkout(fallback.clone(), flake_path);
+        let output = Command::new("nix")
+            .args(["flake", "metadata", "--json"])
+            .arg(reference)
+            .output()
+            .await;
+        let output = match output {
+            Ok(output) => output,
+            Err(error) if fail_closed => {
+                return Err(NodError::evaluation(format!(
+                    "cannot resolve flake reference {reference} at revision {fallback_revision}: {error}"
+                )))
+            }
+            Err(_) => return Ok(checkout()),
+        };
+        if !output.status.success() {
+            if fail_closed {
+                return Err(NodError::evaluation(format!(
+                    "cannot resolve flake reference {reference} at revision {fallback_revision}: {}",
+                    Self::stderr_tail(&output.stderr)
+                )));
+            }
+            return Ok(checkout());
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+            if fail_closed {
+                return Err(NodError::evaluation(format!(
+                    "nix flake metadata returned invalid JSON for {reference}"
+                )));
+            }
+            return Ok(checkout());
+        };
+        let mut snapshot = Self::parse_source_snapshot(&value, fallback_revision, canonical);
+        if fail_closed {
+            snapshot.revision = fallback_revision.to_string();
+            if !snapshot.pinned {
+                return Err(NodError::evaluation(format!(
+                    "revision {fallback_revision} did not resolve to a pinned source snapshot"
+                )));
+            }
+        }
+        if !Self::source_snapshot_needs_materialization(&snapshot, |path| path.exists()) {
+            return Ok(snapshot);
+        }
+        // Nix/CppNix reports the computed `/nix/store/...-source` path without
+        // writing it to the store. Prefetch materializes that same source.
+        let output = Command::new("nix")
+            .args(["flake", "prefetch", "--json"])
+            .arg(reference)
+            .output()
+            .await;
+        let output = match output {
+            Ok(output) => output,
+            Err(error) if fail_closed => {
+                return Err(NodError::evaluation(format!(
+                    "cannot materialize revision {fallback_revision}: {error}"
+                )))
+            }
+            Err(_) => return Ok(checkout()),
+        };
+        if !output.status.success() {
+            if fail_closed {
+                return Err(NodError::evaluation(format!(
+                    "cannot materialize revision {fallback_revision}: {}",
+                    Self::stderr_tail(&output.stderr)
+                )));
+            }
+            return Ok(checkout());
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+            if fail_closed {
+                return Err(NodError::evaluation(format!(
+                    "nix flake prefetch returned invalid JSON for revision {fallback_revision}"
+                )));
+            }
+            return Ok(checkout());
+        };
+        match Self::apply_prefetch_snapshot(&snapshot, &value, |path| path.exists()) {
+            Some(snapshot) => Ok(snapshot),
+            None if fail_closed => Err(NodError::evaluation(format!(
+                "revision {fallback_revision} is not available as a materialized source snapshot"
+            ))),
+            None => Ok(checkout()),
+        }
+    }
+
     /// Deterministic non-empty revision fallback for path flakes that have no
     /// Git commit. Prefer the flake's locked source digest/path, then the
     /// canonical checkout path; explicit fallback revisions always win.
@@ -1009,45 +1110,20 @@ impl EvaluatorPort for NixCliEvaluator {
                 return Ok(SourceSnapshot::checkout(fallback, flake_path));
             }
         };
-        let fallback = Self::source_fallback_revision(None, fallback_revision, &canonical);
-        let output = Command::new("nix")
-            .args(["flake", "metadata", "--json"])
-            .arg(&canonical)
-            .output()
-            .await;
-        let Ok(output) = output else {
-            return Ok(SourceSnapshot::checkout(fallback, flake_path));
-        };
-        if !output.status.success() {
-            return Ok(SourceSnapshot::checkout(fallback, flake_path));
-        }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-            return Ok(SourceSnapshot::checkout(fallback, flake_path));
-        };
-        let snapshot = Self::parse_source_snapshot(&value, fallback_revision, flake_path);
-        if !Self::source_snapshot_needs_materialization(&snapshot, |path| path.exists()) {
-            return Ok(snapshot);
-        }
-        // Nix/CppNix reports the computed `/nix/store/...-source` path without
-        // writing it to the store. Prefetch materializes that same source.
-        let output = Command::new("nix")
-            .args(["flake", "prefetch", "--json"])
-            .arg(&canonical)
-            .output()
-            .await;
-        let Ok(output) = output else {
-            return Ok(SourceSnapshot::checkout(fallback, flake_path));
-        };
-        if !output.status.success() {
-            return Ok(SourceSnapshot::checkout(fallback, flake_path));
-        }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-            return Ok(SourceSnapshot::checkout(fallback, flake_path));
-        };
-        match Self::apply_prefetch_snapshot(&snapshot, &value, |path| path.exists()) {
-            Some(snapshot) => Ok(snapshot),
-            None => Ok(SourceSnapshot::checkout(fallback, flake_path)),
-        }
+        let reference = canonical.to_string_lossy().into_owned();
+        self.resolve_flake_reference(&reference, &canonical, fallback_revision, flake_path, false)
+            .await
+    }
+
+    async fn resolve_source_snapshot_at_revision(
+        &self,
+        flake_path: &Path,
+        revision: &str,
+    ) -> Result<SourceSnapshot, NodError> {
+        let canonical = Self::canonical_flake(flake_path)?;
+        let reference = format!("git+file://{}?rev={revision}", canonical.display());
+        self.resolve_flake_reference(&reference, &canonical, revision, flake_path, true)
+            .await
     }
 
     async fn resolve_closures(

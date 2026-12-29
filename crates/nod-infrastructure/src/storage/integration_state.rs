@@ -5,7 +5,9 @@ use std::path::Path;
 use crate::state::integration_lock::IntegrationLock;
 use crate::storage::integration_ownership::IntegrationOwnershipStore;
 use crate::storage::integration_plan::IntegrationPlanStore;
+use crate::storage::integration_revisions::IntegrationRevisionStore;
 use nod_domain::errors::NodError;
+use nod_domain::integration_revision::IntegrationRevisionHistory;
 use nod_domain::ownership::Ownership;
 use nod_domain::ports::integration_runtime::IntegrationStatePort;
 use nod_domain::ports::sync_lock::LockGuard;
@@ -47,6 +49,22 @@ impl IntegrationStatePort for FileIntegrationState {
 
     fn clear_plan(&self, state_dir: &Path, integration: &str) -> Result<(), NodError> {
         IntegrationPlanStore::new(state_dir).clear(integration)
+    }
+
+    fn load_revisions(
+        &self,
+        state_dir: &Path,
+        integration: &str,
+    ) -> Result<Option<IntegrationRevisionHistory>, NodError> {
+        IntegrationRevisionStore::new(state_dir).load(integration)
+    }
+
+    fn save_revisions(
+        &self,
+        state_dir: &Path,
+        history: &IntegrationRevisionHistory,
+    ) -> Result<(), NodError> {
+        IntegrationRevisionStore::new(state_dir).save(history)
     }
 
     fn acquire_lock(&self, state_dir: &Path, integration: &str) -> Result<LockGuard, NodError> {

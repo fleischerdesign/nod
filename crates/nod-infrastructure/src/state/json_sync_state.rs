@@ -73,7 +73,7 @@ impl SyncStatePort for JsonSyncStateStore {
             }
         };
 
-        let state = serde_json::from_slice::<SyncState>(&bytes).map_err(|e| {
+        let mut state = serde_json::from_slice::<SyncState>(&bytes).map_err(|e| {
             NodError::internal(format!("invalid sync state {}: {e}", self.path.display()))
         })?;
         // A document written by a schema this build does not know is not
@@ -82,6 +82,8 @@ impl SyncStatePort for JsonSyncStateStore {
         if state.version > STATE_VERSION {
             return Ok(None);
         }
+        state.normalize_verified_history();
+        state.version = STATE_VERSION;
         Ok(Some(state))
     }
 
@@ -115,6 +117,7 @@ impl SyncStatePort for JsonSyncStateStore {
         // The age of this document is the age of everything the status
         // command reports, so it is stamped rather than inferred from mtime.
         state.saved_at = Some(nod_domain::sync::now_secs());
+        state.normalize_verified_history();
         let serialized = serde_json::to_vec_pretty(&state)
             .map_err(|e| NodError::internal(format!("cannot serialize sync state: {e}")))?;
         write_atomic_shared(&self.path, &serialized).map_err(|e| {
@@ -279,6 +282,38 @@ mod tests {
         assert_eq!(loaded, state);
         assert!(store.path().exists());
         assert!(!store.path().with_extension("json.tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn schema_two_state_loads_seeds_verified_history_and_saves_as_three() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonSyncStateStore::new(dir.path());
+        if let Some(parent) = store.path().parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let old = serde_json::json!({
+            "version": 2,
+            "repo": "origin/main",
+            "branch": "main",
+            "last_attempt_rev": null,
+            "last_applied_rev": "abc",
+            "last_verified_rev": "abc",
+            "verified_at": 5,
+            "consecutive_failures": 0,
+            "backoff_until": null,
+            "in_progress": null,
+            "hosts": {}
+        });
+        std::fs::write(store.path(), serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let loaded = store.load().await.unwrap().unwrap();
+        assert_eq!(loaded.version, STATE_VERSION);
+        assert_eq!(loaded.verified_history, vec!["abc".to_string()]);
+        store.save(&loaded).await.unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
+        assert_eq!(saved["version"], STATE_VERSION);
+        assert_eq!(saved["verified_history"], serde_json::json!(["abc"]));
     }
 
     #[tokio::test]
