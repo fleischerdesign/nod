@@ -14,7 +14,7 @@ use crate::application::operations::sync::{
 use crate::application::operations::{OperationsContext, TargetScope};
 use crate::commands::output::OutputOptions;
 use crate::domain::permit::PullPermitStatus;
-use crate::domain::sync::SyncStatus;
+use crate::domain::sync::{SyncHostStatus, SyncStatus};
 use crate::domain::watch::SyncOptions;
 
 /// Executes the status query and renders it.
@@ -296,62 +296,72 @@ fn render(status: &SyncStatus) {
     }
 
     for host in &status.hosts {
-        let label = match &host.health {
-            Some(crate::domain::health::HealthVerdict::Degraded { problems }) => {
-                format!("degraded: {}", problems.join(", "))
-                    .yellow()
-                    .to_string()
-            }
-            Some(crate::domain::health::HealthVerdict::DegradedPreExisting { problems }) => {
-                format!("degraded before the deploy: {}", problems.join(", "))
-                    .dimmed()
-                    .to_string()
-            }
-            Some(crate::domain::health::HealthVerdict::PendingReboot) => {
-                "reboot required".yellow().to_string()
-            }
-            Some(crate::domain::health::HealthVerdict::Unverified { reason }) => {
-                format!("unverified: {reason}").yellow().to_string()
-            }
-            Some(crate::domain::health::HealthVerdict::Healthy) if host.unreachable => {
-                "unreachable".yellow().to_string()
-            }
-            _ if host.unreachable => "unreachable".yellow().to_string(),
-            _ if host.error.is_some() => "check-failed".red().to_string(),
-            _ if host.drifted => "drifted".yellow().to_string(),
-            _ => "current".green().to_string(),
-        };
-        let disposition = if host.pending {
-            format!(" {}", "pending/absent".yellow())
-        } else if host.unreachable {
-            format!(" {}", "blocking".red())
-        } else {
-            String::new()
-        };
-        println!(
-            "  {} [{}]{} {label}",
-            host.host.bold(),
-            host.availability.as_str().dimmed(),
-            disposition
-        );
-        if let Some(error) = &host.error {
-            println!("      {}", error.dimmed());
-        }
-        if host.pending {
-            println!(
-                "      {}",
-                "intermittent host is absent; verification excuses the absence (ADR-090)".dimmed()
-            );
-        } else if host.unreachable {
-            println!(
-                "      {}",
-                "unreachable host blocks verification (ADR-090)".dimmed()
-            );
+        for line in render_host(host) {
+            println!("{line}");
         }
     }
     if status.hosts.is_empty() {
         println!("  {}", "drift not checked (pass --drift)".dimmed());
     }
+}
+
+fn render_host(host: &SyncHostStatus) -> Vec<String> {
+    let label = match &host.health {
+        Some(crate::domain::health::HealthVerdict::Degraded { problems }) => {
+            format!("degraded: {}", problems.join(", "))
+                .yellow()
+                .to_string()
+        }
+        Some(crate::domain::health::HealthVerdict::DegradedPreExisting { problems }) => {
+            format!("degraded before the deploy: {}", problems.join(", "))
+                .dimmed()
+                .to_string()
+        }
+        Some(crate::domain::health::HealthVerdict::PendingReboot) => {
+            "reboot required".yellow().to_string()
+        }
+        Some(crate::domain::health::HealthVerdict::Unverified { reason }) => {
+            format!("unverified: {reason}").yellow().to_string()
+        }
+        Some(crate::domain::health::HealthVerdict::Healthy) if host.unreachable => {
+            "unreachable".yellow().to_string()
+        }
+        _ if host.unreachable => "unreachable".yellow().to_string(),
+        _ if host.error.is_some() => "check-failed".red().to_string(),
+        _ if host.drifted => "drifted".yellow().to_string(),
+        _ => "current".green().to_string(),
+    };
+    let disposition = if host.pending {
+        format!(" {}", "pending/absent".yellow())
+    } else if host.unreachable {
+        format!(" {}", "blocking".red())
+    } else {
+        String::new()
+    };
+    let mut lines = vec![format!(
+        "  {} [{}]{} {label}",
+        host.host.bold(),
+        host.availability.as_str().dimmed(),
+        disposition
+    )];
+    if let Some(error) = &host.error {
+        lines.push(format!("      {}", error.dimmed()));
+    }
+    if let Some(detail) = &host.detail {
+        lines.push(format!("      {}", detail.dimmed()));
+    }
+    if host.pending {
+        lines.push(format!(
+            "      {}",
+            "intermittent host is absent; verification excuses the absence (ADR-090)".dimmed()
+        ));
+    } else if host.unreachable {
+        lines.push(format!(
+            "      {}",
+            "unreachable host blocks verification (ADR-090)".dimmed()
+        ));
+    }
+    lines
 }
 
 fn short(revision: &str) -> &str {
@@ -386,5 +396,38 @@ mod tests {
     #[test]
     fn a_missing_timestamp_is_reported_as_unknown() {
         assert_eq!(age(from_unix_secs(100), None), "unknown");
+    }
+
+    fn host_with_detail(unreachable: bool, detail: Option<&str>) -> SyncHostStatus {
+        SyncHostStatus {
+            host: "atlas".into(),
+            availability: crate::domain::config::HostAvailability::AlwaysOn,
+            pending: false,
+            drifted: false,
+            unreachable,
+            current: None,
+            target: None,
+            error: None,
+            detail: detail.map(str::to_string),
+            health: None,
+            health_at: None,
+        }
+    }
+
+    #[test]
+    fn reachability_detail_is_rendered_under_the_host_status() {
+        for detail in [
+            "transport error: peer did not answer",
+            "Permission denied (publickey)",
+            "deferred: offline retry not due",
+        ] {
+            let lines = render_host(&host_with_detail(true, Some(detail)));
+            assert!(
+                lines.iter().any(|line| line.contains(detail)),
+                "missing detail `{detail}` in {lines:?}"
+            );
+        }
+        let lines = render_host(&host_with_detail(false, None));
+        assert_eq!(lines.len(), 1, "got: {lines:?}");
     }
 }

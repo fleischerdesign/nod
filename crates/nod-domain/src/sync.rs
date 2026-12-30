@@ -858,6 +858,10 @@ pub struct SyncHostStatus {
     /// Why the declared closure could not be evaluated, when it could not.
     #[serde(default)]
     pub error: Option<String>,
+    /// Why the host did not answer or could not be inspected, when it could
+    /// not (`error` remains the declared-closure failure).
+    #[serde(default)]
+    pub detail: Option<String>,
     /// What the last deployment concluded about this host's health.
     #[serde(default)]
     pub health: Option<crate::health::HealthVerdict>,
@@ -1463,6 +1467,33 @@ mod tests {
         .unwrap();
         assert_eq!(entry.availability, None);
         assert!(!entry.pending);
+    }
+
+    #[test]
+    fn host_status_detail_roundtrips_and_legacy_payloads_default_to_none() {
+        let host = SyncHostStatus {
+            host: "atlas".into(),
+            availability: HostAvailability::AlwaysOn,
+            pending: false,
+            drifted: false,
+            unreachable: true,
+            current: None,
+            target: None,
+            error: None,
+            detail: Some("deferred: offline retry not due".into()),
+            health: None,
+            health_at: None,
+        };
+        let value = serde_json::to_value(&host).unwrap();
+        assert_eq!(value["detail"], "deferred: offline retry not due");
+        let parsed: SyncHostStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, host);
+
+        let legacy: SyncHostStatus = serde_json::from_str(
+            r#"{"host":"atlas","drifted":false,"unreachable":true,"current":null,"target":null}"#,
+        )
+        .unwrap();
+        assert!(legacy.detail.is_none());
     }
 
     #[test]

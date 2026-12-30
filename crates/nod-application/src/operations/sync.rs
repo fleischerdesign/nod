@@ -786,6 +786,95 @@ mod operation_tests {
     }
 
     #[tokio::test]
+    async fn sync_status_drift_surfaces_reachability_details_in_dto_and_json() {
+        let mut git = MockGit::new();
+        git.expect_local_head().returning(|_| Ok("abc".to_string()));
+        git.expect_remote_head().times(0);
+
+        let mut store = MockState::new();
+        store.expect_load().returning(|| Ok(None));
+
+        let mut eval = MockEvaluator::new();
+        eval.expect_discover_hosts().returning(|_, _| {
+            Ok(vec![
+                HostEntity::new("atlas", "10.0.0.8", false),
+                HostEntity::new("boreas", "10.0.0.9", false),
+                HostEntity::new("cinder", "10.0.0.10", false),
+            ])
+        });
+        eval.expect_build_toplevel().times(0);
+        let mut remote = MockDeployer::new();
+        remote
+            .expect_check_reachability()
+            .returning(|host| match host.name.as_str() {
+                "atlas" => Err(NodError::transport(
+                    "transport.unavailable",
+                    "peer did not answer",
+                )),
+                "boreas" => Err(NodError::auth("Permission denied (publickey)")),
+                _ => Ok(false),
+            });
+        remote.expect_current_closure().times(0);
+
+        let app = AppContext::new(
+            Arc::new(eval),
+            Arc::new(MockDeployer::new()),
+            Arc::new(remote),
+        )
+        .with_git_port(Arc::new(git))
+        .with_sync_state(Arc::new(store));
+        let ctx = OperationsContext::new(Arc::new(app), "/repo").with_sync_defaults(SyncOptions {
+            state_dir: PathBuf::from("/tmp/nod-test-state"),
+            ..Default::default()
+        });
+        let status = sync_status(
+            &ctx,
+            SyncStatusInput {
+                scope: Some(TargetScope {
+                    all: true,
+                    ..Default::default()
+                }),
+                drift: true,
+                offline: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.hosts.len(), 3);
+        let atlas = &status.hosts[0];
+        assert_eq!(atlas.host, "atlas");
+        assert!(atlas.unreachable);
+        assert!(atlas.error.is_none());
+        assert!(atlas
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("transport error: peer did not answer")));
+        let boreas = &status.hosts[1];
+        assert_eq!(boreas.host, "boreas");
+        assert!(boreas.unreachable);
+        assert!(boreas.error.is_none());
+        assert_eq!(
+            boreas.detail.as_deref(),
+            Some("Permission denied (publickey)")
+        );
+        let cinder = &status.hosts[2];
+        assert_eq!(cinder.host, "cinder");
+        assert!(cinder.unreachable);
+        assert!(cinder.error.is_none());
+        assert!(cinder.detail.is_none());
+
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(
+            json.contains("\"detail\":\"transport error: peer did not answer\""),
+            "got: {json}"
+        );
+        assert!(
+            json.contains("\"detail\":\"Permission denied (publickey)\""),
+            "got: {json}"
+        );
+    }
+
+    #[tokio::test]
     async fn sync_status_marks_intermittent_pending_and_always_on_blocking() {
         for (availability, expected_pending) in [
             (nod_domain::config::HostAvailability::Intermittent, true),

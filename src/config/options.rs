@@ -1149,7 +1149,7 @@ pub enum SyncCommand {
         #[command(flatten)]
         target_args: TargetArgs,
 
-        /// Compare every selected host's closure (builds them)
+        /// Compare every selected host's declared closure (never builds)
         #[arg(long)]
         drift: bool,
 

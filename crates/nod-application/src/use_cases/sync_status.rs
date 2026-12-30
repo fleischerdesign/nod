@@ -21,6 +21,16 @@ use nod_domain::sync::{
 use nod_domain::time::{from_unix_secs, from_unix_secs_opt};
 use nod_domain::watch::SyncOptions;
 
+/// Operator-facing detail for a host that did not answer or was not inspected.
+fn reachability_detail(reachability: &Reachability) -> Option<String> {
+    match reachability {
+        Reachability::Reachable => None,
+        Reachability::Unreachable { detail } => detail.clone(),
+        Reachability::Misconfigured { detail } => Some(detail.clone()),
+        Reachability::Deferred { reason } => Some(format!("deferred: {reason}")),
+    }
+}
+
 /// Builds a [`SyncStatus`] snapshot.
 pub struct SyncStatusUseCase {
     ctx: Arc<AppContext>,
@@ -127,6 +137,7 @@ impl SyncStatusUseCase {
                         .closure()
                         .map(|closure| closure.out_path.display().to_string());
                     let error = inspection.declared.failure().map(|error| error.to_string());
+                    let detail = reachability_detail(&inspection.reachability);
                     let memory = state.hosts.get(&name);
                     let health = memory.and_then(|memory| memory.health.clone());
                     let health_at = from_unix_secs_opt(memory.and_then(|memory| memory.health_at));
@@ -139,6 +150,7 @@ impl SyncStatusUseCase {
                         current,
                         target,
                         error,
+                        detail,
                         health,
                         health_at,
                     }
@@ -232,5 +244,37 @@ impl SyncStatusUseCase {
             rollout_error,
             pull,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reachability_detail_surfaces_unreachable_misconfigured_and_deferred_causes() {
+        assert_eq!(reachability_detail(&Reachability::Reachable), None);
+        assert_eq!(
+            reachability_detail(&Reachability::Unreachable { detail: None }),
+            None
+        );
+        assert_eq!(
+            reachability_detail(&Reachability::Unreachable {
+                detail: Some("transport error: connect refused".into()),
+            }),
+            Some("transport error: connect refused".into())
+        );
+        assert_eq!(
+            reachability_detail(&Reachability::Misconfigured {
+                detail: "Permission denied (publickey)".into(),
+            }),
+            Some("Permission denied (publickey)".into())
+        );
+        assert_eq!(
+            reachability_detail(&Reachability::Deferred {
+                reason: "offline retry not due".into(),
+            }),
+            Some("deferred: offline retry not due".into())
+        );
     }
 }

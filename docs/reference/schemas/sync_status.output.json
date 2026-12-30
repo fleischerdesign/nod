@@ -2784,6 +2784,14 @@
             "null"
           ]
         },
+        "detail": {
+          "default": null,
+          "description": "Why the host did not answer or could not be inspected, when it could\nnot (`error` remains the declared-closure failure).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "drifted": {
           "description": "Whether the declared closure differs from the live one.",
           "type": "boolean"
