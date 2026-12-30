@@ -1,7 +1,7 @@
 # nod — Nix Configuration Layer Specification (Proposed)
 
 > **Status:** Proposed — planning only; no implementation claimed. Nix behaviour
-> described here is not yet live-tested.
+> described here is not yet live-tested, except where measurements are cited.
 > **Date:** 2026-12-30
 > **Related:** [ADR-094](../adr/094-intent-based-configuration-layer.md)
 > (proposed),
@@ -41,8 +41,9 @@ language.
 
 1. Cover every part of Nix that exposes typed values, through open surface
    descriptors.
-2. Work with arbitrary existing configurations after one import per system.
-3. Never modify files outside the managed directory without an explicit act.
+2. Work with existing configurations as they are, without setup.
+3. Change the place where a careful person would change it, and show the diff
+   before writing.
 4. Show the real effect of a change before it is written or applied.
 5. Offer the same operations to CLI, UI, MCP and API.
 6. Remain fully usable and buildable without nod.
@@ -50,7 +51,7 @@ language.
 ### Non-goals and limits
 
 - No editor, formatter or refactoring tool for arbitrary Nix code.
-- No conditions, loops or templating in intent data.
+- nod does not write conditions, functions or new modules mechanically.
 - No promise that every option has a good form. Some types are too open.
 - No management of application data.
 - No support for configurations without a flake in the first slices.
@@ -87,7 +88,7 @@ Each row is a surface or a type within one. New surfaces are added as
 descriptors with an adapter. The core knows none of these examples.
 
 A surface qualifies if it can list its paths, describe their types, report
-effective values and origins, and accept definitions as a module or through an
+effective values and origins, and accept one of the supported edits or an
 existing write path. A surface that lacks one of these is read-only.
 
 ## How a user interacts
@@ -97,7 +98,7 @@ existing write path. A surface that lacks one of these is read-only.
 1. **Say** what you want.
 2. **Resolve:** nod finds matching options and asks only if several fit.
 3. **Preview:** the effect in plain language, with details on request.
-4. **Confirm:** the configuration is written.
+4. **Confirm:** the shown diff is written.
 5. **Apply:** now, later or through the team's review.
 6. **Verify:** nod reports what is actually effective.
 
@@ -108,11 +109,11 @@ Names are proposals; collisions with existing commands must be checked.
 | Command | Meaning |
 |---|---|
 | `nod add <thing>` | find the best way to provide something and propose it |
-| `nod remove <thing>` | withdraw something nod manages |
+| `nod remove <thing>` | remove the definition, wherever it is |
 | `nod set <path> <value>` | set any typed value |
-| `nod unset <path>` | withdraw a value nod manages |
+| `nod unset <path>` | remove an explicit value so the default applies again |
 | `nod explain <thing>` | what it is, its value, where it comes from, why it is there |
-| `nod undo` | withdraw the last configuration change |
+| `nod undo` | reverse the last change nod wrote, if the place is unchanged |
 
 `add` and `set` differ in precision: `add` accepts everyday words, `set` accepts
 exact paths. Both create the same intents.
@@ -134,21 +135,24 @@ Without a terminal, ambiguity is a typed error that lists the candidates.
 ### Example
 
 ```text
-$ nod add postgresql --on server
+$ nod add postgresql --on hom-wrk-01
 
-  Enable the PostgreSQL database server on "server"
+  Enable your feature "Central PostgreSQL Database" on hom-wrk-01
 
-  New      service postgresql
-  Data     /var/lib/postgresql (stays if you remove the service)
-  Network  not reachable from other machines
-  Restart  nothing else
+  Brings     PostgreSQL 18, daily dump at 02:00, monitoring, backup
+  Data       /var/lib/postgresql (stays if you remove the feature)
+  Affects    hom-wrk-01 only; 4 other hosts keep their value
 
-  Set by   services.postgresql.enable = true
+  hosts/hom-wrk-01/configuration.nix
+  +  my.features.services.postgresql.enable = true;
 
-  [w]rite   write and [a]pply   [d]etails   [c]ancel
+  [w]rite   write and [a]pply   [o]ther place   [d]etails   [c]ancel
 ```
 
-"Network" and similar lines appear only if nod can derive them from the evaluated
+This illustrates the target behaviour for a repository with its own feature
+module. Without such a module, nod would propose the upstream option.
+
+"Brings" and similar lines appear only if nod can derive them from the evaluated
 configuration. Otherwise the preview says that it does not know.
 
 ### Different people, same mechanism
@@ -156,130 +160,138 @@ configuration. Otherwise the preview says that it does not know.
 | Person | Typical use |
 |---|---|
 | Beginner | everyday words, forms, confirm |
-| Experienced Nix user | `set` and `explain`, handwritten modules beside it |
+| Experienced Nix user | `set` and `explain`, own modules as before |
 | Team | the change becomes a commit or review proposal with a readable summary |
 | Enterprise | own building blocks and policies about who may change which paths |
 | Agent | the same typed proposal; writing and applying follow policy |
 
 ## Design
 
-### Managed directory
-
-```text
-nod/
-  systems/<name>.nix     values for one system
-  users/<name>.nix       values for one user environment
-  groups/<name>.nix      values shared by several systems
-```
-
-- The location is configurable. nod refuses to use an existing directory that
-  does not carry its marker.
-- A new file has a short header that says nod manages it and that hand edits are
-  allowed. New entries have a stable order and one line each where possible, so
-  Git diffs and merges stay readable.
-- Flake inputs live in `flake.nix`, which nod does not own. Changing them is
-  always a proposed patch.
-- A system file imports its groups explicitly. Selecting files by tag or role would make
-  imports depend on the configuration they produce.
-- Notes about why a value was set are optional. Author and time come from Git.
-
-The user adds one import per system:
-
-```nix
-imports = [ ./nod/systems/server.nix ];
-```
-
-The managed file is ordinary Nix:
-
-```nix
-# Managed by nod. Hand edits are fine; nod keeps them.
-{ pkgs, ... }:
-{
-  imports = [ ../groups/office.nix ];
-
-  environment.systemPackages = [ pkgs.htop ];
-  networking.firewall.allowedTCPPorts = [ 443 ];
-  services.postgresql.enable = true;
-  services.postgresql.package = pkgs.postgresql_17;
-}
-```
-
-Setup shows this line and where it probably belongs. It verifies through
-evaluation that the import works, so any host generator is supported.
-
 ### Domain model and ports
 
-- **`SurfaceDescriptor`**: id, supported scopes, operations, adapter.
-- **`OptionDescriptor`**: path, type description, documentation, default,
-  declaration origin, visibility, read-only flag.
-- **`ObservedValue`**: effective value or a typed reason why it is not
-  representable, plus definition origins.
-- **`Intent`**: the typed statement, derived from a proposal or a managed file.
-- **`ManagedDocument`**: a parsed managed file, its editable entries and the parts
-  nod must leave alone.
-- **`ChangeProposal`**: intents to add or withdraw, base revision, evaluated
-  effects, conflicts, digest.
-- **Ports:** read a surface, evaluate a proposal without changing the working
-  tree, and edit managed files without
-  losing formatting.
+- **`SurfaceDescriptor`**: id, supported scopes and operations, adapter.
+- **`OptionDescriptor`**: path, type description, documentation, default, origin,
+  visibility, read-only flag.
+- **`ObservedValue`**: effective value or a typed reason why it cannot be shown,
+  plus the definitions behind it.
+- **`Site`**: a place in the source: file, syntactic position, edit shape,
+  condition, nearby comment, reach.
+- **`Intent`**: surface, scope, path, operation and value.
+- **`Candidate`**: an edit at a site with the reasons for its rank.
+- **`ChangeProposal`**: chosen edits, base digest, proof result and diff.
+- **Ports:** query a surface, index source files, evaluate a copy, format a file.
 
 Paths are lists of segments, because names such as `example.com` contain dots.
-The CLI accepts Nix quoting.
 
-### Values and references
+### Where: finding the place
 
-Values are strings, numbers, booleans, null, lists and attribute sets, plus
-direct references:
+**1. Collect evidence**
 
-| Reference | Written as |
-|---|---|
-| package | `pkgs.<name>` |
-| package or module of an input | path below an available `inputs` argument |
-| file | relative path inside the repository |
-| secret | the path option provided by the configured secret backend |
-
-Whether `inputs` is available depends on the user's flake; nod checks this
-instead of assuming it. Text from a user is always written as an escaped string
-and never as Nix code.
-
-### Merge rules
-
-| Case | Rule |
-|---|---|
-| Single value on a system | ordinary definition; overrides module defaults |
-| Same value already handwritten | detected before writing; nothing is written |
-| Handwritten value added later | Nix reports a conflict with both files; nod offers to withdraw its entry |
-| Element of a collection | ordinary definition; joins existing elements |
-| Replacing a whole collection | only if nod is the sole source or the user explicitly forces it |
-| Single value in a group | weaker than the system's own value |
-| Two groups set different values | conflict; the system must decide |
-
-An ordinary list definition can displace a default list that a module declared
-with weak strength. The effect check must detect this. The strength used for
-groups is an outcome of the spike.
-
-### Effect check
-
-| Result | Meaning | What the user sees |
+| Source | Tells | Weakness |
 |---|---|---|
-| Effective | the value is in force because of nod | done |
-| Redundant | it already had this value | "already set in …", nothing is written by default |
-| Shadowed | another definition wins | the location and a suggested patch |
-| Conflicting | evaluation cannot combine the definitions | all locations and the choices |
-| Invalid | wrong type, unknown path or failed assertion | the message translated, original on request |
+| Definition origins from evaluation | which files define a value on a system | missing for some modules, see below |
+| Module graph from evaluation | which files a system imports | does not show conditions |
+| Syntax index of the repository | exact position and shape | does not show whether code is active |
+| Placement rules of the project | the user's decision | must be maintained |
 
-Additional changes that were not requested are always listed. A proposal that
-does not evaluate is not written.
+No single source is sufficient. Origins name a file but not the exact position,
+so they are combined with the syntax index.
+
+**2. Determine reach**
+
+For an existing definition, reach is the set of systems on which it appears as an
+active definition of that value. For a new assignment, nod assumes the reach of
+its closest siblings in the same block. The assumption is tested by the proof.
+
+**3. Match with the scope**
+
+| Situation | Proposal |
+|---|---|
+| Existing definition, reach equals scope | change it there |
+| Existing definition reaches more systems | add a value for the requested system in its own module |
+| Existing definition reaches fewer systems | show both options: widen it or add more places |
+| No definition, one module with matching reach and related values | add it there |
+| No definition, one system requested | that system's own module |
+| Several equal places | ask, showing what else is in each file |
+| No module reaches exactly this group | write to each system, or propose a shared module |
+
+**4. Remember**
+
+"Always here?" stores a rule: path pattern, scope and file. Rules can also
+*forbid* a place and explain the alternative, for example "ports are derived from
+the inventory". Rules are data in the project configuration and are listed by
+`nod explain`.
+
+### What: choosing the option
+
+1. Search the declared options, including those of the repository.
+2. For an upstream option, look for modules in the repository that define it and
+   declare an own switch in the same module.
+3. Test each switch in a copy: does the upstream value follow?
+4. Prefer the repository's own switch and state what else it brings.
+
+If the request matches several different things, nod asks.
+
+### How: writing the change
+
+| Shape found | Edit |
+|---|---|
+| `x = 5;` | replace the literal |
+| `x = lib.mkDefault 5;` | replace the literal inside and keep the wrapper |
+| `x = [ pkgs.a ];` | add `pkgs.b` |
+| `x = with pkgs; [ a ];` | add `b` |
+| `x = with pkgs; [ a ] ++ …;` | add to the literal part |
+| `a.b = { … };` | add inside the block |
+| `a.b.c = …;` as neighbours | add in the same dotted form |
+| string with interpolation, function, `if` | show, do not edit |
+
+- The element notation is derived from its neighbours. If a name inside `with`
+  could mean something else there, the explicit form is used.
+- A comment next to a changed value is shown in the preview, because it may
+  explain why the value is what it is. Comments are never removed silently.
+- The formatter declared by the project runs on the changed file only. If this
+  changes unrelated lines, nod keeps the minimal edit instead.
+- User input is always written as an escaped literal, never as code.
+
+### Proof
+
+| Level | Checks | Used |
+|---|---|---|
+| Syntax | the file parses and only the intended nodes changed | always |
+| Value | the value is in force on every system in scope | before offering a diff |
+| Isolation | the same path is unchanged on all other systems | before offering a diff |
+| System | complete systems evaluate; differences are listed | before applying, or in the background |
+
+The value check catches wrong places. The system check catches side effects such
+as an additional service or failed assertion. The preview always says which
+levels have completed. Systems outside the scope can still show a different
+result if they embed the source tree; nod reports this separately instead of
+calling it a side effect.
+
+A value can be *effective*, *already set*, *overruled* by a stronger definition,
+*conflicting* or *invalid*. Each result names the definitions involved.
+
+### Merge traps
+
+- An ordinary list definition replaces a list that was declared with weak
+  strength, instead of joining it.
+- A value defined in two places with the same strength is an error, unless the
+  type can merge or both are equal.
+- A forced definition elsewhere wins over any normal edit.
+
+nod does not calculate these cases itself. It reads the evaluated result and
+compares it with the request, including elements that disappeared.
 
 ### State, consistency and idempotency
 
-- A proposal is bound to a digest of the managed files, lock file and relevant
-  sources. If they changed meanwhile, it is evaluated again.
+- A proposal is bound to a digest of the source tree and lock file. If they
+  changed meanwhile, it is located and proven again.
 - Writes are atomic for the whole proposal, including changes to several
   systems.
 - Repeating the same intent changes nothing.
-- nod stages only its own files and never touches unrelated work in a dirty
-  repository. Committing is configurable and off for local use.
+- nod changes only the lines shown in the diff and leaves unrelated uncommitted
+  work alone. If the same file has uncommitted changes, the preview says so.
+  Committing is configurable and off for local use.
 
 ### Trust, security, policy, approvals and audit
 
@@ -308,9 +320,9 @@ group they share, because later members differ.
 ### UI
 
 Forms are generated from option types: switch, choice, number, text, list,
-nested group. Values that no form can represent are shown as text with their
-location. Values from handwritten code are visible and marked as not editable
-here. Building blocks may supply order and labels but no separate logic.
+nested group. Values that no form can represent, or whose place cannot be
+edited, are shown with their location and marked as such. Building blocks may
+supply order and labels but no separate logic.
 
 ### Observability and errors
 
@@ -318,63 +330,88 @@ Errors keep their stable code, name the affected path and file, suggest the next
 step and give access to the unmodified Nix output. If nod cannot interpret an
 error, it says so and shows the original.
 
+## Worked cases
+
+Expected results for the example repository, by reading its code. They become
+fixtures for the spike; none has been executed yet.
+
+| # | Request | Expected place and form | Why |
+|---|---|---|---|
+| 1 | Android tools off on `mob-nb-01` | change the literal in its `configuration.nix` | defined there, reach is one host |
+| 2 | Gaming off on `mob-nb-01` only | new assignment in its `configuration.nix` | the role sets a default for all personal computers, so its reach is too wide |
+| 3 | Gaming off on all personal computers | literal inside `mkDefault` in `roles/pc.nix` | reach equals scope |
+| 4 | PostgreSQL on `hom-wrk-01` | the repository's own feature switch in the host file | upstream option would skip backup and monitoring |
+| 5 | A graphical program for the user on personal computers | bare name in the list in `profiles/graphical.nix` | list uses `with pkgs`, reach is the graphical profile |
+| 6 | A command-line tool for the user everywhere | question: `profiles/core.nix` or `home.nix` | both hold package lists and may reach the same machines today; which one is meant is the author's convention |
+| 7 | One more group for the user on one host | warning before writing | the role defines the list with weak strength; a plain list in the host would drop the other groups |
+| 8 | Different port for Mealie | literal in the feature module | defined there, active only where the feature is enabled |
+| 9 | Open a firewall port on a host | explanation instead of an edit, if a rule says so | the repository derives ports from its inventory |
+| 10 | A service without a feature module | upstream option in the host file, or an agent writes a feature module | nod states that the upstream option lacks the repository's usual integration |
+| 11 | Allow an unfree package | location in `flake.nix` | the package set is created there, so the system option has no effect |
+| 12 | Newer release of an input pinned by tag | literal in `flake.nix` plus lock update | the version is part of the address |
+| 13 | PostgreSQL on `hom-srv-01` | no edit: already active | the Paperless feature enables it; found only by evaluation, since the host file does not mention it |
+| 14 | PostgreSQL off on `hom-srv-01` | no edit; nod names Paperless as the reason | another feature defines the same value, so a plain opposite value would conflict |
+
 ## Edge cases
 
 | Situation | Behaviour |
 |---|---|
-| New files are not tracked by Git | flakes do not see them; nod registers its files with Git before evaluating |
-| User edits a managed file by hand | kept; parts outside the supported subset are left alone, and writing is refused if nod cannot do so safely |
-| Managed file has a syntax error | location is shown; nod does not write until it is fixed |
-| Import is missing or removed | detected by evaluation; nothing is reported as effective |
-| Program was added by hand | `remove` shows the location and offers a patch |
+| Module is imported through `import file` instead of a path | evaluation may not know its file; nod falls back to the syntax index and lets the proof decide. The example repository does this for user configurations |
+| Values inside nested configurations such as Home Manager | separate surface with its own origins and graph |
+| Modules are found by scanning directories | works, since only the evaluated result counts; a new file must be known to Git first |
+| Module is generated or inline in `flake.nix` | editable only if the value has a supported shape |
+| Definition comes from an input, not from this repository | never edited; nod proposes an override in the repository |
+| File is generated or marked as not to be edited | respected through rules and known markers |
+| Value is computed from others | nod shows the inputs of the calculation if it can, and does not replace the calculation by a constant |
+| Same file is used by several systems | the preview lists all of them |
+| Value has a comment explaining it | the comment is part of the preview |
 | Service removed | its data remains; the preview says so |
-| Same thing as system and user package | nod asks for the scope once and remembers it |
-| Option renamed after an update | the update preview shows the replacement and migrates after confirmation |
-| Option removed after an update | the update preview fails with affected intents before anything is applied |
-| Systems use different package set versions | each system is evaluated against its own |
-| Package is unfree, insecure or unavailable for the platform | reason and choices; never enabled silently |
-| Package set is created outside the system options | related settings may have no effect; the effect check reports it |
-| Option accepts a function or arbitrary code | read-only in nod |
-| Host is renamed or deleted | orphaned file is reported, never removed silently |
-| Configuration repository is remote or read-only | typed refusal, or a review proposal where configured |
-| Two people change the same system | separate entries merge in Git; the same entry is a normal conflict |
-| Activation fails and the machine rolls back | configuration still contains the change, so nod marks it as failed and offers to withdraw it before the next rollout |
+| Option renamed or removed after an update | reported in the update preview with affected places |
+| Systems use different package sets | each is evaluated against its own |
+| Package is unfree, insecure or unavailable | reason and choices; never enabled silently |
+| Evaluation fails before any change | nod shows the existing problem first and does not edit |
+| Repository is remote or read-only | typed refusal, or a review proposal where configured |
+| Repository is deployed by pushing to a branch | applying means committing or proposing a review there; nod never switches the machine directly and never pushes without confirmation |
+| Two people edit at the same time | digest check, then a normal Git conflict |
+| Activation fails and the machine rolls back | the source still contains the change; nod marks it as failed and offers to reverse it before the next rollout |
 | Change could cut off access to the machine | highlighted when detectable; otherwise use a trial period |
-| Evaluation is slow | cached option catalogue, targeted value queries, visible progress |
-| A module evaluates only with side effects or special arguments | uses the system's own evaluation; no reconstruction outside it |
+| No place passes the proof | nothing is written; nod reports what it tried |
 
 ## Delivery phases and proof strategy
 
 ### Slice 0 — Spike
 
-Throwaway experiments against at least four real configurations: minimal, custom
-module framework, Home Manager, and a multi-host flake framework.
+Throwaway experiments against at least four real configurations: the example
+repository above, a minimal one, one with Home Manager and one based on a
+multi-host flake framework.
 
 | Question | Needed result |
 |---|---|
-| Which priorities behave as described, for each option type? | table backed by tests |
-| Are type, description, value and definition origin available for own modules? | yes, or documented gaps |
-| How long do catalogue, value query and preview take? | measured cold and warm on a large configuration |
-| Can a proposal be evaluated without touching the working tree? | yes, including unregistered files |
-| Do edits by nod preserve comments, order and formatting? | yes, tested by round trips on real files |
-| Do managed files evaluate identically across supported Nix flavours? | yes |
-| Which share of options in real use fits the value model? | measured, not estimated |
+| Do the worked cases produce the expected place? | each case passes or is explained |
+| How often is the first candidate right, and how often must nod ask? | measured on real past commits: compare nod's proposal with what the author did |
+| Does any proven change have a wrong value or reach? | none |
+| Are origins and module graph available, also for nested and scanned modules? | documented gaps with a fallback |
+| How long do value, isolation and system proofs take? | measured cold and warm; value and isolation should take a few seconds |
+| Do edits preserve everything else in the file? | byte comparison outside the edit |
+| Do supported Nix flavours give the same results? | yes, or documented |
 
-The ADR is accepted, changed or rejected on this basis.
+Replaying past commits is the most honest test, because their correct result is
+already known.
 
 ### Slice 1 — Explain
 
-Read-only: values, origins and reasons. Useful for every Nix user without any
-change to their repository.
+Read-only: value, origin, reach and the place nod *would* edit. This is useful by
+itself and tests the hardest part without risk.
 
-### Slice 2 — One system
+### Slice 2 — Edit
 
-Setup, `add`, `remove`, `set`, `unset`, previews and effect check for one
-system, with fixtures for every merge rule and edge case above.
+`set`, `unset`, `add` and `remove` for literals and lists on systems, with
+preview, proof and placement rules.
 
 ### Slice 3 — More scopes
 
-Users, groups, several systems, references, inputs and review proposals.
+User environments, groups of systems, inputs, verified patches from agents and
+review proposals.
 
 ### Slice 4 — Interfaces
 
@@ -386,15 +423,22 @@ Descriptor contract, conformance tests and a small first set of blocks.
 
 ## Risks and open product decisions
 
-- Is evaluation fast enough to feel interactive? If not, which parts can be
-  answered from cached data without being wrong?
-- Is the subset large enough for daily use and small enough to edit reliably?
-- `rnix` is the parser candidate: maintained in the NixOS organisation, latest
-  release 0.15.1 in October 2026. Its behaviour for this use is untested.
-- How far should `add` go for words that match only a building block that is not
-  installed?
-- Should `nod undo` also offer to return the running system, since configuration
-  and system state are different things?
+- **Speed.** One host value takes about a second in the example repository. Five
+  hosts and several candidates add up. Values must be queried in one evaluation
+  where possible.
+- **Memory.** The example repository notes several GiB for each complete host
+  evaluation. System proofs must run one after another on small machines.
+- **Questions.** If nod asks too often, people will edit by hand. Replayed commits
+  show how often this would happen.
+- **Metadata.** Origins and the module graph are only partly documented by
+  Nixpkgs and may change between releases.
+- **Existing tools.** `nix-editor` already changes a named file from the command
+  line. The value of nod lies in finding the place and proving the result; if
+  that does not work reliably, this feature is not worth building.
+- How much of the example preview, such as "brings backup", can be derived from
+  evaluation without repository-specific knowledge?
+- Should `nod undo` also offer to return the running system? Configuration and
+  system state are different things.
 - Who maintains the first building blocks, and what quality do they promise?
-- Which other surfaces come after system, user and inputs? Development
-  environments are a candidate, because they are useful without NixOS.
+- Which surfaces follow after system, user and inputs? Development environments
+  are a candidate, because they are useful without NixOS.

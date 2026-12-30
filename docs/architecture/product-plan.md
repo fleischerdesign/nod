@@ -84,10 +84,11 @@ ports and volumes. nod resolves the image to a digest, generates a system from a
 device profile and shows the plan before anything changes.
 
 **Forms that write Nix (P4).** The user's Git repository stays the source of
-truth. nod writes only to its own directory, and handwritten configuration wins.
+truth. nod edits the existing files in place and shows the diff first.
 
 **Nix configuration layer (P4a).** The common basis for forms, commands and
-agents. It treats every typed value in Nix alike, not only packages. Design and
+agents. It finds the place where a change belongs, edits it there and proves the
+result by evaluation. It treats every typed value alike, not only packages. Design and
 edge cases:
 [specification](../spec/nix-configuration-layer.spec.md) and
 [ADR-094](../adr/094-intent-based-configuration-layer.md), both proposed.

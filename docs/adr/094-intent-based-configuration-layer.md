@@ -1,153 +1,159 @@
-# ADR-094: Intent-Based Configuration Layer for Nix
+# ADR-094: Verified In-Place Editing of Nix Configurations
 
 - **Status:** Proposed — not implemented; requires a live-tested spike and maintainer acceptance
-- **Date:** 2026-12-30
+- **Date:** 2026-12-30 (third draft)
 - **Deciders:** maintainers
 - **Would refine:** ADR-006 (target selection), ADR-014 (flake management), ADR-021 (scaffolding)
-- **Related:** ADR-042 (configuration surface is a value), ADR-047 (machine interface), ADR-051 (governance), ADR-076 (deterministic plan), [nix-configuration-layer.spec.md](../spec/nix-configuration-layer.spec.md)
+- **Related:** ADR-047 (machine interface), ADR-051 (governance), ADR-076 (deterministic plan), [nix-configuration-layer.spec.md](../spec/nix-configuration-layer.spec.md)
 
 ## Context
 
-Nix is powerful, but changing a configuration requires its language, the right
-option names and the ability to read its errors. nod deploys configurations but
-does not help to write them.
+nod should let people change a Nix configuration without writing Nix. Two
+questions decide whether that works: *where* does a change belong, and *how* is
+it written there? Earlier drafts avoided both by keeping nod's values in a
+separate directory, first as JSON, then as Nix.
 
-Real configurations differ widely: custom modules, host generators, flake
-frameworks, overlays, Home Manager. A tool that parses and rewrites this code
-would fail on most of them. A tool that covers only packages would miss nearly
-everything Nix offers.
+Checking that idea against a real five-host configuration
+([nixfiles](https://github.com/fleischerdesign/nixfiles)) showed that it is
+wrong:
+
+- The configuration already has an obvious place for host decisions,
+  `hosts/<name>/configuration.nix`. A second place would split them.
+- Enabling PostgreSQL there means `my.features.services.postgresql.enable`. That
+  option also sets up backup, monitoring and storage. Writing the upstream
+  option elsewhere would bypass all of it.
+- Packages of a user belong in one of several profile files, depending on which
+  machines should get them.
+
+The same check produced encouraging measurements, taken with the `rnix` 0.15.1
+parser outside this repository:
+
+| Observation | Result |
+|---|---|
+| Files parsed and printed back identically | 194 of 194 |
+| Values in host files that are plain literals | 262 of 299 (88 %) |
+| Values in inventory files that are plain literals | 175 of 183 (96 %) |
+| Values in the user's files that are plain literals | 115 of 138 (83 %) |
+| Values in feature modules under a condition | 2,032 of 2,498 (81 %) |
+
+The classification is approximate and covers one configuration. It suggests that
+the files in which people make *decisions* are simple, while complexity sits in
+modules that implement them.
+
+That repository also documents evaluation times on one of its hosts: about 1
+second for a single value and about 50 seconds for a complete system.
 
 ## Decision
 
-### 1. The unit is an intent, not a package
+### 1. Edit in place
 
-An intent is a typed statement about a value at a path on a *surface*, for a
-*scope*:
+nod changes the user's own files, at the place where a careful person would
+change them. There is no managed directory, no second format and no ownership
+marker. The result is ordinary Nix that needs no nod.
 
-```text
-intent = (surface, scope, path, operation, value)
-```
+### 2. Heuristics suggest, evaluation decides
 
-- **Surface:** an open, validated descriptor for a part of Nix with typed
-  values, such as system options, user options, flake inputs or development
-  environments.
-- **Scope:** one system, one user, a named group, or the project.
-- **Operation:** `set` a value, `include` an element in a collection, or
-  `exclude` an element nod included earlier.
+nod never relies on having understood the code. It works in four steps:
 
-A package is only one kind of value. Core code names no option, package or
-service.
+1. **Locate** candidate places.
+2. **Edit** a temporary copy.
+3. **Prove** by evaluation that the requested value is in force on exactly the
+   requested systems and unchanged on all others.
+4. **Offer** the proven change as a diff.
 
-### 2. Nix describes itself
+A candidate that fails the proof is discarded and the next one is tried. If none
+remains, nod says so and changes nothing. A wrong guess therefore costs time, not
+correctness.
 
-nod builds no catalogue of its own. An adapter asks the evaluated configuration
-which options exist, their type, description and default, their effective value
-and which files define them. The user's own modules therefore appear exactly
-like upstream ones.
+### 3. Where: match reach to scope
 
-### 3. nod owns one directory and never edits other files
+Every place in a configuration has a *reach*: the systems on which a definition
+there takes effect. Every request has a *scope*: the systems it is meant for. The
+right place is one whose reach equals the scope.
 
-All intents live in one directory, `nod/` by default. nod writes only there. The
-user connects it once per system with one import. For a value defined elsewhere,
-nod shows the location and may propose a patch; applying it is a separate,
-explicit act by the user.
+Reach comes from evaluation, not from file names: on which systems does an
+existing definition from this place appear, and which systems import the module?
+Conditions matter, because a module may be imported everywhere but active on one
+machine.
 
-### 4. Intents are stored as plain Nix modules
+Order of preference:
 
-Each file in the directory is an ordinary module limited to a small, documented
-subset of Nix: assignments of literal values, lists, attribute sets and direct
-references such as `pkgs.hello`. There is no loader, no second format and no
-dependency on nod. The repository builds with plain Nix, and deleting nod
-changes nothing.
+1. the place that already defines this value, if reach equals scope;
+2. a place that defines closely related values, with matching reach;
+3. the module that only this system uses;
+4. otherwise a question to the user.
 
-nod reads these files with an existing lossless Nix parser and changes only the
-affected assignment, so comments and order survive. Hand edits are welcome. If a
-file contains something outside the subset, nod leaves that part untouched and
-treats it as handwritten. If it cannot do so safely, it refuses to write.
+Answers can be saved as placement rules in the project configuration, so the same
+question is not asked twice.
 
-The intent model exists in memory and at the machine interface. It is not a
-separate file.
+### 4. What: prefer the user's own abstraction
 
-### 5. Handwritten configuration has the last word
+If the repository contains its own option that leads to the requested effect, nod
+proposes that option before the upstream one. It recognises candidates because
+the module declares an option and defines the upstream value depending on it, and
+confirms them by evaluation.
 
-nod writes ordinary definitions by default. They override defaults from modules
-and join lists and attribute sets in the way every Nix user expects. If a
-handwritten definition already sets the same single value, nod detects this
-before writing and shows the location instead of creating a conflict.
+### 5. How: a small set of proven edit shapes
 
-If someone later adds a handwritten value for something nod manages, Nix reports
-a conflict that names both files. This is deliberate: a visible conflict is
-better than a value that is silently ignored. nod offers to withdraw its own.
+nod performs only edits it can do without loss:
 
-Group files use a weaker strength for single values, so that a system can
-deviate from its group. A forced override is possible only as an explicit,
-visible choice.
+- replace a literal value;
+- add or remove an element of a literal list, in the notation used there;
+- add or remove an assignment next to its siblings, in the nesting used there;
+- change a literal in a flake input and update the lock file.
 
-### 6. Success means effective
+Comments and order are preserved. Afterwards the project's own formatter runs on
+the changed file. Anything else, such as values computed by functions, is shown
+with its location but not edited mechanically.
 
-Writing a file is not success. After every change nod evaluates the
-configuration and classifies each affected intent as *effective*, *redundant*,
-*shadowed*, *conflicting* or *invalid*. It also reports values that changed
-although nobody asked for them. The result is based on the evaluated value, never
-on the assumption that a definition took effect.
+### 6. The same proof for changes from elsewhere
 
-### 7. Values, not programs
+A person or an agent may write a change that is beyond these shapes. nod accepts
+such a patch as input and runs the same proof. Writing new modules is thus
+possible with an agent, while nod judges the result by evaluation.
 
-The layer covers typed values. Logic such as functions, overlays, new
-derivations and conditions stays in Nix code. nod can *use* such code when it is
-exposed through options or outputs, and set its parameters. nod introduces no
-expression language and writes no conditions or templates.
+### 7. Nix describes itself
 
-### 8. Building blocks are ordinary modules
+Options, types, descriptions, effective values and origins come from the
+evaluated configuration. Core code names no option, package, service or
+repository layout. Packages are one kind of value among many.
 
-A reusable block such as "web application with domain, login and backup" is a
-normal Nix module with options, plus a descriptor for presentation. Enabling it
-means setting its options through the same mechanism. Anyone can publish blocks
-from a flake.
+### 8. One path for all interfaces
 
-### 9. One path for all users
-
-CLI, UI, MCP and API create the same typed change proposal. Every proposal goes
-through resolve, evaluate, preview, confirm and write. Writing configuration and
-applying it to a machine are separate steps with separate authorization.
+CLI, UI, MCP and API create the same typed proposal. Writing files and applying
+a configuration to machines remain separate steps with separate authorization.
 
 ## Consequences
 
-- nod works with unusual configurations because it depends on their evaluated
-  result, not on their structure.
-- Forms, commands and agents share one implementation and the same guarantees.
-- The import line is a one-time manual step, and nod-managed values are visible
-  in a separate place rather than next to related handwritten code.
-- Evaluation is required for almost every operation, so speed and caching decide
-  whether the feature feels good.
-- Users see and learn real Nix, and can move a line into their own files at any
-  time.
-- nod depends on a Nix parser and must stay correct as the language evolves.
-- Because hand edits are allowed, nod must handle files that others changed.
-- An option removed upstream makes an intent invalid. This surfaces as an error
-  with a suggested replacement, never as a silent omission.
+- nod fits into existing repositories and respects their abstractions.
+- No setup is needed, and there is no nod-specific state to migrate or remove.
+- Users see a normal diff and can learn from it.
+- nod must run several evaluations for one change. Single-value checks can feel
+  interactive; complete system comparisons cannot and must run in the background
+  or before applying.
+- Some requests end in a question or in "this needs code". This is preferable to
+  a plausible but wrong edit.
+- nod depends on a Nix parser and on module-system metadata that is only partly
+  documented.
+- New users receive a simple, conventional layout from `nod init`, which nod
+  edits like any other.
 
 ## Rejected alternatives
 
-- **Rewrite the user's Nix files.** Not reliable for arbitrary code, and a wrong
-  edit costs trust permanently.
-- **Store intents as JSON with a Nix loader.** This was the first draft of this
-  ADR. It makes reading and writing easy for nod, but moves the cost to users:
-  an unfamiliar format, a special syntax for packages and secrets, a loader that
-  must be maintained forever, and error locations that point away from the actual
-  entry. nod would still need to generate Nix to show or hand over a
-  configuration.
-- **Inject intents only while nod evaluates.** No import needed, but the same
-  repository would produce different systems with and without nod.
-- **A new, simpler language on top of Nix.** It would break at the first special
-  case and has to be learned as well.
-- **A curated list of supported packages and services.** Always outdated, and
-  contrary to the agnostic core.
-- **Force all nod values.** nod would silently override decisions the user wrote
-  down.
+- **A directory only nod writes to** (second draft). Technically simple, but it
+  splits decisions over two places, competes with handwritten values and
+  bypasses the user's own modules.
+- **JSON with a loader** (first draft). Adds an unfamiliar format on top.
+- **Edit by file-name conventions.** Every repository differs.
+- **Let an agent edit without proof.** Fast and flexible, but errors would be
+  noticed only on the machine.
+- **Require a specific repository layout.** Would exclude exactly the users who
+  already have a configuration.
 
 ## Proof required before acceptance
 
-The module-system behaviour assumed here has not been live-tested. The spike in
-the [specification](../spec/nix-configuration-layer.spec.md#slice-0--spike) must
-confirm it, especially merge priorities, option metadata and evaluation time.
+The parser results above are measured. Everything that depends on Nix evaluation
+is **not yet tested**: reach calculation, origins, own-option detection and the
+time for a complete proof. The spike in the
+[specification](../spec/nix-configuration-layer.spec.md#slice-0--spike) decides
+whether this ADR is accepted, changed or rejected.
