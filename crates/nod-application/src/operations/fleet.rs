@@ -963,10 +963,13 @@ pub async fn deploy_apply_inner(
                 plan_hash: hash,
                 revision: gitops_plan.revision.clone(),
                 authority_epoch: gitops_plan.authority.authority_epoch.unwrap_or(1).max(1),
-                earlier_wave_sources: crate::gitops_plan::earlier_wave_store_sources(
-                    &gitops_plan,
-                    &inventory,
-                ),
+                earlier_wave_sources:
+                    crate::gitops_plan::earlier_wave_store_sources_with_local_node(
+                        &gitops_plan,
+                        &inventory,
+                        app.node_config()
+                            .and_then(|config| config.identity.node_id.as_deref()),
+                    ),
                 recorder,
             })
         } else {

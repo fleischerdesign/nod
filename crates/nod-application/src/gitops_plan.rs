@@ -343,10 +343,26 @@ pub fn distribution_for(
 
 /// Builds the deterministic optional earlier-wave store source map for one
 /// GitOps plan and inventory (keyed by target host).
+///
+/// Inventory entries marked `is_self` are omitted: the local runtime's actual
+/// endpoint ticket is supplied in-band by the serving source and must not be
+/// shadowed by a configured `peerEndpoint` (which may name the stable daemon
+/// port while a short-lived serving runtime binds a standalone range port).
 pub fn earlier_wave_store_sources(
     plan: &nod_domain::gitops::GitOpsPlan,
     inventory: &[HostEntity],
 ) -> BTreeMap<String, Vec<StoreClosureSource>> {
+    earlier_wave_store_sources_with_local_node(plan, inventory, None)
+}
+
+/// Like [`earlier_wave_store_sources`] and also excludes `local_node_id` even
+/// when the inventory entry is not marked `is_self`.
+pub fn earlier_wave_store_sources_with_local_node(
+    plan: &nod_domain::gitops::GitOpsPlan,
+    inventory: &[HostEntity],
+    local_node_id: Option<&str>,
+) -> BTreeMap<String, Vec<StoreClosureSource>> {
+    let local_node_id = local_node_id.and_then(|value| NodeId::parse_hex(value).ok());
     let mut map: BTreeMap<String, Vec<StoreClosureSource>> = BTreeMap::new();
     for distribution in &plan.distribution {
         for source in &distribution.sources {
@@ -359,6 +375,9 @@ pub fn earlier_wave_store_sources(
             let Ok(node_id) = NodeId::parse_hex(raw_node_id) else {
                 continue;
             };
+            if local_node_id == Some(node_id) {
+                continue;
+            }
             let Some(host) =
                 inventory.iter().find(|entry| {
                     entry.node_id == Some(node_id)
@@ -369,7 +388,7 @@ pub fn earlier_wave_store_sources(
             else {
                 continue;
             };
-            if host.peer_endpoint.is_empty() {
+            if host.is_self || host.peer_endpoint.is_empty() {
                 continue;
             }
             let entries = map.entry(distribution.host.clone()).or_default();
@@ -647,6 +666,58 @@ mod tests {
         assert_eq!(peer_sources[0].node_id, peer_a);
         assert_eq!(peer_sources[0].source_ticket, "nod-iroh:v1:peer-a");
         assert_eq!(peer_sources[1].node_id, peer_b);
+    }
+
+    #[test]
+    fn earlier_wave_sources_never_use_the_local_configured_peer_endpoint() {
+        let builder_id = node_id(36);
+        let local_id = node_id(37);
+        let peer_id = node_id(38);
+        let target_id = node_id(39);
+        let target = host(
+            "target",
+            target_id,
+            node_config(None, &[builder_id, local_id, peer_id], false),
+        );
+        let mut local = host(
+            "local",
+            local_id,
+            node_config(Some(&local_id.to_hex()), &[], true),
+        );
+        local.is_self = true;
+        local.peer_endpoint = "configured-fixed-port-ticket".into();
+        let peer = host("peer", peer_id, node_config(None, &[], true));
+        let inventory = vec![local, peer, target.clone()];
+        let waves = vec![vec!["local".into(), "peer".into()], vec!["target".into()]];
+        let builder_candidate = remote_candidate("builder-a", builder_id);
+        let distribution = distribution_for(
+            &target,
+            "/nix/store/00000000000000000000000000000000-target",
+            Some(&builder_candidate),
+            None,
+            &inventory,
+            &waves,
+        );
+        let plan = minimal_plan(vec![distribution]);
+        let map = earlier_wave_store_sources(&plan, &inventory);
+        let sources = map.get("target").unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].node_id, peer_id);
+        assert_eq!(sources[0].source_ticket, "nod-iroh:v1:peer");
+
+        // Explicit local node id also excludes an inventory entry not marked
+        // `is_self` that refers to the local node with a configured endpoint.
+        let mut inventory = inventory;
+        inventory[0].is_self = false;
+        inventory[0].peer_endpoint = "configured-fixed-port-ticket".into();
+        let map = earlier_wave_store_sources_with_local_node(
+            &plan,
+            &inventory,
+            Some(local_id.to_hex().as_str()),
+        );
+        let sources = map.get("target").unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].node_id, peer_id);
     }
 
     #[test]

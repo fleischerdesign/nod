@@ -17,7 +17,7 @@ use nod_domain::errors::NodError;
 use nod_domain::generation::{CopyOptions, CopyReport, GcOptions, GcReport, SystemGeneration};
 use nod_domain::health::{DeploymentReport, HealthVerdict};
 use nod_domain::host::{BuilderHost, HostEntity};
-use nod_domain::identity::{NodeKeypair, Nonce};
+use nod_domain::identity::{NodeId, NodeKeypair, Nonce};
 use nod_domain::node_config::NodeConfig;
 use nod_domain::permit::{
     GitOpsPermit, GitOpsPermitAck, StoreClosureSource, DEFAULT_PULL_PERMIT_TTL_SECS,
@@ -423,10 +423,13 @@ impl ExecutionRouter {
                         ),
                     ));
                 }
-                let sources =
-                    ordered_with_earlier(host, vec![builder_source], earlier_sources, |node| {
-                        self.host_permits_source(host, Some(node))
-                    });
+                let sources = ordered_with_earlier(
+                    host,
+                    vec![builder_source],
+                    earlier_sources,
+                    self.local_node_id_value(),
+                    |node| self.host_permits_source(host, Some(node)),
+                );
                 let digest = reference.closure_digest.to_hex();
                 self.pull_closure_locally(
                     &closure_str,
@@ -446,10 +449,13 @@ impl ExecutionRouter {
             // (legacy flakes without embedded node metadata defer trust to the
             // target runtime).
             if self.host_permits_source(host, Some(&builder_id)) {
-                let sources =
-                    ordered_with_earlier(host, vec![builder_source], earlier_sources, |node| {
-                        self.host_permits_source(host, Some(node))
-                    });
+                let sources = ordered_with_earlier(
+                    host,
+                    vec![builder_source],
+                    earlier_sources,
+                    self.local_node_id_value(),
+                    |node| self.host_permits_source(host, Some(node)),
+                );
                 if let Err(error) = self
                     .pull_closure_on_host(
                         host,
@@ -579,9 +585,13 @@ impl ExecutionRouter {
             ));
         }
         let source = closure_source_from_ref(&reference)?;
-        let sources = ordered_with_earlier(host, vec![source], earlier_sources, |node| {
-            self.host_permits_source(host, Some(node))
-        });
+        let sources = ordered_with_earlier(
+            host,
+            vec![source],
+            earlier_sources,
+            self.local_node_id_value(),
+            |node| self.host_permits_source(host, Some(node)),
+        );
         let digest = reference.closure_digest.to_hex();
         self.pull_closure_on_host(
             host,
@@ -1019,9 +1029,13 @@ impl ExecutionRouter {
                 }
             }
         }
-        let sources = ordered_with_earlier(host, sources, earlier_sources, |node| {
-            self.host_permits_source(host, Some(node))
-        });
+        let sources = ordered_with_earlier(
+            host,
+            sources,
+            earlier_sources,
+            self.local_node_id_value(),
+            |node| self.host_permits_source(host, Some(node)),
+        );
         if sources.is_empty() {
             return Err(NodError::capability(
                 "capability.precondition",
@@ -1050,6 +1064,11 @@ impl ExecutionRouter {
                 let node_id = self.local().descriptor().node_id;
                 (!node_id.is_empty()).then_some(node_id)
             })
+    }
+
+    fn local_node_id_value(&self) -> Option<NodeId> {
+        self.local_node_id()
+            .and_then(|value| NodeId::parse_hex(&value).ok())
     }
 
     /// Builds and signs a pull permit for `host`.
@@ -1697,12 +1716,20 @@ fn ordered_with_earlier<F>(
     _host: &HostEntity,
     mut base: Vec<StoreClosureSource>,
     earlier: &[StoreClosureSource],
+    local_node_id: Option<NodeId>,
     mut permitted: F,
 ) -> Vec<StoreClosureSource>
 where
     F: FnMut(&str) -> bool,
 {
     for source in earlier {
+        // A local serving source must come from the runtime's actual endpoint
+        // ticket (in base), never from an inventory `peerEndpoint` that may
+        // name the stable daemon port while the standalone runtime bound a
+        // fallback range port.
+        if local_node_id == Some(source.node_id) {
+            continue;
+        }
         let node = source.node_id.to_hex();
         if !permitted(&node) {
             continue;
@@ -3643,6 +3670,46 @@ mod tests {
             .distribute_closure(&remote_self_build, &closure)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn earlier_local_sources_cannot_shadow_the_actual_runtime_ticket() {
+        let host = HostEntity::new("target", "nod-iroh:v1:target", false);
+        let local_id = NodeId::parse_hex(&"e".repeat(64)).unwrap();
+        let builder_id = NodeId::parse_hex(&"b".repeat(64)).unwrap();
+        let actual_local = StoreClosureSource {
+            node_id: local_id,
+            source_ticket: "nod-iroh:v1:actual-range-ticket".into(),
+        };
+        let stale_local = StoreClosureSource {
+            node_id: local_id,
+            source_ticket: "nod-iroh:v1:configured-fixed-port".into(),
+        };
+
+        // When the runtime's actual local source is already present, the
+        // stale inventory ticket is deduped and the actual ticket remains.
+        let sources = ordered_with_earlier(
+            &host,
+            vec![actual_local.clone()],
+            std::slice::from_ref(&stale_local),
+            Some(local_id),
+            |_| true,
+        );
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].source_ticket, "nod-iroh:v1:actual-range-ticket");
+
+        // If base has no local source, a stale configured local peerEndpoint
+        // must not be appended as a fallback.
+        let builder = StoreClosureSource {
+            node_id: builder_id,
+            source_ticket: "nod-iroh:v1:builder".into(),
+        };
+        let sources =
+            ordered_with_earlier(&host, vec![builder], &[stale_local], Some(local_id), |_| {
+                true
+            });
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].node_id, builder_id);
     }
 
     #[test]

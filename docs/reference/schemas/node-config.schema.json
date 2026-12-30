@@ -2464,6 +2464,18 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "standalone_port_range": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PortRange"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional inclusive UDP port range for short-lived standalone CLI\nserving endpoints. When set, standalone serving binds the first free\nport in ascending order instead of the fixed `port`; the daemon always\nkeeps the configured fixed `port`. Unset preserves the fixed-port\nbehavior. The range must not include a non-zero `port`."
         }
       },
       "type": "object"
@@ -2572,6 +2584,31 @@
           "type": "array"
         }
       },
+      "type": "object"
+    },
+    "PortRange": {
+      "additionalProperties": false,
+      "description": "Inclusive UDP port range for short-lived standalone CLI serving endpoints.",
+      "properties": {
+        "end": {
+          "description": "Last candidate port in the inclusive range (at most `65535`).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "start": {
+          "description": "First candidate port in the inclusive range (must be at least `1`).",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
       "type": "object"
     },
     "ProofOfPossessionPolicy": {
@@ -3191,7 +3228,8 @@
             "port": 0,
             "relay_mode": "direct_only",
             "relay_tls_roots": [],
-            "relay_urls": []
+            "relay_urls": [],
+            "standalone_port_range": null
           },
           "description": "Iroh QUIC transport settings."
         },
@@ -3703,7 +3741,8 @@
           "port": 0,
           "relay_mode": "direct_only",
           "relay_tls_roots": [],
-          "relay_urls": []
+          "relay_urls": [],
+          "standalone_port_range": null
         },
         "tls_fallback": null
       },

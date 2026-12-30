@@ -758,6 +758,66 @@ impl IrohDiscoveryConfig {
     }
 }
 
+/// Maximum number of inclusive ports allowed in a standalone serving range.
+pub const MAX_STANDALONE_PORT_RANGE_PORTS: u16 = 16;
+
+/// Inclusive UDP port range for short-lived standalone CLI serving endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PortRange {
+    /// First candidate port in the inclusive range (must be at least `1`).
+    #[schemars(range(min = 1))]
+    pub start: u16,
+    /// Last candidate port in the inclusive range (at most `65535`).
+    #[schemars(range(min = 1))]
+    pub end: u16,
+}
+
+impl PortRange {
+    /// Whether `port` lies inside this inclusive range.
+    pub fn contains(&self, port: u16) -> bool {
+        port >= self.start && port <= self.end
+    }
+
+    /// Number of ports in the inclusive range (0 when inverted).
+    pub fn span(&self) -> u32 {
+        if self.end < self.start {
+            0
+        } else {
+            u32::from(self.end) - u32::from(self.start) + 1
+        }
+    }
+
+    /// Validates range ordering and the bounded span.
+    pub fn validate(&self) -> Result<(), NodError> {
+        if self.start == 0 {
+            return Err(NodError::config(
+                "transport.iroh.standalone_port_range.start must be at least 1",
+            ));
+        }
+        if self.end < self.start {
+            return Err(NodError::config(format!(
+                "transport.iroh.standalone_port_range must have start <= end (got {}-{})",
+                self.start, self.end
+            )));
+        }
+        let span = self.span();
+        if span > u32::from(MAX_STANDALONE_PORT_RANGE_PORTS) {
+            return Err(NodError::config(format!(
+                "transport.iroh.standalone_port_range {}-{} spans {span} ports; at most {MAX_STANDALONE_PORT_RANGE_PORTS} ports are allowed",
+                self.start, self.end
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for PortRange {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}-{}", self.start, self.end)
+    }
+}
+
 /// Iroh transport configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -790,6 +850,13 @@ pub struct IrohTransportConfig {
     /// UDP port (`0` selects an ephemeral port).
     #[serde(default)]
     pub port: u16,
+    /// Optional inclusive UDP port range for short-lived standalone CLI
+    /// serving endpoints. When set, standalone serving binds the first free
+    /// port in ascending order instead of the fixed `port`; the daemon always
+    /// keeps the configured fixed `port`. Unset preserves the fixed-port
+    /// behavior. The range must not include a non-zero `port`.
+    #[serde(default)]
+    pub standalone_port_range: Option<PortRange>,
     /// Maximum concurrent connections.
     #[serde(default)]
     pub max_connections: Option<u32>,
@@ -823,6 +890,7 @@ impl Default for IrohTransportConfig {
             ipv4: true,
             ipv6: true,
             port: 0,
+            standalone_port_range: None,
             max_connections: None,
             max_streams: None,
             idle_timeout_secs: None,
@@ -876,6 +944,15 @@ impl IrohTransportConfig {
                 return Err(NodError::config(
                     "transport.iroh.bind_addr is IPv6 but ipv6 is disabled",
                 ));
+            }
+        }
+        if let Some(range) = &self.standalone_port_range {
+            range.validate()?;
+            if self.port != 0 && range.contains(self.port) {
+                return Err(NodError::config(format!(
+                    "transport.iroh.standalone_port_range {range} must not include configured transport.iroh.port {}; choose a range that excludes the stable daemon port or set port = 0",
+                    self.port
+                )));
             }
         }
         if let Some(max) = self.max_connections {
@@ -2616,6 +2693,86 @@ trust_anchor = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c
         .is_ok());
         assert!(NodeConfig::parse("[transport.iroh]\nbind_addr = \"not-an-ip\"\n").is_err());
         assert!(NodeConfig::parse("[transport.iroh]\nipv4 = false\nipv6 = false\n").is_err());
+    }
+
+    #[test]
+    fn standalone_port_range_defaults_unset_and_parses_toml() {
+        let default = NodeConfig::parse("").unwrap();
+        assert_eq!(default.transport.iroh.standalone_port_range, None);
+
+        let config = NodeConfig::parse(
+            "[transport.iroh]\nenabled = true\nport = 4100\nstandalone_port_range = { start = 4101, end = 4109 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.transport.iroh.standalone_port_range,
+            Some(PortRange {
+                start: 4101,
+                end: 4109
+            })
+        );
+
+        // The port-0 ephemeral option does not overlap any standalone range.
+        let ephemeral = NodeConfig::parse(
+            "[transport.iroh]\nport = 0\nstandalone_port_range = { start = 1, end = 16 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ephemeral.transport.iroh.standalone_port_range,
+            Some(PortRange { start: 1, end: 16 })
+        );
+        let boundary = NodeConfig::parse(
+            "[transport.iroh]\nport = 17\nstandalone_port_range = { start = 65520, end = 65535 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            boundary.transport.iroh.standalone_port_range,
+            Some(PortRange {
+                start: 65520,
+                end: 65535
+            })
+        );
+    }
+
+    #[test]
+    fn standalone_port_range_validation_is_strict() {
+        for (raw, needle) in [
+            (
+                "[transport.iroh]\nstandalone_port_range = { start = 0, end = 2 }\n",
+                "at least 1",
+            ),
+            (
+                "[transport.iroh]\nstandalone_port_range = { start = 4102, end = 4101 }\n",
+                "start <= end",
+            ),
+            (
+                "[transport.iroh]\nstandalone_port_range = { start = 4100, end = 4116 }\n",
+                "at most 16 ports",
+            ),
+            (
+                "[transport.iroh]\nport = 4104\nstandalone_port_range = { start = 4101, end = 4109 }\n",
+                "must not include configured transport.iroh.port 4104",
+            ),
+            (
+                "[transport.iroh]\nport = 4101\nstandalone_port_range = { start = 4101, end = 4109 }\n",
+                "must not include configured transport.iroh.port 4101",
+            ),
+        ] {
+            let error = NodeConfig::parse(raw).unwrap_err();
+            assert!(
+                error.to_string().contains(needle),
+                "raw={raw}\nerror={error}"
+            );
+        }
+        // `end` must fit in a u16 and unknown fields are rejected.
+        assert!(NodeConfig::parse(
+            "[transport.iroh]\nstandalone_port_range = { start = 4101, end = 70000 }\n"
+        )
+        .is_err());
+        assert!(NodeConfig::parse(
+            "[transport.iroh]\nstandalone_port_range = { start = 4101, end = 4109, bogus = 1 }\n"
+        )
+        .is_err());
     }
 
     #[test]

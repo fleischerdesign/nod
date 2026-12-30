@@ -55,7 +55,9 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::capabilities::detect_runtime_environment;
 use crate::crypto::random_nonce;
-use crate::transport::{IrohBindOptions, IrohEndpointTicket, IrohTransport, TlsFallbackTransport};
+use crate::transport::{
+    IrohBindOptions, IrohEndpointTicket, IrohPortPolicy, IrohTransport, TlsFallbackTransport,
+};
 
 /// Baseline features every `nod-node/1` peer must negotiate.
 const NODE_REQUIRED_FEATURES: &[&str] = &["capabilities-v1"];
@@ -1731,7 +1733,7 @@ impl IrohRemoteNodePort {
             &self.config.transport.iroh,
             &self.keypair,
             IrohBindOptions {
-                ephemeral_port: true,
+                port_policy: IrohPortPolicy::Ephemeral,
                 ..Default::default()
             },
         )

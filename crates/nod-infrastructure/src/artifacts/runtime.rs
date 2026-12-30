@@ -12,9 +12,10 @@ use nod_domain::ports::artifact::ArtifactSourcePort;
 use crate::artifacts::cache::LocalArtifactCache;
 use crate::artifacts::http_cache::HttpArtifactCache;
 use crate::artifacts::iroh_blobs::IrohArtifactDataPlane;
+use crate::artifacts::ARTIFACT_BLOBS_ALPN;
 use crate::identity_store::FileOperationJournalStore;
 use crate::state::shared::ensure_state_layout;
-use crate::transport::{IrohBindOptions, IrohTransport};
+use crate::transport::{bind_standalone_serving_transport, IrohTransport};
 
 /// Running artifact service owned by a node runtime or a CLI store command.
 pub struct RuntimeArtifacts {
@@ -81,8 +82,9 @@ impl RuntimeArtifacts {
         })
     }
 
-    /// Binds a standalone Iroh endpoint (advertising the blobs ALPN) and starts
-    /// the artifact service attached to it.
+    /// Binds the standalone serving Iroh endpoint (advertising the blobs ALPN
+    /// through the shared standalone policy) and starts the artifact service
+    /// attached to it.
     pub async fn start_standalone_iroh(
         config: &NodeConfig,
         keypair: &NodeKeypair,
@@ -92,16 +94,12 @@ impl RuntimeArtifacts {
                 "artifact Iroh transfer requires [transport.iroh] enabled = true",
             ));
         }
-        let iroh = IrohTransport::bind_with_options(
-            &config.transport.iroh,
-            keypair,
-            IrohBindOptions {
-                additional_alpns: vec![::iroh_blobs::ALPN.to_vec()],
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|error| NodError::config(format!("cannot start Iroh transport: {error}")))?;
+        let iroh =
+            bind_standalone_serving_transport(config, keypair, &[ARTIFACT_BLOBS_ALPN.to_vec()])
+                .await
+                .map_err(|error| {
+                    NodError::config(format!("cannot start Iroh transport: {error}"))
+                })?;
         let runtime = Self::start(config, Some(keypair), Some(&iroh)).await?;
         Ok((runtime, iroh))
     }
@@ -135,6 +133,94 @@ mod tests {
     use super::*;
     use nod_domain::node_config::{IrohRelayMode, IrohTransportConfig, TransportConfig};
     use nod_domain::ports::transport::TransportPort;
+
+    fn free_loopback_range(span: u16, excluded: u16) -> nod_domain::node_config::PortRange {
+        for _ in 0..256 {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let start = probe.local_addr().unwrap().port();
+            drop(probe);
+            let end = match start.checked_add(span - 1) {
+                Some(end) => end,
+                None => continue,
+            };
+            if excluded >= start && excluded <= end {
+                continue;
+            }
+            let mut sockets = Vec::new();
+            let mut free = true;
+            for port in start..=end {
+                match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+                    Ok(socket) => sockets.push(socket),
+                    Err(_) => {
+                        free = false;
+                        break;
+                    }
+                }
+            }
+            drop(sockets);
+            if free {
+                return nod_domain::node_config::PortRange { start, end };
+            }
+        }
+        panic!("could not allocate a free contiguous loopback UDP range");
+    }
+
+    #[tokio::test]
+    async fn standalone_serving_uses_range_and_advertises_actual_ticket_port() {
+        let daemon_config = IrohTransportConfig {
+            enabled: true,
+            relay_mode: IrohRelayMode::DirectOnly,
+            bind_addr: Some("127.0.0.1".into()),
+            ipv4: true,
+            ipv6: false,
+            ..Default::default()
+        };
+        let daemon = IrohTransport::bind(&daemon_config, &NodeKeypair::from_secret_bytes([33; 32]))
+            .await
+            .unwrap();
+        let occupied = daemon
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("daemon endpoint has a bound socket")
+            .port();
+        let range = free_loopback_range(2, occupied);
+        let temp = tempfile::tempdir().unwrap();
+        let config = NodeConfig::parse(&format!(
+            "[state]\nroot = \"{}\"\n[artifacts]\nenabled = true\n[transport.iroh]\nenabled = true\nrelay_mode = \"direct_only\"\nbind_addr = \"127.0.0.1\"\nipv4 = true\nipv6 = false\nport = {occupied}\nstandalone_port_range = {{ start = {}, end = {} }}\n",
+            temp.path().display(),
+            range.start,
+            range.end
+        ))
+        .unwrap();
+        let keypair = NodeKeypair::from_secret_bytes([34; 32]);
+        let (runtime, transport) = RuntimeArtifacts::start_standalone_iroh(&config, &keypair)
+            .await
+            .unwrap();
+        let bound = transport
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("artifact endpoint has a bound socket")
+            .port();
+        assert_eq!(bound, range.start);
+        assert_ne!(bound, occupied);
+        let ticket = transport.ticket().unwrap().encode().unwrap();
+        let parsed = crate::transport::IrohEndpointTicket::parse(&ticket).unwrap();
+        assert!(parsed
+            .endpoint_addr()
+            .ip_addrs()
+            .any(|address| address.port() == bound));
+        assert_eq!(runtime.service().local_ticket(), Some(ticket.as_str()));
+        assert_eq!(transport.node_id(), keypair.node_id());
+
+        runtime.shutdown().await;
+        transport.close().await.unwrap();
+        assert!(transport.is_closed());
+        daemon.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn standalone_serving_bind_conflict_returns_actionable_error_without_fallback() {

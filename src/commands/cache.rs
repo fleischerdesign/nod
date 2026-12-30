@@ -121,7 +121,7 @@ mod cache_runtime_support {
     use crate::domain::node_config::NodeConfig;
     use crate::infrastructure::cache::RuntimeCache;
     use crate::infrastructure::identity_store::load_or_generate_node_identity;
-    use crate::infrastructure::transport::{IrohBindOptions, IrohTransport};
+    use crate::infrastructure::transport::{bind_standalone_serving_transport, IrohTransport};
     use nod_domain::ports::transport::TransportPort;
 
     pub struct CacheRuntimeGuard {
@@ -178,15 +178,11 @@ mod cache_runtime_support {
                 ApiError::config("transport.iroh is enabled but no node identity keypair is loaded")
             })?;
             Some(
-                IrohTransport::bind_with_options(
-                    &config.transport.iroh,
-                    keypair_ref,
-                    IrohBindOptions::default(),
-                )
-                .await
-                .map_err(|error| {
-                    ApiError::config(format!("cannot start Iroh transport: {error}"))
-                })?,
+                bind_standalone_serving_transport(&config, keypair_ref, &[])
+                    .await
+                    .map_err(|error| {
+                        ApiError::config(format!("cannot start Iroh transport: {error}"))
+                    })?,
             )
         } else {
             None

@@ -124,6 +124,7 @@ let
         ipv4 = node.transport.iroh.ipv4;
         ipv6 = node.transport.iroh.ipv6;
         port = node.transport.iroh.port;
+        standalone_port_range = node.transport.iroh.standalonePortRange;
         max_connections = node.transport.iroh.maxConnections;
         max_streams = node.transport.iroh.maxStreams;
         idle_timeout_secs = node.transport.iroh.idleTimeoutSecs;
@@ -1352,6 +1353,38 @@ in
                         default = 0;
                         description = ''
                           UDP port; `0` selects an ephemeral port.
+                        '';
+                      };
+                      standalonePortRange = lib.mkOption {
+                        type = lib.types.nullOr (
+                          lib.types.submodule {
+                            options = {
+                              start = lib.mkOption {
+                                type = lib.types.ints.between 1 65535;
+                                description = ''
+                                  First inclusive UDP candidate port (at least 1).
+                                '';
+                              };
+                              end = lib.mkOption {
+                                type = lib.types.ints.between 1 65535;
+                                description = ''
+                                  Last inclusive UDP candidate port (at most 65535).
+                                '';
+                              };
+                            };
+                          }
+                        );
+                        default = null;
+                        description = ''
+                          Optional inclusive UDP port range (at most 16 ports)
+                          for short-lived standalone CLI serving endpoints.
+                          When set, standalone CLI artifact/store serving
+                          binds the first free port in ascending order and
+                          propagates the actual endpoint ticket in-band; the
+                          daemon always keeps the stable fixed `port`. Unset
+                          preserves fixed `port` behavior (`port = 0` stays
+                          ephemeral). The range must not include a non-zero
+                          `port`.
                         '';
                       };
                       maxConnections = lib.mkOption {
@@ -3428,6 +3461,23 @@ in
       {
         assertion = !node.integrations.reconcile || cfg.flakePath != null || cfg.configFile != null;
         message = "options.nod.node.integrations.reconcile requires options.nod.daemon.flakePath or options.nod.daemon.configFile";
+      }
+      {
+        assertion = node.transport.iroh.standalonePortRange == null
+          || node.transport.iroh.standalonePortRange.start <= node.transport.iroh.standalonePortRange.end;
+        message = "options.nod.node.transport.iroh.standalonePortRange.start must be <= end";
+      }
+      {
+        assertion = node.transport.iroh.standalonePortRange == null
+          || (node.transport.iroh.standalonePortRange.end - node.transport.iroh.standalonePortRange.start + 1) <= 16;
+        message = "options.nod.node.transport.iroh.standalonePortRange must span at most 16 ports";
+      }
+      {
+        assertion = node.transport.iroh.standalonePortRange == null
+          || node.transport.iroh.port == 0
+          || node.transport.iroh.port < node.transport.iroh.standalonePortRange.start
+          || node.transport.iroh.port > node.transport.iroh.standalonePortRange.end;
+        message = "options.nod.node.transport.iroh.standalonePortRange must not include transport.iroh.port";
       }
       {
         assertion = !node.cache.peer.enabled || node.cache.peer.namespaces != [ ];

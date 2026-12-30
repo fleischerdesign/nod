@@ -1398,7 +1398,15 @@ impl SyncReconcilerUseCase {
             let earlier = saved
                 .plan
                 .as_deref()
-                .map(|plan| crate::gitops_plan::earlier_wave_store_sources(plan, &inventory))
+                .map(|plan| {
+                    crate::gitops_plan::earlier_wave_store_sources_with_local_node(
+                        plan,
+                        &inventory,
+                        self.ctx
+                            .node_config()
+                            .and_then(|config| config.identity.node_id.as_deref()),
+                    )
+                })
                 .unwrap_or_default();
             let rollout_ctx = RolloutPermitContext {
                 plan_hash: saved.plan_hash.clone(),
@@ -1587,10 +1595,14 @@ impl SyncReconcilerUseCase {
                 revision: gitops_plan.revision.clone(),
                 authority_epoch: permit_authority_epoch,
                 recorder: recorder.clone(),
-                earlier_wave_sources: crate::gitops_plan::earlier_wave_store_sources(
-                    &gitops_plan,
-                    &inventory,
-                ),
+                earlier_wave_sources:
+                    crate::gitops_plan::earlier_wave_store_sources_with_local_node(
+                        &gitops_plan,
+                        &inventory,
+                        self.ctx
+                            .node_config()
+                            .and_then(|config| config.identity.node_id.as_deref()),
+                    ),
             });
 
         let mut applied_in_run: Vec<String> = Vec::new();

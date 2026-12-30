@@ -409,6 +409,72 @@ mod tests {
     }
 
     #[test]
+    fn nix_module_node_json_parses_standalone_port_range_camel_case() {
+        let nod = serde_json::from_str::<NodConfig>(
+            r#"{
+              "build": {},
+              "rollout": {},
+              "healthChecks": {"systemd": {}},
+              "hooks": {},
+              "node": {
+                "transport": {
+                  "iroh": {
+                    "enabled": true,
+                    "port": 4100,
+                    "standalonePortRange": {"start": 4101, "end": 4109}
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let node = nod.node.expect("node config");
+        assert_eq!(
+            node.transport.iroh.standalone_port_range,
+            Some(crate::node_config::PortRange {
+                start: 4101,
+                end: 4109
+            })
+        );
+        assert!(serde_json::from_str::<NodConfig>(
+            r#"{
+              "build": {},
+              "rollout": {},
+              "healthChecks": {"systemd": {}},
+              "hooks": {},
+              "node": {
+                "transport": {
+                  "iroh": {
+                    "standalonePortRange": {"start": 4100, "end": 4116}
+                  }
+                }
+              }
+            }"#
+        )
+        .is_ok());
+        // Invalid ranges are rejected during config validation, not silently
+        // accepted at the Nix JSON boundary.
+        let invalid = serde_json::from_str::<NodConfig>(
+            r#"{
+              "build": {},
+              "rollout": {},
+              "healthChecks": {"systemd": {}},
+              "hooks": {},
+              "node": {
+                "transport": {
+                  "iroh": {
+                    "port": 4104,
+                    "standalonePortRange": {"start": 4101, "end": 4109}
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        assert!(invalid.node.unwrap().validate().is_err());
+    }
+
+    #[test]
     fn nix_module_node_json_normalizes_camel_case_and_null_build() {
         let nod = serde_json::from_str::<NodConfig>(
             r#"{

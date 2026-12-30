@@ -31,7 +31,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use nod_domain::identity::{NodeId, NodeKeypair};
-use nod_domain::node_config::{IrohRelayMode, IrohTransportConfig};
+use nod_domain::node_config::{IrohRelayMode, IrohTransportConfig, NodeConfig, PortRange};
 use nod_domain::ports::transport::{
     ConnectionPort, StreamPort, TransportEndpoint, TransportError, TransportPort,
     DEFAULT_CONNECTION_BUFFER, DEFAULT_STREAM_BUFFER, MAX_TRANSPORT_FRAME_BYTES,
@@ -298,6 +298,24 @@ impl<T: ProtocolHandler> IrohProtocolHandler for ProtocolHandlerAdapter<T> {
     }
 }
 
+/// Port selection policy for a bound Iroh endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IrohPortPolicy {
+    /// Bind the configured `port` exactly (`0` keeps its ephemeral meaning).
+    /// Never falls back to another port; address-in-use is a typed error.
+    #[default]
+    Fixed,
+    /// Bind an OS-assigned ephemeral UDP port (`0`) while preserving the
+    /// configured bind IP/families, relay/discovery, identity and ALPNs.
+    /// Used by outbound-only lazy clients.
+    Ephemeral,
+    /// Try each port in the inclusive range in ascending order and bind the
+    /// first free one. Only address-in-use retries the next candidate; other
+    /// bind errors fail immediately. Used by short-lived standalone CLI
+    /// serving runtimes whose actual endpoint ticket is propagated in-band.
+    FirstFreeInRange(PortRange),
+}
+
 /// Optional bind-time settings for the Iroh adapter.
 #[derive(Debug, Clone, Default)]
 pub struct IrohBindOptions {
@@ -312,14 +330,74 @@ pub struct IrohBindOptions {
     /// Additional ALPNs advertised by the endpoint and dispatched to mounted
     /// protocol handlers (for example `iroh_blobs::ALPN`).
     pub additional_alpns: Vec<Vec<u8>>,
-    /// Bind the configured bind address(es), IP family and relay mode with
-    /// UDP port `0` instead of `config.port`.
-    ///
-    /// Intended only for outbound-only client endpoints (for example the lazy
-    /// one-shot CLI remote client) that never accept inbound node-protocol or
-    /// storage connections. Serving runtimes must keep the configured fixed
-    /// port because peers reach them through their advertised endpoint.
-    pub ephemeral_port: bool,
+    /// Port selection policy (defaults to [`IrohPortPolicy::Fixed`]).
+    pub port_policy: IrohPortPolicy,
+}
+
+/// Policy for short-lived standalone serving runtimes: use the configured
+/// bounded range when set, otherwise keep the fixed configured port (port `0`
+/// retains its ephemeral meaning).
+pub fn standalone_serving_port_policy(config: &IrohTransportConfig) -> IrohPortPolicy {
+    match config.standalone_port_range {
+        Some(range) => IrohPortPolicy::FirstFreeInRange(range),
+        None => IrohPortPolicy::Fixed,
+    }
+}
+
+/// Binds the standalone serving endpoint for a one-shot CLI runtime using
+/// [`standalone_serving_port_policy`], logs the chosen policy/port/range
+/// (secret-free), and returns the shared transport.
+pub async fn bind_standalone_serving_transport(
+    config: &NodeConfig,
+    keypair: &NodeKeypair,
+    additional_alpns: &[Vec<u8>],
+) -> Result<Arc<IrohTransport>, TransportError> {
+    let iroh_config = &config.transport.iroh;
+    let policy = standalone_serving_port_policy(iroh_config);
+    let transport = IrohTransport::bind_with_options(
+        iroh_config,
+        keypair,
+        IrohBindOptions {
+            additional_alpns: additional_alpns.to_vec(),
+            port_policy: policy,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let bound_ports: Vec<u16> = transport
+        .endpoint
+        .bound_sockets()
+        .into_iter()
+        .map(|address| address.port())
+        .collect();
+    let bound_port = bound_ports.first().copied();
+    match policy {
+        IrohPortPolicy::FirstFreeInRange(range) => tracing::info!(
+            node_id = %transport.node_id.to_hex(),
+            policy = "first_free_in_range",
+            range_start = range.start,
+            range_end = range.end,
+            ?bound_port,
+            ?bound_ports,
+            "bound standalone Iroh serving endpoint"
+        ),
+        IrohPortPolicy::Fixed if iroh_config.port == 0 => tracing::info!(
+            node_id = %transport.node_id.to_hex(),
+            policy = "ephemeral",
+            ?bound_port,
+            ?bound_ports,
+            "bound standalone Iroh serving endpoint"
+        ),
+        _ => tracing::info!(
+            node_id = %transport.node_id.to_hex(),
+            policy = "fixed",
+            configured_port = iroh_config.port,
+            ?bound_port,
+            ?bound_ports,
+            "bound standalone Iroh serving endpoint"
+        ),
+    }
+    Ok(transport)
 }
 
 /// Shared registry of additional protocol handlers mounted on one endpoint.
@@ -377,7 +455,6 @@ impl IrohTransport {
             ));
         }
 
-        let secret_key = secret_key_from_node_keypair(keypair);
         let expected_id = endpoint_id_from_node_keypair(keypair)?;
         let alpn = config
             .alpn
@@ -398,22 +475,6 @@ impl IrohTransport {
             .unwrap_or(DEFAULT_MAX_CONNECTIONS)
             .max(1);
 
-        let mut transport_builder = QuicTransportConfig::builder()
-            .max_concurrent_bidi_streams(VarInt::from_u32(max_streams))
-            .max_concurrent_uni_streams(VarInt::from_u32(0))
-            .stream_receive_window(VarInt::from_u32(256 * 1024))
-            .receive_window(VarInt::from_u32(2 * 1024 * 1024));
-        let idle_secs = config
-            .idle_timeout_secs
-            .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)
-            .max(1);
-        let idle = IdleTimeout::try_from(Duration::from_secs(idle_secs))
-            .map_err(|error| TransportError::Rejected(format!("invalid idle timeout: {error}")))?;
-        transport_builder = transport_builder.max_idle_timeout(Some(idle));
-        let keepalive_secs = effective_keepalive_interval_secs(config);
-        transport_builder =
-            transport_builder.keep_alive_interval(Duration::from_secs(keepalive_secs));
-
         let relay_mode = match config.relay_mode {
             IrohRelayMode::Disabled | IrohRelayMode::DirectOnly => RelayMode::Disabled,
             IrohRelayMode::Default => RelayMode::Default,
@@ -425,82 +486,105 @@ impl IrohTransport {
                 RelayMode::Custom(map)
             }
         };
-
-        let mut builder = Endpoint::builder(presets::Minimal)
-            .secret_key(secret_key)
-            .alpns(advertised_alpns.clone())
-            .clear_address_lookup()
-            .relay_mode(relay_mode.clone())
-            .transport_config(transport_builder.build())
-            .clear_ip_transports();
-
         let mut extra_tls_roots = options.extra_tls_roots.clone();
         for path in &config.relay_tls_roots {
             extra_tls_roots.extend(load_certificate_file(path)?);
         }
-        if !extra_tls_roots.is_empty() {
-            let roots = extra_tls_roots
+        let discovery_urls = if config.discovery.enabled {
+            config
+                .discovery
+                .urls
                 .iter()
-                .map(|der| rustls::pki_types::CertificateDer::from(der.clone()))
-                .collect::<Vec<_>>();
-            builder =
-                builder.ca_tls_config(::iroh::tls::CaTlsConfig::embedded().with_extra_roots(roots));
-        }
-
-        if config.discovery.enabled {
-            for raw_url in &config.discovery.urls {
-                let url = url::Url::parse(raw_url).map_err(|error| {
-                    TransportError::Rejected(format!("invalid discovery URL `{raw_url}`: {error}"))
-                })?;
-                builder = builder.address_lookup(PkarrResolver::builder(url));
-            }
-        }
-
-        let bind_port = if options.ephemeral_port {
-            0
+                .map(|raw_url| {
+                    url::Url::parse(raw_url).map_err(|error| {
+                        TransportError::Rejected(format!(
+                            "invalid discovery URL `{raw_url}`: {error}"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?
         } else {
-            config.port
+            Vec::new()
         };
-        let fixed_port = !options.ephemeral_port && bind_port != 0;
-        let mut bind_addresses = Vec::new();
-        if !options.relay_only {
-            let port = bind_port;
-            if let Some(bind_addr) = &config.bind_addr {
-                let ip: IpAddr = bind_addr.parse().map_err(|_| {
-                    TransportError::Rejected(format!("invalid bind address `{bind_addr}`"))
-                })?;
-                let address = SocketAddr::new(ip, port);
-                builder = builder.bind_addr(address).map_err(|error| {
-                    TransportError::Rejected(format!("invalid bind address: {error}"))
-                })?;
-                bind_addresses.push(address);
-            } else {
-                if config.ipv4 {
-                    let address = SocketAddr::from(([0, 0, 0, 0], port));
-                    builder = builder.bind_addr(address).map_err(|error| {
-                        TransportError::Rejected(format!("invalid IPv4 bind address: {error}"))
-                    })?;
-                    bind_addresses.push(address);
+
+        let policy = options.port_policy;
+        let candidate_ports: Vec<u16> = match policy {
+            IrohPortPolicy::Fixed => vec![config.port],
+            IrohPortPolicy::Ephemeral => vec![0],
+            IrohPortPolicy::FirstFreeInRange(range) => (range.start..=range.end).collect(),
+        };
+        let mut tried = Vec::new();
+        let mut bound = None;
+        for port in candidate_ports {
+            if matches!(policy, IrohPortPolicy::FirstFreeInRange(_)) {
+                tried.push(port);
+            }
+            match bind_endpoint_once(
+                config,
+                keypair,
+                &options,
+                &advertised_alpns,
+                &relay_mode,
+                &extra_tls_roots,
+                &discovery_urls,
+                port,
+                max_streams,
+            )
+            .await
+            {
+                Ok((endpoint, bind_addresses)) => {
+                    bound = Some((endpoint, bind_addresses));
+                    break;
                 }
-                if config.ipv6 {
-                    let address = SocketAddr::from(([0u16; 8], port));
-                    builder = builder.bind_addr(address).map_err(|error| {
-                        TransportError::Rejected(format!("invalid IPv6 bind address: {error}"))
-                    })?;
-                    bind_addresses.push(address);
+                Err(BindAttemptError::AddressInUse { bind_addresses }) => match policy {
+                    IrohPortPolicy::FirstFreeInRange(range) => {
+                        tracing::debug!(
+                            port,
+                            range = %range,
+                            "Iroh standalone serving port is already in use; trying the next candidate"
+                        );
+                    }
+                    IrohPortPolicy::Fixed if config.port != 0 => {
+                        return Err(TransportError::AddressInUse {
+                            address: describe_bind_addresses(&bind_addresses),
+                        });
+                    }
+                    _ => {
+                        return Err(TransportError::Unavailable(format!(
+                            "cannot bind Iroh endpoint: address {} is already in use",
+                            describe_bind_addresses(&bind_addresses)
+                        )));
+                    }
+                },
+                Err(BindAttemptError::BindFailed { detail }) => {
+                    let message = match policy {
+                        IrohPortPolicy::FirstFreeInRange(_) => {
+                            format!("cannot bind Iroh endpoint on port {port}: {detail}")
+                        }
+                        _ => format!("cannot bind Iroh endpoint: {detail}"),
+                    };
+                    return Err(TransportError::Unavailable(message));
                 }
+                Err(BindAttemptError::Rejected(error)) => return Err(error),
             }
         }
-
-        let endpoint = builder.bind().await.map_err(|error| {
-            if fixed_port && bind_error_is_address_in_use(&error) {
-                TransportError::AddressInUse {
-                    address: describe_bind_addresses(&bind_addresses),
-                }
-            } else {
-                TransportError::Unavailable(format!("cannot bind Iroh endpoint: {error:#}"))
+        let (endpoint, _bind_addresses) = match bound {
+            Some(bound) => bound,
+            None => {
+                return match policy {
+                    IrohPortPolicy::FirstFreeInRange(range) => {
+                        Err(TransportError::StandalonePortsExhausted {
+                            bind_address: describe_bind_ips(config),
+                            range,
+                            tried,
+                        })
+                    }
+                    _ => Err(TransportError::Unavailable(
+                        "cannot bind Iroh endpoint: no candidate port".into(),
+                    )),
+                };
             }
-        })?;
+        };
         if endpoint.id() != expected_id {
             endpoint.close().await;
             return Err(TransportError::Rejected(
@@ -736,6 +820,114 @@ impl IrohTransport {
     }
 }
 
+enum BindAttemptError {
+    AddressInUse { bind_addresses: Vec<SocketAddr> },
+    BindFailed { detail: String },
+    Rejected(TransportError),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn bind_endpoint_once(
+    config: &IrohTransportConfig,
+    keypair: &NodeKeypair,
+    options: &IrohBindOptions,
+    advertised_alpns: &[Vec<u8>],
+    relay_mode: &RelayMode,
+    extra_tls_roots: &[Vec<u8>],
+    discovery_urls: &[url::Url],
+    port: u16,
+    max_streams: u32,
+) -> Result<(Endpoint, Vec<SocketAddr>), BindAttemptError> {
+    let secret_key = secret_key_from_node_keypair(keypair);
+    let mut transport_builder = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(max_streams))
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .stream_receive_window(VarInt::from_u32(256 * 1024))
+        .receive_window(VarInt::from_u32(2 * 1024 * 1024));
+    let idle_secs = config
+        .idle_timeout_secs
+        .unwrap_or(DEFAULT_IDLE_TIMEOUT_SECS)
+        .max(1);
+    let idle = IdleTimeout::try_from(Duration::from_secs(idle_secs)).map_err(|error| {
+        BindAttemptError::Rejected(TransportError::Rejected(format!(
+            "invalid idle timeout: {error}"
+        )))
+    })?;
+    transport_builder = transport_builder.max_idle_timeout(Some(idle));
+    let keepalive_secs = effective_keepalive_interval_secs(config);
+    transport_builder = transport_builder.keep_alive_interval(Duration::from_secs(keepalive_secs));
+
+    let mut builder = Endpoint::builder(presets::Minimal)
+        .secret_key(secret_key)
+        .alpns(advertised_alpns.to_vec())
+        .clear_address_lookup()
+        .relay_mode(relay_mode.clone())
+        .transport_config(transport_builder.build())
+        .clear_ip_transports();
+
+    if !extra_tls_roots.is_empty() {
+        let roots = extra_tls_roots
+            .iter()
+            .map(|der| rustls::pki_types::CertificateDer::from(der.clone()))
+            .collect::<Vec<_>>();
+        builder =
+            builder.ca_tls_config(::iroh::tls::CaTlsConfig::embedded().with_extra_roots(roots));
+    }
+    for url in discovery_urls {
+        builder = builder.address_lookup(PkarrResolver::builder(url.clone()));
+    }
+
+    let mut bind_addresses = Vec::new();
+    if !options.relay_only {
+        if let Some(bind_addr) = &config.bind_addr {
+            let ip: IpAddr = bind_addr.parse().map_err(|_| {
+                BindAttemptError::Rejected(TransportError::Rejected(format!(
+                    "invalid bind address `{bind_addr}`"
+                )))
+            })?;
+            let address = SocketAddr::new(ip, port);
+            builder = builder.bind_addr(address).map_err(|error| {
+                BindAttemptError::Rejected(TransportError::Rejected(format!(
+                    "invalid bind address: {error}"
+                )))
+            })?;
+            bind_addresses.push(address);
+        } else {
+            if config.ipv4 {
+                let address = SocketAddr::from(([0, 0, 0, 0], port));
+                builder = builder.bind_addr(address).map_err(|error| {
+                    BindAttemptError::Rejected(TransportError::Rejected(format!(
+                        "invalid IPv4 bind address: {error}"
+                    )))
+                })?;
+                bind_addresses.push(address);
+            }
+            if config.ipv6 {
+                let address = SocketAddr::from(([0u16; 8], port));
+                builder = builder.bind_addr(address).map_err(|error| {
+                    BindAttemptError::Rejected(TransportError::Rejected(format!(
+                        "invalid IPv6 bind address: {error}"
+                    )))
+                })?;
+                bind_addresses.push(address);
+            }
+        }
+    }
+
+    let endpoint = builder.bind().await.map_err(|error| {
+        if bind_error_is_address_in_use(&error) {
+            BindAttemptError::AddressInUse {
+                bind_addresses: bind_addresses.clone(),
+            }
+        } else {
+            BindAttemptError::BindFailed {
+                detail: format!("{error:#}"),
+            }
+        }
+    })?;
+    Ok((endpoint, bind_addresses))
+}
+
 fn bind_error_is_address_in_use(error: &::iroh::endpoint::BindError) -> bool {
     match error {
         ::iroh::endpoint::BindError::Sockets { source, .. } => {
@@ -754,6 +946,18 @@ fn describe_bind_addresses(addresses: &[SocketAddr]) -> String {
             .map(|address| address.to_string())
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+fn describe_bind_ips(config: &IrohTransportConfig) -> String {
+    if let Some(bind_addr) = &config.bind_addr {
+        return bind_addr.clone();
+    }
+    match (config.ipv4, config.ipv6) {
+        (true, true) => "0.0.0.0 and [::]".to_string(),
+        (true, false) => "0.0.0.0".to_string(),
+        (false, true) => "[::]".to_string(),
+        (false, false) => "configured Iroh endpoint".to_string(),
     }
 }
 
@@ -1700,6 +1904,81 @@ mod tests {
         }
     }
 
+    fn free_loopback_range(span: u16, excluded: &[u16]) -> PortRange {
+        for _ in 0..256 {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let start = probe.local_addr().unwrap().port();
+            drop(probe);
+            let end = match start.checked_add(span - 1) {
+                Some(end) => end,
+                None => continue,
+            };
+            if excluded.iter().any(|port| *port >= start && *port <= end) {
+                continue;
+            }
+            let mut sockets = Vec::new();
+            let mut free = true;
+            for port in start..=end {
+                match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+                    Ok(socket) => sockets.push(socket),
+                    Err(_) => {
+                        free = false;
+                        break;
+                    }
+                }
+            }
+            drop(sockets);
+            if free {
+                return PortRange { start, end };
+            }
+        }
+        panic!("could not allocate a free contiguous loopback UDP range");
+    }
+
+    fn free_ipv6_loopback_range(span: u16) -> Option<PortRange> {
+        for _ in 0..256 {
+            let probe = std::net::UdpSocket::bind("[::1]:0").ok()?;
+            let start = probe.local_addr().ok()?.port();
+            drop(probe);
+            let end = start.checked_add(span - 1)?;
+            let mut sockets = Vec::new();
+            let mut free = true;
+            for port in start..=end {
+                match std::net::UdpSocket::bind(("::1", port)) {
+                    Ok(socket) => sockets.push(socket),
+                    Err(_) => {
+                        free = false;
+                        break;
+                    }
+                }
+            }
+            drop(sockets);
+            if free {
+                return Some(PortRange { start, end });
+            }
+        }
+        None
+    }
+
+    fn bound_port(transport: &IrohTransport) -> u16 {
+        transport
+            .endpoint()
+            .bound_sockets()
+            .first()
+            .expect("endpoint has a bound socket")
+            .port()
+    }
+
+    fn ticket_ports(transport: &IrohTransport) -> Vec<u16> {
+        let encoded = transport.ticket().unwrap().encode().unwrap();
+        let parsed = IrohEndpointTicket::parse(&encoded).unwrap();
+        parsed
+            .endpoint_addr()
+            .ip_addrs()
+            .map(|address| address.port())
+            .collect()
+    }
+
     #[tokio::test]
     async fn fixed_bind_conflict_reports_actionable_address_in_use_error() {
         let config = direct_loopback_config();
@@ -1741,7 +2020,361 @@ mod tests {
             message.contains("transport.iroh.bind_addr/port"),
             "got: {message}"
         );
+        assert!(message.contains("standalone_port_range"), "got: {message}");
+        assert!(message.contains("one-shot CLI"), "got: {message}");
+        assert!(message.contains("firewall"), "got: {message}");
         daemon.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fixed_policy_never_falls_back_even_when_standalone_range_is_configured() {
+        let config = direct_loopback_config();
+        let daemon = IrohTransport::bind(&config, &NodeKeypair::from_secret_bytes([28; 32]))
+            .await
+            .unwrap();
+        let occupied = bound_port(&daemon);
+        let range = free_loopback_range(2, &[occupied]);
+        let fixed = IrohTransportConfig {
+            port: occupied,
+            standalone_port_range: Some(range),
+            ..config
+        };
+        // `bind` defaults to `IrohPortPolicy::Fixed` (the daemon/stable role).
+        let error = IrohTransport::bind(&fixed, &NodeKeypair::from_secret_bytes([29; 32]))
+            .await
+            .err()
+            .expect("fixed policy must fail instead of using standalone_port_range");
+        assert!(
+            matches!(error, TransportError::AddressInUse { .. }),
+            "got: {error:?}"
+        );
+        daemon.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_free_in_range_skips_occupied_ports_and_ticket_advertises_chosen_port() {
+        let range = free_loopback_range(3, &[]);
+        let base_config = direct_loopback_config();
+        let first_config = IrohTransportConfig {
+            port: range.start,
+            ..base_config.clone()
+        };
+        let second_config = IrohTransportConfig {
+            port: range.start + 1,
+            ..base_config.clone()
+        };
+        let first = IrohTransport::bind(&first_config, &NodeKeypair::from_secret_bytes([30; 32]))
+            .await
+            .unwrap();
+        let second = IrohTransport::bind(&second_config, &NodeKeypair::from_secret_bytes([31; 32]))
+            .await
+            .unwrap();
+        assert_eq!(bound_port(&first), range.start);
+        assert_eq!(bound_port(&second), range.start + 1);
+
+        let keypair = NodeKeypair::from_secret_bytes([32; 32]);
+        let config = IrohTransportConfig {
+            port: 0,
+            standalone_port_range: Some(range),
+            alpn: Some("custom-alpn/1".into()),
+            ..base_config
+        };
+        let transport = IrohTransport::bind_with_options(
+            &config,
+            &keypair,
+            IrohBindOptions {
+                additional_alpns: vec![b"extra-alpn/1".to_vec()],
+                port_policy: IrohPortPolicy::FirstFreeInRange(range),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(bound_port(&transport), range.end);
+        assert_eq!(transport.node_id(), keypair.node_id());
+        assert_eq!(transport.alpn(), b"custom-alpn/1");
+        assert_eq!(
+            transport.ticket().unwrap().node_id().unwrap(),
+            keypair.node_id()
+        );
+        assert!(
+            ticket_ports(&transport).contains(&range.end),
+            "ticket must advertise the actual bound port: {:?}",
+            ticket_ports(&transport)
+        );
+        #[derive(Debug)]
+        struct NoopHandler;
+        impl IrohProtocolHandler for NoopHandler {
+            fn accept(
+                &self,
+                _connection: ::iroh::endpoint::Connection,
+            ) -> Pin<Box<dyn Future<Output = Result<(), ::iroh::protocol::AcceptError>> + Send + '_>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        transport
+            .register_protocol(b"extra-alpn/1".to_vec(), Arc::new(NoopHandler))
+            .expect("additional ALPN advertised at bind time is registered");
+        assert!(transport
+            .register_protocol(b"not-advertised/1".to_vec(), Arc::new(NoopHandler))
+            .is_err());
+
+        transport.close().await.unwrap();
+        first.close().await.unwrap();
+        second.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_free_in_range_concurrent_binds_get_distinct_ports() {
+        let range = free_loopback_range(2, &[]);
+        let config = IrohTransportConfig {
+            port: 0,
+            standalone_port_range: Some(range),
+            ..direct_loopback_config()
+        };
+        let policy = IrohPortPolicy::FirstFreeInRange(range);
+        let first_key = NodeKeypair::from_secret_bytes([33; 32]);
+        let second_key = NodeKeypair::from_secret_bytes([34; 32]);
+        let (first, second) = tokio::join!(
+            IrohTransport::bind_with_options(
+                &config,
+                &first_key,
+                IrohBindOptions {
+                    port_policy: policy,
+                    ..Default::default()
+                },
+            ),
+            IrohTransport::bind_with_options(
+                &config,
+                &second_key,
+                IrohBindOptions {
+                    port_policy: policy,
+                    ..Default::default()
+                },
+            )
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        let first_port = bound_port(&first);
+        let second_port = bound_port(&second);
+        assert_ne!(first_port, second_port);
+        let mut ports = vec![first_port, second_port];
+        ports.sort_unstable();
+        assert_eq!(ports, vec![range.start, range.end]);
+        first.close().await.unwrap();
+        second.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_free_in_range_exhaustion_is_typed_and_releases_attempt_sockets() {
+        let range = free_loopback_range(2, &[]);
+        let first_owner = std::net::UdpSocket::bind(("127.0.0.1", range.start)).unwrap();
+        let second_owner = std::net::UdpSocket::bind(("127.0.0.1", range.end)).unwrap();
+        let keypair = NodeKeypair::from_secret_bytes([37; 32]);
+        let config = IrohTransportConfig {
+            port: 0,
+            standalone_port_range: Some(range),
+            ..direct_loopback_config()
+        };
+        let error = IrohTransport::bind_with_options(
+            &config,
+            &keypair,
+            IrohBindOptions {
+                port_policy: IrohPortPolicy::FirstFreeInRange(range),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("exhausted range must fail");
+        match &error {
+            TransportError::StandalonePortsExhausted {
+                bind_address,
+                range: reported_range,
+                tried,
+            } => {
+                assert_eq!(bind_address, "127.0.0.1");
+                assert_eq!(*reported_range, range);
+                assert_eq!(tried, &vec![range.start, range.end]);
+            }
+            other => panic!("expected StandalonePortsExhausted, got {other:?}"),
+        }
+        let message = error.to_string();
+        assert!(message.contains("127.0.0.1"), "got: {message}");
+        assert!(
+            message.contains(&format!("{}-{}", range.start, range.end)),
+            "got: {message}"
+        );
+        assert!(
+            message.contains(&format!("{}, {}", range.start, range.end)),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("Stop the conflicting process"),
+            "got: {message}"
+        );
+        assert!(message.contains("widen"), "got: {message}");
+        assert!(message.contains("firewall"), "got: {message}");
+
+        // Failed attempts must not leak sockets: releasing one owner frees the
+        // port for an immediate retry.
+        drop(first_owner);
+        let retry = IrohTransport::bind_with_options(
+            &config,
+            &keypair,
+            IrohBindOptions {
+                port_policy: IrohPortPolicy::FirstFreeInRange(range),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("released port is reusable after an exhausted attempt");
+        assert_eq!(bound_port(&retry), range.start);
+        retry.close().await.unwrap();
+        drop(second_owner);
+    }
+
+    #[tokio::test]
+    async fn first_free_in_range_does_not_retry_non_address_in_use_errors() {
+        let range = free_loopback_range(2, &[]);
+        let config = IrohTransportConfig {
+            enabled: true,
+            relay_mode: IrohRelayMode::DirectOnly,
+            bind_addr: Some("192.0.2.1".into()),
+            ipv4: true,
+            ipv6: false,
+            port: 0,
+            standalone_port_range: Some(range),
+            ..Default::default()
+        };
+        let error = IrohTransport::bind_with_options(
+            &config,
+            &NodeKeypair::from_secret_bytes([38; 32]),
+            IrohBindOptions {
+                port_policy: IrohPortPolicy::FirstFreeInRange(range),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("non-local bind address must fail");
+        match &error {
+            TransportError::Unavailable(detail) => {
+                assert!(
+                    detail.contains(&format!(
+                        "cannot bind Iroh endpoint on port {}",
+                        range.start
+                    )),
+                    "must fail on the first candidate with context: {detail}"
+                );
+                assert!(!detail.contains("exhausted"), "got: {detail}");
+            }
+            other => panic!("expected non-retried Unavailable, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn first_free_in_range_preserves_ipv6_loopback_binding() {
+        let Some(range) = free_ipv6_loopback_range(2) else {
+            return;
+        };
+        let config = IrohTransportConfig {
+            enabled: true,
+            relay_mode: IrohRelayMode::DirectOnly,
+            bind_addr: Some("::1".into()),
+            ipv4: false,
+            ipv6: true,
+            port: 0,
+            standalone_port_range: Some(range),
+            ..Default::default()
+        };
+        let first = IrohTransport::bind(
+            &IrohTransportConfig {
+                port: range.start,
+                standalone_port_range: None,
+                ..config.clone()
+            },
+            &NodeKeypair::from_secret_bytes([39; 32]),
+        )
+        .await
+        .unwrap();
+        let transport = IrohTransport::bind_with_options(
+            &config,
+            &NodeKeypair::from_secret_bytes([40; 32]),
+            IrohBindOptions {
+                port_policy: IrohPortPolicy::FirstFreeInRange(range),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let sockets = transport.endpoint().bound_sockets();
+        assert!(!sockets.is_empty());
+        assert!(sockets.iter().all(|address| address.is_ipv6()));
+        assert_eq!(bound_port(&transport), range.end);
+        assert!(ticket_ports(&transport).contains(&range.end));
+        transport.close().await.unwrap();
+        first.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_free_in_range_retries_candidate_for_dual_stack_bind() {
+        let mut range = None;
+        for _ in 0..256 {
+            let Ok(probe) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+                break;
+            };
+            let start = probe.local_addr().unwrap().port();
+            let Some(end) = start.checked_add(1) else {
+                continue;
+            };
+            drop(probe);
+            let v4_start = std::net::UdpSocket::bind(("0.0.0.0", start)).is_ok();
+            let v4_end = std::net::UdpSocket::bind(("0.0.0.0", end)).is_ok();
+            let v6_end = std::net::UdpSocket::bind(("::", end)).is_ok();
+            if v4_start && v4_end && v6_end {
+                range = Some((start, end));
+                break;
+            }
+        }
+        let Some((start, end)) = range else {
+            return;
+        };
+        // Occupy only the IPv4 wildcard of the first candidate; dual-stack
+        // first-free must retry the whole candidate atomically and bind both
+        // families on the next one.
+        let occupied = std::net::UdpSocket::bind(("0.0.0.0", start)).unwrap();
+        let config = IrohTransportConfig {
+            enabled: true,
+            relay_mode: IrohRelayMode::DirectOnly,
+            bind_addr: None,
+            ipv4: true,
+            ipv6: true,
+            port: 0,
+            standalone_port_range: Some(PortRange { start, end }),
+            ..Default::default()
+        };
+        let transport = IrohTransport::bind_with_options(
+            &config,
+            &NodeKeypair::from_secret_bytes([41; 32]),
+            IrohBindOptions {
+                port_policy: IrohPortPolicy::FirstFreeInRange(PortRange { start, end }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let sockets = transport.endpoint().bound_sockets();
+        assert!(
+            sockets.iter().all(|address| address.port() == end),
+            "dual-stack bind must use one candidate atomically: {sockets:?}"
+        );
+        assert!(sockets.iter().any(std::net::SocketAddr::is_ipv4));
+        assert!(sockets.iter().any(std::net::SocketAddr::is_ipv6));
+        assert!(ticket_ports(&transport).contains(&end));
+        transport.close().await.unwrap();
+        drop(occupied);
     }
 
     #[tokio::test]
@@ -1765,7 +2398,7 @@ mod tests {
             &fixed,
             &NodeKeypair::from_secret_bytes([26; 32]),
             IrohBindOptions {
-                ephemeral_port: true,
+                port_policy: IrohPortPolicy::Ephemeral,
                 ..Default::default()
             },
         )

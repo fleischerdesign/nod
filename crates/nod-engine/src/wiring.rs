@@ -35,7 +35,7 @@ use nod_domain::ports::store::StorePort;
 use nod_domain::ports::store_path::StorePathDistributionPort;
 use nod_domain::ports::transport::TransportPort;
 use nod_domain::trust::Principal;
-use nod_infrastructure::artifacts::RuntimeArtifacts;
+use nod_infrastructure::artifacts::{RuntimeArtifacts, ARTIFACT_BLOBS_ALPN};
 use nod_infrastructure::build::LocalNixStoreAdapter;
 use nod_infrastructure::build::{
     build_artifacts_root, FileBuildCampaignLock, JsonBuildCampaignStore,
@@ -75,8 +75,7 @@ use nod_infrastructure::store_path::runtime::RuntimeStorePath;
 use nod_infrastructure::store_path::server::StorePathServeRouter;
 use nod_infrastructure::system::OsSystemPort;
 use nod_infrastructure::topology_render::TopologyRendererRegistry;
-use nod_infrastructure::transport::IrohBindOptions;
-use nod_infrastructure::transport::IrohTransport;
+use nod_infrastructure::transport::{bind_standalone_serving_transport, IrohTransport};
 
 /// Loads the node configuration for embedded/CLI execution: explicit
 /// `NOD_NODE_CONFIG`, else `/etc/nod/node.toml` when present, else defaults.
@@ -179,13 +178,11 @@ pub async fn start_store_path_runtime(
             )
         })?;
         Some(
-            IrohTransport::bind_with_options(
-                &config.transport.iroh,
-                &keypair,
-                IrohBindOptions::default(),
-            )
-            .await
-            .map_err(|error| NodError::config(format!("cannot start Iroh endpoint: {error}")))?,
+            bind_standalone_serving_transport(config, &keypair, &[])
+                .await
+                .map_err(|error| {
+                    NodError::config(format!("cannot start Iroh endpoint: {error}"))
+                })?,
         )
     } else {
         None
@@ -634,53 +631,42 @@ impl Governance {
             nod_infrastructure::identity_store::load_node_identity_for_cli(&node_config)?
                 .unwrap_or(generate_node_keypair()?),
         );
-        let mut artifacts = None;
-        let mut iroh = None;
-        if node_config.artifacts.enabled {
-            if node_config.transport.iroh.enabled {
-                let (started, transport) =
-                    RuntimeArtifacts::start_standalone_iroh(&node_config, &keypair).await?;
-                artifacts = Some(started);
-                iroh = Some(transport);
-            } else {
-                artifacts =
-                    Some(RuntimeArtifacts::start(&node_config, Some(&keypair), None).await?);
-            }
-        }
         let store_needed = node_config.store.serve.enabled
             || node_config.capabilities.enabled.iter().any(|capability| {
                 capability.as_str() == nod_domain::capability::builtin::STORE_PULL
                     || capability.as_str() == nod_domain::capability::builtin::STORE_SERVE
             })
             || !node_config.build.adapters.is_empty();
-        let mut store_path = None;
-        if store_needed {
-            let store_iroh = match &iroh {
-                Some(transport) => Some(transport.clone()),
-                None if node_config.transport.iroh.enabled => Some(
-                    IrohTransport::bind_with_options(
-                        &node_config.transport.iroh,
-                        &keypair,
-                        IrohBindOptions::default(),
-                    )
+        let artifacts_use_iroh =
+            node_config.artifacts.enabled && node_config.transport.iroh.enabled;
+        let store_use_iroh = store_needed && node_config.transport.iroh.enabled;
+        let iroh = if artifacts_use_iroh || store_use_iroh {
+            let mut additional_alpns = Vec::new();
+            if node_config.artifacts.enabled {
+                additional_alpns.push(ARTIFACT_BLOBS_ALPN.to_vec());
+            }
+            Some(
+                bind_standalone_serving_transport(&node_config, &keypair, &additional_alpns)
                     .await
                     .map_err(|error| {
-                        NodError::config(format!("cannot start Iroh endpoint: {error}"))
+                        NodError::config(format!(
+                            "cannot start standalone Iroh serving endpoint: {error}"
+                        ))
                     })?,
-                ),
-                None => None,
-            };
-            if iroh.is_none() {
-                iroh = store_iroh.clone();
-            }
+            )
+        } else {
+            None
+        };
+        let mut artifacts = None;
+        if node_config.artifacts.enabled {
+            artifacts =
+                Some(RuntimeArtifacts::start(&node_config, Some(&keypair), iroh.as_ref()).await?);
+        }
+        let mut store_path = None;
+        if store_needed {
             store_path = Some(
-                RuntimeStorePath::start(
-                    &node_config,
-                    Some(keypair.clone()),
-                    store_iroh.as_ref(),
-                    None,
-                )
-                .await?,
+                RuntimeStorePath::start(&node_config, Some(keypair.clone()), iroh.as_ref(), None)
+                    .await?,
             );
         }
         let mut runtime = if artifacts.is_some() || store_path.is_some() {
@@ -962,6 +948,88 @@ mod tests {
         path
     }
 
+    fn free_loopback_range(span: u16, excluded: u16) -> nod_domain::node_config::PortRange {
+        for _ in 0..256 {
+            let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let start = probe.local_addr().unwrap().port();
+            drop(probe);
+            let end = match start.checked_add(span - 1) {
+                Some(end) => end,
+                None => continue,
+            };
+            if excluded >= start && excluded <= end {
+                continue;
+            }
+            let mut sockets = Vec::new();
+            let mut free = true;
+            for port in start..=end {
+                match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+                    Ok(socket) => sockets.push(socket),
+                    Err(_) => {
+                        free = false;
+                        break;
+                    }
+                }
+            }
+            drop(sockets);
+            if free {
+                return nod_domain::node_config::PortRange { start, end };
+            }
+        }
+        panic!("could not allocate a free contiguous loopback UDP range");
+    }
+
+    async fn occupied_loopback_port(seed: u8) -> (Arc<IrohTransport>, u16) {
+        let daemon_config = nod_domain::node_config::IrohTransportConfig {
+            enabled: true,
+            relay_mode: nod_domain::node_config::IrohRelayMode::DirectOnly,
+            bind_addr: Some("127.0.0.1".into()),
+            ipv4: true,
+            ipv6: false,
+            ..Default::default()
+        };
+        let daemon =
+            IrohTransport::bind(&daemon_config, &NodeKeypair::from_secret_bytes([seed; 32]))
+                .await
+                .unwrap();
+        let port = daemon
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("daemon endpoint has a bound socket")
+            .port();
+        (daemon, port)
+    }
+
+    fn write_range_node_config(
+        temp: &Path,
+        state_root: &Path,
+        occupied_port: u16,
+        range: nod_domain::node_config::PortRange,
+        artifacts: bool,
+    ) -> PathBuf {
+        let artifacts_section = if artifacts {
+            "\n[artifacts]\nenabled = true\n"
+        } else {
+            ""
+        };
+        let path = temp.join("node-range.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[state]\nroot = \"{}\"\n\n[identity]\nkey_path = \"{}\"\n\n[capabilities]\nenabled = [\"store.serve\"]\n\n[store.serve]\nenabled = true\n\n[transport.iroh]\nenabled = true\nrelay_mode = \"direct_only\"\nbind_addr = \"127.0.0.1\"\nipv4 = true\nipv6 = false\nport = {occupied_port}\nstandalone_port_range = {{ start = {}, end = {} }}\n{}",
+                state_root.display(),
+                temp.join("node.key").display(),
+                range.start,
+                range.end,
+                artifacts_section
+            ),
+        )
+        .unwrap();
+        path
+    }
+
     #[tokio::test]
     async fn production_binds_the_execution_router_and_config_store() {
         let dir = tempfile::tempdir().unwrap();
@@ -1209,5 +1277,149 @@ mod tests {
             "CLI serving must mount a node-protocol store-path server"
         );
         runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cli_serving_uses_standalone_range_shares_one_endpoint_and_closes_on_runtime_shutdown()
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let flake = temp.path().join("flake");
+        std::fs::create_dir_all(&flake).unwrap();
+        let state = temp.path().join("state");
+        let (daemon, occupied_port) = occupied_loopback_port(42).await;
+        let range = free_loopback_range(2, occupied_port);
+        let config = write_range_node_config(temp.path(), &state, occupied_port, range, true);
+        let governance = test_governance(&state, false);
+        let (ctx, runtime) = governance
+            .production_with_node_config_and_artifacts(&flake, Some(&config))
+            .await
+            .unwrap();
+        let runtime = runtime.expect("serving runtime");
+        let transport = runtime
+            .iroh
+            .as_ref()
+            .expect("standalone serving endpoint bound")
+            .clone();
+        let sockets = transport.endpoint().bound_sockets();
+        assert_eq!(sockets.len(), 1, "exactly one loopback socket bound");
+        let bound_port = sockets[0].port();
+        assert_eq!(bound_port, range.start);
+        assert_ne!(bound_port, occupied_port);
+        let ticket = transport.ticket().unwrap().encode().unwrap();
+        let parsed = nod_infrastructure::transport::IrohEndpointTicket::parse(&ticket).unwrap();
+        assert!(parsed
+            .endpoint_addr()
+            .ip_addrs()
+            .any(|address| address.port() == bound_port));
+
+        let artifacts = runtime.artifacts.as_ref().expect("artifact runtime");
+        assert!(artifacts.data_plane().is_some());
+        assert_eq!(artifacts.service().local_ticket(), Some(ticket.as_str()));
+        let store = runtime.store_path_service().expect("store-path runtime");
+        assert_eq!(
+            store.options().local_ticket.as_deref(),
+            Some(ticket.as_str())
+        );
+        assert!(runtime.protocol_server.is_some());
+
+        // The other range port is still free: only one endpoint was bound for
+        // the shared artifact/store/node-protocol runtime.
+        let other_port = if bound_port == range.start {
+            range.end
+        } else {
+            range.start
+        };
+        let probe_config = nod_domain::node_config::IrohTransportConfig {
+            enabled: true,
+            relay_mode: nod_domain::node_config::IrohRelayMode::DirectOnly,
+            bind_addr: Some("127.0.0.1".into()),
+            ipv4: true,
+            ipv6: false,
+            port: other_port,
+            ..Default::default()
+        };
+        let probe = IrohTransport::bind(&probe_config, &NodeKeypair::from_secret_bytes([43; 32]))
+            .await
+            .expect("unused range port must not be bound by the standalone runtime");
+        probe.close().await.unwrap();
+
+        // AppContext/lazy-client shutdown must not close the runtime-owned
+        // shared serving endpoint.
+        ctx.shutdown().await;
+        governance.shutdown().await;
+        assert!(
+            !transport.is_closed(),
+            "lazy-client/context shutdown must leave the serving endpoint open"
+        );
+        assert!(transport.status().ready);
+
+        runtime.shutdown().await;
+        assert!(
+            transport.is_closed(),
+            "runtime shutdown must close its standalone serving endpoint"
+        );
+        daemon.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn second_store_runtime_gets_next_free_range_port_and_tickets_differ() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let (daemon, occupied_port) = occupied_loopback_port(44).await;
+        let range = free_loopback_range(2, occupied_port);
+        let config_path = write_range_node_config(temp.path(), &state, occupied_port, range, false);
+        let node_config = load_node_config(Some(&config_path)).unwrap();
+
+        let first = start_store_path_runtime(&node_config, true).await.unwrap();
+        let second = start_store_path_runtime(&node_config, true).await.unwrap();
+        let first_iroh = first.iroh.as_ref().expect("first endpoint").clone();
+        let second_iroh = second.iroh.as_ref().expect("second endpoint").clone();
+        let first_port = first_iroh
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .unwrap()
+            .port();
+        let second_port = second_iroh
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .unwrap()
+            .port();
+        let mut ports = vec![first_port, second_port];
+        ports.sort_unstable();
+        assert_eq!(ports, vec![range.start, range.end]);
+        let first_ticket = first_iroh.ticket().unwrap().encode().unwrap();
+        let second_ticket = second_iroh.ticket().unwrap().encode().unwrap();
+        assert_ne!(first_ticket, second_ticket);
+        assert_eq!(
+            first.service().options().local_ticket.as_deref(),
+            Some(first_ticket.as_str())
+        );
+        assert_eq!(
+            second.service().options().local_ticket.as_deref(),
+            Some(second_ticket.as_str())
+        );
+        let first_ticket_parsed =
+            nod_infrastructure::transport::IrohEndpointTicket::parse(&first_ticket).unwrap();
+        assert!(first_ticket_parsed
+            .endpoint_addr()
+            .ip_addrs()
+            .any(|address| address.port() == first_port));
+
+        first.shutdown().await;
+        assert!(
+            first_iroh.is_closed(),
+            "closing the first standalone runtime closes its endpoint"
+        );
+        assert!(
+            !second_iroh.is_closed(),
+            "the second standalone runtime keeps its own endpoint"
+        );
+        second.shutdown().await;
+        assert!(second_iroh.is_closed());
+        daemon.close().await.unwrap();
     }
 }

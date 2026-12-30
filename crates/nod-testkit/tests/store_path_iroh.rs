@@ -18,7 +18,9 @@ use nod_application::store_path::{
 use nod_domain::capability::{NodeCapabilityId, NodeDescriptor};
 use nod_domain::errors::NodError;
 use nod_domain::identity::{IdentityState, NodeId, NodeKeypair, TrustAnchors, TrustState};
-use nod_domain::node_config::{IrohRelayMode, IrohTransportConfig, NodeConfig, NodePeerConfig};
+use nod_domain::node_config::{
+    IrohRelayMode, IrohTransportConfig, NodeConfig, NodePeerConfig, PortRange,
+};
 use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
 };
@@ -40,10 +42,12 @@ use nod_infrastructure::state::{
     PrivateApprovalStore, PrivateAuthorityStore, PrivatePlatformPolicyStore,
 };
 use nod_infrastructure::store_path::iroh_client::StorePathIrohClient;
-use nod_infrastructure::store_path::runtime::StorePathInfrastructure;
+use nod_infrastructure::store_path::runtime::{RuntimeStorePath, StorePathInfrastructure};
 use nod_infrastructure::store_path::server::StorePathServeRouter;
 use nod_infrastructure::store_path::staging::StagingClock;
-use nod_infrastructure::transport::{IrohBindOptions, IrohEndpointTicket, IrohTransport};
+use nod_infrastructure::transport::{
+    bind_standalone_serving_transport, IrohBindOptions, IrohEndpointTicket, IrohTransport,
+};
 use nod_protocol::codec::{decode_payload, encode_payload};
 use nod_protocol::handshake::{create_finish, create_hello, HandshakeExpectation};
 use nod_protocol::messages::{Message, StoreClosurePageRequest as ProtocolClosurePageRequest};
@@ -202,6 +206,15 @@ async fn start_server(
     )
     .await
     .unwrap();
+    start_server_with_transport(config, keypair, service, transport).await
+}
+
+async fn start_server_with_transport(
+    config: &NodeConfig,
+    keypair: Arc<NodeKeypair>,
+    service: Arc<StoreDistributionService>,
+    transport: Arc<IrohTransport>,
+) -> RunningServer {
     let ticket = transport.ticket().unwrap().encode().unwrap();
     let state = tempfile::tempdir().unwrap();
     let identity_store = Arc::new(FileIdentityStateStore::for_state(state.path()));
@@ -644,7 +657,8 @@ async fn make_target_client(
     for (index, peer_id) in peer_ids.iter().enumerate() {
         peers.insert(format!("source-{index}"), peer(*peer_id));
     }
-    let config = node_config(target_id, peers);
+    let mut config = node_config(target_id, peers);
+    config.state.root = state_root.to_path_buf();
     let transport = IrohTransport::bind_with_options(
         &config.transport.iroh,
         &target_key,
@@ -1274,4 +1288,167 @@ async fn real_iroh_corrupt_source_falls_back_and_reports_last_serving_source() {
     let _ = server1.transport.close().await;
     server2.server.shutdown().await;
     let _ = server2.transport.close().await;
+}
+
+fn free_loopback_range(span: u16, excluded: u16) -> PortRange {
+    for _ in 0..256 {
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let start = probe.local_addr().unwrap().port();
+        drop(probe);
+        let end = match start.checked_add(span - 1) {
+            Some(end) => end,
+            None => continue,
+        };
+        if excluded >= start && excluded <= end {
+            continue;
+        }
+        let mut sockets = Vec::new();
+        let mut free = true;
+        for port in start..=end {
+            match std::net::UdpSocket::bind(("127.0.0.1", port)) {
+                Ok(socket) => sockets.push(socket),
+                Err(_) => {
+                    free = false;
+                    break;
+                }
+            }
+        }
+        drop(sockets);
+        if free {
+            return PortRange { start, end };
+        }
+    }
+    panic!("could not allocate a free contiguous loopback UDP range");
+}
+
+#[tokio::test]
+async fn standalone_store_runtime_in_range_serves_via_advertised_ticket() {
+    if !nix_available() {
+        eprintln!("skipping: nix CLI not available");
+        return;
+    }
+    let fixture = create_fixture();
+    let source_key = Arc::new(NodeKeypair::from_secret_bytes([61; 32]));
+    let target_key = Arc::new(NodeKeypair::from_secret_bytes([62; 32]));
+    let daemon_key = NodeKeypair::from_secret_bytes([63; 32]);
+    let source_id = source_key.node_id();
+    let target_id = target_key.node_id();
+
+    // Simulate a local nod-daemon owning the stable configured fixed port.
+    let daemon = IrohTransport::bind(&direct_transport(), &daemon_key)
+        .await
+        .unwrap();
+    let occupied_port = daemon
+        .endpoint()
+        .bound_sockets()
+        .into_iter()
+        .next()
+        .unwrap()
+        .port();
+    let range = free_loopback_range(2, occupied_port);
+
+    let mut target_peer = peer(target_id);
+    target_peer.store_serve = true;
+    let mut config = node_config(
+        source_id,
+        BTreeMap::from([("target".to_string(), target_peer)]),
+    );
+    config.transport.iroh.port = occupied_port;
+    config.transport.iroh.standalone_port_range = Some(range);
+    config.store.nix_store_root = Some(fixture.source_store.clone());
+    config.store.serve.enabled = true;
+    config.store.trust.require_nix_signatures = false;
+    config.store.trust.trusted_nodes = vec![target_id];
+    config.capabilities.enabled = vec![NodeCapabilityId::parse("store.serve").unwrap()];
+    // Keep the temp state directory alive for the whole test.
+    let state_root = tempfile::tempdir().unwrap();
+    config.state.root = state_root.path().to_path_buf();
+
+    let transport = bind_standalone_serving_transport(&config, &source_key, &[])
+        .await
+        .unwrap();
+    let socket = transport
+        .endpoint()
+        .bound_sockets()
+        .into_iter()
+        .next()
+        .expect("standalone endpoint bound a socket");
+    assert!(
+        socket.port() >= range.start && socket.port() <= range.end,
+        "bound port {} must be in {range}",
+        socket.port()
+    );
+    assert_ne!(socket.port(), occupied_port);
+    let actual_ticket = transport.ticket().unwrap().encode().unwrap();
+    let parsed_ticket = IrohEndpointTicket::parse(&actual_ticket).unwrap();
+    assert!(parsed_ticket
+        .endpoint_addr()
+        .ip_addrs()
+        .any(|address| address.port() == socket.port()));
+
+    let runtime =
+        RuntimeStorePath::start(&config, Some(source_key.clone()), Some(&transport), None)
+            .await
+            .unwrap();
+    let service = runtime.service();
+    assert_eq!(
+        service.options().local_ticket.as_deref(),
+        Some(actual_ticket.as_str())
+    );
+    let reference = service
+        .publish_closure(&fixture.root, "range-test", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        reference.source_ticket.as_deref(),
+        Some(actual_ticket.as_str())
+    );
+    let server = start_server_with_transport(
+        &config,
+        source_key.clone(),
+        service.clone(),
+        transport.clone(),
+    )
+    .await;
+    assert_eq!(server.ticket, actual_ticket);
+
+    let target_state = tempfile::tempdir().unwrap();
+    let (target_transport, target_service, _) = make_target_client(
+        target_key.clone(),
+        &[source_id],
+        vec![source_id],
+        fixture.target_store.clone(),
+        &target_state.path().join("target-state"),
+        None,
+    )
+    .await;
+    // The target pulls using the source-ticket advertised by the standalone
+    // runtime (fallback range port), not the configured fixed port.
+    let report = target_service
+        .pull_closure(StoreClosurePullRequest {
+            sources: vec![StorePathSource {
+                node_id: source_id,
+                ticket: reference.source_ticket.clone().unwrap(),
+            }],
+            root: fixture.root.clone(),
+            closure_digest: Some(reference.closure_digest),
+            idempotency_key: Some("range-pull".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.paths_total, 2);
+    assert_eq!(report.paths_imported, 2);
+    assert_eq!(report.source_node_id, Some(source_id));
+    assert!(target_service
+        .ports()
+        .nix
+        .query_path_metadata(&fixture.root)
+        .await
+        .is_ok());
+
+    let _ = target_transport.close().await;
+    server.server.shutdown().await;
+    let _ = server.transport.close().await;
+    runtime.shutdown().await;
+    daemon.close().await.unwrap();
 }

@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 use crate::identity::NodeId;
+use crate::node_config::PortRange;
 
 /// Maximum payload size of one transport frame in bytes.
 pub const MAX_TRANSPORT_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -41,11 +42,22 @@ pub enum TransportError {
     #[error("transport unavailable: {0}")]
     Unavailable(String),
     /// A configured local bind address is already owned by another process
-    /// (typically the local `nod-daemon`).
-    #[error("bind address {address} is already in use; the local nod-daemon or another process owns it. Use the daemon control/rollout path instead of starting a standalone CLI runtime, stop the conflicting process, or change transport.iroh.bind_addr/port in the node configuration")]
+    /// (typically the local `nod-daemon` or a one-shot CLI serving runtime).
+    #[error("bind address {address} is already in use; the local nod-daemon or another process (such as a one-shot CLI runtime) owns it. Use the daemon control/rollout path instead of starting a standalone CLI runtime, stop the conflicting process, or change transport.iroh.bind_addr/port in the node configuration; standalone CLI serving runtimes can configure transport.iroh.standalone_port_range with a bounded range opened in the firewall")]
     AddressInUse {
         /// Configured bind address(es), including the port.
         address: String,
+    },
+    /// Every candidate port in the configured standalone serving range is
+    /// already owned by another process.
+    #[error("standalone serving Iroh ports are exhausted on {bind_address} in configured range {range}; tried ports {tried:?}. Stop the conflicting process, widen transport.iroh.standalone_port_range (at most 16 ports), or change transport.iroh.bind_addr/port and open the bounded UDP range in the firewall")]
+    StandalonePortsExhausted {
+        /// Configured bind IP or wildcard address/family description.
+        bind_address: String,
+        /// Configured inclusive port range.
+        range: PortRange,
+        /// Candidate ports tried in ascending order.
+        tried: Vec<u16>,
     },
     /// Underlying I/O failure.
     #[error("transport I/O error: {0}")]
