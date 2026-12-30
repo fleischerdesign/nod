@@ -531,7 +531,8 @@
 
 ### Proposed product direction (planning only, not committed)
 
-The [product plan](product-plan.md) (Status: Proposed, 2026-12-30) describes
+The [product plan](product-plan.md) and [business plan](business-plan.md)
+(both Status: Proposed, 2026-12-30) describe
 device fleets for users without Nix knowledge, the first end-to-end demo, its
 gaps against 7.1.1 and the split between this repository and the hosted
 service:

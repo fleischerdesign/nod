@@ -4,7 +4,8 @@
 > **Date:** 2026-12-30
 > **Scope:** Product direction, first end-to-end demo, gap analysis against
 > 7.1.1, and the split between this repository and the hosted service.
-> **Related:** [roadmap](roadmap.md),
+> **Related:** [business plan](business-plan.md),
+> [roadmap](roadmap.md),
 > [Nix augmentation planning](nix-augmentation.md),
 > [ADR-021](../adr/021-day0-provisioning-and-scaffolding.md),
 > [ADR-064](../adr/064-node-protocol-and-ed25519-identity.md),

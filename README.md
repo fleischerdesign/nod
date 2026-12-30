@@ -299,6 +299,7 @@ Hexagonal architecture in workspace crates:
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
 - [Product plan](docs/architecture/product-plan.md) — proposed planning only (not implemented): device fleets without Nix knowledge, first demo, gap analysis and proposed direction specs
+- [Business plan](docs/architecture/business-plan.md) — proposed planning only: target customers, revenue, grants and first steps
 - [Nix augmentation architecture and planning](docs/architecture/nix-augmentation.md) — proposed planning only (not implemented): vision and proposed direction specs
 - [Core store-path distribution operations guide](docs/operations/store-distribution.md) and [spec](docs/spec/store-path-distribution.spec.md)
 - [Self-hosted cache operations guide](docs/operations/cache.md)
