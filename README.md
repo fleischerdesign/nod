@@ -298,6 +298,7 @@ Hexagonal architecture in workspace crates:
 - [Changelog](CHANGELOG.md) — release history and migration notes (including the 6.0.0 store-path breaking changes, 6.0.1/6.0.2/6.0.3/6.0.4 fixes, the 7.0.0 integration/provider protocol v2 breaking changes, the 7.1.0 availability-aware verification/transport fixes and the 7.1.1 CLI/port/diagnostics fixes)
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
+- [Product plan](docs/architecture/product-plan.md) — proposed planning only (not implemented): device fleets without Nix knowledge, first demo and gap analysis
 - [Nix augmentation architecture and planning](docs/architecture/nix-augmentation.md) — proposed planning only (not implemented): vision and proposed direction specs
 - [Core store-path distribution operations guide](docs/operations/store-distribution.md) and [spec](docs/spec/store-path-distribution.spec.md)
 - [Self-hosted cache operations guide](docs/operations/cache.md)

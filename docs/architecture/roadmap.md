@@ -529,6 +529,13 @@
   and D4 benchmark baseline are listed in [README.md](../../README.md),
   [overview.md](overview.md) and [verification-matrix.md](../verification-matrix.md).
 
+### Proposed product direction (planning only, not committed)
+
+The [product plan](product-plan.md) (Status: Proposed, 2026-12-30) describes
+device fleets for users without Nix knowledge, the first end-to-end demo, its
+gaps against 7.1.1 and the split between this repository and the hosted
+service.
+
 ### Proposed Nix-augmentation directions (planning only, not committed)
 
 The [Nix augmentation architecture and planning](nix-augmentation.md) document
