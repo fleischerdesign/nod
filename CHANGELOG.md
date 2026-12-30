@@ -38,6 +38,17 @@ tools, 30 read-only tools, 18 streaming operations).
   endpoint. Documented limitation: two serving endpoints with one node
   identity cannot both be active on the same relay (Iroh keeps one active
   relay endpoint per identity).
+- **Configured-relay tickets and mixed relay+direct routing**: in `configured`
+  relay mode endpoint tickets advertise the configured relay URLs immediately,
+  before the home relay connection is online, so source tickets captured at
+  standalone runtime startup remain relay-reachable; an already committed
+  primary route for an exact canonical target is not reclassified by extra
+  learned paths, and a relay-capable mixed relay+direct ticket dialed after an
+  inbound connection stays on the primary endpoint instead of a direct-only
+  auxiliary endpoint. Regression coverage includes a transport unit test for
+  inbound-then-outbound mixed tickets and a `iroh_transport` test for
+  configured-relay ticket contents before online; relay-only `vm-fleet` passes
+  again.
 - **Target-specific liveness and eviction**: `has_live_connection_to` and
   `evict_connection_to` key reused-handshake retry and eviction decisions in
   the node-protocol and store-path clients by the exact dial target, leaving

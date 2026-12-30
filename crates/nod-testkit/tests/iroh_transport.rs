@@ -754,3 +754,29 @@ async fn iroh_auxiliary_direct_target_never_demotes_primary_relay_endpoint() {
     server_primary.close().await.unwrap();
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn iroh_configured_relay_ticket_includes_relay_before_online() {
+    let mut relay = LocalRelay::spawn().await;
+    let config = relay_config(&[relay.url.clone()]);
+    let roots = vec![relay.cert_der.clone()];
+    let transport = bind_relay_with_direct(150, &config, roots).await;
+    let immediate = transport.ticket().unwrap();
+    assert!(
+        immediate
+            .endpoint_addr()
+            .relay_urls()
+            .any(|url| url == &relay.url),
+        "configured relay ticket must include the relay before online: {:?}",
+        immediate.endpoint_addr()
+    );
+    assert!(immediate.endpoint_addr().ip_addrs().next().is_some());
+    transport.wait_online(Duration::from_secs(5)).await.unwrap();
+    let online = transport.ticket().unwrap();
+    assert!(online
+        .endpoint_addr()
+        .relay_urls()
+        .any(|url| url == &relay.url));
+    transport.close().await.unwrap();
+    relay.shutdown().await;
+}

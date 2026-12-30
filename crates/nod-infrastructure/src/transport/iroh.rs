@@ -46,7 +46,7 @@ use ::iroh::endpoint::{
 use ::iroh::protocol::{AcceptError, ProtocolHandler};
 use ::iroh::{
     address_lookup::PkarrResolver, Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap,
-    RelayMode, RelayUrl, SecretKey, Watcher,
+    RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher,
 };
 
 use crate::transport::tls::load_certificate_file;
@@ -963,8 +963,21 @@ impl IrohTransport {
     }
 
     /// The current Iroh endpoint address.
+    ///
+    /// In `configured` relay mode the configured relay URLs are advertised
+    /// immediately, before the endpoint's home relay connection is online, so
+    /// tickets captured at standalone runtime startup still carry relay
+    /// reachability for peers that cannot dial the local direct address.
     pub fn endpoint_addr(&self) -> EndpointAddr {
-        self.endpoint.addr()
+        let mut address = self.endpoint.addr();
+        if self.config.relay_mode == IrohRelayMode::Configured {
+            for raw in &self.config.relay_urls {
+                if let Ok(url) = RelayUrl::from_str(raw) {
+                    address.addrs.insert(TransportAddr::Relay(url));
+                }
+            }
+        }
+        address
     }
 
     /// The current portable endpoint ticket.
@@ -1357,19 +1370,27 @@ impl IrohTransport {
                 "outbound Iroh connect requires a dial target".into(),
             ));
         };
-        let primary_guard = {
+        let (primary_guard, check_remote_state) = {
             let mut routes = self
                 .primary_routes
                 .lock()
                 .map_err(|_| TransportError::Unavailable("outbound route state poisoned".into()))?;
             match routes.get_mut(endpoint_id) {
                 Some(route) if route.target == *target => {
+                    // The primary endpoint already committed to this exact
+                    // canonical target; extra paths learned from that
+                    // connection (for example NAT-observed addresses) must not
+                    // move an established route to a direct-only auxiliary.
                     route.in_flight = route.in_flight.saturating_add(1);
-                    Some(PrimaryDialGuard::new(
-                        self.primary_routes.clone(),
-                        *endpoint_id,
-                        target.clone(),
-                    ))
+                    return Ok(OutboundSelection {
+                        endpoint: self.endpoint.clone(),
+                        aux_lease: None,
+                        primary_guard: Some(PrimaryDialGuard::new(
+                            self.primary_routes.clone(),
+                            *endpoint_id,
+                            target.clone(),
+                        )),
+                    });
                 }
                 Some(route)
                     if !dial_target_has_ip_addresses(target)
@@ -1385,7 +1406,7 @@ impl IrohTransport {
                         primary_guard: None,
                     });
                 }
-                Some(_) => None,
+                Some(_) => (None, false),
                 None => {
                     routes.insert(
                         *endpoint_id,
@@ -1394,16 +1415,19 @@ impl IrohTransport {
                             in_flight: 1,
                         },
                     );
-                    Some(PrimaryDialGuard::new(
-                        self.primary_routes.clone(),
-                        *endpoint_id,
-                        target.clone(),
-                    ))
+                    (
+                        Some(PrimaryDialGuard::new(
+                            self.primary_routes.clone(),
+                            *endpoint_id,
+                            target.clone(),
+                        )),
+                        true,
+                    )
                 }
             }
         };
         if let Some(guard) = primary_guard {
-            if self.primary_remote_state_allows(target, endpoint_id).await {
+            if !check_remote_state || self.primary_remote_state_allows(target, endpoint_id).await {
                 return Ok(OutboundSelection {
                     endpoint: self.endpoint.clone(),
                     aux_lease: None,
@@ -4023,5 +4047,160 @@ mod tests {
             IrohTransport::bind(&config, &keypair).await,
             Err(TransportError::Unavailable(_))
         ));
+    }
+
+    struct RelayTestServer {
+        server: Option<::iroh_relay::server::Server>,
+        url: RelayUrl,
+        cert_der: Vec<u8>,
+    }
+
+    impl RelayTestServer {
+        async fn spawn() -> Self {
+            use iroh_relay::server::{
+                CertConfig, RelayConfig as RelayServerConfig, Server as RelayServer, ServerConfig,
+                TlsConfig,
+            };
+            let (certs, server_config) =
+                iroh_relay::server::testing::self_signed_tls_certs_and_config();
+            let cert_der = certs.first().expect("relay certificate").to_vec();
+            let tls = TlsConfig::new(
+                (std::net::Ipv4Addr::LOCALHOST, 0),
+                CertConfig::Manual { server_config },
+            );
+            let mut relay = RelayServerConfig::new((std::net::Ipv4Addr::LOCALHOST, 0));
+            relay.tls = Some(tls);
+            relay.key_cache_capacity = Some(1024);
+            let mut config = ServerConfig::default();
+            config.relay = Some(relay);
+            config.quic = None;
+            let server = RelayServer::spawn(config).await.expect("spawn local relay");
+            let url = server.https_url().expect("local relay https url");
+            Self {
+                server: Some(server),
+                url,
+                cert_der,
+            }
+        }
+
+        async fn shutdown(&mut self) {
+            if let Some(server) = self.server.take() {
+                let _ = server.shutdown().await;
+            }
+        }
+    }
+
+    fn relay_test_config(url: &RelayUrl) -> IrohTransportConfig {
+        IrohTransportConfig {
+            enabled: true,
+            relay_mode: IrohRelayMode::Configured,
+            relay_urls: vec![url.to_string()],
+            bind_addr: Some("127.0.0.1".into()),
+            ipv4: true,
+            ipv6: false,
+            port: 0,
+            ..Default::default()
+        }
+    }
+
+    async fn bind_relay_test_transport(
+        seed: u8,
+        config: &IrohTransportConfig,
+        relay_cert: Vec<u8>,
+    ) -> Arc<IrohTransport> {
+        IrohTransport::bind_with_options(
+            config,
+            &NodeKeypair::from_secret_bytes([seed; 32]),
+            IrohBindOptions {
+                extra_tls_roots: vec![relay_cert],
+                connect_timeout: Some(Duration::from_secs(5)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("bind relay test transport")
+    }
+
+    #[tokio::test]
+    async fn configured_relay_ticket_advertises_relay_before_online_and_mixed_ticket_uses_primary()
+    {
+        let mut relay = RelayTestServer::spawn().await;
+        let config = relay_test_config(&relay.url);
+        let server = bind_relay_test_transport(210, &config, relay.cert_der.clone()).await;
+        let client = bind_relay_test_transport(211, &config, relay.cert_der.clone()).await;
+
+        // Tickets captured immediately after bind (as standalone CLI runtimes
+        // do) must already carry the configured relay URL.
+        let server_ticket = server.transport_endpoint().unwrap();
+        let client_ticket = client.transport_endpoint().unwrap();
+        for (label, ticket) in [("server", &server_ticket), ("client", &client_ticket)] {
+            let parsed = IrohEndpointTicket::parse(&ticket.address).unwrap();
+            assert!(
+                parsed
+                    .endpoint_addr()
+                    .relay_urls()
+                    .any(|url| url == &relay.url),
+                "{label} ticket must advertise the configured relay before online: {:?}",
+                parsed.endpoint_addr()
+            );
+            assert!(
+                parsed.endpoint_addr().ip_addrs().next().is_some(),
+                "{label} ticket must keep its direct address"
+            );
+        }
+
+        server.wait_online(Duration::from_secs(5)).await.unwrap();
+        client.wait_online(Duration::from_secs(5)).await.unwrap();
+
+        // Server dials the client's mixed relay+direct ticket first so the
+        // client accepts an inbound connection from the server identity.
+        let accept_inbound = tokio::spawn({
+            let client = client.clone();
+            async move { client.accept().await }
+        });
+        let server_conn = server.connect(&client_ticket).await.unwrap();
+        let inbound = tokio::time::timeout(Duration::from_secs(5), accept_inbound)
+            .await
+            .expect("inbound accept timeout")
+            .unwrap()
+            .unwrap();
+        roundtrip_connection(server_conn.as_ref(), inbound.as_ref(), b"inbound-relay").await;
+
+        // The client now dials back to the same identity's mixed ticket. It
+        // must use the primary endpoint (relay-capable) rather than a
+        // direct-only auxiliary endpoint.
+        let accept_outbound = tokio::spawn({
+            let server = server.clone();
+            async move { server.accept().await }
+        });
+        let client_conn =
+            tokio::time::timeout(Duration::from_secs(5), client.connect(&server_ticket))
+                .await
+                .expect("outbound connect timeout")
+                .expect("client must reach server with a mixed relay+direct ticket");
+        assert_eq!(
+            live_auxiliary_endpoints(&client),
+            0,
+            "mixed relay+direct ticket after inbound must use the primary endpoint"
+        );
+        let server_peer = tokio::time::timeout(Duration::from_secs(5), accept_outbound)
+            .await
+            .expect("outbound accept timeout")
+            .unwrap()
+            .unwrap();
+        roundtrip_connection(
+            client_conn.as_ref(),
+            server_peer.as_ref(),
+            b"outbound-relay",
+        )
+        .await;
+
+        client_conn.close().await.unwrap();
+        server_peer.close().await.unwrap();
+        inbound.close().await.unwrap();
+        server_conn.close().await.unwrap();
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+        relay.shutdown().await;
     }
 }
