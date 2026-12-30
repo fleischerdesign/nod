@@ -534,7 +534,11 @@
 The [product plan](product-plan.md) (Status: Proposed, 2026-12-30) describes
 device fleets for users without Nix knowledge, the first end-to-end demo, its
 gaps against 7.1.1 and the split between this repository and the hosted
-service.
+service:
+
+- [Remote enrollment](../spec/remote-enrollment.spec.md)
+- [Customer-held deployment authority](../spec/customer-held-deployment-authority.spec.md)
+- [Device images and profiles](../spec/device-images-and-profiles.spec.md)
 
 ### Proposed Nix-augmentation directions (planning only, not committed)
 

@@ -81,28 +81,19 @@ augmentation direction the flow does not need.
 | Health and rollback | systemd unit checks and automatic rollback | Container-level health mapped to those checks; messages readable without Nix knowledge |
 | Overview | TUI dashboard, status, events, metrics, signed audit | Web UI and an API behind it |
 
-## Security requirement: customer-held signing keys
+## Proposed direction specifications (document index)
 
-Whoever can authorize a deployment effectively has root on the device. The
-hosted service must therefore be unable to deploy anything the customer has not
-signed, even if the service is fully compromised.
+All are **Proposed — planning only; no implementation claimed** (2026-12-30):
 
-**This does not hold today for a hosted coordinator.** Under ADR-079 a target
-requires the authenticated peer to be the permit signer, and the configured
-coordinator is that signer. A coordinator operated by the service would hold
-deployment authority.
+1. [Remote enrollment](../spec/remote-enrollment.spec.md) — a device registers
+   itself with its coordinator.
+2. [Customer-held deployment authority](../spec/customer-held-deployment-authority.spec.md)
+   — a hosted service cannot deploy what the customer has not signed. This does
+   not hold in 7.1.1 and is a precondition for hosting customer fleets.
+3. [Device images and profiles](../spec/device-images-and-profiles.spec.md) —
+   self-installing images and container-based device systems.
 
-An ADR has to decide how to separate *delivery* from *authorization*. The
-candidate direction is that the hosted service relays permits as opaque signed
-documents, while the target verifies a customer-held key over the closure
-digest, target, action, epoch and expiry. The ADR must also cover:
-
-- `exec.*` requests, desired state, policy updates and delegation grants, which
-  must not offer a path around the customer signature;
-- who builds, since signing a digest is only meaningful if the customer trusts
-  the build;
-- automatic rollback, which must work without a new customer signature;
-- key loss, rotation and recovery.
+The web UI and other hosted parts are specified in the service repository.
 
 ## Repository split
 
@@ -140,9 +131,7 @@ pilot cannot start without it.
 
 ## Open questions
 
-1. Which physical device is the reference hardware for the demo?
-2. Podman or Docker as the container runtime of the device profile?
-3. Where are builds performed for customers without their own builder?
-4. Where does the customer signing key live for users without a CLI: browser,
-   hardware token or a small local agent?
-5. How are the nod runtime and the base system themselves kept up to date?
+Direction-specific questions live in the specs above. Remaining here:
+
+1. Where are builds performed for customers without their own builder?
+2. How are the nod runtime and the base system themselves kept up to date?
