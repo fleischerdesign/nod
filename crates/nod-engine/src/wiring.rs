@@ -1486,11 +1486,13 @@ mod tests {
     }
 
     fn nix_available_for_test() -> bool {
-        Command::new("nix")
-            .arg("--version")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false)
+        ["nix", "nix-store"].iter().all(|binary| {
+            Command::new(binary)
+                .arg("--version")
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        })
     }
 
     fn run_nix_for_test(command: &mut Command) -> String {

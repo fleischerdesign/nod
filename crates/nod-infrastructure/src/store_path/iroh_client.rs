@@ -192,7 +192,9 @@ impl StorePathIrohClient {
             .map_err(|error| StorePathError::Unavailable(error.to_string()))?;
         let mut gave_up = None;
         for attempt in 0..2 {
-            let reused = self.transport.has_live_connection(source.node_id);
+            let reused = self
+                .transport
+                .has_live_connection_to(ticket.endpoint_addr());
             let result: Result<Box<dyn StreamPort>, StorePathError> = async {
                 let connection = tokio::time::timeout(
                     CONNECT_TIMEOUT,
@@ -276,7 +278,7 @@ impl StorePathIrohClient {
                 Err(error)
                     if attempt == 0 && reused && Self::should_retry_reused_handshake(&error) =>
                 {
-                    self.transport.evict_connection(source.node_id);
+                    self.transport.evict_connection_to(ticket.endpoint_addr());
                     gave_up = Some(error);
                 }
                 Err(error) => return Err(error),

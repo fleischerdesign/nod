@@ -375,6 +375,26 @@ fn relay_config(urls: &[RelayUrl]) -> IrohTransportConfig {
     }
 }
 
+async fn bind_relay_with_direct(
+    seed: u8,
+    config: &IrohTransportConfig,
+    roots: Vec<Vec<u8>>,
+) -> std::sync::Arc<IrohTransport> {
+    let keypair = NodeKeypair::from_secret_bytes([seed; 32]);
+    IrohTransport::bind_with_options(
+        config,
+        &keypair,
+        IrohBindOptions {
+            extra_tls_roots: roots,
+            relay_only: false,
+            connect_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("bind relay + direct Iroh endpoint")
+}
+
 async fn bind_relay(
     seed: u8,
     config: &IrohTransportConfig,
@@ -535,4 +555,202 @@ async fn iroh_relay_failover_uses_surviving_local_relay() {
     } else {
         relay_a.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn iroh_auxiliary_direct_target_never_demotes_primary_relay_endpoint() {
+    let mut relay = LocalRelay::spawn().await;
+    let config = relay_config(&[relay.url.clone()]);
+    let roots = vec![relay.cert_der.clone()];
+    let shared_seed = 120u8;
+    let client_seed = 121u8;
+    let observer_seed = 122u8;
+    let shared_key = NodeKeypair::from_secret_bytes([shared_seed; 32]);
+    let shared_id = endpoint_id_from_node_keypair(&shared_key).unwrap();
+    let client_id =
+        endpoint_id_from_node_keypair(&NodeKeypair::from_secret_bytes([client_seed; 32])).unwrap();
+
+    let server_primary = bind_relay_with_direct(shared_seed, &config, roots.clone()).await;
+    let server_secondary = bind_direct(shared_seed, direct_config()).await;
+    let client = bind_relay_with_direct(client_seed, &config, roots.clone()).await;
+    let observer = bind_relay(observer_seed, &config, roots).await;
+    server_primary
+        .wait_online(Duration::from_secs(5))
+        .await
+        .unwrap();
+    client.wait_online(Duration::from_secs(5)).await.unwrap();
+    observer.wait_online(Duration::from_secs(5)).await.unwrap();
+
+    let secondary_ticket = server_secondary.transport_endpoint().unwrap();
+    let primary_socket = server_primary
+        .endpoint()
+        .bound_sockets()
+        .into_iter()
+        .next()
+        .expect("primary server bound socket");
+    let primary_direct_ticket = TransportEndpoint::new(
+        IrohEndpointTicket::new(EndpointAddr::from_parts(
+            shared_id,
+            [TransportAddr::Ip(primary_socket)],
+        ))
+        .encode()
+        .unwrap(),
+    );
+    let shared_relay_addr =
+        EndpointAddr::from_parts(shared_id, [TransportAddr::Relay(relay.url.clone())]);
+    let shared_relay_ticket =
+        TransportEndpoint::new(IrohEndpointTicket::new(shared_relay_addr).encode().unwrap());
+    let client_relay_ticket = TransportEndpoint::new(
+        IrohEndpointTicket::new(EndpointAddr::from_parts(
+            client_id,
+            [TransportAddr::Relay(relay.url.clone())],
+        ))
+        .encode()
+        .unwrap(),
+    );
+
+    // 1. Client primary endpoint dials the direct-only same-identity endpoint.
+    let accept_secondary = tokio::spawn({
+        let server = server_secondary.clone();
+        async move { server.accept().await }
+    });
+    let conn_secondary = client.connect(&secondary_ticket).await.unwrap();
+    let peer_secondary = tokio::time::timeout(Duration::from_secs(5), accept_secondary)
+        .await
+        .expect("secondary accept timeout")
+        .unwrap()
+        .unwrap();
+    roundtrip(
+        conn_secondary.as_ref(),
+        peer_secondary.as_ref(),
+        b"secondary",
+    )
+    .await;
+
+    // 2. A conflicting relay-only target for the same identity is rejected
+    // typed and never creates an auxiliary endpoint.
+    let error = client
+        .connect(&shared_relay_ticket)
+        .await
+        .err()
+        .expect("relay-only conflicting same-node-id target must fail typed");
+    assert!(
+        matches!(error, TransportError::Unavailable(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("direct address"),
+        "unexpected error: {error}"
+    );
+    roundtrip(
+        conn_secondary.as_ref(),
+        peer_secondary.as_ref(),
+        b"secondary-after-reject",
+    )
+    .await;
+
+    // 3. A second direct target for the same identity uses an auxiliary
+    // direct-only endpoint. It must not register the client identity on the
+    // relay or demote the client primary endpoint.
+    let accept_primary = tokio::spawn({
+        let server = server_primary.clone();
+        async move { server.accept().await }
+    });
+    let conn_primary = client.connect(&primary_direct_ticket).await.unwrap();
+    let peer_primary = tokio::time::timeout(Duration::from_secs(5), accept_primary)
+        .await
+        .expect("primary direct accept timeout")
+        .unwrap()
+        .unwrap();
+    roundtrip(
+        conn_primary.as_ref(),
+        peer_primary.as_ref(),
+        b"primary-direct",
+    )
+    .await;
+    assert_eq!(client.status().active_connections, 2);
+
+    // 4. The client primary endpoint remains relay-reachable and serving.
+    let accept_client_relay = tokio::spawn({
+        let transport = client.clone();
+        async move { transport.accept().await }
+    });
+    let observer_to_client = tokio::time::timeout(
+        Duration::from_secs(10),
+        observer.connect(&client_relay_ticket),
+    )
+    .await
+    .expect("observer relay connect timeout")
+    .expect("observer must reach the client primary endpoint over the relay");
+    let client_peer_relay = tokio::time::timeout(Duration::from_secs(10), accept_client_relay)
+        .await
+        .expect("client primary relay accept timeout")
+        .unwrap()
+        .unwrap();
+    roundtrip(
+        observer_to_client.as_ref(),
+        client_peer_relay.as_ref(),
+        b"client-via-relay",
+    )
+    .await;
+
+    // 5. The server primary endpoint also remains relay-reachable/serving.
+    let accept_server_relay = tokio::spawn({
+        let transport = server_primary.clone();
+        async move { transport.accept().await }
+    });
+    let observer_to_server = tokio::time::timeout(
+        Duration::from_secs(10),
+        observer.connect(&shared_relay_ticket),
+    )
+    .await
+    .expect("observer to server relay connect timeout")
+    .expect("observer must reach the server primary endpoint over the relay");
+    let server_peer_relay = tokio::time::timeout(Duration::from_secs(10), accept_server_relay)
+        .await
+        .expect("server primary relay accept timeout")
+        .unwrap()
+        .unwrap();
+    roundtrip(
+        observer_to_server.as_ref(),
+        server_peer_relay.as_ref(),
+        b"server-via-relay",
+    )
+    .await;
+
+    // 6. A relay-only transport rejects a conflicting direct target instead
+    // of binding a direct auxiliary endpoint.
+    let error = observer
+        .connect(&primary_direct_ticket)
+        .await
+        .err()
+        .expect("relay_only transport must reject a conflicting direct target");
+    assert!(
+        matches!(error, TransportError::Unavailable(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("relay_only"),
+        "unexpected error: {error}"
+    );
+    roundtrip(
+        observer_to_server.as_ref(),
+        server_peer_relay.as_ref(),
+        b"server-via-relay-after-reject",
+    )
+    .await;
+
+    conn_secondary.close().await.unwrap();
+    peer_secondary.close().await.unwrap();
+    conn_primary.close().await.unwrap();
+    peer_primary.close().await.unwrap();
+    observer_to_client.close().await.unwrap();
+    client_peer_relay.close().await.unwrap();
+    observer_to_server.close().await.unwrap();
+    server_peer_relay.close().await.unwrap();
+    client.close().await.unwrap();
+    observer.close().await.unwrap();
+    server_secondary.close().await.unwrap();
+    server_primary.close().await.unwrap();
+    relay.shutdown().await;
 }

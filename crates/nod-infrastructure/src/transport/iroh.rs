@@ -450,26 +450,250 @@ impl ConnectionCacheKey {
     }
 }
 
-/// How the primary serving endpoint's remote state is used for one peer
-/// identity. Iroh keeps one remote path set/selected path per endpoint
-/// identity, so the primary endpoint may only dial one canonical target per
-/// identity; any other target (or an identity already seen via an accepted
-/// inbound connection on the primary endpoint) gets a dedicated ephemeral
-/// endpoint with clean remote state so its ticket address is honoured.
+/// Maximum number of simultaneously open auxiliary direct-dial endpoints.
+const MAX_AUXILIARY_ENDPOINTS: usize = 32;
+
+/// Primary serving-endpoint route state for one peer identity.
+///
+/// Iroh keeps one remote path set and one selected path per remote
+/// EndpointId on a local endpoint. The primary serving endpoint may therefore
+/// only dial the canonical target recorded here; any other canonical target
+/// for the same identity uses a dedicated direct-only auxiliary endpoint with
+/// clean remote state so its ticket address is honoured.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PrimaryRoute {
-    Dial(ConnectionCacheKey),
-    Conflicted,
+struct PrimaryRoute {
+    target: ConnectionCacheKey,
+    in_flight: usize,
 }
 
-/// Bind parameters retained to create dedicated outbound endpoints when a
-/// peer identity is reached at multiple canonical targets.
+/// Reverts a tentative primary-endpoint assignment when a dial fails before
+/// establishing a connection; a successful dial commits the assignment.
+struct PrimaryDialGuard {
+    routes: Arc<Mutex<HashMap<EndpointId, PrimaryRoute>>>,
+    endpoint_id: EndpointId,
+    target: ConnectionCacheKey,
+    active: bool,
+}
+
+impl PrimaryDialGuard {
+    fn new(
+        routes: Arc<Mutex<HashMap<EndpointId, PrimaryRoute>>>,
+        endpoint_id: EndpointId,
+        target: ConnectionCacheKey,
+    ) -> Self {
+        Self {
+            routes,
+            endpoint_id,
+            target,
+            active: true,
+        }
+    }
+
+    fn finish(&mut self, remove_if_idle: bool) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Ok(mut routes) = self.routes.lock() {
+            if let Some(route) = routes.get_mut(&self.endpoint_id) {
+                if route.target == self.target {
+                    route.in_flight = route.in_flight.saturating_sub(1);
+                    if remove_if_idle && route.in_flight == 0 {
+                        routes.remove(&self.endpoint_id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn commit(mut self) {
+        self.finish(false);
+    }
+}
+
+impl Drop for PrimaryDialGuard {
+    fn drop(&mut self) {
+        self.finish(true);
+    }
+}
+
+/// Outbound-only direct-dial endpoint used when a peer identity is already
+/// bound to a different dial target on the primary serving endpoint.
+///
+/// Auxiliary endpoints intentionally have no relay registration, discovery,
+/// accept loop, mounted protocol handlers or relay watcher. They only carry
+/// outbound QUIC connections to tickets that contain an explicit direct IP
+/// address; they never compete with the primary endpoint's identity on relays.
 struct AuxiliaryEndpointTemplate {
     secret_key: SecretKey,
-    relay_mode: RelayMode,
-    extra_tls_roots: Vec<Vec<u8>>,
-    discovery_urls: Vec<url::Url>,
-    relay_only: bool,
+    direct_dial_allowed: bool,
+}
+
+struct OutboundSelection {
+    endpoint: Endpoint,
+    aux_lease: Option<AuxLease>,
+    primary_guard: Option<PrimaryDialGuard>,
+}
+
+struct AuxEndpointState {
+    endpoint: Option<Endpoint>,
+    live: usize,
+    closing: bool,
+}
+
+struct AuxEndpoint {
+    state: Mutex<AuxEndpointState>,
+    close_guard: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct AuxLease {
+    aux: Arc<AuxEndpoint>,
+    released: bool,
+}
+
+impl AuxEndpoint {
+    fn new(endpoint: Endpoint) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(AuxEndpointState {
+                endpoint: Some(endpoint),
+                live: 0,
+                closing: false,
+            }),
+            close_guard: Arc::new(tokio::sync::Mutex::new(())),
+        })
+    }
+
+    fn is_open(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !state.closing && state.endpoint.is_some()
+    }
+
+    fn endpoint(&self) -> Option<Endpoint> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closing {
+            None
+        } else {
+            state.endpoint.clone()
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> Option<AuxLease> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closing || state.endpoint.is_none() {
+            return None;
+        }
+        state.live += 1;
+        Some(AuxLease {
+            aux: self.clone(),
+            released: false,
+        })
+    }
+
+    async fn close(&self) {
+        let _guard = self.close_guard.lock().await;
+        let endpoint = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.closing = true;
+            state.endpoint.take()
+        };
+        if let Some(endpoint) = endpoint {
+            endpoint.close().await;
+        }
+    }
+
+    fn close_in_background(self: &Arc<Self>) {
+        let aux = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                aux.close().await;
+            });
+        }
+    }
+}
+
+impl Drop for AuxEndpoint {
+    fn drop(&mut self) {
+        let endpoint = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.closing = true;
+            state.endpoint.take()
+        };
+        if let Some(endpoint) = endpoint {
+            let guard = self.close_guard.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _guard = guard.lock().await;
+                    endpoint.close().await;
+                });
+            }
+        }
+    }
+}
+
+impl AuxLease {
+    /// Releases this lease and awaits graceful closure when it was the last
+    /// user of the auxiliary endpoint.
+    async fn release(mut self) {
+        self.released = true;
+        let endpoint = {
+            let mut state = self
+                .aux
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.live = state.live.saturating_sub(1);
+            if state.live == 0 && !state.closing {
+                state.closing = true;
+                state.endpoint.take()
+            } else {
+                None
+            }
+        };
+        if let Some(endpoint) = endpoint {
+            let _guard = self.aux.close_guard.lock().await;
+            endpoint.close().await;
+        }
+    }
+}
+
+impl Drop for AuxLease {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let should_close = {
+            let mut state = self
+                .aux
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.live = state.live.saturating_sub(1);
+            if state.live == 0 && !state.closing {
+                state.closing = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_close {
+            self.aux.close_in_background();
+        }
+    }
 }
 
 /// Iroh transport endpoint (listener and client).
@@ -487,7 +711,7 @@ pub struct IrohTransport {
     connections: Arc<Mutex<HashMap<ConnectionCacheKey, Weak<IrohConnectionInner>>>>,
     active: Arc<Mutex<Vec<Weak<IrohConnectionInner>>>>,
     primary_routes: Arc<Mutex<HashMap<EndpointId, PrimaryRoute>>>,
-    auxiliary_endpoints: tokio::sync::Mutex<HashMap<ConnectionCacheKey, Endpoint>>,
+    auxiliary_endpoints: Mutex<HashMap<ConnectionCacheKey, Weak<AuxEndpoint>>>,
     auxiliary_template: AuxiliaryEndpointTemplate,
     incoming: tokio::sync::Mutex<mpsc::Receiver<IncomingItem>>,
     incoming_tx: mpsc::Sender<IncomingItem>,
@@ -670,10 +894,7 @@ impl IrohTransport {
             .unwrap_or_else(|| Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS));
         let auxiliary_template = AuxiliaryEndpointTemplate {
             secret_key: endpoint.secret_key().clone(),
-            relay_mode: relay_mode.clone(),
-            extra_tls_roots: extra_tls_roots.clone(),
-            discovery_urls: discovery_urls.clone(),
-            relay_only: options.relay_only,
+            direct_dial_allowed: !options.relay_only,
         };
         let (events, _) = broadcast::channel(32);
         let relay_states = Arc::new(RwLock::new(relay_states_from_endpoint(&endpoint)));
@@ -692,7 +913,6 @@ impl IrohTransport {
             connect_timeout,
             connections.clone(),
             active.clone(),
-            primary_routes.clone(),
             incoming_tx.clone(),
             alpn.clone(),
             extra_protocols.clone(),
@@ -712,7 +932,7 @@ impl IrohTransport {
             connections,
             active,
             primary_routes,
-            auxiliary_endpoints: tokio::sync::Mutex::new(HashMap::new()),
+            auxiliary_endpoints: Mutex::new(HashMap::new()),
             auxiliary_template,
             incoming: tokio::sync::Mutex::new(incoming_rx),
             incoming_tx,
@@ -818,6 +1038,17 @@ impl IrohTransport {
         cache.keys().any(|key| key.endpoint_id() == endpoint_id)
     }
 
+    /// Returns whether a live cached connection exists for the exact canonical
+    /// dial target (identity plus canonical address set) in `address`.
+    ///
+    /// Callers deciding whether a connect attempt will reuse a cached
+    /// connection must use this instead of identity-wide
+    /// [`Self::has_live_connection`].
+    pub fn has_live_connection_to(&self, address: &EndpointAddr) -> bool {
+        let key = ConnectionCacheKey::dial(address);
+        self.connection_is_live(&key).is_some()
+    }
+
     /// Closes and evicts every cached connection (for all dial targets and
     /// accepted inbound connections) for `node_id` so the next `connect`
     /// creates a fresh connection (used to recover from a stale reused
@@ -826,6 +1057,9 @@ impl IrohTransport {
         let Ok(endpoint_id) = endpoint_id_from_node_id(&node_id) else {
             return;
         };
+        if let Ok(mut routes) = self.primary_routes.lock() {
+            routes.remove(&endpoint_id);
+        }
         let removed = {
             let Ok(mut cache) = self.connections.lock() else {
                 return;
@@ -840,9 +1074,65 @@ impl IrohTransport {
                 .filter_map(|weak| weak.upgrade())
                 .collect::<Vec<_>>()
         };
+        let auxiliaries = self.take_auxiliary_endpoints(|key| key.endpoint_id() == endpoint_id);
         for inner in removed {
             inner.close_sync();
         }
+        for aux in auxiliaries {
+            aux.close_in_background();
+        }
+    }
+
+    /// Closes and evicts only the cached connection and auxiliary endpoint
+    /// for the exact canonical dial target in `address`. Other targets and
+    /// accepted inbound connections for the same node identity stay usable.
+    pub fn evict_connection_to(&self, address: &EndpointAddr) {
+        let key = ConnectionCacheKey::dial(address);
+        let endpoint_id = key.endpoint_id();
+        let removed = self
+            .connections
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.remove(&key))
+            .and_then(|weak| weak.upgrade());
+        if let Ok(mut routes) = self.primary_routes.lock() {
+            let is_primary_target = routes
+                .get(&endpoint_id)
+                .is_some_and(|route| route.target == key);
+            if is_primary_target {
+                routes.remove(&endpoint_id);
+            }
+        }
+        let aux = self.take_auxiliary_endpoint(&key);
+        if let Some(inner) = removed {
+            inner.close_sync();
+        }
+        if let Some(aux) = aux {
+            aux.close_in_background();
+        }
+    }
+
+    fn take_auxiliary_endpoint(&self, target: &ConnectionCacheKey) -> Option<Arc<AuxEndpoint>> {
+        self.auxiliary_endpoints
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(target))
+            .and_then(|weak| weak.upgrade())
+    }
+
+    fn take_auxiliary_endpoints(
+        &self,
+        predicate: impl Fn(&ConnectionCacheKey) -> bool,
+    ) -> Vec<Arc<AuxEndpoint>> {
+        let Ok(mut map) = self.auxiliary_endpoints.lock() else {
+            return Vec::new();
+        };
+        let keys: Vec<ConnectionCacheKey> =
+            map.keys().filter(|key| predicate(key)).cloned().collect();
+        keys.into_iter()
+            .filter_map(|key| map.remove(&key))
+            .filter_map(|weak| weak.upgrade())
+            .collect()
     }
 
     /// The underlying Iroh endpoint (shared by mounted protocols such as
@@ -886,13 +1176,16 @@ impl IrohTransport {
     /// relay/path report (used for failover and NAT rebinding).
     pub async fn notify_network_change(&self) {
         self.endpoint.network_change().await;
-        let auxiliaries: Vec<Endpoint> = self
+        let auxiliaries = self
             .auxiliary_endpoints
             .lock()
-            .await
-            .values()
-            .cloned()
-            .collect();
+            .map(|map| {
+                map.values()
+                    .filter_map(Weak::upgrade)
+                    .filter_map(|aux| aux.endpoint())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         for endpoint in auxiliaries {
             endpoint.network_change().await;
         }
@@ -928,85 +1221,229 @@ impl IrohTransport {
             .await;
     }
 
-    /// Picks an Iroh endpoint for an outbound connection to `target`.
+    /// Whether the primary serving endpoint's remote path state is compatible
+    /// with dialling `target`. Any known path address outside the target's
+    /// advertised address set could be selected instead of the requested
+    /// target, so such a target needs a dedicated direct-only endpoint.
+    async fn primary_remote_state_allows(
+        &self,
+        target: &ConnectionCacheKey,
+        endpoint_id: &EndpointId,
+    ) -> bool {
+        let ConnectionCacheKey::Dial { addresses, .. } = target else {
+            return false;
+        };
+        let Some(info) = self.endpoint.remote_info(*endpoint_id).await else {
+            return true;
+        };
+        let compatible = info.addrs().all(|entry| {
+            addresses
+                .iter()
+                .any(|known| known == &entry.addr().to_string())
+        });
+        compatible
+    }
+
+    async fn acquire_auxiliary_endpoint(
+        &self,
+        target: &ConnectionCacheKey,
+        address: &EndpointAddr,
+    ) -> Result<(Arc<AuxEndpoint>, AuxLease), TransportError> {
+        if address.ip_addrs().next().is_none() {
+            return Err(TransportError::Unavailable(format!(
+                "node {} ticket has no direct address; a conflicting target for the same node identity requires a direct-only auxiliary endpoint, while relay-only targets require one shared serving endpoint",
+                address.id
+            )));
+        }
+        if !self.auxiliary_template.direct_dial_allowed {
+            return Err(TransportError::Unavailable(
+                "relay_only transport cannot open a direct-only auxiliary endpoint for a conflicting same-node-id target"
+                    .into(),
+            ));
+        }
+        loop {
+            {
+                let mut map = self.auxiliary_endpoints.lock().map_err(|_| {
+                    TransportError::Unavailable("auxiliary endpoint state poisoned".into())
+                })?;
+                prune_auxiliary_endpoints(&mut map);
+                if let Some(aux) = map.get(target).and_then(Weak::upgrade) {
+                    if let Some(lease) = aux.acquire() {
+                        return Ok((aux, lease));
+                    }
+                    map.remove(target);
+                }
+            }
+            if self.closed.load(Ordering::SeqCst) || self.endpoint.is_closed() {
+                return Err(TransportError::Closed);
+            }
+            let template = &self.auxiliary_template;
+            let (endpoint, _) = bind_endpoint_once(
+                &self.config,
+                template.secret_key.clone(),
+                &self.advertised_alpns,
+                &RelayMode::Disabled,
+                &[],
+                &[],
+                false,
+                0,
+                self.max_streams,
+            )
+            .await
+            .map_err(map_auxiliary_bind_error)?;
+            if endpoint.id() != self.endpoint.id() {
+                endpoint.close().await;
+                return Err(TransportError::Rejected(
+                    "auxiliary Iroh endpoint identity does not match node identity".into(),
+                ));
+            }
+            let fresh = AuxEndpoint::new(endpoint);
+            let mut retry = false;
+            let mut limit_reached = false;
+            {
+                let mut map = self.auxiliary_endpoints.lock().map_err(|_| {
+                    TransportError::Unavailable("auxiliary endpoint state poisoned".into())
+                })?;
+                prune_auxiliary_endpoints(&mut map);
+                let existing_open = map
+                    .get(target)
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|aux| aux.is_open());
+                let live = map
+                    .values()
+                    .filter_map(Weak::upgrade)
+                    .filter(|aux| aux.is_open())
+                    .count();
+                if existing_open {
+                    retry = true;
+                } else if live >= MAX_AUXILIARY_ENDPOINTS {
+                    limit_reached = true;
+                } else {
+                    map.insert(target.clone(), Arc::downgrade(&fresh));
+                }
+            }
+            if retry {
+                fresh.close().await;
+                continue;
+            }
+            if limit_reached {
+                fresh.close().await;
+                return Err(TransportError::Unavailable(format!(
+                    "auxiliary Iroh endpoint limit reached (max {MAX_AUXILIARY_ENDPOINTS})"
+                )));
+            }
+            if let Some(lease) = fresh.acquire() {
+                return Ok((fresh, lease));
+            }
+            fresh.close().await;
+        }
+    }
+
+    /// Picks the endpoint for an outbound connection to `target`.
     ///
-    /// Iroh keeps one remote path set and one selected path per remote
-    /// EndpointId. The primary endpoint can therefore only safely dial one
-    /// canonical target per peer identity; a second address for the same
-    /// identity (or any dial after an accepted inbound connection on the
-    /// primary endpoint) gets a dedicated ephemeral endpoint whose remote path
-    /// state contains only that target's advertised addresses.
+    /// The primary endpoint is preferred for the first canonical target of a
+    /// peer identity, and also for targets whose addresses cover all paths
+    /// the primary endpoint already knows (for example a bidirectional peer
+    /// that dialled us from its own serving endpoint). A different canonical
+    /// target gets a dedicated direct-only auxiliary endpoint so its ticket
+    /// address is honoured without registering a second endpoint on relays.
     async fn outbound_endpoint(
         &self,
         target: &ConnectionCacheKey,
-    ) -> Result<Endpoint, TransportError> {
+        address: &EndpointAddr,
+    ) -> Result<OutboundSelection, TransportError> {
         let ConnectionCacheKey::Dial { endpoint_id, .. } = target else {
             return Err(TransportError::Rejected(
                 "outbound Iroh connect requires a dial target".into(),
             ));
         };
-        let use_primary = {
+        let primary_guard = {
             let mut routes = self
                 .primary_routes
                 .lock()
                 .map_err(|_| TransportError::Unavailable("outbound route state poisoned".into()))?;
-            match routes.get(endpoint_id) {
-                Some(PrimaryRoute::Dial(existing)) => existing == target,
-                Some(PrimaryRoute::Conflicted) => false,
+            match routes.get_mut(endpoint_id) {
+                Some(route) if route.target == *target => {
+                    route.in_flight = route.in_flight.saturating_add(1);
+                    Some(PrimaryDialGuard::new(
+                        self.primary_routes.clone(),
+                        *endpoint_id,
+                        target.clone(),
+                    ))
+                }
+                Some(route)
+                    if !dial_target_has_ip_addresses(target)
+                        && !dial_target_has_ip_addresses(&route.target) =>
+                {
+                    // Relay-only tickets for an identity already used through
+                    // relays (for example a changed/failed home relay) are a
+                    // single-endpoint fallback on the primary endpoint. Never
+                    // create a second relay-registering endpoint.
+                    return Ok(OutboundSelection {
+                        endpoint: self.endpoint.clone(),
+                        aux_lease: None,
+                        primary_guard: None,
+                    });
+                }
+                Some(_) => None,
                 None => {
-                    routes.insert(*endpoint_id, PrimaryRoute::Dial(target.clone()));
-                    true
+                    routes.insert(
+                        *endpoint_id,
+                        PrimaryRoute {
+                            target: target.clone(),
+                            in_flight: 1,
+                        },
+                    );
+                    Some(PrimaryDialGuard::new(
+                        self.primary_routes.clone(),
+                        *endpoint_id,
+                        target.clone(),
+                    ))
                 }
             }
         };
-        if use_primary {
-            return Ok(self.endpoint.clone());
-        }
-        let mut endpoints = self.auxiliary_endpoints.lock().await;
-        if let Some(endpoint) = endpoints.get(target) {
-            return Ok(endpoint.clone());
-        }
-        if self.closed.load(Ordering::SeqCst) || self.endpoint.is_closed() {
-            return Err(TransportError::Closed);
-        }
-        let template = &self.auxiliary_template;
-        let (endpoint, _) = bind_endpoint_once(
-            &self.config,
-            template.secret_key.clone(),
-            &self.advertised_alpns,
-            &template.relay_mode,
-            &template.extra_tls_roots,
-            &template.discovery_urls,
-            template.relay_only,
-            0,
-            self.max_streams,
-        )
-        .await
-        .map_err(|error| match error {
-            BindAttemptError::Rejected(error) => error,
-            BindAttemptError::AddressInUse { bind_addresses } => {
-                TransportError::Unavailable(format!(
-                    "cannot bind auxiliary Iroh endpoint: address {} is already in use",
-                    describe_bind_addresses(&bind_addresses)
-                ))
+        if let Some(guard) = primary_guard {
+            if self.primary_remote_state_allows(target, endpoint_id).await {
+                return Ok(OutboundSelection {
+                    endpoint: self.endpoint.clone(),
+                    aux_lease: None,
+                    primary_guard: Some(guard),
+                });
             }
-            BindAttemptError::BindFailed { detail } => TransportError::Unavailable(format!(
-                "cannot bind auxiliary Iroh endpoint: {detail}"
-            )),
-        })?;
-        if endpoint.id() != self.endpoint.id() {
-            endpoint.close().await;
-            return Err(TransportError::Rejected(
-                "auxiliary Iroh endpoint identity does not match node identity".into(),
-            ));
+            drop(guard);
         }
-        if template.relay_only {
-            tokio::time::timeout(self.connect_timeout, endpoint.online())
-                .await
-                .map_err(|_| TransportError::Timeout)?;
-        }
-        endpoints.insert(target.clone(), endpoint.clone());
-        Ok(endpoint)
+        let (aux, lease) = self.acquire_auxiliary_endpoint(target, address).await?;
+        let endpoint = aux.endpoint().ok_or(TransportError::Closed)?;
+        Ok(OutboundSelection {
+            endpoint,
+            aux_lease: Some(lease),
+            primary_guard: None,
+        })
+    }
+}
+
+fn dial_target_has_ip_addresses(target: &ConnectionCacheKey) -> bool {
+    matches!(
+        target,
+        ConnectionCacheKey::Dial { addresses, .. }
+            if addresses.iter().any(|address| address.starts_with("ip:"))
+    )
+}
+
+fn prune_auxiliary_endpoints(map: &mut HashMap<ConnectionCacheKey, Weak<AuxEndpoint>>) {
+    map.retain(|_, weak| weak.upgrade().is_some());
+}
+
+fn map_auxiliary_bind_error(error: BindAttemptError) -> TransportError {
+    match error {
+        BindAttemptError::Rejected(error) => error,
+        BindAttemptError::AddressInUse { bind_addresses } => TransportError::Unavailable(format!(
+            "cannot bind auxiliary direct-only Iroh endpoint: address {} is already in use",
+            describe_bind_addresses(&bind_addresses)
+        )),
+        BindAttemptError::BindFailed { detail } => TransportError::Unavailable(format!(
+            "cannot bind auxiliary direct-only Iroh endpoint: {detail}"
+        )),
     }
 }
 
@@ -1180,7 +1617,6 @@ async fn spawn_accept_loop(
     connect_timeout: Duration,
     connections: Arc<Mutex<HashMap<ConnectionCacheKey, Weak<IrohConnectionInner>>>>,
     active: Arc<Mutex<Vec<Weak<IrohConnectionInner>>>>,
-    primary_routes: Arc<Mutex<HashMap<EndpointId, PrimaryRoute>>>,
     incoming_tx: mpsc::Sender<IncomingItem>,
     node_alpn: Vec<u8>,
     extra_protocols: ProtocolRegistry,
@@ -1233,9 +1669,6 @@ async fn spawn_accept_loop(
             break;
         }
         let remote = connection.remote_id();
-        if let Ok(mut routes) = primary_routes.lock() {
-            routes.insert(remote, PrimaryRoute::Conflicted);
-        }
         let negotiated_alpn = connection.alpn().to_vec();
         if negotiated_alpn != node_alpn {
             let handler = extra_protocols
@@ -1258,6 +1691,7 @@ async fn spawn_accept_loop(
             connection,
             max_streams,
             Some(permit),
+            None,
         ));
         inner.server_enqueued.store(true, Ordering::SeqCst);
         register_connection_shared(
@@ -1307,19 +1741,40 @@ impl TransportPort for IrohTransport {
                 ))
             })?;
 
-        let outbound_endpoint = self.outbound_endpoint(&dial_target).await?;
-        let connection = tokio::time::timeout(
+        let OutboundSelection {
+            endpoint: outbound_endpoint,
+            aux_lease,
+            primary_guard,
+        } = self.outbound_endpoint(&dial_target, &address).await?;
+        let dial = tokio::time::timeout(
             self.connect_timeout,
             outbound_endpoint.connect(address, &self.alpn),
         )
-        .await
-        .map_err(|_| TransportError::Timeout)?
-        .map_err(map_connect_error)?;
+        .await;
+        let connection = match dial {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) => {
+                if let Some(lease) = aux_lease {
+                    lease.release().await;
+                }
+                return Err(map_connect_error(error));
+            }
+            Err(_) => {
+                if let Some(lease) = aux_lease {
+                    lease.release().await;
+                }
+                return Err(TransportError::Timeout);
+            }
+        };
+        if let Some(guard) = primary_guard {
+            guard.commit();
+        }
 
         let inner = Arc::new(IrohConnectionInner::new(
             connection,
             self.max_streams,
             Some(permit),
+            aux_lease,
         ));
         if let Some(existing) = self.connection_is_live(&dial_target) {
             inner.close_sync();
@@ -1374,12 +1829,16 @@ impl TransportPort for IrohTransport {
                 handle.abort();
             }
         }
-        let auxiliaries: Vec<Endpoint> = {
-            let mut endpoints = self.auxiliary_endpoints.lock().await;
-            endpoints.drain().map(|(_, endpoint)| endpoint).collect()
-        };
-        for endpoint in auxiliaries {
-            endpoint.close().await;
+        if let Ok(mut routes) = self.primary_routes.lock() {
+            routes.clear();
+        }
+        let auxiliaries: Vec<Arc<AuxEndpoint>> = self
+            .auxiliary_endpoints
+            .lock()
+            .map(|mut map| map.drain().filter_map(|(_, weak)| weak.upgrade()).collect())
+            .unwrap_or_default();
+        for aux in auxiliaries {
+            aux.close().await;
         }
         self.endpoint.close().await;
         Ok(())
@@ -1447,6 +1906,7 @@ struct IrohConnectionInner {
     closed: AtomicBool,
     server_enqueued: AtomicBool,
     permit: Mutex<Option<OwnedSemaphorePermit>>,
+    aux_lease: Mutex<Option<AuxLease>>,
 }
 
 impl IrohConnectionInner {
@@ -1454,6 +1914,7 @@ impl IrohConnectionInner {
         connection: IrohConnectionHandle,
         max_streams: u32,
         permit: Option<OwnedSemaphorePermit>,
+        aux_lease: Option<AuxLease>,
     ) -> Self {
         Self {
             connection,
@@ -1462,6 +1923,7 @@ impl IrohConnectionInner {
             closed: AtomicBool::new(false),
             server_enqueued: AtomicBool::new(false),
             permit: Mutex::new(permit),
+            aux_lease: Mutex::new(aux_lease),
         }
     }
 
@@ -1473,15 +1935,20 @@ impl IrohConnectionInner {
         (self.max_streams as usize).saturating_sub(self.stream_slots.available_permits())
     }
 
+    fn take_aux_lease(&self) -> Option<AuxLease> {
+        self.aux_lease.lock().ok().and_then(|mut slot| slot.take())
+    }
+
     fn close_sync(&self) {
-        if self.closed.swap(true, Ordering::SeqCst) {
-            return;
+        let aux_lease = self.take_aux_lease();
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.connection
+                .close(VarInt::from_u32(0), b"nod transport closed");
+            if let Ok(mut permit) = self.permit.lock() {
+                permit.take();
+            }
         }
-        self.connection
-            .close(VarInt::from_u32(0), b"nod transport closed");
-        if let Ok(mut permit) = self.permit.lock() {
-            permit.take();
-        }
+        drop(aux_lease);
     }
 
     fn acquire_stream_slot(&self) -> Result<OwnedSemaphorePermit, TransportError> {
@@ -1566,7 +2033,11 @@ impl ConnectionPort for IrohConnection {
     }
 
     async fn close(&self) -> Result<(), TransportError> {
+        let aux_lease = self.inner.take_aux_lease();
         self.inner.close_sync();
+        if let Some(lease) = aux_lease {
+            lease.release().await;
+        }
         Ok(())
     }
 
@@ -2652,6 +3123,37 @@ mod tests {
         daemon.close().await.unwrap();
     }
 
+    fn live_auxiliary_endpoints(transport: &IrohTransport) -> usize {
+        transport
+            .auxiliary_endpoints
+            .lock()
+            .map(|map| {
+                map.values()
+                    .filter_map(Weak::upgrade)
+                    .filter(|aux| aux.is_open())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    async fn wait_until_async(mut condition: impl FnMut() -> bool, what: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if condition() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    fn dial_key_for(transport: &IrohTransport) -> ConnectionCacheKey {
+        let ticket = transport.ticket().unwrap();
+        ConnectionCacheKey::dial(ticket.endpoint_addr())
+    }
+
     async fn roundtrip_connection(
         client: &dyn ConnectionPort,
         server: &dyn ConnectionPort,
@@ -2923,6 +3425,586 @@ mod tests {
         standalone_conn.close().await.unwrap();
         daemon.close().await.unwrap();
         standalone.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn has_live_connection_to_and_evict_connection_to_are_target_specific() {
+        let server_key = NodeKeypair::from_secret_bytes([57; 32]);
+        let server_id = server_key.node_id();
+        let range = free_loopback_range(2, &[]);
+        let server1 = IrohTransport::bind(
+            &IrohTransportConfig {
+                port: range.start,
+                ..direct_loopback_config()
+            },
+            &server_key,
+        )
+        .await
+        .unwrap();
+        let server2 = IrohTransport::bind(
+            &IrohTransportConfig {
+                port: range.end,
+                ..direct_loopback_config()
+            },
+            &server_key,
+        )
+        .await
+        .unwrap();
+        let ticket1 = server1.transport_endpoint().unwrap();
+        let ticket2 = server2.transport_endpoint().unwrap();
+        let addr1 = IrohEndpointTicket::parse(&ticket1.address)
+            .unwrap()
+            .endpoint_addr()
+            .clone();
+        let addr2 = IrohEndpointTicket::parse(&ticket2.address)
+            .unwrap()
+            .endpoint_addr()
+            .clone();
+        let client = IrohTransport::bind(
+            &direct_loopback_config(),
+            &NodeKeypair::from_secret_bytes([58; 32]),
+        )
+        .await
+        .unwrap();
+        assert!(!client.has_live_connection(server_id));
+        assert!(!client.has_live_connection_to(&addr1));
+        assert!(!client.has_live_connection_to(&addr2));
+
+        let accept1 = tokio::spawn({
+            let server = server1.clone();
+            async move { server.accept().await }
+        });
+        let conn1 = client.connect(&ticket1).await.unwrap();
+        let server_conn1 = tokio::time::timeout(Duration::from_secs(5), accept1)
+            .await
+            .expect("server1 accept timeout")
+            .unwrap()
+            .unwrap();
+        assert_eq!(live_auxiliary_endpoints(&client), 0);
+        assert!(client.has_live_connection(server_id));
+        assert!(client.has_live_connection_to(&addr1));
+        assert!(!client.has_live_connection_to(&addr2));
+
+        let accept2 = tokio::spawn({
+            let server = server2.clone();
+            async move { server.accept().await }
+        });
+        let conn2 = client.connect(&ticket2).await.unwrap();
+        let server_conn2 = tokio::time::timeout(Duration::from_secs(5), accept2)
+            .await
+            .expect("server2 accept timeout")
+            .unwrap()
+            .unwrap();
+        assert_eq!(live_auxiliary_endpoints(&client), 1);
+        assert!(client.has_live_connection_to(&addr1));
+        assert!(client.has_live_connection_to(&addr2));
+
+        client.evict_connection_to(&addr2);
+        assert!(conn2.is_closed());
+        assert!(!conn1.is_closed());
+        assert!(!client.has_live_connection_to(&addr2));
+        assert!(client.has_live_connection_to(&addr1));
+        assert!(client.has_live_connection(server_id));
+        assert_eq!(client.status().active_connections, 1);
+        wait_until_async(
+            || live_auxiliary_endpoints(&client) == 0,
+            "auxiliary endpoint removal after targeted evict",
+        )
+        .await;
+        roundtrip_connection(conn1.as_ref(), server_conn1.as_ref(), b"primary-intact").await;
+
+        client.evict_connection_to(&addr1);
+        assert!(conn1.is_closed());
+        assert!(!client.has_live_connection(server_id));
+        assert!(!client.has_live_connection_to(&addr1));
+        assert_eq!(client.status().active_connections, 0);
+
+        conn1.close().await.unwrap();
+        conn2.close().await.unwrap();
+        server_conn1.close().await.unwrap();
+        server_conn2.close().await.unwrap();
+        client.close().await.unwrap();
+        server1.close().await.unwrap();
+        server2.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auxiliary_endpoint_closes_with_connection_and_evict_and_reconnects_fresh() {
+        let server_key = NodeKeypair::from_secret_bytes([59; 32]);
+        let server_id = server_key.node_id();
+        let range = free_loopback_range(2, &[]);
+        let server1 = IrohTransport::bind(
+            &IrohTransportConfig {
+                port: range.start,
+                ..direct_loopback_config()
+            },
+            &server_key,
+        )
+        .await
+        .unwrap();
+        let server2 = IrohTransport::bind(
+            &IrohTransportConfig {
+                port: range.end,
+                ..direct_loopback_config()
+            },
+            &server_key,
+        )
+        .await
+        .unwrap();
+        let ticket1 = server1.transport_endpoint().unwrap();
+        let ticket2 = server2.transport_endpoint().unwrap();
+        let aux_key = dial_key_for(&server2);
+        let client = IrohTransport::bind(
+            &direct_loopback_config(),
+            &NodeKeypair::from_secret_bytes([60; 32]),
+        )
+        .await
+        .unwrap();
+
+        let accept1 = tokio::spawn({
+            let server = server1.clone();
+            async move { server.accept().await }
+        });
+        let conn1 = client.connect(&ticket1).await.unwrap();
+        let server_conn1 = tokio::time::timeout(Duration::from_secs(5), accept1)
+            .await
+            .expect("server1 accept timeout")
+            .unwrap()
+            .unwrap();
+        let accept2 = tokio::spawn({
+            let server = server2.clone();
+            async move { server.accept().await }
+        });
+        let conn2 = client.connect(&ticket2).await.unwrap();
+        let server_conn2 = tokio::time::timeout(Duration::from_secs(5), accept2)
+            .await
+            .expect("server2 accept timeout")
+            .unwrap()
+            .unwrap();
+        let first_aux = client
+            .auxiliary_endpoints
+            .lock()
+            .unwrap()
+            .get(&aux_key)
+            .and_then(Weak::upgrade)
+            .expect("aux endpoint cached for target 2");
+        let first_aux_endpoint = first_aux.endpoint().expect("aux endpoint open");
+        assert_eq!(live_auxiliary_endpoints(&client), 1);
+
+        // Closing the last connection on the auxiliary target closes and
+        // releases its dedicated endpoint while the primary stays live.
+        conn2.close().await.unwrap();
+        assert!(first_aux_endpoint.is_closed());
+        assert!(!first_aux.is_open());
+        assert_eq!(live_auxiliary_endpoints(&client), 0);
+        assert_eq!(client.status().active_connections, 1);
+        roundtrip_connection(conn1.as_ref(), server_conn1.as_ref(), b"primary-still-live").await;
+
+        // Reconnecting the same auxiliary target creates a fresh endpoint.
+        let accept2b = tokio::spawn({
+            let server = server2.clone();
+            async move { server.accept().await }
+        });
+        let conn2b = client.connect(&ticket2).await.unwrap();
+        let server_conn2b = tokio::time::timeout(Duration::from_secs(5), accept2b)
+            .await
+            .expect("server2 re-accept timeout")
+            .unwrap()
+            .unwrap();
+        let second_aux = client
+            .auxiliary_endpoints
+            .lock()
+            .unwrap()
+            .get(&aux_key)
+            .and_then(Weak::upgrade)
+            .expect("fresh aux endpoint cached for target 2");
+        let second_aux_endpoint = second_aux.endpoint().expect("fresh aux endpoint open");
+        assert!(!Arc::ptr_eq(&first_aux, &second_aux));
+        assert!(!second_aux_endpoint.is_closed());
+        assert_eq!(live_auxiliary_endpoints(&client), 1);
+        roundtrip_connection(conn2b.as_ref(), server_conn2b.as_ref(), b"fresh-aux").await;
+
+        // Eviction clears the target's route and closes all cached
+        // connections and auxiliary endpoints for the identity.
+        client.evict_connection(server_id);
+        assert!(conn1.is_closed());
+        assert!(conn2b.is_closed());
+        assert!(!client.has_live_connection(server_id));
+        assert_eq!(client.status().active_connections, 0);
+        assert!(!client
+            .primary_routes
+            .lock()
+            .unwrap()
+            .contains_key(&endpoint_id_from_node_keypair(&server_key).unwrap()));
+        assert!(client
+            .auxiliary_endpoints
+            .lock()
+            .unwrap()
+            .get(&aux_key)
+            .is_none());
+        wait_until_async(
+            || second_aux_endpoint.is_closed(),
+            "evicted auxiliary endpoint close",
+        )
+        .await;
+        assert_eq!(live_auxiliary_endpoints(&client), 0);
+
+        // Reconnect after eviction: target 1 uses primary, target 2 gets a
+        // new auxiliary endpoint with clean remote state and is served by
+        // endpoint 2.
+        let accept1b = tokio::spawn({
+            let server = server1.clone();
+            async move { server.accept().await }
+        });
+        let conn1b = client.connect(&ticket1).await.unwrap();
+        let server_conn1b = tokio::time::timeout(Duration::from_secs(5), accept1b)
+            .await
+            .expect("server1 post-evict accept timeout")
+            .unwrap()
+            .unwrap();
+        assert_eq!(live_auxiliary_endpoints(&client), 0);
+        roundtrip_connection(conn1b.as_ref(), server_conn1b.as_ref(), b"primary-fresh").await;
+
+        let accept2c = tokio::spawn({
+            let server = server2.clone();
+            async move { server.accept().await }
+        });
+        let conn2c = client.connect(&ticket2).await.unwrap();
+        let server_conn2c = tokio::time::timeout(Duration::from_secs(5), accept2c)
+            .await
+            .expect("server2 post-evict accept timeout")
+            .unwrap()
+            .unwrap();
+        assert_eq!(live_auxiliary_endpoints(&client), 1);
+        let third_aux = client
+            .auxiliary_endpoints
+            .lock()
+            .unwrap()
+            .get(&aux_key)
+            .and_then(Weak::upgrade)
+            .expect("post-evict aux endpoint cached");
+        let third_aux_endpoint = third_aux.endpoint().expect("post-evict aux endpoint open");
+        assert!(!Arc::ptr_eq(&first_aux, &third_aux));
+        assert!(!Arc::ptr_eq(&second_aux, &third_aux));
+        roundtrip_connection(conn2c.as_ref(), server_conn2c.as_ref(), b"stale-recovered").await;
+
+        // Transport close awaits graceful auxiliary endpoint closure.
+        client.close().await.unwrap();
+        assert!(third_aux_endpoint.is_closed());
+        assert_eq!(live_auxiliary_endpoints(&client), 0);
+
+        conn1.close().await.unwrap();
+        conn2.close().await.unwrap();
+        conn2b.close().await.unwrap();
+        conn1b.close().await.unwrap();
+        conn2c.close().await.unwrap();
+        server_conn1.close().await.unwrap();
+        server_conn2.close().await.unwrap();
+        server_conn2b.close().await.unwrap();
+        server_conn1b.close().await.unwrap();
+        server_conn2c.close().await.unwrap();
+        server2.close().await.unwrap();
+        server1.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_auxiliary_dial_and_relay_only_target_clean_up_without_touching_primary() {
+        let server_key = NodeKeypair::from_secret_bytes([61; 32]);
+        let server_endpoint_id = endpoint_id_from_node_keypair(&server_key).unwrap();
+        let range = free_loopback_range(3, &[]);
+        let server = IrohTransport::bind(
+            &IrohTransportConfig {
+                port: range.start,
+                ..direct_loopback_config()
+            },
+            &server_key,
+        )
+        .await
+        .unwrap();
+        let client = IrohTransport::bind_with_options(
+            &direct_loopback_config(),
+            &NodeKeypair::from_secret_bytes([62; 32]),
+            IrohBindOptions {
+                connect_timeout: Some(Duration::from_millis(300)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // A failed first dial must not reserve the primary route.
+        let other_key = NodeKeypair::from_secret_bytes([63; 32]);
+        let other_endpoint_id = endpoint_id_from_node_keypair(&other_key).unwrap();
+        let unreachable_other = EndpointAddr::from_parts(
+            other_endpoint_id,
+            [::iroh::TransportAddr::Ip(SocketAddr::from((
+                [127, 0, 0, 1],
+                range.start + 1,
+            )))],
+        );
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.connect(&TransportEndpoint::new(
+                IrohEndpointTicket::new(unreachable_other).encode().unwrap(),
+            )),
+        )
+        .await
+        .expect("failed first dial must not hang")
+        .err()
+        .expect("unreachable first dial must fail");
+        assert!(
+            matches!(
+                error,
+                TransportError::Timeout
+                    | TransportError::Unavailable(_)
+                    | TransportError::Io(_)
+                    | TransportError::Closed
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert!(!client
+            .primary_routes
+            .lock()
+            .unwrap()
+            .contains_key(&other_endpoint_id));
+        assert_eq!(live_auxiliary_endpoints(&client), 0);
+
+        // Establish the real primary connection.
+        let server_ticket = server.transport_endpoint().unwrap();
+        let server_addr = IrohEndpointTicket::parse(&server_ticket.address)
+            .unwrap()
+            .endpoint_addr()
+            .clone();
+        let accept = tokio::spawn({
+            let server = server.clone();
+            async move { server.accept().await }
+        });
+        let primary = client.connect(&server_ticket).await.unwrap();
+        let server_peer = tokio::time::timeout(Duration::from_secs(5), accept)
+            .await
+            .expect("server accept timeout")
+            .unwrap()
+            .unwrap();
+        assert_eq!(live_auxiliary_endpoints(&client), 0);
+        roundtrip_connection(primary.as_ref(), server_peer.as_ref(), b"primary").await;
+
+        // A different direct target for the same identity creates a direct-only
+        // aux endpoint; a failed dial drops its lease and closes it.
+        let unreachable_addr = EndpointAddr::from_parts(
+            server_endpoint_id,
+            [::iroh::TransportAddr::Ip(SocketAddr::from((
+                [127, 0, 0, 1],
+                range.start + 2,
+            )))],
+        );
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.connect(&TransportEndpoint::new(
+                IrohEndpointTicket::new(unreachable_addr).encode().unwrap(),
+            )),
+        )
+        .await
+        .expect("failed auxiliary dial must not hang")
+        .err()
+        .expect("unreachable auxiliary dial must fail");
+        assert!(
+            matches!(
+                error,
+                TransportError::Timeout
+                    | TransportError::Unavailable(_)
+                    | TransportError::Io(_)
+                    | TransportError::Closed
+            ),
+            "unexpected error: {error:?}"
+        );
+        wait_until_async(
+            || live_auxiliary_endpoints(&client) == 0,
+            "failed auxiliary dial cleanup",
+        )
+        .await;
+        assert_eq!(client.status().active_connections, 1);
+        assert!(client.has_live_connection_to(&server_addr));
+        roundtrip_connection(
+            primary.as_ref(),
+            server_peer.as_ref(),
+            b"primary-after-fail",
+        )
+        .await;
+
+        // A relay-only conflicting target is rejected typed and creates no
+        // auxiliary endpoint; the primary connection remains usable.
+        let relay_url: ::iroh::RelayUrl = "https://relay.example.invalid".parse().unwrap();
+        let relay_addr = EndpointAddr::from_parts(
+            server_endpoint_id,
+            [::iroh::TransportAddr::Relay(relay_url)],
+        );
+        let error = client
+            .connect(&TransportEndpoint::new(
+                IrohEndpointTicket::new(relay_addr).encode().unwrap(),
+            ))
+            .await
+            .err()
+            .expect("relay-only conflicting target must fail typed");
+        assert!(
+            matches!(error, TransportError::Unavailable(_)),
+            "expected typed unavailable error, got: {error:?}"
+        );
+        assert!(error.to_string().contains("direct address"), "got: {error}");
+        assert_eq!(live_auxiliary_endpoints(&client), 0);
+        assert!(client.has_live_connection_to(&server_addr));
+        roundtrip_connection(
+            primary.as_ref(),
+            server_peer.as_ref(),
+            b"primary-after-relay",
+        )
+        .await;
+
+        primary.close().await.unwrap();
+        server_peer.close().await.unwrap();
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepted_inbound_peer_with_matching_ticket_address_does_not_force_auxiliary() {
+        let server_a = IrohTransport::bind(
+            &direct_loopback_config(),
+            &NodeKeypair::from_secret_bytes([64; 32]),
+        )
+        .await
+        .unwrap();
+        let server_b = IrohTransport::bind(
+            &direct_loopback_config(),
+            &NodeKeypair::from_secret_bytes([65; 32]),
+        )
+        .await
+        .unwrap();
+        let ticket_a = server_a.transport_endpoint().unwrap();
+        let ticket_b = server_b.transport_endpoint().unwrap();
+
+        // A dials B; B accepts the inbound connection.
+        let accept_b = tokio::spawn({
+            let server = server_b.clone();
+            async move { server.accept().await }
+        });
+        let conn_ab = server_a.connect(&ticket_b).await.unwrap();
+        let conn_ba = tokio::time::timeout(Duration::from_secs(5), accept_b)
+            .await
+            .expect("B inbound accept timeout")
+            .unwrap()
+            .unwrap();
+        roundtrip_connection(conn_ab.as_ref(), conn_ba.as_ref(), b"inbound").await;
+        assert_eq!(live_auxiliary_endpoints(&server_b), 0);
+
+        // B now dials A's ticket. A's inbound source address is its ticket
+        // address, so B uses its primary endpoint and creates no auxiliary.
+        let accept_a = tokio::spawn({
+            let server = server_a.clone();
+            async move { server.accept().await }
+        });
+        let conn_b_out = server_b.connect(&ticket_a).await.unwrap();
+        let conn_a_in = tokio::time::timeout(Duration::from_secs(5), accept_a)
+            .await
+            .expect("A accept timeout")
+            .unwrap()
+            .unwrap();
+        roundtrip_connection(conn_b_out.as_ref(), conn_a_in.as_ref(), b"reverse").await;
+        assert_eq!(
+            live_auxiliary_endpoints(&server_b),
+            0,
+            "matching inbound peer address must not force an auxiliary endpoint"
+        );
+        assert_eq!(live_auxiliary_endpoints(&server_a), 0);
+        assert_eq!(server_b.status().active_connections, 2);
+
+        // Target-specific eviction closes only that dial target's cached
+        // connection; the accepted inbound connection for the same identity
+        // stays live and usable.
+        let addr_a = IrohEndpointTicket::parse(&ticket_a.address)
+            .unwrap()
+            .endpoint_addr()
+            .clone();
+        let a_id = NodeKeypair::from_secret_bytes([64; 32]).node_id();
+        server_b.evict_connection_to(&addr_a);
+        assert!(conn_b_out.is_closed());
+        assert!(!conn_ba.is_closed());
+        assert!(!server_b.has_live_connection_to(&addr_a));
+        assert!(server_b.has_live_connection(a_id));
+        assert_eq!(server_b.status().active_connections, 1);
+        roundtrip_connection(conn_ab.as_ref(), conn_ba.as_ref(), b"inbound-intact").await;
+
+        conn_ab.close().await.unwrap();
+        conn_ba.close().await.unwrap();
+        conn_b_out.close().await.unwrap();
+        conn_a_in.close().await.unwrap();
+        server_a.close().await.unwrap();
+        server_b.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_conflicting_same_node_id_targets_connect_to_their_servers() {
+        let server_key = NodeKeypair::from_secret_bytes([66; 32]);
+        let range = free_loopback_range(2, &[]);
+        let server1 = IrohTransport::bind(
+            &IrohTransportConfig {
+                port: range.start,
+                ..direct_loopback_config()
+            },
+            &server_key,
+        )
+        .await
+        .unwrap();
+        let server2 = IrohTransport::bind(
+            &IrohTransportConfig {
+                port: range.end,
+                ..direct_loopback_config()
+            },
+            &server_key,
+        )
+        .await
+        .unwrap();
+        let ticket1 = server1.transport_endpoint().unwrap();
+        let ticket2 = server2.transport_endpoint().unwrap();
+        let client = IrohTransport::bind(
+            &direct_loopback_config(),
+            &NodeKeypair::from_secret_bytes([67; 32]),
+        )
+        .await
+        .unwrap();
+
+        let accept1 = tokio::spawn({
+            let server = server1.clone();
+            async move { server.accept().await }
+        });
+        let accept2 = tokio::spawn({
+            let server = server2.clone();
+            async move { server.accept().await }
+        });
+        let (first, second) = tokio::join!(client.connect(&ticket1), client.connect(&ticket2));
+        let conn1 = first.unwrap();
+        let conn2 = second.unwrap();
+        let peer1 = tokio::time::timeout(Duration::from_secs(5), accept1)
+            .await
+            .expect("server1 accept timeout")
+            .unwrap()
+            .unwrap();
+        let peer2 = tokio::time::timeout(Duration::from_secs(5), accept2)
+            .await
+            .expect("server2 accept timeout")
+            .unwrap()
+            .unwrap();
+        roundtrip_connection(conn1.as_ref(), peer1.as_ref(), b"concurrent-one").await;
+        roundtrip_connection(conn2.as_ref(), peer2.as_ref(), b"concurrent-two").await;
+        assert_eq!(client.status().active_connections, 2);
+        assert_eq!(live_auxiliary_endpoints(&client), 1);
+
+        conn1.close().await.unwrap();
+        conn2.close().await.unwrap();
+        peer1.close().await.unwrap();
+        peer2.close().await.unwrap();
+        client.close().await.unwrap();
+        server1.close().await.unwrap();
+        server2.close().await.unwrap();
     }
 
     #[tokio::test]

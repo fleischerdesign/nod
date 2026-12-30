@@ -1869,7 +1869,7 @@ impl IrohRemoteNodePort {
             .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
         let mut gave_up = None;
         for attempt in 0..2 {
-            let reused = transport.has_live_connection(target);
+            let reused = transport.has_live_connection_to(ticket.endpoint_addr());
             let result: Result<(Box<dyn StreamPort>, NodeHelloAck), NodError> = async {
                 let connection = tokio::time::timeout(
                     Duration::from_secs(10),
@@ -1896,7 +1896,7 @@ impl IrohRemoteNodePort {
                 Err(error)
                     if attempt == 0 && reused && Self::should_retry_reused_handshake(&error) =>
                 {
-                    transport.evict_connection(target);
+                    transport.evict_connection_to(ticket.endpoint_addr());
                     gave_up = Some(error);
                 }
                 Err(error) => return Err(error),
