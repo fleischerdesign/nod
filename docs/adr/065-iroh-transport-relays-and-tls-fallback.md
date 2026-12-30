@@ -4,7 +4,7 @@
 - **Date:** 2026-12-23
 - **Deciders:** maintainers
 - **Refines:** ADR-023 (TCP reachability and SSH multiplexing — historical), ADR-048 (daemon runtime and control protocol)
-- **Related:** ADR-064 (node protocol and identity), ADR-067 (SSH-free execution), ADR-070 (verification and performance), ADR-072 (opt-in cache HTTP frontend), ADR-073 (cache peer protocol), [iroh-transport-and-network.spec.md](../spec/iroh-transport-and-network.spec.md)
+- **Related:** ADR-064 (node protocol and identity), ADR-067 (SSH-free execution), ADR-070 (verification and performance), ADR-072 (opt-in cache HTTP frontend), ADR-073 (cache peer protocol), ADR-093 (standalone serving port range), [iroh-transport-and-network.spec.md](../spec/iroh-transport-and-network.spec.md)
 
 ## Context
 
@@ -48,7 +48,9 @@ transport-neutral `TransportPort`/`ConnectionPort`/`StreamPort` ports:
   certificate files PEM/DER trusted for configured self-hosted relays; only
   with `configured`), `discovery.enabled` (off by default) + `discovery.urls`,
   `bind_addr`, `ipv4`, `ipv6` (at least one), `port` (0 ephemeral), optional
-  limits/timeouts and `alpn` (default `nod-node/1`).
+  `standalone_port_range` (bounded 16-port inclusive range for short-lived
+  standalone CLI serving endpoints; ADR-093), optional limits/timeouts and
+  `alpn` (default `nod-node/1`).
 - Relay modes: `disabled`/`direct_only` use no relay; `configured` uses the
   configured relay URLs with failover; `default` is the only mode that may
   select public n0 relays and must be explicitly opted in. Tests and
@@ -63,17 +65,24 @@ transport-neutral `TransportPort`/`ConnectionPort`/`StreamPort` ports:
   direct/holepunch success; outbound-only networks work through a configured
   relay. Strict Iroh-only deployments that leave TLS fallback disabled cannot
   traverse networks that block UDP/QUIC.
-- Endpoint port lifecycle: serving runtimes (daemon and standalone CLI
-  artifact/store serving endpoints) bind the configured fixed bind
-  address/port because peers reach them through the advertised endpoint. If
-  that address/port is already owned (typically by a local `nod-daemon`),
-  binding fails with a typed `TransportError::AddressInUse` error naming the
-  configured address/port and hinting to use the daemon control/rollout path,
-  stop the conflicting process, or change the node config; it never silently
-  falls back to a port targets cannot reach. Outbound-only client endpoints
-  with no attached accept loop or storage serving (for example the lazy
-  one-shot CLI remote client) bind an ephemeral local UDP port (`0` through
-  `IrohBindOptions::ephemeral_port`) while preserving the configured bind IP,
+- Endpoint port lifecycle: `IrohPortPolicy` separates the stable daemon
+  endpoint, short-lived standalone CLI serving endpoints and outbound-only
+  clients (ADR-093). The daemon (`Fixed`) binds the configured stable bind
+  address/port exclusively because peers reach it through the advertised
+  inventory/flake `peerEndpoint`, and never falls back; a conflict maps to a
+  typed `TransportError::AddressInUse` naming the address/port with
+  remediation hints (stop the conflicting process, change
+  `transport.iroh.bind_addr`/`port`, or configure a standalone range).
+  Short-lived standalone CLI serving endpoints bind the first free port in
+  the bounded configured `transport.iroh.standalone_port_range`
+  (`FirstFreeInRange`, ascending, retrying only address-in-use, exhaustion
+  mapped to typed `StandalonePortsExhausted`) or keep the configured fixed
+  port when unset (port `0` stays ephemeral); their actual endpoint ticket is
+  authoritative and propagated in-band, and all standalone serving paths bind
+  through one shared helper. Outbound-only client endpoints with no attached
+  accept loop or storage serving (for example the lazy one-shot CLI remote
+  client) bind an ephemeral local UDP port (`0` through
+  `IrohPortPolicy::Ephemeral`) while preserving the configured bind IP,
   IPv4/IPv6 family, relay mode, discovery and node identity; their peers are
   dialed using each peer's advertised `NodeAddr`.
 - Relay status/events (`RelayConnected`, `RelayDegraded`, `RelayRecovered`,
@@ -134,8 +143,10 @@ relay level; WAN/public-relay behavior is a documented deferral
 - Relay outage or NAT failure produces typed transport errors/events and
   reconnection; operations remain idempotent and can retry.
 - One-shot CLI clients on a host running `nod-daemon` no longer collide with
-  the daemon's advertised fixed Iroh port; serving startup conflicts are
-  explicit configuration errors instead of obscure bind failures.
+  the daemon's advertised fixed Iroh port; standalone CLI serving runtimes can
+  bind a bounded `standalone_port_range` with in-band ticket addressing
+  (ADR-093), while conflicts without a range remain explicit typed
+  configuration errors instead of obscure bind failures.
 - Iroh pre-1.0/relay operational behavior remains a dependency and is
   documented with limitations.
 

@@ -193,7 +193,13 @@ Three ways to publish a closure for core serving:
    writes to shared `published.json` (TTL from
    `store.cleanup.published_root_ttl_secs`) and prints closure digests plus
    the local source ticket when its Iroh endpoint starts, then returns rather
-   than becoming a daemon. A daemon reloads `published.json` at startup and on
+   than becoming a daemon. On a host with a running `nod-daemon`, set
+   `[transport.iroh].standalone_port_range` (bounded `{ start, end }`, at most
+   16 inclusive ports disjoint from a non-zero `port`) so the one-shot
+   serving endpoint binds the first free range port and advertises that
+   actual ticket; without a range it keeps the configured fixed port and
+   reports a typed address-in-use error on conflict. A daemon reloads
+   `published.json` at startup and on
    periodic maintenance (`store.staging.cleanup_interval_secs`), so a
    one-shot publication written while a daemon is running appears after the
    next maintenance/reload cycle unless routed through the daemon.

@@ -14,9 +14,10 @@
 > verification with late intermittent-host catch-up (ADR-090), the
 > shared-connection node-protocol idle-accounting transport fix, and the
 > 7.1.1 one-shot Iroh client port/sync-status detail/git-PATH diagnostics
-> fixes, with documentation synchronized on `develop` and 7.1.1 release notes
-> in `CHANGELOG.md`. Historical SSH/agentless entries in older ADRs/specs are
-> annotated as superseded.
+> fixes, with the unreleased standalone serving endpoint port range/in-band
+> ticket addressing feature (ADR-093), documentation synchronized on
+> `develop`, and 7.1.1 release notes in `CHANGELOG.md`. Historical
+> SSH/agentless entries in older ADRs/specs are annotated as superseded.
 >
 > **Next:** `nod` 7.1.1 is released (2026-12-30), fixing one-shot CLI remote
 > operations by binding lazy Iroh clients to an ephemeral port, clarifying
@@ -259,9 +260,14 @@
   Lazy outbound-only Iroh client endpoints (one-shot CLI remote operations
   such as `nod sync status --all --drift`) bind an ephemeral local UDP port
   (preserving configured bind IP, address family, relay mode, discovery and
-  node identity) instead of the configured fixed listener port; serving
-  runtimes keep the fixed port so advertised endpoints stay reachable and
-  report a typed address-in-use error on conflict with no silent fallback.
+  node identity) instead of the configured fixed listener port; the daemon
+  keeps the stable fixed port so advertised endpoints stay reachable and
+  reports a typed address-in-use error on conflict with no silent fallback.
+  Standalone CLI artifact/store serving runtimes bind the first free port in
+  optional bounded `standalone_port_range` ascending (retrying only
+  address-in-use, typed exhaustion) and propagate their actual endpoint
+  ticket in-band; without a range they keep the fixed-port conflict behavior
+  (ADR-093).
 - Iroh QUIC transport (`nod-iroh:v1` tickets, NodeId identity, configured/
   self-hosted relays with TLS roots and failover, direct loopback/LAN,
   connection/stream limits, reconnect, relay outage events), optional outbound

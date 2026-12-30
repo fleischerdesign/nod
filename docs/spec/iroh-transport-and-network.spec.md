@@ -1,9 +1,11 @@
 # nod — Iroh Transport, Relay, TLS Fallback and Network Behavior Specification
 
 > Gherkin feature specification for ADR-065
-> (`../adr/065-iroh-transport-relays-and-tls-fallback.md`): endpoint/ticket
-> identity, relay modes/self-hosted CA roots/failover, direct/UDP behavior,
-> optional outbound mTLS/HTTP2 fallback, limits/backpressure/reconnect and
+> (`../adr/065-iroh-transport-relays-and-tls-fallback.md`) and ADR-093
+> (`../adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md`):
+> endpoint/ticket identity, relay modes/self-hosted CA roots/failover,
+> direct/UDP behavior, endpoint port roles/standalone range, optional
+> outbound mTLS/HTTP2 fallback, limits/backpressure/reconnect and
 > conformance. Scenarios are observable against transport fixtures and
 > loopback/local self-hosted relay tests; no public relays are required.
 
@@ -77,19 +79,49 @@ Feature: Relay use is explicit, failover-capable and never reads payload
     And port 0 selects an ephemeral UDP port
     And alpn defaults to `nod-node/1` and is validated when set
 
+  Scenario: standalone serving port range validation
+    Then `transport.iroh.standalone_port_range` (NixOS
+      `standalonePortRange`) is optional and unset by default
+    And when set its inclusive `{ start, end }` ports require start >= 1,
+      end <= 65535, start <= end, at most 16 ports, and no overlap with a
+      non-zero configured `port`
+    And unknown fields are rejected in TOML and Nix JSON/options
+
   Scenario: serving endpoint and outbound client port selection
     Given a configured fixed bind address/port
-    When a serving runtime (daemon or standalone CLI artifact/store serving
-      endpoint) binds while another process already owns the port
-    Then binding fails with a typed address-in-use error naming the configured
+    When the daemon (`Fixed` policy) binds while another process owns the port
+    Then binding fails with a typed `AddressInUse` error naming the configured
       address/port and hinting to use the daemon control/rollout path, stop the
-      conflicting process, or change the node config
-    And it never silently falls back to a port peers cannot reach
+      conflicting process, configure a standalone range, or change the node
+      config
+    And the daemon never falls back to the standalone port range
+    When a standalone CLI serving runtime binds with
+      `standalone_port_range` configured
+    Then it tries inclusive range ports in ascending order and binds the
+      first free port preserving bind IP/families, relay mode, discovery,
+      identity, ALPNs and limits
+    And it retries only on address-in-use (non-address-in-use errors fail
+      immediately with context), tries a dual-stack candidate atomically,
+      leaves no leaked sockets/tasks on failed attempts, and reports typed
+      `StandalonePortsExhausted` (bind address, range, tried ports, hints)
+      when every candidate is occupied
+    And the bound endpoint ticket advertises the actual chosen port and is
+      propagated in-band as local/source ticket
+    When a standalone CLI serving runtime binds without a range while another
+      process owns the configured fixed port
+    Then binding fails with the same typed `AddressInUse` error and never
+      silently falls back
+    When the configured `port = 0` with no range is used for a standalone
+      serving runtime
+    Then it binds an ephemeral UDP port as before
     When an outbound-only lazy CLI client endpoint binds with the occupied
       configured port
-    Then it binds an ephemeral local UDP port (0) preserving the configured
-      bind IP, IP family, relay mode, discovery and identity
+    Then it uses the `Ephemeral` policy and binds an ephemeral local UDP port
+      (0) preserving the configured bind IP, IP family, relay mode, discovery
+      and identity
     And it can dial peers while a local nod-daemon keeps the fixed port
+    And all one-shot standalone serving paths share one helper and one
+      endpoint per runtime (artifact blobs ALPN union included)
 
   Scenario: relay outage, failover and status events
     Given a node configured with one/multiple local relays
@@ -157,6 +189,10 @@ Feature: Deployment network requirements and test limits are explicit
     Then outbound UDP/QUIC to configured relays and peers is required
     And inbound UDP is optional and only improves direct/holepunching
     And outbound-only networks work through a configured relay
+    And when standalone_port_range is configured the bounded UDP range (at most
+      16 ports) may be opened only to fleet peers over the mesh/trusted
+      network in addition to the stable daemon port, with the same node
+      identity/ALPN/protocol auth
     And TLS fallback is the option when UDP/QUIC is blocked and enabled
 
   Scenario: tested scope

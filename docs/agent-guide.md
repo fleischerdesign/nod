@@ -226,23 +226,33 @@ rejected:
   relays. `default` explicitly opts into public n0 relays; public relays are
   never used otherwise. Discovery is disabled by default (`discovery.enabled`
   + URLs opt-in). `bind_addr`, `ipv4`/`ipv6` (at least one), `port` (`0` =
-  ephemeral), optional `max_connections`, `max_streams`, `idle_timeout_secs`,
+  ephemeral), optional `standalone_port_range` / Nix `standalonePortRange`
+  (`{ start, end }`, inclusive, `start >= 1`, `end <= 65535`, `start <= end`,
+  at most 16 ports, must not include a non-zero `port`), optional
+  `max_connections`, `max_streams`, `idle_timeout_secs`,
   `keepalive_interval_secs` and `alpn` (default `nod-node/1`) bound the
   endpoint; when `keepalive_interval_secs` is unset the transport derives a
   default keepalive of `max(1, effective_idle_timeout_secs / 3)` (20 s at the
   60 s default idle timeout), while an explicit `keepalive_interval_secs`
-  always overrides it. Serving runtimes (daemon and standalone CLI artifact or
-  store-path serving endpoints) bind the configured fixed bind address/port so
-  peers can reach the advertised endpoint; if the port is already owned
-  (typically by a local `nod-daemon`), binding fails with an actionable
-  address-in-use configuration error naming the configured address/port and
-  hinting to use the daemon control/rollout path, stop the conflicting process,
-  or change `transport.iroh.bind_addr`/`port`; it never silently falls back.
-  Outbound-only lazy client endpoints (one-shot CLI commands with no shared
-  runtime endpoint) bind an ephemeral local UDP port (`0`) while preserving
-  the configured bind IP, IP family, relay mode, discovery and node identity,
-  because peers are dialed through their advertised `NodeAddr` and no inbound
-  listener is attached. Iroh opens **UDP sockets only** (no inbound TCP listener):
+  always overrides it. The daemon owns the stable configured bind
+  address/port (`Fixed`) so peers can reach the advertised endpoint; if the
+  port is already owned (typically by a local `nod-daemon`), binding fails
+  with an actionable address-in-use configuration error naming the configured
+  address/port and hinting to use the daemon control/rollout path, stop the
+  conflicting process, configure a standalone range, or change
+  `transport.iroh.bind_addr`/`port`; it never silently falls back. Standalone
+  CLI serving runtimes (artifact/store serving endpoints) bind the first free
+  port in `standalone_port_range` ascending when configured (retrying only
+  address-in-use; exhaustion is a typed error naming bind IP, range and tried
+  ports) and propagate their actual endpoint ticket in-band as
+  local/source ticket; without a range they keep the configured fixed port
+  (`port = 0` stays ephemeral) and fail with the same address-in-use error on
+  conflict. Open only the bounded range UDP ports to fleet peers over the
+  mesh. Outbound-only lazy client endpoints (one-shot CLI commands with no
+  shared runtime endpoint) bind an ephemeral local UDP port (`0`) while
+  preserving the configured bind IP, IP family, relay mode, discovery and node
+  identity, because peers are dialed through their advertised `NodeAddr` and
+  no inbound listener is attached. Iroh opens **UDP sockets only** (no inbound TCP listener):
   outbound UDP/QUIC to configured relays and peers is required, inbound UDP is
   optional and only improves direct/holepunching, and an outbound-only network
   can work through a configured relay. Relay outage degrades to direct paths

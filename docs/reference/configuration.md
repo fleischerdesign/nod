@@ -192,7 +192,7 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[trust]` | optional `tenant`, `trust_domain`, unique 64-hex `trust_anchors`, optional absolute `revocation_file` |
 | `[peers.<name>]` | required `node_id` (64-hex), optional `endpoint` (Iroh ticket/address token), unique `expected_capabilities` (capability ids), `namespaces` (explicit cache namespace grants; empty = default deny; cache-only), `store_serve` (bool, default false; explicit core store-path serving grant), optional `max_concurrent_requests` (1..=256; store/cache peer cap), optional `max_bytes_per_sec` (>0; store/cache bandwidth cap) |
 | `[capabilities]` | `enabled` (unique capability ids; empty = none), optional `descriptors` (validated `CapabilityDescriptor`s, no duplicates) |
-| `[transport.iroh]` | `enabled` (default false), `relay_mode` (`disabled`\|`direct_only` default\|`configured`\|`default`), `relay_urls` (HTTPS; required with `configured`, rejected otherwise), `relay_tls_roots` (absolute CA file paths; only with `configured`), `discovery.{enabled,urls}`, `bind_addr`, `ipv4`/`ipv6` (at least one), `port` (0 ephemeral), `max_connections`/`max_streams` (>0), `idle_timeout_secs` (default 60), `keepalive_interval_secs` (>0; default `max(1, effective_idle_timeout_secs / 3)` when unset, explicit value overrides), `alpn` (default `nod-node/1`) |
+| `[transport.iroh]` | `enabled` (default false), `relay_mode` (`disabled`\|`direct_only` default\|`configured`\|`default`), `relay_urls` (HTTPS; required with `configured`, rejected otherwise), `relay_tls_roots` (absolute CA file paths; only with `configured`), `discovery.{enabled,urls}`, `bind_addr`, `ipv4`/`ipv6` (at least one), `port` (0 ephemeral), optional `standalone_port_range` (`{ start, end }` inclusive; `start >= 1`, `end <= 65535`, `start <= end`, at most 16 ports, must not include a non-zero `port`; NixOS `standalonePortRange`), `max_connections`/`max_streams` (>0), `idle_timeout_secs` (default 60), `keepalive_interval_secs` (>0; default `max(1, effective_idle_timeout_secs / 3)` when unset, explicit value overrides), `alpn` (default `nod-node/1`) |
 | `[transport.tls_fallback]` | optional `enabled` (default false), `endpoint` (`https://...`, required when enabled), optional `server_name`, `trust_anchor` (CA file path), `timeout_secs` (>0) |
 | `[state]` | `root` (absolute, default `/var/lib/nod`), optional absolute `private_dir`, `shared_dir` |
 | `[policy]` | `trust_anchors` (unique 64-hex anchors permitted to sign platform policy layers); policy file paths are not node configuration |
@@ -447,6 +447,11 @@ Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
 `expectedCapabilities`, `roles`, `tags`, `availability` (`always-on` default or
 `intermittent`; ADR-090), `dependsOn`, `description`, `build`, `rollout`,
 `healthChecks`, `hooks`, `daemon`, `node`).
+`options.nod.node.transport.iroh.standalonePortRange` (`{ start; end; }`,
+default `null`) mirrors
+`transport.iroh.standalone_port_range` and asserts `start <= end`, at most 16
+inclusive ports and no overlap with a non-zero `port`; unset omits the field
+from the rendered strict `node.toml`.
 The separate fleet module (`nixosModules.fleet`) exposes
 `services.nod.integrations.<name>` with `provider` (a Nix package derivation
 resolved through `lib.getExe`/`meta.mainProgram`, or a string path), `settings`,
@@ -546,17 +551,24 @@ namespace invariants. It installs:
   tickets are public addressing metadata (node id plus addresses/relay URL),
   never private key material or credentials; reports/events/audit/metrics/
   logs still omit them, while explicit serve/closure outputs and `store pull
-  --source` carry them as addressing inputs. Serving runtimes (daemon and
-  standalone CLI artifact/store serving endpoints) bind the configured fixed
-  bind address/port; if that UDP port is already owned (typically by a local
-  `nod-daemon`), binding fails with an actionable configuration error naming
-  the address/port and hinting to use the daemon control/rollout path, stop
-  the conflicting process, or change the node config, with no silent fallback.
-  Outbound-only lazy one-shot CLI client endpoints bind an ephemeral local UDP
-  port (`0`) while preserving bind IP/IP family/relay mode/identity. Firewall:
-  outbound UDP/QUIC to relays/peers, optional inbound UDP for direct paths. The
-  transport opens no inbound TCP listener (the opt-in HTTP cache frontend is
-  separate).
+  --source` carry them as addressing inputs. The daemon owns the configured
+  fixed bind address/port (`Fixed`, never falls back); if that UDP port is
+  already owned (typically by a local `nod-daemon`), binding fails with an
+  actionable configuration error naming the address/port and hinting to use
+  the daemon control/rollout path, stop the conflicting process, configure
+  `standalone_port_range`, or change the node config. Standalone CLI artifact/
+  store serving runtimes bind the first free port in optional
+  `standalone_port_range` ascending (retrying only address-in-use; exhaustion
+  is typed `StandalonePortsExhausted` with bind IP/range/tried ports) and
+  propagate their actual endpoint ticket in-band; without a range they keep
+  the configured fixed port (`port = 0` ephemeral) and fail with the same
+  address-in-use error on conflict. Open the bounded range (at most 16 UDP
+  ports) only to fleet peers over the mesh. Outbound-only lazy one-shot CLI
+  client endpoints bind an ephemeral local UDP port (`0`) while preserving
+  bind IP/IP family/relay mode/identity. Firewall: outbound UDP/QUIC to
+  relays/peers, optional inbound UDP for direct paths, and the bounded
+  standalone range only when configured. The transport opens no inbound TCP
+  listener (the opt-in HTTP cache frontend is separate).
 - TLS fallback (`[transport.tls_fallback]`): outbound mTLS/HTTP2 gateway on
   HTTPS, same node protocol, off by default, client certificate derived from
   node key, trust root CA file or compiled Mozilla roots; never SSH and opens

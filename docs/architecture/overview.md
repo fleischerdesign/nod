@@ -16,9 +16,10 @@
 > revision-convergent rollback (ADR-088/089), availability-aware fleet
 > verification and late intermittent-host convergence (ADR-090, released in
 > 7.1.0), the shared-connection node-protocol accept-loop idle-accounting
-> fix, and the 7.1.1 patch (ephemeral one-shot Iroh client ports, typed
-> serving bind-conflict errors, per-host reachability detail in `nod sync
-> status`, and actionable missing-`git` PATH errors).
+> fix, the 7.1.1 patch (ephemeral one-shot Iroh client ports, typed serving
+> bind-conflict errors, per-host reachability detail in `nod sync status`,
+> and actionable missing-`git` PATH errors), and standalone CLI serving
+> endpoint port ranges with in-band ticket addressing (ADR-093, unreleased).
 
 ## Purpose
 
@@ -173,7 +174,7 @@ Adapters implement the domain ports:
 | Identity/trust | `FileNodeKeyStore`, `FileIdentityStateStore`, `Private*Store` | `<state>/private` with `0600` files |
 | Security state | `PrivateApprovalStore`, `PrivateAuthorityStore`, `PrivatePlatformPolicyStore`, `FileAgentCredentialStore` | private state stores |
 | Transport | `IrohTransport`, `TlsFallbackTransport`, `InProcessTransport`, `UdsTransport` | Iroh QUIC, outbound mTLS/HTTP2 fallback, in-process, Unix socket |
-| Node protocol | `NodeProtocolServer`, `IrohRemoteNodePort`, `NodeProtocolBuildTransport` | transport-neutral handshake/operations/streams/control messages; optional `store-path-v1`, `gitops-permit-v2` and `build-graph-v2` feature-gated messages; bidirectional active-stream accounting keeps shared connections alive for long outbound operations and reaps idle connections; lazy outbound-only Iroh clients bind an ephemeral local port and are gracefully closed by one-shot CLI commands before process exit while serving runtimes keep the configured fixed port and return typed address-in-use config errors on conflict |
+| Node protocol | `NodeProtocolServer`, `IrohRemoteNodePort`, `NodeProtocolBuildTransport` | transport-neutral handshake/operations/streams/control messages; optional `store-path-v1`, `gitops-permit-v2` and `build-graph-v2` feature-gated messages; bidirectional active-stream accounting keeps shared connections alive for long outbound operations and reaps idle connections; lazy outbound-only Iroh clients bind an ephemeral local port and are gracefully closed by one-shot CLI commands before process exit while the daemon keeps the configured fixed port (typed address-in-use config error on conflict, no fallback) and standalone CLI serving runtimes bind the first free port in an optional bounded `standalone_port_range` (or the configured fixed port when unset) with their actual endpoint ticket carried in-band and typed exhaustion errors |
 | Secrets | `PluggableSecretStore` | descriptor-driven detection/check/rekey commands |
 | Topology | `TopologyRendererRegistry` | open format id renderers |
 | Audit | `PrivateAuditStore`, `LocalAuditStore`, `DaemonAuditStore` | signed JSONL chain, head anchor, daemon-first client |
@@ -387,4 +388,4 @@ infrastructure. No vendor or SaaS product logic lives in `domain/` or
 - [Cache comparison and limits](cache-positioning.md)
 - [Verification matrix](../verification-matrix.md)
 - [Store-path benchmark](../performance/store-path-benchmark.md), [Iroh performance baseline](../performance/iroh-baseline.md), [cache benchmark baseline](../performance/cache-benchmark.md) and [distributed build D0 spike](../performance/distributed-build-d0-spike.md)/[D4 benchmark](../performance/distributed-build-benchmark.md)
-- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084, restart-safe activation/stale rollout recovery ADR-085, failed `store.pull` journal retry ADR-086, bounded shutdown/persistent activation/resumed rollout ADR-087, integrations/provider protocol v2 ADR-088, integration rollout workers/revision-convergent rollback ADR-089 and availability-aware verification/late host convergence ADR-090) and [specifications](../spec/)
+- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084, restart-safe activation/stale rollout recovery ADR-085, failed `store.pull` journal retry ADR-086, bounded shutdown/persistent activation/resumed rollout ADR-087, integrations/provider protocol v2 ADR-088, integration rollout workers/revision-convergent rollback ADR-089, availability-aware verification/late host convergence ADR-090, customer-held deployment authorization ADR-091, remote device enrollment ADR-092 and standalone serving endpoint port range/in-band ticket addressing ADR-093) and [specifications](../spec/)

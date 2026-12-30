@@ -427,6 +427,10 @@ Feature: Published closures are served on demand with GC safety and bounded reso
       re-verify roots by digest/counts
     And store_serve publishes explicit roots and returns ServedStoreClosure
       entries plus source_ticket when an endpoint is attached
+    And the returned source_ticket and StoreClosureRef/pull-permit sources use
+      the runtime endpoint's actual bound ticket (including a standalone serving
+      range port), never the configured fixed port, and a configured local
+      inventory peerEndpoint does not shadow/duplicate the runtime ticket
     And CLI store serve and MCP store_serve probe for a running local daemon
       and route publication through candidate capability store.serve, falling
       back to one-shot publication; a direct one-shot store serve publishes

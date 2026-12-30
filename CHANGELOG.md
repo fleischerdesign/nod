@@ -11,6 +11,32 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **Standalone serving endpoint port range (ADR-093)**: new optional
+  `transport.iroh.standalone_port_range` (TOML `{ start, end }`; NixOS
+  `standalonePortRange`) lets short-lived one-shot CLI serving endpoints
+  (artifact/store-path runtime, `nod store`, `nod cache serve`, build/artifact
+  transfer) bind the first free UDP port in a bounded inclusive range
+  (at most 16 ports, `start >= 1`, `end <= 65535`, no overlap with a non-zero
+  `port`) instead of colliding with a running `nod-daemon`'s stable fixed
+  port. The daemon always keeps the configured stable port and never falls
+  back; outbound-only lazy clients keep their ephemeral port. A standalone
+  runtime's actual bound endpoint ticket is authoritative and propagated
+  in-band through artifact/store local tickets, source tickets and pull-permit
+  sources; the endpoint uses the same identity/ALPN/trust/grant/auth model and
+  only the bounded range UDP ports need to be opened to fleet peers over the
+  mesh (open them only over the trusted mesh; e.g. 4101–4109 for a 4100
+  daemon port). Binding retries only on address-in-use (non-conflict errors
+  fail fast), binds dual-stack families atomically per candidate, leaves no
+  socket/task leaks, and returns typed `StandalonePortsExhausted` with bind
+  address, range and tried ports when every candidate is occupied. All
+  standalone serving paths share one endpoint/helper per runtime with union
+  ALPNs; default config omits the field and preserves the previous fixed-port
+  behavior (typed actionable `AddressInUse`, no fallback). Because
+  `NodeConfig` and the Nix/TOML boundaries are strict, upgrade coordinator and
+  host binaries before enabling the new field in flake/module config. Schema
+  snapshot updated for the additive field; earlier-wave local-node store
+  sources no longer let configured `peerEndpoint` shadow the actual runtime
+  ticket.
 - **One-shot CLI Iroh client graceful shutdown**: one-shot CLI commands that
   open the lazily bound outbound client Iroh endpoint now close it explicitly
   through `Endpoint::close` before process exit, draining iroh connections and
