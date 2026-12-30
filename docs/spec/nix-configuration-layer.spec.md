@@ -3,8 +3,15 @@
 > **Status:** Proposed — planning only; no implementation claimed. Nix behaviour
 > described here is not yet live-tested, except where measurements are cited.
 > **Date:** 2026-12-30
+> **Update:** The writing model in this specification (in-place edits to
+> existing Nix files) is superseded by
+> [ADR-095](../adr/095-intent-compiled-configuration-overlays.md), which
+> replaces it with intent-compiled configuration overlays and evaluation proof.
+> The check/explain analysis, evidence from nine repositories and worked cases
+> remain planning input for ADR-095 and the revised design.
 > **Related:** [ADR-094](../adr/094-intent-based-configuration-layer.md)
-> (proposed),
+> (proposed; writing model superseded),
+> [ADR-095](../adr/095-intent-compiled-configuration-overlays.md) (proposed),
 > [product plan](../architecture/product-plan.md),
 > [user journeys](../architecture/user-journeys.md),
 > [Nix augmentation planning](../architecture/nix-augmentation.md),

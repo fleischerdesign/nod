@@ -69,8 +69,8 @@ Enterprise needs shape the architecture now and the feature list later.
 | P1 | Device onboarding | Write an image to USB/SD, boot, and the device appears in the dashboard |
 | P2 | Container to fleet | Provide a container image and a few settings; nod generates the complete system |
 | P3 | Device templates | Kiosk, digital signage, IoT gateway, small office server |
-| P4 | Forms for Nix | The UI commits changes to the user's own Git repository; it builds without nod, so there is no lock-in |
-| P4a | Nix configuration layer | Check any configuration change before it is applied, and make simple changes without writing Nix code |
+| P4 | Forms for Nix | The UI turns typed intent into generated Nix overlays with proof, committed to the user's own Git repository; the base repository stays the source of truth and builds without nod, so there is no lock-in |
+| P4a | Nix configuration layer | Check any configuration change before it is applied, and express configuration as typed intent compiled to proven Nix overlays without writing Nix code |
 | P5 | Assisted operations | An agent proposes a rollout, nod shows the plan, a human approves |
 | P6 | Evidence report | Which device ran which version, when, and who approved it |
 
@@ -84,15 +84,25 @@ ports and volumes. nod resolves the image to a digest, generates a system from a
 device profile and shows the plan before anything changes.
 
 **Forms that write Nix (P4).** The user's Git repository stays the source of
-truth. nod edits the existing files in place and shows the diff first.
+truth. nod compiles typed intent into generated Nix overlay modules committed
+to the user's repository, with a preview and evaluation proof before writing;
+existing base files are not edited in place. The repository still builds
+without nod, so there is no lock-in.
 
 **Nix configuration layer (P4a).** The common basis for forms, commands and
 agents. First it checks changes, whoever wrote them: which systems are affected
-and what differs. Then it makes simple changes itself, at the place where they
-belong. In nine examined repositories at most 40 % of past commits were simple
-enough for that. Design, evidence and edge cases:
-[specification](../spec/nix-configuration-layer.spec.md) and
-[ADR-094](../adr/094-intent-based-configuration-layer.md), both proposed.
+and what differs. Then it compiles typed intent for scoped systems into
+generated overlay modules, prefers the repository's own options, and proves the
+value and isolation by evaluation before committing or applying. The base
+repository remains a read-only library; export/freeze produces ordinary
+standalone Nix. In nine examined repositories at most 40 % of past commits were
+simple enough for in-place editing, which is why the writing model is
+intent-compiled overlays rather than editing existing files. Design, evidence
+and edge cases:
+[specification](../spec/nix-configuration-layer.spec.md),
+[ADR-095](../adr/095-intent-compiled-configuration-overlays.md) and, for the
+check/evidence direction, [ADR-094](../adr/094-intent-based-configuration-layer.md),
+all proposed.
 
 **Assisted operations (P5).** Example: "Install version 2.3 on all kiosks,
 starting with five." The agent uses the existing typed operations and produces a
