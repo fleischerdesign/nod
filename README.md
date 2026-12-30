@@ -19,7 +19,7 @@ nix profile install github:fleischerdesign/nod#default
 nix build github:fleischerdesign/nod#default
 ```
 
-Releases are tagged `v7.x`; `v7.1.0` is the current release and `v4.0.0` is the first public tagged release (see [CHANGELOG.md](CHANGELOG.md)). 7.1.0 adds availability-aware GitOps fleet verification with late intermittent-host catch-up (ADR-090) and fixes long remote operations on shared bidirectional connections; 7.0.0 was the breaking integration release: `services.nod.integrations` replaces `services.nod.providers`, `.nod.toml`/flake `nod` output use `integrations`, provider protocol v2 replaces `capabilities` with `kinds`, and integration state/locks/plans are keyed by integration name with legacy state migration (ADR-088/089). From a checkout, `nix build .#default` builds `result/bin/nod` and `nix develop` enters the development shell with the verification toolchain.
+Releases are tagged `v7.x`; `v7.1.1` is the current release and `v4.0.0` is the first public tagged release (see [CHANGELOG.md](CHANGELOG.md)). 7.1.1 fixes one-shot CLI remote operations by binding lazy outbound Iroh clients to an ephemeral port, clarifies serving-runtime bind conflicts with a typed error, adds per-host reachability detail to `nod sync status --drift`, and reports a missing `git` executable as an actionable configuration error; 7.1.0 added availability-aware GitOps fleet verification with late intermittent-host catch-up (ADR-090) and fixed long remote operations on shared bidirectional connections; 7.0.0 was the breaking integration release: `services.nod.integrations` replaces `services.nod.providers`, `.nod.toml`/flake `nod` output use `integrations`, provider protocol v2 replaces `capabilities` with `kinds`, and integration state/locks/plans are keyed by integration name with legacy state migration (ADR-088/089). From a checkout, `nix build .#default` builds `result/bin/nod` and `nix develop` enters the development shell with the verification toolchain.
 
 Provider packages are separate flake package outputs: `nod-provider-http`, `nod-provider-cloudflare`, `nod-provider-authentik` and `nod-provider-example` (for example, `nix build github:fleischerdesign/nod#nod-provider-http`). No binary cache, hosted service or cloud account is required.
 
@@ -168,10 +168,23 @@ nix flake check
 
 `nix build .#default` builds the release `nod` binary with `doCheck = false`
 (the full test suite runs through `cargo test --no-fail-fast --offline`; the
-package avoids recompiling every test binary in the Nix sandbox). At the 7.1.0
-release commit (2026-12-30, product code matching `d385dfb`, versions/docs
-changed) the full gate recorded 1807 passed, 0 failed, 14 ignored (5 ignored
+package avoids recompiling every test binary in the Nix sandbox). At the 7.1.1
+release commit (2026-12-30, product code matching `c3ce693`, versions/docs
+changed) the full gate recorded 1818 passed, 0 failed, 14 ignored (5 ignored
 release benchmarks pass separately); `nix build .#default --no-link
+--print-out-paths` produced `...-nod-7.1.1` (`bin/nod --version` reports
+`nod 7.1.1`) and `.#checks.x86_64-linux.module-eval` passed. The 13 VM checks
+and the `providers` check were not rerun at the 7.1.1 release commit, and a
+single-process `nix flake check` was not run on `mob-nb-01` (it exceeds the
+host's memory limits), so no full flake-check pass is claimed for 7.1.1. The
+7.1.1 patch binds lazy outbound Iroh client endpoints to an ephemeral port so
+one-shot CLI remote operations (`nod sync status --all --drift`) no longer
+collide with a local daemon's fixed serving port; serving runtimes still bind
+the configured fixed port and now fail with an actionable typed address-in-use
+error; `nod sync status` surfaces per-host reachability detail; and a missing
+`git` executable maps to an actionable configuration error. The 7.1.0 release
+commit (2026-12-30, product code matching `d385dfb`, versions/docs changed)
+recorded 1807 passed, 0 failed, 14 ignored; `nix build .#default --no-link
 --print-out-paths` produced `...-nod-7.1.0` (`bin/nod --version` reports
 `nod 7.1.0`) and `.#checks.x86_64-linux.module-eval` passed. The 13 VM checks
 and the `providers` check were not rerun at the 7.1.0 release commit, and a
@@ -282,7 +295,7 @@ Hexagonal architecture in workspace crates:
 
 ## Documentation
 
-- [Changelog](CHANGELOG.md) — release history and migration notes (including the 6.0.0 store-path breaking changes, 6.0.1/6.0.2/6.0.3/6.0.4 fixes, the 7.0.0 integration/provider protocol v2 breaking changes and the 7.1.0 availability-aware verification/transport fixes)
+- [Changelog](CHANGELOG.md) — release history and migration notes (including the 6.0.0 store-path breaking changes, 6.0.1/6.0.2/6.0.3/6.0.4 fixes, the 7.0.0 integration/provider protocol v2 breaking changes, the 7.1.0 availability-aware verification/transport fixes and the 7.1.1 CLI/port/diagnostics fixes)
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
 - [Nix augmentation architecture and planning](docs/architecture/nix-augmentation.md) — proposed planning only (not implemented): vision and proposed direction specs

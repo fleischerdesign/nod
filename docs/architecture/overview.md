@@ -15,8 +15,10 @@
 > protocol v2 surface with rollout-coupled concurrent integration workers and
 > revision-convergent rollback (ADR-088/089), availability-aware fleet
 > verification and late intermittent-host convergence (ADR-090, released in
-> 7.1.0), and the shared-connection node-protocol accept-loop idle-accounting
-> fix.
+> 7.1.0), the shared-connection node-protocol accept-loop idle-accounting
+> fix, and the 7.1.1 patch (ephemeral one-shot Iroh client ports, typed
+> serving bind-conflict errors, per-host reachability detail in `nod sync
+> status`, and actionable missing-`git` PATH errors).
 
 ## Purpose
 
@@ -129,7 +131,8 @@ Test support:   crates/nod-testkit (transport conformance, loopback TLS gateway,
   rollout persistence/resume (`rollout.rs`), stale terminal-failure
   supersession and resumed host reconciliation/fresh verification (ADR-087),
   availability-aware verification and late intermittent-host catch-up with
-  shared host discovery/overrides (`host_discovery.rs`, ADR-090),
+  shared host discovery/overrides (`host_discovery.rs`, ADR-090), sync
+  status reachability detail (`SyncHostStatus.detail`),
   pull permits/target worker (`pull.rs`) with replay after journal recovery,
   integration reconciliation and rollout-coupled concurrent workers with
   name-keyed identity, desired validation, revision history/rollback and
@@ -170,7 +173,7 @@ Adapters implement the domain ports:
 | Identity/trust | `FileNodeKeyStore`, `FileIdentityStateStore`, `Private*Store` | `<state>/private` with `0600` files |
 | Security state | `PrivateApprovalStore`, `PrivateAuthorityStore`, `PrivatePlatformPolicyStore`, `FileAgentCredentialStore` | private state stores |
 | Transport | `IrohTransport`, `TlsFallbackTransport`, `InProcessTransport`, `UdsTransport` | Iroh QUIC, outbound mTLS/HTTP2 fallback, in-process, Unix socket |
-| Node protocol | `NodeProtocolServer`, `IrohRemoteNodePort`, `NodeProtocolBuildTransport` | transport-neutral handshake/operations/streams/control messages; optional `store-path-v1`, `gitops-permit-v2` and `build-graph-v2` feature-gated messages; bidirectional active-stream accounting keeps shared connections alive for long outbound operations and reaps idle connections |
+| Node protocol | `NodeProtocolServer`, `IrohRemoteNodePort`, `NodeProtocolBuildTransport` | transport-neutral handshake/operations/streams/control messages; optional `store-path-v1`, `gitops-permit-v2` and `build-graph-v2` feature-gated messages; bidirectional active-stream accounting keeps shared connections alive for long outbound operations and reaps idle connections; lazy outbound-only Iroh clients bind an ephemeral local port while serving runtimes keep the configured fixed port and return typed address-in-use config errors on conflict |
 | Secrets | `PluggableSecretStore` | descriptor-driven detection/check/rekey commands |
 | Topology | `TopologyRendererRegistry` | open format id renderers |
 | Audit | `PrivateAuditStore`, `LocalAuditStore`, `DaemonAuditStore` | signed JSONL chain, head anchor, daemon-first client |

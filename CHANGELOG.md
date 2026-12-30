@@ -1,15 +1,25 @@
 # Changelog
 
 All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
-`v7.1.0` is the current release and `v4.0.0` is the first public tagged release.
+`v7.1.1` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (7.1.0):** 60 catalog operations, 59 MCP
-> tools, 30 read-only tools, 18 streaming operations (unchanged from 7.0.0;
+> **Current machine surface (7.1.1):** 60 catalog operations, 59 MCP
+> tools, 30 read-only tools, 18 streaming operations (unchanged from 7.1.0/7.0.0;
 > 7.0.0 replaced the 6.0.4 surface of 58 catalog operations, 57 MCP tools,
 > 29 read-only tools and 17 streaming operations). Counts cited in older
 > release sections below are historical for those releases.
 
-## Unreleased
+## 7.1.1 — 2026-12-30
+
+Patch release fixing operator CLI and diagnostics issues: one-shot CLI Iroh
+client endpoints now use an ephemeral port instead of colliding with a local
+daemon's fixed serving port, serving-runtime port conflicts fail with an
+actionable typed error, `nod sync status` surfaces per-host reachability
+detail, and a missing `git` executable maps to a clear configuration error.
+No configuration schema change. Detailed behavior notes: serving CLI runtimes
+still cannot share a fixed port with a running daemon and now fail with the
+typed address-in-use error (no silent fallback); existing configs and schema
+snapshots outside the additive `detail` field remain compatible.
 
 - **One-shot CLI Iroh client port fix**: outbound-only lazy Iroh client
   endpoints (`IrohRemoteNodePort::new`) now bind an ephemeral local UDP port
@@ -36,6 +46,31 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   found on PATH and to install it or add it to PATH, instead of exposing a raw
   internal error. (The NixOS module PATH addition for `git` is prepared
   separately in the nixfiles repository.)
+
+### Verification
+
+Verified at the 7.1.1 release commit (2026-12-30) on Linux x86_64 (`mob-nb-01`);
+the release commit changes package versions and release documentation after
+the transport/sync-status/git diagnostics fixes:
+
+- `nix develop --offline --command cargo fmt --all -- --check` — passed.
+- `nix develop --offline --command cargo clippy --offline --workspace --all-targets -- -D warnings` — passed.
+- Full workspace tests isolated in a mount namespace masking `/etc/nod` and
+  `/var/lib/nod` with capabilities dropped
+  (`CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=4 cargo test --workspace --offline --no-fail-fast`)
+  — **1818 passed, 0 failed, 14 ignored**.
+- `cargo test --offline --test schema_snapshots` — 2 passed against committed
+  files with no diff (main and protocol suites).
+- `git diff --check` — passed.
+- `nix build --offline --no-link --print-out-paths .#default` — produced
+  `...-nod-7.1.1`; `bin/nod --version` reports `nod 7.1.1`.
+- `nix build --offline .#checks.x86_64-linux.module-eval` — passed at the
+  7.1.1 release commit. The 13 offline NixOS VM checks and the `providers`
+  check were not rerun at the release commit; a single-process `nix flake check`
+  was not run on `mob-nb-01` because it exceeds the host's memory limits, so
+  no full single-process `nix flake check` pass is claimed for 7.1.1.
+
+Logs: `/tmp/opencode/release-7.1.1-{fmt,clippy,workspace-tests,schema-snapshots,diff-check,nix-build-default,module-eval}.log`.
 
 ## 7.1.0 — 2026-12-30
 

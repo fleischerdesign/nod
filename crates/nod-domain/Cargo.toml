@@ -1,6 +1,6 @@
 [package]
 name = "nod-domain"
-version = "7.1.0"
+version = "7.1.1"
 edition = "2021"
 description = "nod domain core: pure entities, value objects and port traits"
 license = "MIT OR Apache-2.0"

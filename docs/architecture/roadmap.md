@@ -11,20 +11,23 @@
 > health/rollout reconciliation (ADR-087), and the Integration + Provider
 > protocol v2 surface with rollout-coupled concurrent integration workers and
 > revision-convergent rollback (ADR-088/089), availability-aware fleet
-> verification with late intermittent-host catch-up (ADR-090), and the
-> shared-connection node-protocol idle-accounting transport fix, with
-> documentation synchronized on `develop` and 7.1.0 release notes in
-> `CHANGELOG.md`. Historical SSH/agentless entries in older ADRs/specs are
+> verification with late intermittent-host catch-up (ADR-090), the
+> shared-connection node-protocol idle-accounting transport fix, and the
+> 7.1.1 one-shot Iroh client port/sync-status detail/git-PATH diagnostics
+> fixes, with documentation synchronized on `develop` and 7.1.1 release notes
+> in `CHANGELOG.md`. Historical SSH/agentless entries in older ADRs/specs are
 > annotated as superseded.
 >
-> **Next:** `nod` 7.1.0 is released (2026-12-30), adding availability-aware
-> fleet verification and late intermittent-host convergence (ADR-090) plus
-> the transport fix for long remote operations on shared connections, after
-> the 7.1.0 release-commit gate (see `docs/verification-matrix.md`). Nixfiles
-> migration to `services.nod.integrations` with single-writer Authentik and
-> `nod.availability = "intermittent"` for client hosts is prepared in the
-> consumer repository with this release; next features (F5→F9) remain planned
-> and not started. Nothing beyond the completed capabilities below is claimed.
+> **Next:** `nod` 7.1.1 is released (2026-12-30), fixing one-shot CLI remote
+> operations by binding lazy Iroh clients to an ephemeral port, clarifying
+> serving-runtime bind conflicts with a typed error, surfacing per-host
+> reachability detail in `nod sync status`, and reporting a missing `git`
+> executable as an actionable configuration error, after the 7.1.1
+> release-commit gate (see `docs/verification-matrix.md`). Nixfiles pins
+> 7.1.1 and puts `git` on the system profile; `services.nod.integrations`
+> with single-writer Authentik and `nod.availability = "intermittent"` for
+> client hosts remain in place; next features (F5→F9) remain planned and not
+> started. Nothing beyond the completed capabilities below is claimed.
 
 ## Implemented capabilities
 
@@ -253,6 +256,12 @@
   on `ConnectionPort` across Iroh/UDS/in-process/TLS), keeping the server
   accept loop alive for long outbound operations such as `store.pull` on
   shared connections while still reaping and closing idle connections.
+  Lazy outbound-only Iroh client endpoints (one-shot CLI remote operations
+  such as `nod sync status --all --drift`) bind an ephemeral local UDP port
+  (preserving configured bind IP, address family, relay mode, discovery and
+  node identity) instead of the configured fixed listener port; serving
+  runtimes keep the fixed port so advertised endpoints stay reachable and
+  report a typed address-in-use error on conflict with no silent fallback.
 - Iroh QUIC transport (`nod-iroh:v1` tickets, NodeId identity, configured/
   self-hosted relays with TLS roots and failover, direct loopback/LAN,
   connection/stream limits, reconnect, relay outage events), optional outbound
@@ -370,13 +379,15 @@
   rollout/build-through/fleet flows, policy/approvals/agent auth/audit and
   no-SSH package checks. The optional >8 GiB `vm-store-path-heavy` check is
   under `legacyPackages.<system>` and excluded from the default gate.
-  Last recorded full gate at the 7.1.0 release commit (2026-12-30):
-  1807 passed, 0 failed, 14 ignored; `module-eval` passed at the release
+  Last recorded full gate at the 7.1.1 release commit (2026-12-30):
+  1818 passed, 0 failed, 14 ignored; `module-eval` passed at the release
   commit, while the 13 VM checks and `providers` were not rerun there and
-  single-process `nix flake check` is not claimed. The earlier 7.0.0 release
-  gate (2026-12-29) recorded 1774 passed, 0 failed, 14 ignored with all 15
-  flake checks built and passed individually at `7a1114c` (`module-eval` and
-  `providers` rebuilt at the 7.0.0 release commit); the 6.0.4 release gate
+  single-process `nix flake check` is not claimed. The earlier 7.1.0 release
+  gate (2026-12-30) recorded 1807 passed, 0 failed, 14 ignored; the 7.0.0
+  release gate (2026-12-29) recorded 1774 passed, 0 failed, 14 ignored with
+  all 15 flake checks built and passed individually at `7a1114c`
+  (`module-eval` and `providers` rebuilt at the 7.0.0 release commit); the
+  6.0.4 release gate
   (1682 passed, 0 failed, 14 ignored), 6.0.3 release gate
   (1673 passed, 0 failed, 14 ignored), 6.0.2 release gate
   (1667 passed, 0 failed, 14 ignored), 6.0.1 release gate (1644 passed, 0
@@ -407,13 +418,19 @@
   self-hosted cache operations guides, cache positioning/limits, GitOps 2.0
   and distributed build release notes plus 6.0.0 store-path migration,
   6.0.1/6.0.2/6.0.3/6.0.4 fix notes, 7.0.0 integration/provider protocol v2
-  migration notes and 7.1.0 availability/verification and transport-fix notes
-  in `CHANGELOG.md`, updated README/architecture/agent guide and verification
-  matrix.
+  migration notes, 7.1.0 availability/verification and transport-fix notes
+  and 7.1.1 client-port/sync-detail/git-PATH notes in `CHANGELOG.md`, updated
+  README/architecture/agent guide and verification matrix.
 
 ## Deferred / future roadmap
 
-- **Current release status**: `nod` 7.1.0 (2026-12-30) adds availability-aware
+- **Current release status**: `nod` 7.1.1 (2026-12-30) fixes one-shot CLI
+  Iroh client port isolation (ephemeral outbound client port, typed
+  address-in-use error for serving runtimes, no silent fallback),
+  `SyncHostStatus.detail` reachability visibility in `nod sync status`, and
+  actionable missing-`git` PATH errors, with no configuration schema change
+  and the machine surface unchanged (60 catalog operations, 59 MCP tools, 30
+  read-only, 18 streaming). It includes the 7.1.0 release: availability-aware
   fleet verification and late intermittent-host convergence (ADR-090: per-host
   `always-on`/`intermittent`, absence excused for intermittent hosts but
   observed defects never excused, `gone_after_secs` waived only for status and
