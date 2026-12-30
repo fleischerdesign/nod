@@ -69,7 +69,8 @@ Enterprise needs shape the architecture now and the feature list later.
 | P1 | Device onboarding | Write an image to USB/SD, boot, and the device appears in the dashboard |
 | P2 | Container to fleet | Provide a container image and a few settings; nod generates the complete system |
 | P3 | Device templates | Kiosk, digital signage, IoT gateway, small office server |
-| P4 | Forms that write Nix | The UI commits readable Nix to the user's own Git repository, so there is no lock-in |
+| P4 | Forms for Nix | The UI commits changes to the user's own Git repository; it builds without nod, so there is no lock-in |
+| P4a | Nix configuration layer | Use what Nix offers without writing Nix code; the basis for forms, commands and agents |
 | P5 | Assisted operations | An agent proposes a rollout, nod shows the plan, a human approves |
 | P6 | Evidence report | Which device ran which version, when, and who approved it |
 
@@ -83,9 +84,13 @@ ports and volumes. nod resolves the image to a digest, generates a system from a
 device profile and shows the plan before anything changes.
 
 **Forms that write Nix (P4).** The user's Git repository stays the source of
-truth. Generated files are readable and formatted. Hand edits must survive the
-next form change; if a form cannot represent an edit, it says so instead of
-overwriting it.
+truth. nod writes only to its own directory, and handwritten configuration wins.
+
+**Nix configuration layer (P4a).** The common basis for forms, commands and
+agents. It treats every typed value in Nix alike, not only packages. Design and
+edge cases:
+[specification](../spec/nix-configuration-layer.spec.md) and
+[ADR-094](../adr/094-intent-based-configuration-layer.md), both proposed.
 
 **Assisted operations (P5).** Example: "Install version 2.3 on all kiosks,
 starting with five." The agent uses the existing typed operations and produces a
@@ -157,6 +162,8 @@ All are **Proposed — planning only; no implementation claimed** (2026-12-30):
    not hold in 7.1.1 and is a precondition for hosting customer fleets.
 3. [Device images and profiles](../spec/device-images-and-profiles.spec.md) —
    self-installing images and container-based device systems.
+4. [Nix configuration layer](../spec/nix-configuration-layer.spec.md) — change
+   any typed part of a Nix configuration without writing code.
 
 Design decisions for the first two are drafted in
 [ADR-091](../adr/091-customer-held-deployment-authorization.md) and
@@ -223,6 +230,10 @@ it is needed and limits the damage of a mistake.
 User conversations and public presentation run alongside M1–M3 rather than
 after M5. Trust, field reliability and feedback take calendar time that faster
 implementation does not shorten.
+
+The [Nix configuration layer](../spec/nix-configuration-layer.spec.md) is a
+separate track. Its spike and read-only *explain* slice need nothing from M1–M3.
+Its later slices replace demo-specific forms where they are ready in time.
 
 A feature outside this sequence starts only if the maintainers need it in their
 own operations, two prospective users raise the problem independently, or a

@@ -558,6 +558,8 @@ against 7.1.1 and the split between this repository and the hosted service:
 - [Customer-held deployment authority](../spec/customer-held-deployment-authority.spec.md)
   ([ADR-091](../adr/091-customer-held-deployment-authorization.md), proposed)
 - [Device images and profiles](../spec/device-images-and-profiles.spec.md)
+- [Nix configuration layer](../spec/nix-configuration-layer.spec.md)
+  ([ADR-094](../adr/094-intent-based-configuration-layer.md), proposed)
 
 ### Proposed Nix-augmentation directions (planning only, not committed)
 
