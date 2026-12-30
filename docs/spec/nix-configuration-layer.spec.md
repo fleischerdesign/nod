@@ -87,7 +87,7 @@ Each row is a surface or a type within one. New surfaces are added as
 descriptors with an adapter. The core knows none of these examples.
 
 A surface qualifies if it can list its paths, describe their types, report
-effective values and origins, and accept definitions through the loader or an
+effective values and origins, and accept definitions as a module or through an
 existing write path. A surface that lacks one of these is read-only.
 
 ## How a user interacts
@@ -167,25 +167,41 @@ configuration. Otherwise the preview says that it does not know.
 
 ```text
 nod/
-  default.nix            static loader, versioned, no dependency on nod
-  systems/<name>.json    intents for one system
-  users/<name>.json      intents for one user environment
-  groups/<name>.json     intents shared by several systems
-  project.json           project-wide intents
+  systems/<name>.nix     values for one system
+  users/<name>.nix       values for one user environment
+  groups/<name>.nix      values shared by several systems
 ```
 
 - The location is configurable. nod refuses to use an existing directory that
   does not carry its marker.
-- Every document has a schema version and a stable order with one entry per
-  line block, so Git diffs and merges stay readable.
-- A system lists its groups explicitly. Selecting files by tag or role would make
+- A new file has a short header that says nod manages it and that hand edits are
+  allowed. New entries have a stable order and one line each where possible, so
+  Git diffs and merges stay readable.
+- Flake inputs live in `flake.nix`, which nod does not own. Changing them is
+  always a proposed patch.
+- A system file imports its groups explicitly. Selecting files by tag or role would make
   imports depend on the configuration they produce.
 - Notes about why a value was set are optional. Author and time come from Git.
 
-The import names the system explicitly, for example:
+The user adds one import per system:
 
 ```nix
-imports = [ (import ./nod { system = "server"; }) ];
+imports = [ ./nod/systems/server.nix ];
+```
+
+The managed file is ordinary Nix:
+
+```nix
+# Managed by nod. Hand edits are fine; nod keeps them.
+{ pkgs, ... }:
+{
+  imports = [ ../groups/office.nix ];
+
+  environment.systemPackages = [ pkgs.htop ];
+  networking.firewall.allowedTCPPorts = [ 443 ];
+  services.postgresql.enable = true;
+  services.postgresql.package = pkgs.postgresql_17;
+}
 ```
 
 Setup shows this line and where it probably belongs. It verifies through
@@ -198,44 +214,49 @@ evaluation that the import works, so any host generator is supported.
   declaration origin, visibility, read-only flag.
 - **`ObservedValue`**: effective value or a typed reason why it is not
   representable, plus definition origins.
-- **`Intent`**, **`IntentDocument`**: as stored.
+- **`Intent`**: the typed statement, derived from a proposal or a managed file.
+- **`ManagedDocument`**: a parsed managed file, its editable entries and the parts
+  nod must leave alone.
 - **`ChangeProposal`**: intents to add or withdraw, base revision, evaluated
   effects, conflicts, digest.
 - **Ports:** read a surface, evaluate a proposal without changing the working
-  tree, and store documents atomically.
+  tree, and edit managed files without
+  losing formatting.
 
 Paths are lists of segments, because names such as `example.com` contain dots.
 The CLI accepts Nix quoting.
 
 ### Values and references
 
-Plain values are strings, numbers, booleans, null, lists and attribute sets.
-Everything else uses an explicit tagged reference that the loader resolves:
+Values are strings, numbers, booleans, null, lists and attribute sets, plus
+direct references:
 
-| Reference | Purpose |
+| Reference | Written as |
 |---|---|
-| package | attribute path in the system's package set |
-| input package or module | output of a named flake input |
-| file | file inside the repository |
-| secret | named secret of a configured backend |
+| package | `pkgs.<name>` |
+| package or module of an input | path below an available `inputs` argument |
+| file | relative path inside the repository |
+| secret | the path option provided by the configured secret backend |
 
-Unknown tags are refused. A string is never interpreted as Nix code.
+Whether `inputs` is available depends on the user's flake; nod checks this
+instead of assuming it. Text from a user is always written as an escaped string
+and never as Nix code.
 
 ### Merge rules
 
 | Case | Rule |
 |---|---|
-| Single value | stronger than module defaults, weaker than a handwritten value |
-| Collection, `include` | joins existing elements with ordinary strength |
-| Collection, `set` | replaces defaults; loses to a handwritten collection |
-| Attribute set | strength applies to each leaf, never to the whole set |
+| Single value on a system | ordinary definition; overrides module defaults |
+| Same value already handwritten | detected before writing; nothing is written |
+| Handwritten value added later | Nix reports a conflict with both files; nod offers to withdraw its entry |
+| Element of a collection | ordinary definition; joins existing elements |
+| Replacing a whole collection | only if nod is the sole source or the user explicitly forces it |
+| Single value in a group | weaker than the system's own value |
 | Two groups set different values | conflict; the system must decide |
-| System and group set the same path | system wins |
 
-The exact priority numbers are an outcome of the spike. A single strength for all
-types does not work: a weak definition of a list is dropped when a stronger one
-exists instead of being merged, and an ordinary one can displace a default list.
-The effect check has to detect both.
+An ordinary list definition can displace a default list that a module declared
+with weak strength. The effect check must detect this. The strength used for
+groups is an outcome of the spike.
 
 ### Effect check
 
@@ -302,7 +323,8 @@ error, it says so and shows the original.
 | Situation | Behaviour |
 |---|---|
 | New files are not tracked by Git | flakes do not see them; nod registers its files with Git before evaluating |
-| User edits the JSON by hand | accepted if the schema is valid; otherwise writing is refused, nothing is overwritten |
+| User edits a managed file by hand | kept; parts outside the supported subset are left alone, and writing is refused if nod cannot do so safely |
+| Managed file has a syntax error | location is shown; nod does not write until it is fixed |
 | Import is missing or removed | detected by evaluation; nothing is reported as effective |
 | Program was added by hand | `remove` shows the location and offers a patch |
 | Service removed | its data remains; the preview says so |
@@ -313,7 +335,7 @@ error, it says so and shows the original.
 | Package is unfree, insecure or unavailable for the platform | reason and choices; never enabled silently |
 | Package set is created outside the system options | related settings may have no effect; the effect check reports it |
 | Option accepts a function or arbitrary code | read-only in nod |
-| Host is renamed or deleted | orphaned document is reported, never removed silently |
+| Host is renamed or deleted | orphaned file is reported, never removed silently |
 | Configuration repository is remote or read-only | typed refusal, or a review proposal where configured |
 | Two people change the same system | separate entries merge in Git; the same entry is a normal conflict |
 | Activation fails and the machine rolls back | configuration still contains the change, so nod marks it as failed and offers to withdraw it before the next rollout |
@@ -334,7 +356,8 @@ module framework, Home Manager, and a multi-host flake framework.
 | Are type, description, value and definition origin available for own modules? | yes, or documented gaps |
 | How long do catalogue, value query and preview take? | measured cold and warm on a large configuration |
 | Can a proposal be evaluated without touching the working tree? | yes, including unregistered files |
-| Does the loader work without nod and across supported Nix flavours? | yes |
+| Do edits by nod preserve comments, order and formatting? | yes, tested by round trips on real files |
+| Do managed files evaluate identically across supported Nix flavours? | yes |
 | Which share of options in real use fits the value model? | measured, not estimated |
 
 The ADR is accepted, changed or rejected on this basis.
@@ -365,7 +388,9 @@ Descriptor contract, conformance tests and a small first set of blocks.
 
 - Is evaluation fast enough to feel interactive? If not, which parts can be
   answered from cached data without being wrong?
-- Is JSON the right storage, or do users insist on seeing Nix in the directory?
+- Is the subset large enough for daily use and small enough to edit reliably?
+- `rnix` is the parser candidate: maintained in the NixOS organisation, latest
+  release 0.15.1 in October 2026. Its behaviour for this use is untested.
 - How far should `add` go for words that match only a building block that is not
   installed?
 - Should `nod undo` also offer to return the running system, since configuration

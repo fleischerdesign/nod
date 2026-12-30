@@ -52,22 +52,36 @@ user connects it once per system with one import. For a value defined elsewhere,
 nod shows the location and may propose a patch; applying it is a separate,
 explicit act by the user.
 
-### 4. Intents are stored as data with a small loader
+### 4. Intents are stored as plain Nix modules
 
-The directory contains versioned JSON documents and one static Nix loader that
-turns them into ordinary module definitions. The loader is copied into the
-repository and does not depend on nod, so the configuration builds with plain
-Nix and keeps working if nod is removed.
+Each file in the directory is an ordinary module limited to a small, documented
+subset of Nix: assignments of literal values, lists, attribute sets and direct
+references such as `pkgs.hello`. There is no loader, no second format and no
+dependency on nod. The repository builds with plain Nix, and deleting nod
+changes nothing.
 
-JSON is the single source. nod can always show the equivalent Nix, and an eject
-operation replaces the data with a normal handwritten module.
+nod reads these files with an existing lossless Nix parser and changes only the
+affected assignment, so comments and order survive. Hand edits are welcome. If a
+file contains something outside the subset, nod leaves that part untouched and
+treats it as handwritten. If it cannot do so safely, it refuses to write.
 
-### 5. Handwritten configuration wins
+The intent model exists in memory and at the machine interface. It is not a
+separate file.
 
-Definitions from nod are stronger than defaults provided by modules and weaker
-than ordinary handwritten definitions. Among nod's own scopes, the more specific
-one wins: system over group over building block. Overriding a handwritten value
-requires an explicit, visible marker on that intent.
+### 5. Handwritten configuration has the last word
+
+nod writes ordinary definitions by default. They override defaults from modules
+and join lists and attribute sets in the way every Nix user expects. If a
+handwritten definition already sets the same single value, nod detects this
+before writing and shows the location instead of creating a conflict.
+
+If someone later adds a handwritten value for something nod manages, Nix reports
+a conflict that names both files. This is deliberate: a visible conflict is
+better than a value that is silently ignored. nod offers to withdraw its own.
+
+Group files use a weaker strength for single values, so that a system can
+deviate from its group. A forced override is possible only as an explicit,
+visible choice.
 
 ### 6. Success means effective
 
@@ -82,7 +96,7 @@ on the assumption that a definition took effect.
 The layer covers typed values. Logic such as functions, overlays, new
 derivations and conditions stays in Nix code. nod can *use* such code when it is
 exposed through options or outputs, and set its parameters. nod introduces no
-expression language, no templating and no conditions in intent data.
+expression language and writes no conditions or templates.
 
 ### 8. Building blocks are ordinary modules
 
@@ -106,8 +120,10 @@ applying it to a machine are separate steps with separate authorization.
   in a separate place rather than next to related handwritten code.
 - Evaluation is required for almost every operation, so speed and caching decide
   whether the feature feels good.
-- Intent files are less pleasant to read than Nix. The equivalent Nix view must
-  therefore be easy to reach.
+- Users see and learn real Nix, and can move a line into their own files at any
+  time.
+- nod depends on a Nix parser and must stay correct as the language evolves.
+- Because hand edits are allowed, nod must handle files that others changed.
 - An option removed upstream makes an intent invalid. This surfaces as an error
   with a suggested replacement, never as a silent omission.
 
@@ -115,8 +131,12 @@ applying it to a machine are separate steps with separate authorization.
 
 - **Rewrite the user's Nix files.** Not reliable for arbitrary code, and a wrong
   edit costs trust permanently.
-- **Generate Nix files as the source.** Readable, but nod would need to parse
-  Nix again to update them, and any hand edit could leave the supported subset.
+- **Store intents as JSON with a Nix loader.** This was the first draft of this
+  ADR. It makes reading and writing easy for nod, but moves the cost to users:
+  an unfamiliar format, a special syntax for packages and secrets, a loader that
+  must be maintained forever, and error locations that point away from the actual
+  entry. nod would still need to generate Nix to show or hand over a
+  configuration.
 - **Inject intents only while nod evaluates.** No import needed, but the same
   repository would produce different systems with and without nod.
 - **A new, simpler language on top of Nix.** It would break at the first special
