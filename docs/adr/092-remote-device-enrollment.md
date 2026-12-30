@@ -115,4 +115,7 @@ metrics or audit entries.
 ## Open questions
 
 1. How long do unaccepted pending devices stay registered?
-2. Should reimaging a known device need a new token bound to its old name?
+2. Should the device send a random display code with its request, so an operator
+   can match it with the code on its screen? The code would be a label for
+   humans, never a proof of identity.
+3. Should reimaging a known device need a new token bound to its old name?

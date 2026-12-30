@@ -41,8 +41,9 @@ produces an ordinary `nixosConfiguration`; there is no second deployment path.
 3. Container images pinned by digest, so a rollout is reproducible and a
    rollback restores the previous version.
 4. A failing container produces an unhealthy verdict and triggers rollback.
-5. Templates (kiosk, signage, gateway, small server) as profiles, not as
-   special cases in the core.
+5. Templates (web page, signage, gateway, small server) as thin layers over
+   profiles, not as special cases in the core. "Show a web page" comes first,
+   because it needs only an address.
 
 ### Non-goals and limits
 
@@ -63,6 +64,8 @@ possible.
 
 - A distributed image contains no private key, and preferably no reusable
   token.
+- The image carries the keys the device will obey, so the customer must be able
+  to verify it or insert the keys locally.
 - Registry credentials use the existing secret backends and never enter the Nix
   store.
 - Overwriting a disk requires explicit confirmation or an explicit unattended

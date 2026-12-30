@@ -70,6 +70,52 @@ repeated here. In short:
 Schemas, error codes, state versions and module options are specified here once
 the ADR is accepted.
 
+### Signing experience
+
+Signing should feel like confirming a payment in a banking app: a request
+arrives, the person reads a short summary and confirms with a fingerprint.
+
+The summary shows, in this order: what changes in plain language, which and how
+many systems, results of available checks, who prepared the release, and whether
+it can be undone. Closure digests are available as detail.
+
+**A signature protects only what the person can verify.** The summary must
+therefore not come from the hosted service. A builder the customer trusts signs
+a release statement containing the summary, targets and digests. The signing
+application verifies that statement, displays only its content and signs exactly
+those digests.
+
+One mechanism serves all sizes:
+
+| Stage | Who confirms | Key location |
+|---|---|---|
+| Self-hosted individual | nobody separately; the own coordinator is the authority | existing node identity |
+| Hosted individual | the person | phone or CLI, plus a backup key |
+| Team | a colleague other than the author | one key per person |
+| Device maker | release manager; builds are prepared by CI | phone, hardware token |
+| Enterprise | defined roles; later several signatures | hardware security module or own key service |
+
+Rules:
+
+- Signing never happens automatically in the hosted service. A customer may run
+  an automatic signer in their own CI, limited by policy to chosen groups, and
+  accepts that this CI then holds deployment authority.
+- One confirmation covers a whole release. Too many prompts train people to
+  confirm blindly.
+- Unusual releases stand out: many systems at once, a downgrade, or a change to
+  the authorization keys.
+- An urgent fix uses the same path with a shorter summary, not a bypass.
+- Losing a phone is an ordinary event: revoke its key with a second key and add
+  a new one through a normal release.
+
+Limits to state openly: the publisher of the signing application could ship a
+malicious version. Open source, reproducible builds and independent signing
+tools reduce this risk but do not remove it.
+
+A *managed* mode without a customer key may be offered as an easier start. The
+service then holds deployment authority, and the UI must say so permanently.
+Switching to customer-held keys later is a normal release.
+
 ## Delivery phases and proof strategy
 
 1. **ADR:** review and accept or revise ADR-091.
@@ -83,6 +129,7 @@ the ADR is accepted.
 
 Protocol questions are listed in ADR-091. Product decisions that remain:
 
-- What does the local signing application look like for users without a CLI?
+- Is the first signing application for phones or desktops? A phone fits the
+  confirmation flow best; a CLI is needed in either case.
 - Who operates the trusted builder for customers who have none?
 - How is a customer guided to create and store the offline backup key?

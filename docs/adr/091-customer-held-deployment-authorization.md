@@ -120,6 +120,11 @@ but not widen it. Capabilities invoked locally by the pull worker are unaffected
   path, because that would be a backdoor.
 - The signer must obtain digests from a builder the customer trusts. Signing a
   digest that only the hosted service built and reported gives no protection.
+- What the signer sees must come from a statement signed by that builder, not
+  from the hosted service.
+- The first installation is the root of trust. The customer's own tool must
+  verify the image or insert the authorization keys locally, because a
+  manipulated image could contain foreign keys.
 
 ## Consequences
 
@@ -165,3 +170,9 @@ but not widen it. Capabilities invoked locally by the pull worker are unaffected
 2. Should losing contact with the coordinator after activation count as
    unhealthy? Local unit checks do not notice a release that breaks networking.
 3. What default validity suits devices that are offline for weeks?
+4. Which signature algorithms are allowed? nod uses Ed25519, while the secure
+   hardware of common phones may support only other algorithms such as P-256.
+   This must be checked before the format is fixed, because it decides whether a
+   phone key can be hardware-bound.
+5. Can an enterprise require several signatures without a later format break? The
+   first version could carry a list of signatures and accept exactly one.

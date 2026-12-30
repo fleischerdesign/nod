@@ -1,10 +1,11 @@
-# nod — Product Plan: Device Fleets Without Nix Knowledge
+# nod — Product Plan
 
 > **Status:** Proposed — planning only; no implementation claimed.
 > **Date:** 2026-12-30
 > **Scope:** Product direction, first end-to-end demo, gap analysis against
 > 7.1.1, and the split between this repository and the hosted service.
-> **Related:** [business plan](business-plan.md),
+> **Related:** [user journeys](user-journeys.md),
+> [business plan](business-plan.md),
 > [roadmap](roadmap.md),
 > [Nix augmentation planning](nix-augmentation.md),
 > [ADR-021](../adr/021-day0-provisioning-and-scaffolding.md),
@@ -18,19 +19,48 @@ an accepted ADR and an implementation spec come before any core change.
 
 ## Direction
 
-The first target user is a small team that ships Linux devices to customer
-sites (kiosks, signage, gateways, edge boxes). The devices sit behind networks
-the team does not control and are often offline. The team knows containers, not
-necessarily Nix.
+nod is for everyone who is responsible for machines: a person with one PC, a
+team or managed service provider, a maker of devices, and an enterprise. They
+share one product with growing depth, described in
+[user journeys](user-journeys.md).
 
-The promise:
+The one reason to choose nod:
 
-> nod keeps your devices up to date, even behind someone else's firewall and
-> with long offline periods. A failed update rolls back, and every change is
-> traceable.
+> **Change any machine without fear.** Know what will happen before, undo it
+> when it goes wrong, and prove afterwards what was done. You stay in control,
+> also when someone else operates nod for you.
+
+| Part of the promise | Basis today | Still missing |
+|---|---|---|
+| Know before | plans, diffs, pinned revisions | summaries readable without Nix knowledge |
+| Undo | generations, health checks, rollback | rollback on the device itself; application data |
+| Prove | signed audit chain, rollout history | readable evidence report |
+| Stay in control | complete self-hosted engine | customer-held keys for hosted use |
+
+The same reason, in the words of each group:
+
+| Audience | Message | Compared with |
+|---|---|---|
+| Individual | "Try anything. You can always go back." | manual changes, scripts |
+| NixOS user | "Your flake, with plan, health check and rollback across all machines." | `nixos-rebuild`, deployment tools |
+| Team, MSP | "Everyone sees what changes, and nobody deploys alone by accident." | runbooks, configuration management |
+| Device maker | "Devices that repair themselves after a bad update, even offline." | manual updates, container device platforms |
+| Enterprise | "Every change approved, traceable and under your own keys." | several separate tools |
+
+These are target messages. Each may be used publicly only once its missing parts
+are implemented; self-repair without a coordinator, for example, is not.
+
+nod is **not** the right choice for managing Windows or macOS, for running
+containers across a cluster, or for updating an application without managing the
+system below it. Saying this early saves everyone time.
 
 NixOS is the means, not a prerequisite for the user. Nix users keep full access
 to the same flake, CLI and self-hosted engine.
+
+Reaching everyone does not mean building for everyone at once. **Existing NixOS
+users** come first for adoption, because the engine already serves them.
+**Device makers** come first for revenue, and the demo below targets them.
+Enterprise needs shape the architecture now and the feature list later.
 
 ## Product ideas
 
@@ -157,6 +187,9 @@ Four functions are enough for the first version:
 2. see whether it is online, which version it runs and whether it deviates;
 3. roll out a customer-signed release, with rollback;
 4. see who changed what and when.
+
+The approval step works as described in
+[Signing experience](../spec/customer-held-deployment-authority.spec.md#signing-experience).
 
 Pilots run on one isolated instance each. This avoids building tenancy before
 it is needed and limits the damage of a mistake.

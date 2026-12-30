@@ -531,11 +531,10 @@
 
 ### Proposed product direction (planning only, not committed)
 
-The [product plan](product-plan.md) and [business plan](business-plan.md)
-(both Status: Proposed, 2026-12-30) describe
-device fleets for users without Nix knowledge, the first end-to-end demo, its
-gaps against 7.1.1 and the split between this repository and the hosted
-service:
+The [product plan](product-plan.md), [user journeys](user-journeys.md) and
+[business plan](business-plan.md) (all Status: Proposed, 2026-12-30) describe
+one product from individuals to enterprises, the first end-to-end demo, its gaps
+against 7.1.1 and the split between this repository and the hosted service:
 
 - [Remote enrollment](../spec/remote-enrollment.spec.md)
   ([ADR-092](../adr/092-remote-device-enrollment.md), proposed)

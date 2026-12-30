@@ -28,10 +28,20 @@ and support, not from withheld features (ADR-069).
 
 ## Target customers
 
-1. Smaller manufacturers, roughly 10 to 200 people, of kiosks, signage,
-   gateways, point-of-sale or measuring devices.
-2. Nix consultancies and freelancers, as partners or clients.
-3. The NixOS community, for testing and visibility more than revenue.
+nod addresses everyone from individuals to enterprises
+([user journeys](user-journeys.md)). The groups play different roles:
+
+| Group | Role for the business | When |
+|---|---|---|
+| Individuals, NixOS community | Free. Testing, recommendation, reputation | now |
+| Nix consultancies, freelancers | Partners and first paid work | now |
+| Smaller device makers (about 10 to 200 people): kiosks, signage, gateways, point of sale, measuring devices | First pilots and recurring revenue | now |
+| Teams and MSPs | Hosted or supported plans | after the first pilots |
+| Enterprises | Contracts with support, self-hosted or dedicated | once references, a security review and reliability records exist |
+
+Enterprise sales are not a starting point: long procurement, audits and support
+commitments are hard to carry for one person. Requests are welcome as pilots
+with a limited scope.
 
 ## Revenue
 
