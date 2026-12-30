@@ -63,6 +63,19 @@ transport-neutral `TransportPort`/`ConnectionPort`/`StreamPort` ports:
   direct/holepunch success; outbound-only networks work through a configured
   relay. Strict Iroh-only deployments that leave TLS fallback disabled cannot
   traverse networks that block UDP/QUIC.
+- Endpoint port lifecycle: serving runtimes (daemon and standalone CLI
+  artifact/store serving endpoints) bind the configured fixed bind
+  address/port because peers reach them through the advertised endpoint. If
+  that address/port is already owned (typically by a local `nod-daemon`),
+  binding fails with a typed `TransportError::AddressInUse` error naming the
+  configured address/port and hinting to use the daemon control/rollout path,
+  stop the conflicting process, or change the node config; it never silently
+  falls back to a port targets cannot reach. Outbound-only client endpoints
+  with no attached accept loop or storage serving (for example the lazy
+  one-shot CLI remote client) bind an ephemeral local UDP port (`0` through
+  `IrohBindOptions::ephemeral_port`) while preserving the configured bind IP,
+  IPv4/IPv6 family, relay mode, discovery and node identity; their peers are
+  dialed using each peer's advertised `NodeAddr`.
 - Relay status/events (`RelayConnected`, `RelayDegraded`, `RelayRecovered`,
   `FallbackSuggested`) and a secret-free metadata snapshot (ready, node id,
   ticket, relay mode/URLs/states, active connections) feed transport
@@ -120,6 +133,9 @@ relay level; WAN/public-relay behavior is a documented deferral
   network requirement.
 - Relay outage or NAT failure produces typed transport errors/events and
   reconnection; operations remain idempotent and can retry.
+- One-shot CLI clients on a host running `nod-daemon` no longer collide with
+  the daemon's advertised fixed Iroh port; serving startup conflicts are
+  explicit configuration errors instead of obscure bind failures.
 - Iroh pre-1.0/relay operational behavior remains a dependency and is
   documented with limitations.
 

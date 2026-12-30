@@ -77,6 +77,20 @@ Feature: Relay use is explicit, failover-capable and never reads payload
     And port 0 selects an ephemeral UDP port
     And alpn defaults to `nod-node/1` and is validated when set
 
+  Scenario: serving endpoint and outbound client port selection
+    Given a configured fixed bind address/port
+    When a serving runtime (daemon or standalone CLI artifact/store serving
+      endpoint) binds while another process already owns the port
+    Then binding fails with a typed address-in-use error naming the configured
+      address/port and hinting to use the daemon control/rollout path, stop the
+      conflicting process, or change the node config
+    And it never silently falls back to a port peers cannot reach
+    When an outbound-only lazy CLI client endpoint binds with the occupied
+      configured port
+    Then it binds an ephemeral local UDP port (0) preserving the configured
+      bind IP, IP family, relay mode, discovery and identity
+    And it can dial peers while a local nod-daemon keeps the fixed port
+
   Scenario: relay outage, failover and status events
     Given a node configured with one/multiple local relays
     When the relay connection is lost

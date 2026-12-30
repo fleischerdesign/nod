@@ -203,7 +203,10 @@ rejected:
   and the lock file survive daemon stop/restart), a PATH containing
   bash/coreutils/gawk/git/nix (no SSH packages), installs the node
   config (0644) and system policy (0644 when configured), and creates the
-  `nod` service account by default. `node.store.*` carries core store-path
+  `nod` service account by default. Non-daemon CLI shells still need `git` on
+  PATH; the Git adapter reports a missing `git` executable as a configuration
+  error naming PATH/install guidance rather than an internal error (the
+  nixfiles NixOS module PATH addition is prepared separately). `node.store.*` carries core store-path
   configuration (`serve`, `trust`, `limits`, `transfer`, `staging`,
   `cleanup`), `node.peers.<name>.storeServe` grants core serving, and
   `node.cache.peer.allowStorePaths` is the cache-only Tier 0 allowlist.
@@ -228,7 +231,18 @@ rejected:
   endpoint; when `keepalive_interval_secs` is unset the transport derives a
   default keepalive of `max(1, effective_idle_timeout_secs / 3)` (20 s at the
   60 s default idle timeout), while an explicit `keepalive_interval_secs`
-  always overrides it. Iroh opens **UDP sockets only** (no inbound TCP listener):
+  always overrides it. Serving runtimes (daemon and standalone CLI artifact or
+  store-path serving endpoints) bind the configured fixed bind address/port so
+  peers can reach the advertised endpoint; if the port is already owned
+  (typically by a local `nod-daemon`), binding fails with an actionable
+  address-in-use configuration error naming the configured address/port and
+  hinting to use the daemon control/rollout path, stop the conflicting process,
+  or change `transport.iroh.bind_addr`/`port`; it never silently falls back.
+  Outbound-only lazy client endpoints (one-shot CLI commands with no shared
+  runtime endpoint) bind an ephemeral local UDP port (`0`) while preserving
+  the configured bind IP, IP family, relay mode, discovery and node identity,
+  because peers are dialed through their advertised `NodeAddr` and no inbound
+  listener is attached. Iroh opens **UDP sockets only** (no inbound TCP listener):
   outbound UDP/QUIC to configured relays and peers is required, inbound UDP is
   optional and only improves direct/holepunching, and an outbound-only network
   can work through a configured relay. Relay outage degrades to direct paths
@@ -891,7 +905,12 @@ unsettled catch-up preserves that marker and makes no applied/verified claim.
 Verified history is never rewound on late success or failure and always-on
 hosts are not rolled back. `nod sync status` shows per-host availability and
 pending/absent vs blocking/failed state (`SyncHostStatus`/`HostStateEntry`
-carry defaulted `availability`/`pending` fields). A changed source/plan
+carry defaulted `availability`/`pending` fields). `SyncHostStatus.detail`
+carries the reachability reason when a host did not answer or could not be
+inspected (`Unreachable`/`Misconfigured` detail, or `deferred: ...` for a
+deferred probe), distinct from `error` for a declared-closure failure; the
+human `--drift` output renders it under the host and JSON keeps the field
+defaulted for older payloads. A changed source/plan
 emits `RolloutReset` with `gitops.plan_changed`, marks the saved rollout
 `aborted` and refuses to mix revisions; corrupt/inconsistent state emits
 `gitops.rollout_state_invalid`, resets the store and continues. A successful

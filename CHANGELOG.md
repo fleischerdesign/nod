@@ -9,6 +9,34 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 > 29 read-only tools and 17 streaming operations). Counts cited in older
 > release sections below are historical for those releases.
 
+## Unreleased
+
+- **One-shot CLI Iroh client port fix**: outbound-only lazy Iroh client
+  endpoints (`IrohRemoteNodePort::new`) now bind an ephemeral local UDP port
+  (preserving the configured bind IP, IPv4/IPv6 family, relay mode, discovery
+  and node identity) instead of the node config's fixed listener port. This
+  fixes one-shot CLI remote operations such as `nod sync status --all --drift`
+  reporting every remote host unreachable while a local `nod-daemon` owns the
+  configured fixed port. Serving runtimes (daemon, standalone CLI artifact and
+  store-path serving endpoints) still bind the configured fixed port so
+  targets can reach the advertised endpoint; a port conflict now fails with a
+  clear typed address-in-use error naming the configured address/port and
+  hinting to use the daemon control/rollout path, stop the conflicting
+  process, or change `transport.iroh.bind_addr`/`port`, with no silent
+  fallback.
+- **Sync status reachability detail**: `SyncHostStatus` gains a defaulted
+  `detail: Option<String>` field populated from host reachability verdicts
+  (`Reachability::Unreachable`, `Misconfigured`, and `Deferred` as
+  `deferred: ...`) while `error` remains the declared-closure failure.
+  `nod sync status --drift` renders the detail under each host and JSON
+  remains backward compatible; the `--drift` help text now states that it
+  never builds.
+- **Git PATH error clarity**: the Git adapter maps a missing `git` executable
+  (`ErrorKind::NotFound`) to a configuration error stating that `git` was not
+  found on PATH and to install it or add it to PATH, instead of exposing a raw
+  internal error. (The NixOS module PATH addition for `git` is prepared
+  separately in the nixfiles repository.)
+
 ## 7.1.0 — 2026-12-30
 
 Feature and fix release: a node-protocol transport fix for long remote

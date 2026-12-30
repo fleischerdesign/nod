@@ -288,7 +288,9 @@ Feature: Sleeping client hosts do not block verified revisions or stall integrat
 
   Scenario: Status shows availability and pending vs blocking state
     Then `sync_status` exposes per-host availability and pending marker with serde defaults
+    And `SyncHostStatus.detail` exposes unreachable/misconfigured/deferred reachability reasons with serde defaults while `error` remains the declared-closure failure
     And `nod sync status` distinguishes pending/absent intermittent hosts, blocking always-on/misconfigured hosts and failed hosts
+    And `nod sync status --drift` renders the per-host reachability detail
 ```
 
 ---

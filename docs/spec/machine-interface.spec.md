@@ -607,4 +607,12 @@ Feature: sync_status can skip the remote head check
     When `nod sync status --json` runs
     Then the operation is `sync_status`
     And the envelope data is the `SyncStatus` document
+
+  Scenario: sync status surfaces per-host reachability detail
+    Given a host probe returns an unreachable, misconfigured or deferred verdict
+    Then `SyncHostStatus.detail` carries the reason (`deferred: ...` when
+      deferred) while `error` remains only for a declared-closure failure
+    And older host payloads without `detail` still deserialize
+    And `nod sync status --drift` renders the detail under the affected host
+    And `--drift` documents that it never builds
 ```

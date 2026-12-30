@@ -310,9 +310,13 @@ GitOps/build/pull files and state:
   two verified revisions or an unavailable target; it does not move the local
   checkout, so normal sync continues to track the remote head.
 - Verification/status availability: `nod sync status` reports each host's
-  `availability` and `pending` marker (`SyncHostStatus`, `HostStateEntry`;
-  defaulted fields) so absent intermittent hosts are distinguished from
-  blocking always-on/misconfigured hosts and failed hosts (ADR-090).
+  `availability`, `pending` marker and reachability `detail`
+  (`SyncHostStatus`, `HostStateEntry`; defaulted fields) so absent
+  intermittent hosts are distinguished from blocking always-on/misconfigured
+  hosts and failed hosts (ADR-090). `SyncHostStatus.detail` carries the
+  unreachable/misconfigured reason or `deferred: ...` while `error` remains
+  the declared-closure failure; human `--drift` output renders it under the
+  host.
 - Coordinator rollout state: `<state>/shared/gitops-rollout.json` (`0660`,
   schema version 3, atomic); reconciler state: `<state>/shared/state.json`
   (`0660`, schema version 3 with bounded `verified_history`); target private
@@ -542,9 +546,17 @@ namespace invariants. It installs:
   tickets are public addressing metadata (node id plus addresses/relay URL),
   never private key material or credentials; reports/events/audit/metrics/
   logs still omit them, while explicit serve/closure outputs and `store pull
-  --source` carry them as addressing inputs. Firewall: outbound UDP/QUIC to
-  relays/peers, optional inbound UDP for direct paths. The transport opens no
-  inbound TCP listener (the opt-in HTTP cache frontend is separate).
+  --source` carry them as addressing inputs. Serving runtimes (daemon and
+  standalone CLI artifact/store serving endpoints) bind the configured fixed
+  bind address/port; if that UDP port is already owned (typically by a local
+  `nod-daemon`), binding fails with an actionable configuration error naming
+  the address/port and hinting to use the daemon control/rollout path, stop
+  the conflicting process, or change the node config, with no silent fallback.
+  Outbound-only lazy one-shot CLI client endpoints bind an ephemeral local UDP
+  port (`0`) while preserving bind IP/IP family/relay mode/identity. Firewall:
+  outbound UDP/QUIC to relays/peers, optional inbound UDP for direct paths. The
+  transport opens no inbound TCP listener (the opt-in HTTP cache frontend is
+  separate).
 - TLS fallback (`[transport.tls_fallback]`): outbound mTLS/HTTP2 gateway on
   HTTPS, same node protocol, off by default, client certificate derived from
   node key, trust root CA file or compiled Mozilla roots; never SSH and opens

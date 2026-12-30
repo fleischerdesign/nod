@@ -147,10 +147,13 @@ Non-intermittent drift or a changed revision uses the normal rollout path.
 ### 6. Status visibility
 
 `SyncHostStatus` gains `availability` and `pending` (with serde defaults:
-`always-on`, `false`); `HostStateEntry` gains optional `availability` and
-`pending`. `nod sync status` shows per-host availability and distinguishes
-pending/absent intermittent hosts from blocking always-on/misconfigured hosts
-and failed hosts. `SyncState` schema remains version 3; availability is read
+`always-on`, `false`), and a defaulted `detail` carrying the reachability
+reason (`Unreachable`/`Misconfigured` detail or `deferred: ...`) separately
+from `error` for declared-closure failures; `HostStateEntry` gains optional
+`availability` and `pending`. `nod sync status` shows per-host availability
+and distinguishes pending/absent intermittent hosts from blocking
+always-on/misconfigured hosts and failed hosts, rendering reachability detail
+under the host. `SyncState` schema remains version 3; availability is read
 from the current host profile, not persisted in state.
 
 ## Alternatives considered
