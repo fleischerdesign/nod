@@ -18,8 +18,9 @@
 > 7.1.0), the shared-connection node-protocol accept-loop idle-accounting
 > fix, the 7.1.1 patch (ephemeral one-shot Iroh client ports, typed serving
 > bind-conflict errors, per-host reachability detail in `nod sync status`,
-> and actionable missing-`git` PATH errors), and standalone CLI serving
-> endpoint port ranges with in-band ticket addressing (ADR-093, unreleased).
+> and actionable missing-`git` PATH errors), standalone CLI serving endpoint
+> port ranges with in-band ticket addressing (ADR-093, released in 7.2.0),
+> and graceful closure of the lazy one-shot CLI Iroh endpoint.
 
 ## Purpose
 

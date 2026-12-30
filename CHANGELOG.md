@@ -1,18 +1,52 @@
 # Changelog
 
 All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
-`v7.1.1` is the current release and `v4.0.0` is the first public tagged release.
+`v7.2.0` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (7.1.1):** 60 catalog operations, 59 MCP
-> tools, 30 read-only tools, 18 streaming operations (unchanged from 7.1.0/7.0.0;
+> **Current machine surface (7.2.0):** 60 catalog operations, 59 MCP
+> tools, 30 read-only tools, 18 streaming operations (unchanged from 7.1.x/7.0.0;
 > 7.0.0 replaced the 6.0.4 surface of 58 catalog operations, 57 MCP tools,
 > 29 read-only tools and 17 streaming operations). Counts cited in older
 > release sections below are historical for those releases.
 
-## Unreleased
+## 7.2.0 — 2026-12-30
 
+Feature release adding an optional bounded standalone serving port range with
+in-band endpoint tickets
+([ADR-093](docs/adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md)),
+plus graceful shutdown of the lazy one-shot CLI Iroh client endpoint (no
+`Endpoint dropped without calling Endpoint::close` stderr message; no
+configuration schema change outside the additive optional range field, and
+the machine surface is unchanged).
+
+- **CLI lazy-endpoint graceful close**: one-shot CLI commands using the lazy
+  outbound client Iroh endpoint now explicitly close it through
+  `Endpoint::close` before exit, draining Iroh connections and actors instead
+  of emitting the ungraceful-drop error on stderr. Shared daemon and CLI
+  serving-runtime endpoints remain owned and closed by their runtimes.
 - **Standalone serving endpoint port range (ADR-093)**: new optional
   `transport.iroh.standalone_port_range` (TOML `{ start, end }`; NixOS
+  `standalonePortRange`, camelCase JSON) lets short-lived one-shot CLI serving
+  endpoints bind the first free UDP port in a bounded inclusive range (max 16
+  ports, `start >= 1`, `end <= 65535`, `start <= end`, disjoint from a
+  non-zero `port`). `IrohPortPolicy` distinguishes `Fixed` daemon endpoints
+  (never fall back), `Ephemeral` lazy outbound clients, and
+  `FirstFreeInRange` standalone serving runtimes (one shared
+  `bind_standalone_serving_transport` helper used by artifact, store-path,
+  node-protocol and cache standalone runtimes). The actual bound port is
+  authoritative and propagated in-band through local/source tickets,
+  `StoreClosureRef` and pull-permit sources; exhaustion returns typed
+  `StandalonePortsExhausted { bind_address, range, tried }`. Default unset
+  preserves the previous fixed-port behavior (typed `AddressInUse`, no silent
+  fallback). Open the bounded range only over the trusted mesh to fleet peers
+  (for example UDP 4101–4109 beside daemon port 4100).
+- **Compatibility note**: `NodeConfig` and the Nix/TOML boundaries are strict
+  and reject unknown fields, so older coordinators cannot parse a flake/module
+  configuration that emits `standalonePortRange`/`standalone_port_range`.
+  Upgrade the coordinator and host binaries before enabling the field in
+  nixfiles or module config.
+- **Standalone serving port range implementation details (ADR-093)**: new
+  optional `transport.iroh.standalone_port_range` (TOML `{ start, end }`; NixOS
   `standalonePortRange`) lets short-lived one-shot CLI serving endpoints
   (artifact/store-path runtime, `nod store`, `nod cache serve`, build/artifact
   transfer) bind the first free UDP port in a bounded inclusive range
@@ -44,6 +78,31 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   `Endpoint dropped without calling Endpoint::close. Aborting ungracefully.`
   stderr error. Shared daemon and CLI serving-runtime endpoints remain owned
   and closed by their runtimes.
+
+### Verification
+
+Verified at the 7.2.0 release commit (2026-12-30) on Linux x86_64 (`mob-nb-01`);
+the release commit changes package versions and release documentation after
+the standalone-port-range and CLI-endpoint-shutdown work:
+
+- `nix develop --offline --command cargo fmt --all -- --check` — passed.
+- `nix develop --offline --command cargo clippy --offline --workspace --all-targets -- -D warnings` — passed.
+- Full workspace tests isolated in a mount namespace masking `/etc/nod` and
+  `/var/lib/nod` with capabilities dropped
+  (`CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=4 cargo test --workspace --offline --no-fail-fast`)
+  — **1843 passed, 0 failed, 14 ignored**.
+- `cargo test --offline --test schema_snapshots` — 2 passed against committed
+  files with no diff (main and protocol suites).
+- `git diff --check` — passed.
+- `nix build --offline --no-link --print-out-paths .#default` — produced
+  `...-nod-7.2.0`; `bin/nod --version` reports `nod 7.2.0`.
+- `nix build --offline .#checks.x86_64-linux.module-eval` — passed at the
+  7.2.0 release commit. The 13 offline NixOS VM checks and the `providers`
+  check were not rerun at the release commit; a single-process `nix flake check`
+  was not run on `mob-nb-01` because it exceeds the host's memory limits, so
+  no full single-process `nix flake check` pass is claimed for 7.2.0.
+
+Logs: `/tmp/opencode/release-7.2.0-{fmt,clippy,workspace-tests,schema-snapshots,diff-check,nix-build-default,module-eval}.log`.
 
 ## 7.1.1 — 2026-12-30
 

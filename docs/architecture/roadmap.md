@@ -14,21 +14,23 @@
 > verification with late intermittent-host catch-up (ADR-090), the
 > shared-connection node-protocol idle-accounting transport fix, and the
 > 7.1.1 one-shot Iroh client port/sync-status detail/git-PATH diagnostics
-> fixes, with the unreleased standalone serving endpoint port range/in-band
-> ticket addressing feature (ADR-093), documentation synchronized on
-> `develop`, and 7.1.1 release notes in `CHANGELOG.md`. Historical
-> SSH/agentless entries in older ADRs/specs are annotated as superseded.
+> fixes, and the 7.2.0 standalone serving endpoint port range/in-band ticket
+> addressing feature (ADR-093) with graceful lazy-endpoint shutdown on
+> one-shot CLI exit, documentation synchronized on `develop`, and 7.2.0
+> release notes in `CHANGELOG.md`. Historical SSH/agentless entries in older
+> ADRs/specs are annotated as superseded.
 >
-> **Next:** `nod` 7.1.1 is released (2026-12-30), fixing one-shot CLI remote
-> operations by binding lazy Iroh clients to an ephemeral port, clarifying
-> serving-runtime bind conflicts with a typed error, surfacing per-host
-> reachability detail in `nod sync status`, and reporting a missing `git`
-> executable as an actionable configuration error, after the 7.1.1
-> release-commit gate (see `docs/verification-matrix.md`). Nixfiles pins
-> 7.1.1 and puts `git` on the system profile; `services.nod.integrations`
-> with single-writer Authentik and `nod.availability = "intermittent"` for
-> client hosts remain in place; next features (F5→F9) remain planned and not
-> started. Nothing beyond the completed capabilities below is claimed.
+> **Next:** `nod` 7.2.0 is released (2026-12-30), adding the optional bounded
+> standalone serving port range (first-free ascending bind, in-band actual
+> endpoint tickets, typed exhaustion) and graceful closure of the lazy
+> one-shot CLI Iroh endpoint, after the 7.2.0 release-commit gate (see
+> `docs/verification-matrix.md`). Nixfiles pins 7.2.0, sets
+> `standalonePortRange = { start = 4101; end = 4109; }` with a mesh-only
+> firewall contract for those ports, and keeps `git` on the system profile;
+> `services.nod.integrations` with single-writer Authentik and
+> `nod.availability = "intermittent"` for client hosts remain in place; next
+> features (F5→F9) remain planned and not started. Nothing beyond the
+> completed capabilities below is claimed.
 
 ## Implemented capabilities
 
@@ -385,12 +387,13 @@
   rollout/build-through/fleet flows, policy/approvals/agent auth/audit and
   no-SSH package checks. The optional >8 GiB `vm-store-path-heavy` check is
   under `legacyPackages.<system>` and excluded from the default gate.
-  Last recorded full gate at the 7.1.1 release commit (2026-12-30):
-  1818 passed, 0 failed, 14 ignored; `module-eval` passed at the release
+  Last recorded full gate at the 7.2.0 release commit (2026-12-30):
+  1843 passed, 0 failed, 14 ignored; `module-eval` passed at the release
   commit, while the 13 VM checks and `providers` were not rerun there and
-  single-process `nix flake check` is not claimed. The earlier 7.1.0 release
-  gate (2026-12-30) recorded 1807 passed, 0 failed, 14 ignored; the 7.0.0
-  release gate (2026-12-29) recorded 1774 passed, 0 failed, 14 ignored with
+  single-process `nix flake check` is not claimed. The earlier 7.1.1 release
+  gate (2026-12-30) recorded 1818 passed, 0 failed, 14 ignored; the 7.1.0
+  release gate (2026-12-30) recorded 1807 passed, 0 failed, 14 ignored; the
+  7.0.0 release gate (2026-12-29) recorded 1774 passed, 0 failed, 14 ignored with
   all 15 flake checks built and passed individually at `7a1114c`
   (`module-eval` and `providers` rebuilt at the 7.0.0 release commit); the
   6.0.4 release gate
@@ -415,28 +418,36 @@
   `docs/performance/cache-benchmark.md` and
   `docs/performance/distributed-build-benchmark.md` (plus D0 spike in
   `docs/performance/distributed-build-d0-spike.md`).
-- Documentation handoff: ADRs 058–090, authoritative subsystem specs
+- Documentation handoff: ADRs 058–093, authoritative subsystem specs
   (including store-path distribution, integrations/provider protocol v2,
-  availability-aware verification/health verdicts, cache engine/tiers/trust
-  specs, four GitOps 2.0 specs, distributed build core, adapter contract,
-  GitOps integration, RebuildVerify and federation specs),
+  availability-aware verification/health verdicts, standalone serving port
+  range/in-band tickets, cache engine/tiers/trust specs, four GitOps 2.0
+  specs, distributed build core, adapter contract, GitOps integration,
+  RebuildVerify and federation specs),
   `docs/reference/configuration.md`, core store-path distribution and
   self-hosted cache operations guides, cache positioning/limits, GitOps 2.0
   and distributed build release notes plus 6.0.0 store-path migration,
   6.0.1/6.0.2/6.0.3/6.0.4 fix notes, 7.0.0 integration/provider protocol v2
-  migration notes, 7.1.0 availability/verification and transport-fix notes
-  and 7.1.1 client-port/sync-detail/git-PATH notes in `CHANGELOG.md`, updated
+  migration notes, 7.1.0 availability/verification and transport-fix notes,
+  7.1.1 client-port/sync-detail/git-PATH notes and 7.2.0 standalone serving
+  port range/in-band tickets notes in `CHANGELOG.md`, updated
   README/architecture/agent guide and verification matrix.
 
 ## Deferred / future roadmap
 
-- **Current release status**: `nod` 7.1.1 (2026-12-30) fixes one-shot CLI
-  Iroh client port isolation (ephemeral outbound client port, typed
+- **Current release status**: `nod` 7.2.0 (2026-12-30) adds the optional
+  bounded standalone serving endpoint port range (`transport.iroh.standalone_port_range`
+  / `standalonePortRange`, ADR-093) with shared first-free ascending binding
+  for one-shot CLI serving runtimes, actual endpoint tickets propagated
+  in-band, typed `StandalonePortsExhausted`, strict validation/default unset
+  legacy behavior, and graceful closure of the lazy one-shot CLI Iroh
+  endpoint, with the machine surface unchanged (60 catalog operations, 59 MCP
+  tools, 30 read-only, 18 streaming). It includes the 7.1.1 patch: one-shot
+  CLI Iroh client port isolation (ephemeral outbound client port, typed
   address-in-use error for serving runtimes, no silent fallback),
   `SyncHostStatus.detail` reachability visibility in `nod sync status`, and
-  actionable missing-`git` PATH errors, with no configuration schema change
-  and the machine surface unchanged (60 catalog operations, 59 MCP tools, 30
-  read-only, 18 streaming). It includes the 7.1.0 release: availability-aware
+  actionable missing-`git` PATH errors. It includes the 7.1.0 release:
+  availability-aware
   fleet verification and late intermittent-host convergence (ADR-090: per-host
   `always-on`/`intermittent`, absence excused for intermittent hosts but
   observed defects never excused, `gone_after_secs` waived only for status and
