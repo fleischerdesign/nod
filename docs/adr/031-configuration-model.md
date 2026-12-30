@@ -1,5 +1,7 @@
 # ADR-031: Configuration Model
 
+> **Disposition (DOC-1, 2026-12-30):** Parked document hygiene. The configuration-model direction is refined by ADR-042 and the implemented strict project/node configuration; this Proposed historical record is retained without new implementation or status claims.
+
 - **Status:** Proposed
 - **Date:** 2026-10-22
 - **Deciders:** maintainers

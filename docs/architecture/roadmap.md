@@ -14,17 +14,22 @@
 > verification with late intermittent-host catch-up (ADR-090), the
 > shared-connection node-protocol idle-accounting transport fix, and the
 > 7.1.1 one-shot Iroh client port/sync-status detail/git-PATH diagnostics
-> fixes, and the 7.2.0 standalone serving endpoint port range/in-band ticket
+> fixes, the 7.2.0 standalone serving endpoint port range/in-band ticket
 > addressing feature (ADR-093) with graceful lazy-endpoint shutdown on
-> one-shot CLI exit, documentation synchronized on `develop`, and 7.2.0
-> release notes in `CHANGELOG.md`. Historical SSH/agentless entries in older
-> ADRs/specs are annotated as superseded.
+> one-shot CLI exit, and the 7.2.1 patch fixing Iroh connection caching for
+> same-node-id endpoints with relay-safe direct-only bounded auxiliary
+> endpoints plus the pull-permit range-ticket end-to-end test and proposed
+> configuration-layer/implementation-roadmap documentation.
 >
-> **Next:** `nod` 7.2.0 is released (2026-12-30), adding the optional bounded
+> **Next:** `nod` 7.2.1 is released (2026-12-30), the patch release for the
+> corrected Iroh connection cache/relay-safe auxiliary endpoints and added
+> real-Iroh pull-permit range-ticket coverage (see
+> `docs/verification-matrix.md`). The 7.2.0 release added the optional bounded
 > standalone serving port range (first-free ascending bind, in-band actual
 > endpoint tickets, typed exhaustion) and graceful closure of the lazy
-> one-shot CLI Iroh endpoint, after the 7.2.0 release-commit gate (see
-> `docs/verification-matrix.md`). Nixfiles pins 7.2.0, sets
+> one-shot CLI Iroh endpoint. Nixfiles pins 7.2.0 in the prior release and the
+> 7.2.1 pin/rollout evidence is recorded in `docs/verification-matrix.md`;
+> it sets
 > `standalonePortRange = { start = 4101; end = 4109; }` with a mesh-only
 > firewall contract for those ports, and keeps `git` on the system profile;
 > `services.nod.integrations` with single-writer Authentik and
@@ -443,7 +448,12 @@ Open ordered work is tracked in the living
 [implementation roadmap](implementation-roadmap.md); the entries below are
 explicit limits and uncommitted directions, not a committed sequence.
 
-- **Current release status**: `nod` 7.2.0 (2026-12-30) adds the optional
+- **Current release status**: `nod` 7.2.1 (2026-12-30) is a patch release
+  fixing the Iroh connection cache for same-node-id daemon fixed vs
+  standalone range endpoints with relay-safe direct-only bounded auxiliary
+  endpoints and adding the real-Iroh pull-permit range-ticket e2e test
+  (ADR-093 coexistence; machine surface unchanged). It includes all 7.2.0
+  capabilities: the optional
   bounded standalone serving endpoint port range (`transport.iroh.standalone_port_range`
   / `standalonePortRange`, ADR-093) with shared first-free ascending binding
   for one-shot CLI serving runtimes, actual endpoint tickets propagated

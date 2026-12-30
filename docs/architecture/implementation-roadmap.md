@@ -5,7 +5,7 @@
 > specifications remain authoritative for decisions and contracts).
 > **Date:** 2026-12-30
 > **Deciders / maintainers:** maintainers
-> **State:** `develop` at `dba17b8` plus current release/operations context.
+> **State:** `develop` at `307f514` plus current release/operations context.
 > **Related:** [product plan](product-plan.md),
 > [user journeys](user-journeys.md),
 > [business plan](business-plan.md),
@@ -93,7 +93,7 @@ section's notes; it is never implied to be implemented.
 
 | Area | Current state |
 |---|---|
-| Now / in flight | `REL-1` (in progress), `REL-2`/`REL-3` (next), `DOC-1` (in progress; roadmap cross-links added here) |
+| Now / in flight | `REL-1` done (`307f514` + re-review SHIP); `REL-2`/`REL-3` in progress (7.2.1 release/rollout); `DOC-1` documentation fixes applied |
 | Decision blockers | `DEC-1`–`DEC-6` |
 | Next sequence | `M1.1`; `M1.2`/`M1.3` blocked on `DEC-1`/`DEC-2` |
 | Committed sequence | `M2` → `M3` → `M4` → `M5` (all `Later`; gated by decisions and earlier milestones) |
@@ -104,9 +104,9 @@ section's notes; it is never implied to be implemented.
 
 | ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
 |---|---|---|---|---|---|---|
-| `REL-1` | `In progress` | Correct the 7.2.1 Iroh transport change after the independent review verdict DON'T SHIP; keep the accepted pull-permit range-ticket test | Independent review findings | Re-review verdict SHIP; targeted tests repeated; full standard gate passes at the release commit | Commits `62b1621`, `dba17b8`; review handoff; [ADR-093](../adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md) | core nod |
-| `REL-2` | `Next` | Release `nod` 7.2.1 with corrected transport work, accepted test, and local ADR-095 documentation commit `1050551` | `REL-1`, release documentation updates (`DOC-1`) | Version bump, CHANGELOG, honest doc updates, gate at exact release commit, fast-forward push, annotated tag `v7.2.1`, GitHub release, `gh release view` verified | [CHANGELOG](../../CHANGELOG.md); [verification matrix](../verification-matrix.md); [product plan](product-plan.md) | core nod |
-| `REL-3` | `Next` | Pin nixfiles to `v7.2.1`, gate it and complete the rollout across all five hosts | `REL-2` | nixfiles gate passes; rollout state completed; all per-host and integration checks pass and are recorded | nixfiles repository; [ADR-093](../adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md) | nixfiles |
+| `REL-1` | `Done/recent` | Correct the 7.2.1 Iroh transport change after the independent review verdict DON'T SHIP; keep the accepted pull-permit range-ticket test | Independent review findings | Re-review verdict SHIP on `307f514`; targeted tests repeated; full standard gate passes at the release commit | Commits `62b1621`, `dba17b8`, `307f514`; review handoff; [ADR-093](../adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md) | core nod |
+| `REL-2` | `In progress` | Release `nod` 7.2.1 with corrected transport work, accepted test, and local ADR-095 documentation commit `1050551` | `REL-1`, release documentation updates (`DOC-1`) | Version bump, CHANGELOG, honest doc updates, gate at exact release commit, fast-forward push, annotated tag `v7.2.1`, GitHub release, `gh release view` verified | [CHANGELOG](../../CHANGELOG.md); [verification matrix](../verification-matrix.md); [product plan](product-plan.md) | core nod |
+| `REL-3` | `In progress` | Pin nixfiles to `v7.2.1`, gate it and complete the rollout across all five hosts | `REL-2` | nixfiles gate passes; rollout state completed; all per-host and integration checks pass and are recorded | nixfiles repository; [ADR-093](../adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md) | nixfiles |
 | `DOC-1` | `In progress` | Bring documentation in line with ADR-094/095 and the living roadmap; verify older Proposed ADR disposition | None; partly supports `REL-2` | Links resolve; overview ADR list and README configuration-layer entry repaired; spec superseded notice clear; roadmap linked from product plan/roadmap/overview/README; ADRs 029/030/031 disposition recorded | [overview](overview.md); [README](../../README.md); [nix-configuration-layer spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md); [ADR-095](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
 
 ### REL-1 — 7.2.1 transport correction
@@ -141,6 +141,19 @@ evict/stale reconnect, cleanup). Until the re-review returns SHIP, no release
 note may claim the transport fix is complete. Implementation-specific notes
 stay in this item rather than becoming a separate decision blocker; the scope
 of the 7.2.1 gate is fixed in `REL-2`.
+
+Resolution (`307f514`, reviewed SHIP): outbound cache keys use the canonical
+node identity plus sorted/deduplicated address set with separate inbound
+slots; conflicting direct targets use lazy outbound-only direct endpoints
+with relay disabled, no discovery, accept loop, protocol handlers or watcher,
+bounded by a cap of 32 and cleaned up on last lease, targeted/identity
+eviction and transport close. Relay-only conflicts are typed rejected or use
+the primary single-endpoint fallback; target-specific liveness/eviction is
+used by node-protocol and store-path reuse retries. Reviewer residuals remain
+documented in the 7.2.1 verification record (connect/close race, detached
+background aux close, cancellation mid-close, primary route race, missing
+mixed relay+direct ticket regression, aux cap semantics, and the pre-existing
+Iroh same-identity serving relay limitation).
 
 ### REL-2 — 7.2.1 release gate and release
 
@@ -208,6 +221,18 @@ of the 7.2.1 gate is fixed in `REL-2`.
   supersede) as document hygiene. No implementation is implied; verify their
   described behaviour against the implemented roadmap/specs before changing
   status.
+
+**DOC-1 completion notes (2026-12-30):** the overview ADR list and README
+configuration-layer/ADR-095 and implementation-roadmap entries are repaired;
+the nix-configuration-layer spec keeps its top superseded notice while the
+full body rewrite belongs to `CFG-0`/`DEC-5` (not a quick edit); the living
+roadmap is linked from the product plan, architecture roadmap, overview and
+README. Older Proposed ADRs 029 (post-activation health verdicts), 030
+(provider loading/protocol) and 031 (configuration model) are recorded as
+parked document-hygiene historical records: their described behaviour is
+implemented/refined by ADR-090/health-verdicts, ADR-088/089/provider protocol
+v2 and ADR-042/strict configuration respectively; no implementation or status
+upgrade is implied.
 
 ## 2. Open decisions and blockers
 

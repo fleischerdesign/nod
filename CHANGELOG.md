@@ -1,13 +1,64 @@
 # Changelog
 
 All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
-`v7.2.0` is the current release and `v4.0.0` is the first public tagged release.
+`v7.2.1` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (7.2.0):** 60 catalog operations, 59 MCP
+> **Current machine surface (7.2.1):** 60 catalog operations, 59 MCP
 > tools, 30 read-only tools, 18 streaming operations (unchanged from 7.1.x/7.0.0;
 > 7.0.0 replaced the 6.0.4 surface of 58 catalog operations, 57 MCP tools,
 > 29 read-only tools and 17 streaming operations). Counts cited in older
 > release sections below are historical for those releases.
+
+## 7.2.1 — 2026-12-30
+
+Patch release correcting the Iroh connection cache and adding real-Iroh
+regression coverage for standalone range tickets; no configuration schema
+change and the machine surface is unchanged (60 catalog operations, 59 MCP
+tools, 30 read-only tools, 18 streaming operations).
+
+- **Iroh connection cache keyed by canonical dial target**: live outbound
+  connections are cached by node identity plus the canonical sorted/deduplicated
+  address set, so a daemon fixed endpoint and a standalone serving runtime's
+  range endpoint sharing one node identity keep separate connections routed to
+  the right endpoint; identical tickets still reuse. Accepted inbound
+  connections use a separate identity-only cache slot, count for
+  `has_live_connection`/`evict_connection`/`active_connections`, and are not
+  eligible for outbound ticket reuse.
+- **Relay-safe direct-only bounded auxiliary endpoints**: when the primary
+  serving endpoint cannot safely route a second direct target for the same
+  identity, a lazy outbound-only endpoint is bound with relay mode disabled,
+  no discovery, no accept loop, no mounted protocol handlers and no relay
+  watcher, using the node identity only for explicit direct ticket addresses
+  (max 32 live endpoints; last-lease close, targeted/all-target eviction and
+  transport close cleanup; fresh endpoint after eviction). Conflicting
+  relay-only targets return typed `Unavailable` requiring a direct address, or
+  use the primary endpoint as a single-endpoint fallback when the identity is
+  already relay-only; a `relay_only` transport rejects conflicting direct
+  targets typed. The primary endpoint remains the only relay-registered
+  endpoint. Documented limitation: two serving endpoints with one node
+  identity cannot both be active on the same relay (Iroh keeps one active
+  relay endpoint per identity).
+- **Target-specific liveness and eviction**: `has_live_connection_to` and
+  `evict_connection_to` key reused-handshake retry and eviction decisions in
+  the node-protocol and store-path clients by the exact dial target, leaving
+  unrelated targets and accepted inbound connections live; identity-wide
+  `has_live_connection`/`evict_connection` semantics remain.
+- **GitOps pull-permit range-ticket e2e test**: real-Iroh end-to-end coverage
+  for a signed pull permit whose `store_sources` carry the actual standalone
+  range ticket through `ExecutionRouter` source preparation, permit issue and
+  send, target `NodeProtocolServer`/`PullPermitRuntime`/`PullPermitWorker`
+  execution, real `store.pull` over the range endpoint and local/self
+  earlier-wave source exclusion, using a recording deployer (not the full
+  `SyncReconciler` loop).
+- **Documentation**: ADR-095 Proposed (intent-compiled configuration overlays;
+  supersedes ADR-094's in-place writing model while retaining check/evidence
+  direction), the living `docs/architecture/implementation-roadmap.md`,
+  product plan P4/P4a and spec notes, overview/README documentation index
+  fixes, and disposition of older Proposed ADRs 029/030/031 recorded as parked
+  document hygiene.
+- **Verification**: results for the exact 7.2.1 release commit, the 15 flake
+  checks and the nixfiles rollout are recorded in
+  `docs/verification-matrix.md` (updated after rollout).
 
 ## 7.2.0 — 2026-12-30
 

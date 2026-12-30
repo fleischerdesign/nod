@@ -1,5 +1,7 @@
 # ADR-029: Post-activation health verdicts
 
+> **Disposition (DOC-1, 2026-12-30):** Parked document hygiene. The post-activation health-verdict behavior described here is implemented and refined by ADR-090, `docs/spec/health-verdicts.spec.md` and the architecture roadmap; this Proposed historical record is retained without new implementation or status claims.
+
 > **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
 
 - **Status:** Proposed

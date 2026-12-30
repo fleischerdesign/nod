@@ -1,5 +1,7 @@
 # ADR-030: Provider Loading and Protocol
 
+> **Disposition (DOC-1, 2026-12-30):** Parked document hygiene. Provider loading and protocol v2 behavior is implemented and amended by ADR-088/089 and `docs/spec/integrations-and-provider-protocol.spec.md`; this Proposed historical record is retained without new implementation claims.
+
 > **Amended by ADR-088 (2026-12-29):** declared fleet instances are now called
 > **integrations** while provider means the executable adapter. Protocol v2
 > replaces `capabilities: Vec<String>` with `kinds: Vec<KindDescriptor>`
