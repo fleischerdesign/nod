@@ -13,9 +13,10 @@
 > persistent activation records, pull progress/default keepalive and resumed
 > health/rollout reconciliation (ADR-087), and the Integration + Provider
 > protocol v2 surface with rollout-coupled concurrent integration workers and
-> revision-convergent rollback (ADR-088/089), plus availability-aware fleet
-> verification and late intermittent-host convergence (ADR-090, unreleased on
-> develop).
+> revision-convergent rollback (ADR-088/089), availability-aware fleet
+> verification and late intermittent-host convergence (ADR-090, released in
+> 7.1.0), and the shared-connection node-protocol accept-loop idle-accounting
+> fix.
 
 ## Purpose
 
@@ -127,6 +128,8 @@ Test support:   crates/nod-testkit (transport conformance, loopback TLS gateway,
   forwarding (ADR-087), store-closure distribution/rollback, sync/GitOps with
   rollout persistence/resume (`rollout.rs`), stale terminal-failure
   supersession and resumed host reconciliation/fresh verification (ADR-087),
+  availability-aware verification and late intermittent-host catch-up with
+  shared host discovery/overrides (`host_discovery.rs`, ADR-090),
   pull permits/target worker (`pull.rs`) with replay after journal recovery,
   integration reconciliation and rollout-coupled concurrent workers with
   name-keyed identity, desired validation, revision history/rollback and
@@ -167,7 +170,7 @@ Adapters implement the domain ports:
 | Identity/trust | `FileNodeKeyStore`, `FileIdentityStateStore`, `Private*Store` | `<state>/private` with `0600` files |
 | Security state | `PrivateApprovalStore`, `PrivateAuthorityStore`, `PrivatePlatformPolicyStore`, `FileAgentCredentialStore` | private state stores |
 | Transport | `IrohTransport`, `TlsFallbackTransport`, `InProcessTransport`, `UdsTransport` | Iroh QUIC, outbound mTLS/HTTP2 fallback, in-process, Unix socket |
-| Node protocol | `NodeProtocolServer`, `IrohRemoteNodePort`, `NodeProtocolBuildTransport` | transport-neutral handshake/operations/streams/control messages; optional `store-path-v1`, `gitops-permit-v2` and `build-graph-v2` feature-gated messages |
+| Node protocol | `NodeProtocolServer`, `IrohRemoteNodePort`, `NodeProtocolBuildTransport` | transport-neutral handshake/operations/streams/control messages; optional `store-path-v1`, `gitops-permit-v2` and `build-graph-v2` feature-gated messages; bidirectional active-stream accounting keeps shared connections alive for long outbound operations and reaps idle connections |
 | Secrets | `PluggableSecretStore` | descriptor-driven detection/check/rekey commands |
 | Topology | `TopologyRendererRegistry` | open format id renderers |
 | Audit | `PrivateAuditStore`, `LocalAuditStore`, `DaemonAuditStore` | signed JSONL chain, head anchor, daemon-first client |
@@ -381,4 +384,4 @@ infrastructure. No vendor or SaaS product logic lives in `domain/` or
 - [Cache comparison and limits](cache-positioning.md)
 - [Verification matrix](../verification-matrix.md)
 - [Store-path benchmark](../performance/store-path-benchmark.md), [Iroh performance baseline](../performance/iroh-baseline.md), [cache benchmark baseline](../performance/cache-benchmark.md) and [distributed build D0 spike](../performance/distributed-build-d0-spike.md)/[D4 benchmark](../performance/distributed-build-benchmark.md)
-- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084, restart-safe activation/stale rollout recovery ADR-085, failed `store.pull` journal retry ADR-086, bounded shutdown/persistent activation/resumed rollout ADR-087, integrations/provider protocol v2 ADR-088 and integration rollout workers/revision-convergent rollback ADR-089) and [specifications](../spec/)
+- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084, restart-safe activation/stale rollout recovery ADR-085, failed `store.pull` journal retry ADR-086, bounded shutdown/persistent activation/resumed rollout ADR-087, integrations/provider protocol v2 ADR-088, integration rollout workers/revision-convergent rollback ADR-089 and availability-aware verification/late host convergence ADR-090) and [specifications](../spec/)

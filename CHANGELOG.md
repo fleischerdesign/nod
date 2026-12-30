@@ -1,19 +1,49 @@
 # Changelog
 
 All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
-`v7.0.0` is the current release and `v4.0.0` is the first public tagged release.
+`v7.1.0` is the current release and `v4.0.0` is the first public tagged release.
 
-> **Current machine surface (7.0.0):** 60 catalog operations, 59 MCP
-> tools, 30 read-only tools, 18 streaming operations. Release 6.0.4 had 58
-> catalog operations, 57 MCP tools and 29 read-only tools; counts cited in
-> older release sections below are historical for those releases.
+> **Current machine surface (7.1.0):** 60 catalog operations, 59 MCP
+> tools, 30 read-only tools, 18 streaming operations (unchanged from 7.0.0;
+> 7.0.0 replaced the 6.0.4 surface of 58 catalog operations, 57 MCP tools,
+> 29 read-only tools and 17 streaming operations). Counts cited in older
+> release sections below are historical for those releases.
 
-## Unreleased
+## 7.1.0 — 2026-12-30
 
-Implementation on `develop` (not released or tagged): availability-aware
-GitOps fleet verification and late client-host convergence
+Feature and fix release: a node-protocol transport fix for long remote
+operations on shared connections, and availability-aware GitOps fleet
+verification with late intermittent-host convergence
 ([ADR-090](docs/adr/090-availability-aware-fleet-verification-and-late-host-convergence.md)).
 
+- **Transport fix (shared-connection idle accounting)**: the node-protocol
+  server accept loop only counted server-accepted streams, so on a shared
+  bidirectional connection a long outbound coordinator operation (for example
+  the first large `store.pull` transfer) could lose its stream after the 10 s
+  connection-stream idle timeout when a target/store-path client reused the
+  connection and timed out its handshake, closing with `peer closed the
+  operation stream before a terminal result`. Active streams are now tracked
+  in both directions on `ConnectionPort` (Iroh, UDS, in-process and TLS
+  transports), the accept loop stays alive while any stream remains active,
+  and completely idle connections are still reaped and explicitly closed.
+- **Behavior change — availability profile and verification rule (ADR-090)**:
+  `nod.availability` defaults to `always-on` (servers); hosts marked
+  `intermittent` (NixOS `options.nod.availability = "intermittent"`, flake
+  `config.nod.availability`, or `.nod.toml` `[hosts.<name>] availability`) are
+  pending/absent when offline or missing probe memory, while an observed
+  defect (misconfigured, reachable-but-stale/unhealthy) still blocks.
+  `gone_after_secs` is retired as a verification and rollback-verification
+  waiver and remains only a status label and probe-backoff memory. Late
+  returning intermittent hosts catch up to head without a new rollout record,
+  plan hash or authority epoch and without rewinding verified history; `nod
+  sync status` exposes availability and pending/blocking state. **Compatibility
+  note:** older coordinators reject `config.nod.availability` because strict
+  `NodConfig` denies unknown fields — upgrade the coordinator/daemon before
+  rolling out nixfiles using the new option. **Caveat:** for a pull-executed
+  no-record catch-up, one subsequent normal rollout can be rejected once with
+  `gitops.permit_stale_sequence`; the failed rollout state carries the
+  watermark forward and the following retry succeeds (details in the bullets
+  below).
 - **Host availability profile**: new `HostAvailability` enum (`always-on`
   default, `intermittent`), exposed as `options.nod.availability` in the NixOS
   module (`lib.types.enum [ "always-on" "intermittent" ]`), `config.nod`
@@ -86,6 +116,31 @@ GitOps fleet verification and late client-host convergence
 - **Compatibility**: older coordinators reject a nixfiles revision that sets
   `config.nod.availability` because `NodConfig` rejects unknown fields; upgrade
   the coordinator/daemon before rolling out nixfiles using the new option.
+
+### Verification
+
+Verified at the 7.1.0 release commit (2026-12-30) on Linux x86_64 (`mob-nb-01`);
+the release commit changes package versions and release documentation after
+the transport and availability work:
+
+- `nix develop --offline --command cargo fmt --all -- --check` — passed.
+- `nix develop --offline --command cargo clippy --offline --workspace --all-targets -- -D warnings` — passed.
+- Full workspace tests isolated in a mount namespace masking `/etc/nod` and
+  `/var/lib/nod` with capabilities dropped
+  (`cargo test --workspace --offline --no-fail-fast`) — **1807 passed,
+  0 failed, 14 ignored**.
+- `cargo test --offline --test schema_snapshots` — 2 passed against committed
+  files with no diff (main and protocol suites).
+- `git diff --check` — passed.
+- `nix build --offline --no-link --print-out-paths .#default` — produced
+  `...-nod-7.1.0`; `bin/nod --version` reports `nod 7.1.0`.
+- `nix build --offline .#checks.x86_64-linux.module-eval` — passed at the
+  7.1.0 release commit. The 13 offline NixOS VM checks and the `providers`
+  check were not rerun at the release commit; a single-process `nix flake check` was not run
+  on `mob-nb-01` because it exceeds the host's memory limits, so no full
+  single-process `nix flake check` pass is claimed for 7.1.0.
+
+Logs: `/tmp/opencode/release-7.1.0-{fmt,clippy,workspace-tests,schema-snapshots,diff-check,nix-build-default,module-eval}.log`.
 
 ## 7.0.0 — 2026-12-29
 

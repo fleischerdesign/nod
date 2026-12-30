@@ -10,16 +10,19 @@
 > persistent activation records, pull progress/default keepalive and resumed
 > health/rollout reconciliation (ADR-087), and the Integration + Provider
 > protocol v2 surface with rollout-coupled concurrent integration workers and
-> revision-convergent rollback (ADR-088/089), and availability-aware fleet
-> verification with late intermittent-host catch-up (ADR-090, implemented on
-> `develop`, unreleased), with documentation synchronized on `develop` and
-> 7.0.0 release/migration notes in `CHANGELOG.md`. Historical SSH/agentless
-> entries in older ADRs/specs are annotated as superseded.
+> revision-convergent rollback (ADR-088/089), availability-aware fleet
+> verification with late intermittent-host catch-up (ADR-090), and the
+> shared-connection node-protocol idle-accounting transport fix, with
+> documentation synchronized on `develop` and 7.1.0 release notes in
+> `CHANGELOG.md`. Historical SSH/agentless entries in older ADRs/specs are
+> annotated as superseded.
 >
-> **Next:** `nod` 7.0.0 is released (2026-12-29), a breaking integration
-> release (ADR-088/089) after the 7.0.0 release-commit gate (see
-> `docs/verification-matrix.md`). Nixfiles migration to
-> `services.nod.integrations` with single-writer Authentik is prepared in the
+> **Next:** `nod` 7.1.0 is released (2026-12-30), adding availability-aware
+> fleet verification and late intermittent-host convergence (ADR-090) plus
+> the transport fix for long remote operations on shared connections, after
+> the 7.1.0 release-commit gate (see `docs/verification-matrix.md`). Nixfiles
+> migration to `services.nod.integrations` with single-writer Authentik and
+> `nod.availability = "intermittent"` for client hosts is prepared in the
 > consumer repository with this release; next features (F5→F9) remain planned
 > and not started. Nothing beyond the completed capabilities below is claimed.
 
@@ -86,6 +89,27 @@
   Tier-2), pull targets require authority/store trust/capabilities (not
   artifacts). Daemon permit/rollout counters are exposed in JSON and Prometheus
   (`nod_*_total`).
+
+### Availability-aware verification and late intermittency (ADR-090, 7.1.0)
+- Per-host `nod.availability` (`always-on` default, `intermittent`; NixOS
+  `options.nod.availability`, flake `config.nod.availability`, `.nod.toml`
+  `[hosts.<name>] availability`) is applied through the shared discovery
+  helper on sync/reconciler, rollback, `sync status --drift` and startup
+  self-check paths. Verification excuses only absence of intermittent hosts
+  (offline/missing memory); always-on offline/missing/stale/unhealthy and
+  any observed defect (`misconfigured`, reachable-but-unhealthy) still block
+  `last_verified_rev` and rollback verification. `gone_after_secs` is retired
+  as a verification waiver and remains a status label/probe-backoff memory.
+- Late returning intermittent hosts catch up directly to head when the
+  revision is unchanged and the rollout completed: no new rollout record,
+  plan hash or authority epoch, no integration phases, no verified-history
+  rewind, host entries updated in place; failure re-establishes the durable
+  retry marker; pull-executed no-record catch-up has a documented one-retry
+  `gitops.permit_stale_sequence` caveat. `nod sync status` exposes
+  availability and pending/blocking state. Integration snapshots remain
+  gated on `last_verified_rev`, which now advances while only intermittent
+  clients are absent. Older coordinators reject `config.nod.availability`
+  and must be upgraded first.
 
 ### Distributed Build (D0–D4)
 - Generic build-system-agnostic `BuildGraph`/adapter SPI with open descriptors
@@ -224,7 +248,11 @@
 ### Transport and network
 - Transport-neutral `nod-node/1` protocol with canonical framing, version/
   feature negotiation, replay-protected three-message Ed25519 handshake,
-  idempotency journal, safe cancellation and in-flight limits.
+  idempotency journal, safe cancellation and in-flight limits. Connection
+  idle accounting tracks active streams in both directions (`active_streams`
+  on `ConnectionPort` across Iroh/UDS/in-process/TLS), keeping the server
+  accept loop alive for long outbound operations such as `store.pull` on
+  shared connections while still reaping and closing idle connections.
 - Iroh QUIC transport (`nod-iroh:v1` tickets, NodeId identity, configured/
   self-hosted relays with TLS roots and failover, direct loopback/LAN,
   connection/stream limits, reconnect, relay outage events), optional outbound
@@ -342,11 +370,13 @@
   rollout/build-through/fleet flows, policy/approvals/agent auth/audit and
   no-SSH package checks. The optional >8 GiB `vm-store-path-heavy` check is
   under `legacyPackages.<system>` and excluded from the default gate.
-  Last recorded full gate at the 7.0.0 release commit (2026-12-29):
-  1774 passed, 0 failed, 14 ignored; all 15 flake checks were built and passed
-  individually at `7a1114c` (`module-eval` and `providers` rebuilt at the
-  release commit; single-process `nix flake check` OOMed under the host's
-  10 GiB cap and is not claimed); the earlier 6.0.4 release gate
+  Last recorded full gate at the 7.1.0 release commit (2026-12-30):
+  1807 passed, 0 failed, 14 ignored; `module-eval` passed at the release
+  commit, while the 13 VM checks and `providers` were not rerun there and
+  single-process `nix flake check` is not claimed. The earlier 7.0.0 release
+  gate (2026-12-29) recorded 1774 passed, 0 failed, 14 ignored with all 15
+  flake checks built and passed individually at `7a1114c` (`module-eval` and
+  `providers` rebuilt at the 7.0.0 release commit); the 6.0.4 release gate
   (1682 passed, 0 failed, 14 ignored), 6.0.3 release gate
   (1673 passed, 0 failed, 14 ignored), 6.0.2 release gate
   (1667 passed, 0 failed, 14 ignored), 6.0.1 release gate (1644 passed, 0
@@ -368,21 +398,31 @@
   `docs/performance/cache-benchmark.md` and
   `docs/performance/distributed-build-benchmark.md` (plus D0 spike in
   `docs/performance/distributed-build-d0-spike.md`).
-- Documentation handoff: ADRs 058–089, authoritative subsystem specs
+- Documentation handoff: ADRs 058–090, authoritative subsystem specs
   (including store-path distribution, integrations/provider protocol v2,
-  cache engine/tiers/trust specs, four GitOps 2.0 specs, distributed build
-  core, adapter contract, GitOps integration, RebuildVerify and federation
-  specs), `docs/reference/configuration.md`, core store-path distribution and
+  availability-aware verification/health verdicts, cache engine/tiers/trust
+  specs, four GitOps 2.0 specs, distributed build core, adapter contract,
+  GitOps integration, RebuildVerify and federation specs),
+  `docs/reference/configuration.md`, core store-path distribution and
   self-hosted cache operations guides, cache positioning/limits, GitOps 2.0
   and distributed build release notes plus 6.0.0 store-path migration,
-  6.0.1/6.0.2/6.0.3/6.0.4 fix notes and 7.0.0 integration/provider protocol
-  v2 migration notes in `CHANGELOG.md`, updated README/architecture/agent
-  guide and verification matrix.
+  6.0.1/6.0.2/6.0.3/6.0.4 fix notes, 7.0.0 integration/provider protocol v2
+  migration notes and 7.1.0 availability/verification and transport-fix notes
+  in `CHANGELOG.md`, updated README/architecture/agent guide and verification
+  matrix.
 
 ## Deferred / future roadmap
 
-- **Current release status**: `nod` 7.0.0 (2026-12-29) is the breaking
-  Integration + Provider protocol v2 release (ADR-088/089): integration
+- **Current release status**: `nod` 7.1.0 (2026-12-30) adds availability-aware
+  fleet verification and late intermittent-host convergence (ADR-090: per-host
+  `always-on`/`intermittent`, absence excused for intermittent hosts but
+  observed defects never excused, `gone_after_secs` waived only for status and
+  probe backoff, late catch-up preserving completed rollout and verified
+  history, status availability/pending fields) and the node-protocol
+  shared-connection accept-loop fix for long outbound operations, with the
+  machine surface unchanged (60 catalog operations, 59 MCP tools, 30 read-only,
+  18 streaming). It includes the 7.0.0 breaking Integration + Provider
+  protocol v2 release (ADR-088/089): integration
   declarations (`services.nod.integrations`/`integrations`), provider protocol
   v2 (`kinds` descriptors with attribute schemas, strict manifest/handshake
   equality, desired validation and expected-state conflicts), integration-name
