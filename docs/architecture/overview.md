@@ -380,6 +380,7 @@ infrastructure. No vendor or SaaS product logic lives in `domain/` or
 
 ## Related documents
 
+- [Implementation roadmap](implementation-roadmap.md)
 - [Agent guide](../agent-guide.md)
 - [Configuration and contract reference](../reference/configuration.md)
 - [Core store-path distribution operations guide](../operations/store-distribution.md) and [spec](../spec/store-path-distribution.spec.md)

@@ -1,0 +1,601 @@
+# nod — Implementation Roadmap (Living Backlog)
+
+> **Status:** Living operational document — updated at every release and plan
+> change; not an architecture or decision record (accepted ADRs and
+> specifications remain authoritative for decisions and contracts).
+> **Date:** 2026-12-30
+> **Deciders / maintainers:** maintainers
+> **State:** `develop` at `dba17b8` plus current release/operations context.
+> **Related:** [product plan](product-plan.md),
+> [user journeys](user-journeys.md),
+> [business plan](business-plan.md),
+> [architecture roadmap](roadmap.md),
+> [Nix augmentation planning](nix-augmentation.md),
+> [verification matrix](../verification-matrix.md),
+> [ADR-091](../adr/091-customer-held-deployment-authorization.md),
+> [ADR-092](../adr/092-remote-device-enrollment.md),
+> [ADR-094](../adr/094-intent-based-configuration-layer.md),
+> [ADR-095](../adr/095-intent-compiled-configuration-overlays.md),
+> [CHANGELOG](../../CHANGELOG.md).
+
+This document is the single ordered backlog of open work. It complements, and
+does not replace, the architecture roadmap (implemented capabilities and
+explicit limits), the product plan (direction and milestones M1–M5), the
+specifications and ADRs (contracts and decisions), the verification matrix
+(proof) and the CHANGELOG (release history).
+
+## Source-of-truth hierarchy and rules
+
+| Question | Authoritative source |
+|---|---|
+| What was decided and which contract applies | Accepted ADRs in `docs/adr/` and specifications in `docs/spec/` |
+| Direction, product ideas and milestones M1–M5 | [Product plan](product-plan.md) (Proposed — planning only) |
+| Implemented capabilities and explicit limits | [Architecture roadmap](roadmap.md) and [verification matrix](../verification-matrix.md) |
+| Ordered open work, dependencies, acceptance and decision blockers | This document (living; statuses updated at releases and plan changes) |
+
+**Graduation rule (binding).** Any architecture-affecting direction in this
+document graduates only through
+[Graduation and sequencing](nix-augmentation.md#graduation-and-sequencing):
+
+1. Review the direction with maintainers/users and resolve open product
+   decisions.
+2. Write and accept an ADR (`Status: Accepted`) recording context, decision,
+   rejected alternatives, breaking changes and limits.
+3. Write or update the implementation specification in `docs/spec/` with
+   normative contracts, schemas, state versions, error codes, config/module
+   options, CLI/catalog/MCP operations and migration notes.
+4. Implement in bounded slices behind off-by-default configuration and feature
+   negotiation; each slice adds the appropriate unit/property/integration/
+   failure/VM proof and updates the verification matrix.
+5. Synchronize documentation and release notes only after checks pass.
+6. Record limits honestly in the verification matrix and architecture roadmap.
+
+**Trigger rule for work outside the sequence.** Per the
+[product plan § Sequence](product-plan.md#sequence): *A feature outside this
+sequence starts only if the maintainers need it in their own operations, two
+prospective users raise the problem independently, or a pilot cannot start
+without it.*
+
+**Architecture changes need an accepted ADR before implementation; this roadmap
+does not override that rule.** No feature outside an accepted plan should be
+started just because it appears in this document; item status and these rules
+govern. `Blocked on decision` items cannot start or claim implementation until
+their decision resolves; `Parked / on trigger` items are not committed and start
+only when the trigger and graduation rule apply. Planning work (for example
+`CFG-0`) claims no implementation.
+
+**Repository boundary.** `core nod` is this repository and stays complete and
+self-hosted with no license gate, phone-home, tenant or billing logic
+([ADR-069](../adr/069-coordinator-worker-and-self-hosted-boundary.md)).
+`separate service repo` is the hosted UI/API/control plane consuming nod's
+generic ports, protocol and `nod-coordinator` worker library. `nixfiles` is the
+consumer fleet configuration used for real rollouts.
+
+## Status legend and item format
+
+| Status | Meaning |
+|---|---|
+| `In progress` | Active work exists (branch, revision or rollout) but is not yet proven/merged/released. |
+| `Next` | Ordered next work, unblocked or awaiting only completion of current in-flight items. |
+| `Parallel` | Can progress alongside the main sequence (planning, validation or conversations). |
+| `Blocked on decision` | Cannot start or claim implementation until the named decision is resolved. |
+| `Later` | Committed sequence item that has not started; depends on earlier milestones. |
+| `Parked / on trigger` | Not committed or ordered; starts only when the trigger/graduation rule applies. |
+| `Done/recent` | Completed context, not backlog; detailed history lives in the architecture roadmap and CHANGELOG. |
+
+Each item has a stable ID (`REL-*`, `DOC-*`, `DEC-*`, `M<milestone>.<n>`,
+`CFG-*`, `AUG-*`, `LIM-*`, `DONE-*`), **status**, **outcome**, **depends on**,
+**proof / done when**, **source** and **owner repository**. Detail that cannot
+be stated honestly in a one-line acceptance criterion is written under the
+section's notes; it is never implied to be implemented.
+
+### Status at a glance
+
+| Area | Current state |
+|---|---|
+| Now / in flight | `REL-1` (in progress), `REL-2`/`REL-3` (next), `DOC-1` (in progress; roadmap cross-links added here) |
+| Decision blockers | `DEC-1`–`DEC-6` |
+| Next sequence | `M1.1`; `M1.2`/`M1.3` blocked on `DEC-1`/`DEC-2` |
+| Committed sequence | `M2` → `M3` → `M4` → `M5` (all `Later`; gated by decisions and earlier milestones) |
+| Parallel planning track | `CFG-0`; `CFG-1` blocked on `CFG-0`/ADR decision; `CFG-2`–`CFG-7` parked |
+| Parked / limits | `AUG-1`–`AUG-19`, `LIM-1`–`LIM-9` (not active work) |
+
+## 1. Now — in flight (7.2.1 residual cleanup and docs)
+
+| ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
+|---|---|---|---|---|---|---|
+| `REL-1` | `In progress` | Correct the 7.2.1 Iroh transport change after the independent review verdict DON'T SHIP; keep the accepted pull-permit range-ticket test | Independent review findings | Re-review verdict SHIP; targeted tests repeated; full standard gate passes at the release commit | Commits `62b1621`, `dba17b8`; review handoff; [ADR-093](../adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md) | core nod |
+| `REL-2` | `Next` | Release `nod` 7.2.1 with corrected transport work, accepted test, and local ADR-095 documentation commit `1050551` | `REL-1`, release documentation updates (`DOC-1`) | Version bump, CHANGELOG, honest doc updates, gate at exact release commit, fast-forward push, annotated tag `v7.2.1`, GitHub release, `gh release view` verified | [CHANGELOG](../../CHANGELOG.md); [verification matrix](../verification-matrix.md); [product plan](product-plan.md) | core nod |
+| `REL-3` | `Next` | Pin nixfiles to `v7.2.1`, gate it and complete the rollout across all five hosts | `REL-2` | nixfiles gate passes; rollout state completed; all per-host and integration checks pass and are recorded | nixfiles repository; [ADR-093](../adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md) | nixfiles |
+| `DOC-1` | `In progress` | Bring documentation in line with ADR-094/095 and the living roadmap; verify older Proposed ADR disposition | None; partly supports `REL-2` | Links resolve; overview ADR list and README configuration-layer entry repaired; spec superseded notice clear; roadmap linked from product plan/roadmap/overview/README; ADRs 029/030/031 disposition recorded | [overview](overview.md); [README](../../README.md); [nix-configuration-layer spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md); [ADR-095](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
+
+### REL-1 — 7.2.1 transport correction
+
+The independent review verdict on the two local 7.2.1 commits was **DON'T
+SHIP**. Commit `62b1621` (`fix(transport): key Iroh connection cache by dial
+target`) keyed the Iroh connection cache by dial target and introduced
+auxiliary outbound endpoints for same-node-id targets; commit `dba17b8`
+(`test(gitops): cover pull-permit rollout over standalone range ticket`) added
+the pull-permit range-ticket end-to-end test.
+
+Review blockers that must be removed or answered:
+
+- Auxiliary endpoints use the same `NodeKeypair` and register on relays,
+  colliding with the primary endpoint (the relay demotes the primary; the
+  auxiliary endpoint has no accept loop or message handlers).
+- Auxiliary endpoint lifecycle is unbounded and not pruned on close or
+  eviction.
+- A lock is held across an `await`.
+- Relay-only timeout cleanup is missing or incorrect.
+- Stale reconnect handling is incomplete.
+- Target-specific liveness is needed for `open_session`.
+
+Accepted input: `dba17b8` is accepted as a pull-permit end-to-end test over a
+standalone range ticket (recording deployer; it does not exercise the full
+`SyncReconciler` loop).
+
+The revision in progress must land one of the safe designs (direct-only
+relay-safe auxiliary design or a safer single-endpoint strategy), add bounded
+lifecycle/cleanup, and cover it with targeted tests (local relay regression,
+evict/stale reconnect, cleanup). Until the re-review returns SHIP, no release
+note may claim the transport fix is complete. Implementation-specific notes
+stay in this item rather than becoming a separate decision blocker; the scope
+of the 7.2.1 gate is fixed in `REL-2`.
+
+### REL-2 — 7.2.1 release gate and release
+
+1. Bump `7.2.0` → `7.2.1` in the root `Cargo.toml`, the eight workspace crates
+   (`nod-domain`, `nod-application`, `nod-protocol`, `nod-infrastructure`,
+   `nod-engine`, `nod-node`, `nod-coordinator`, `nod-testkit`), `Cargo.lock`
+   and `flake.nix`.
+2. Add `CHANGELOG.md` section `7.2.1 — 2026-12-30`; leave no `Unreleased`
+   section.
+3. Update README/overview/roadmap/verification matrix honestly (exact results,
+   checks run and not run, limits; never claim an unrun check).
+4. Run the gate at the exact release commit:
+   - `cargo fmt --all -- --check`;
+   - `cargo clippy --workspace --all-targets --offline -- -D warnings`;
+   - isolated full workspace tests (`--offline --no-fail-fast`, modest
+     parallelism; expected roughly 1847+ passed / 0 failed — record the actual
+     count and method; 7.2.0 baseline was 1843 passed, 0 failed, 14 ignored);
+   - schema snapshots (main and protocol suites; committed files unchanged
+     unless DTOs changed);
+   - `git diff --check`;
+   - `nix build .#default` producing `nod 7.2.1` (`bin/nod --version`);
+   - `.#checks.x86_64-linux.module-eval`;
+   - the 13 VM checks plus `providers` that were omitted from the 7.2.0
+     release gate, run sequentially/bounded at the release commit when
+     feasible; record exact results and method. Do not claim a single-process
+     `nix flake check` if it is infeasible on the host.
+5. Push `develop` fast-forward (includes local ADR-095 documentation commit
+   `1050551` and the corrected fix commits), create annotated tag `v7.2.1`,
+   create the GitHub release and verify it with `gh release view`.
+
+### REL-3 — nixfiles pin and rollout
+
+- Run `nix flake update nod` in nixfiles to pin `v7.2.1` and run the nixfiles
+  gate: `nix fmt`, `deadnix --fail`, `statix check`, `nix flake check` (29
+  checks, bounded flags).
+- Push after confirming coordinator compatibility: 7.2.0 parity and unchanged
+  configuration mean no out-of-band upgrade is required unless the release
+  changes that (see gate rules).
+- Wait for the rollout watcher epoch to complete without error, then verify
+  all five hosts — `cld-edge-01` (.1), `cld-ops-01` (.2), `hom-srv-01` (.10),
+  `hom-wrk-01` (.20, currently online) and `mob-nb-01` (.30):
+  closure, `nod 7.2.1`, daemon active, 0 failed units, `node.toml` range,
+  mesh-only firewall rule, state `applied=verified`, and
+  `nod sync status --all --drift --json` exit 0 with empty stderr.
+- Record the integration snapshot, Authentik 31/31, OpenChamber PID/start
+  unchanged, swapfile/directives/nix defaults, and confirm the live one-shot
+  range bind check remains valid.
+
+### DOC-1 — documentation consistency
+
+- `docs/architecture/overview.md` ADR list stops at ADR-093; add ADR-094 and
+  ADR-095.
+- README lacks the configuration-layer/ADR-095 entry in its documentation
+  index; add it.
+- `docs/spec/nix-configuration-layer.spec.md` body still describes the
+  superseded in-place model. A top update note exists; the full rewrite
+  belongs to `CFG-0` after the deep design review (see `DEC-5`), with the
+  Phase 0 spike testing the revised design before any implementation — not a
+  quick edit before the review.
+- Implementation-roadmap link added from the product plan, architecture
+  roadmap, architecture overview and README docs index (done in this change).
+- Review the older Proposed ADRs [029](../adr/029-post-activation-health-verdicts.md),
+  [030](../adr/030-provider-loading-and-protocol.md) and
+  [031](../adr/031-configuration-model.md) for disposition (accept, retire or
+  supersede) as document hygiene. No implementation is implied; verify their
+  described behaviour against the implemented roadmap/specs before changing
+  status.
+
+## 2. Open decisions and blockers
+
+These items block work below or public claims. A decision is not an
+implementation; after a decision, the graduation rule still applies (accepted
+ADR + completed spec before implementation). `DEC-1`/`DEC-2` overlap in
+substance with `M1.2`/`M1.3`: the decision is the review/acceptance gate, the
+M1 item is the resulting specification-complete readiness item.
+
+| ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
+|---|---|---|---|---|---|---|
+| `DEC-1` | `Blocked on decision` | Review, accept or change ADR-091 and complete the customer-held deployment authority specification; settle the signing experience and local signing software; the hosting service must not be able to deploy unsigned work | Maintainer/product decision | ADR accepted/revised; spec complete with contracts, signing flow, trust boundary, local signer, hosted limits and negative tests; service-cannot-deploy-unsigned rule recorded | [ADR-091](../adr/091-customer-held-deployment-authorization.md); [customer-held spec](../spec/customer-held-deployment-authority.spec.md) | core nod + separate service repo |
+| `DEC-2` | `Blocked on decision` | Review, accept or change ADR-092 and complete the remote-enrollment specification; unblock device onboarding | Maintainer/product decision | ADR accepted/revised; spec complete with token issuance, enrollment protocol handler, coordinator registration, identity/trust and device UX/security | [ADR-092](../adr/092-remote-device-enrollment.md); [remote enrollment spec](../spec/remote-enrollment.spec.md) | core nod |
+| `DEC-3` | `Blocked on decision` | Decide where builds run for customers without their own builder, aligned with customer-held signing, untrusted-code isolation, operated builders, quotas and provenance | Product/maintainer decision | Documented decision and updated architecture/spec; builder isolation, trust and quota model accepted | [product plan § Open questions](product-plan.md#open-questions); [customer-held spec](../spec/customer-held-deployment-authority.spec.md); [ADR-095 § 9](../adr/095-intent-compiled-configuration-overlays.md) | product + separate service repo / core nod |
+| `DEC-4` | `Blocked on decision` | Decide how the nod runtime and base system are kept up to date | Product/maintainer decision | Documented update mechanism, compatibility and rollout strategy; tests/docs for base/runtime update path | [product plan § Open questions](product-plan.md#open-questions) | maintainers + core nod / nixfiles |
+| `DEC-5` | `Blocked on decision` | Deep design review of ADR-095 / "Never write Nix" before any spec rewrite, Phase 0 spike or implementation; decide ADR-095 status (accept/change/reject) | None; next planning step after this roadmap | Reviewed design and use-case/edge-case catalogue; ADR-095 disposition; revised specification or rewrite plan; current phases acknowledged as provisional | [ADR-095](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md) | core nod |
+| `DEC-6` | `Blocked on decision` | Resolve product/spec open questions before the milestones and claims that depend on them (see mapping below) | Milestone-dependent | Each question mapped below has a recorded answer or an explicit deferral before the named milestone/public claim | [product plan](product-plan.md); [user journeys](user-journeys.md); specs below | maintainers + product / core nod / separate service repo |
+
+### DEC-1 — customer-held deployment authorization
+
+ADR-091 and the specification are Proposed. Review must settle at least: the
+two-signature model (coordinator schedules, customer authorizes what runs);
+the closed list of remote paths; local rollback on failing health verdicts;
+signing experience and the small local signing application (hosted UI is not
+sufficient authority); acceptable algorithms/hardware keys; offline backup
+key guidance; multi-signature future; and the rule that the service cannot
+deploy unsigned work. `M1.2` is the specification-complete outcome of this
+decision; it gates hosted work, `M3` and `M4`.
+
+### DEC-2 — remote device enrollment
+
+ADR-092 and the specification are Proposed. Review must settle at least:
+coordinator-owned token issuance/consumption; limited unknown-device session;
+presenting the complete token; atomic consumption and lost-response retry;
+single-device vs batch tokens; naming/re-enrollment; enrollment grants no
+deployment authority; and operator surface (issuing is not MCP-exposed).
+`M1.3` is the specification-complete outcome; it gates `M2.2`.
+
+### DEC-3 — build location for customers without a builder
+
+The product plan's open question must align with ADR-091 (the signer must
+obtain digests from a builder the customer trusts), untrusted-code isolation
+for shared builders evaluating customer repository/block/agent code (per-tenant
+or ephemeral isolation, no secrets during evaluation, separated stores and
+caches, provenance, quotas), operated builders and quota/provenance policy.
+Decide before hosted pilots; it affects `M2.3` where needed and `M4.3`
+operated cache/build readiness.
+
+### DEC-4 — keeping nod runtime and base system current
+
+The product plan's open question must be answered before pilots and field
+devices. It affects the self-installing image/base-system update path (`M2.1`,
+`M4.3`) and the upgrade/compatibility promise (`M4.3`).
+
+### DEC-5 — deep design review for the Nix configuration layer / "Never write Nix"
+
+The deep case, edge-case, alternative and trade-off review must happen **with
+maintainers before the spec rewrite, the Phase 0 spike, or any
+implementation**. The current ADR-095 phases are provisional pending this
+review and the spike outcome. The review's concrete deliverable is tracked as
+`CFG-0`; it is the next planning step after this roadmap.
+
+Scope to cover (reference list; not every point must be decided in the
+roadmap itself, but each must be analysed in the review):
+
+- **Entrances and users:** the two entrances — existing NixOS (Entrance A) vs
+  device/non-Nix users (Entrance B); multi-user workflows; UI forms.
+- **Repository reality:** arbitrary existing repository layouts; dynamic module
+  systems, conditions, directory scans and repository-own frameworks; hidden
+  systems and adapters/hooks; repository-own options vs upstream fallback;
+  conflicts, priorities, weak lists and forced values; computed values/code
+  vs literals; package references.
+- **Safety and governance:** secrets never values; privileged options and root
+  services; unprovable requests; drift and manual edits; policy, approvals and
+  audit; agent patches never approve or sign; building-block provenance and
+  versioning.
+- **Operations, cost and exit:** evaluation cost, memory and caching;
+  offline/late catch-up; rollout and undo; export/freeze and exit;
+  alternatives comparison; UX/security/SaaS/exit/cost trade-offs.
+- **Hosted boundary:** SaaS tenant boundary; customer Git as canonical source;
+  service drafts/caches only; customer-held signing (ADR-091); builder
+  isolation for untrusted repository/block/agent code, no secrets during
+  evaluation, separated stores/caches, provenance and quotas.
+
+### DEC-6 — product/spec open questions mapped to milestones
+
+| Open question | Decide / validate by |
+|---|---|
+| Is a local signing step acceptable? | `M1.2` design; watch pilots in `M4` (assumption to measure) |
+| How is a screenless device recognised (code/label/one-device token)? | `M2.2` |
+| Which entrance does the website lead with? | `M3.3` |
+| Does history move from hosted to self-hosted in full, including signatures? | `M4.3` before exit/self-hosted claims |
+| Can Nix errors be made understandable from real failures? | `M2.4` readable errors; collect real failures in `M3.2`/`M4.3` |
+| Is closure size/install time acceptable on slow links? | Measure in `M3.2`; validate before public claims |
+| What compatibility promise and upgrade path apply before pilots? | `M4.3` (pilot entry expectation) |
+| Is pilot demand assumed correctly (teams with devices without Nix knowledge)? | `M3.3` conversations before and during M3 |
+| How do alternatives compare (NixFleet, Thymis, balena, Mender)? | `M3.3` / business plan |
+| Is an external security review complete before customer production? | `M4.2` |
+
+Spec-level questions (Podman vs Docker runtime, reference hardware, container
+images in closure vs pulled on device, who creates the NixOS configuration for
+an accepted device, pending-device retention and screenless recognition)
+remain in the linked specs and must be resolved in `DEC-1`/`DEC-2` or the `M1`
+specification work. The scope of the 7.2.1 gate and review notes is tracked in
+`REL-2`/`REL-1`, not duplicated as a separate decision.
+
+## 3. Next — M1 Foundations
+
+M1 comes from the [product plan § Sequence](product-plan.md#sequence). `M1.1`
+is the next code fix; `M1.2`/`M1.3` may start with review/decisions in parallel
+with `M1.1`, but the decisions are prerequisites to claiming implementation
+under the graduation rule.
+
+| ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
+|---|---|---|---|---|---|---|
+| `M1.1` | `Next` | Fix `nod iso --format`: `LocalIsoBuilder` ignores `--format`, so `raw-efi` and `qcow2` also build `isoImage`; the requested device image format works | None | Unit tests prove format handling (and typed refusal for unsupported formats); VM/boot check where appropriate; CLI/reference docs and CHANGELOG/verification matrix updated | [device images spec](../spec/device-images-and-profiles.spec.md); [day-0 spec](../spec/day0-provisioning-and-scaffolding.spec.md) AC2 | core nod |
+| `M1.2` | `Blocked on decision` | ADR-091 review → accepted/revised; implementation specification completed (contracts, signing flow, trust boundary, local signer, hosted limits, negative tests); gates `M3`/`M4` | `DEC-1` | Accepted/revised ADR; complete normative spec with schemas/state/errors/config/module/CLI/catalog/MCP and negative-test plan for every remote path | [ADR-091](../adr/091-customer-held-deployment-authorization.md); [customer-held spec](../spec/customer-held-deployment-authority.spec.md) | core nod (+ separate service repo for signing app UX) |
+| `M1.3` | `Blocked on decision` | ADR-092 review → accepted/revised; implementation specification completed (token issuance, enrollment protocol handler, coordinator registration, identity/trust, device UX/security); gates `M2.2` | `DEC-2` | Accepted/revised ADR; complete normative spec with schemas/state/errors/config/module/CLI/catalog/MCP and negative/VM test plan | [ADR-092](../adr/092-remote-device-enrollment.md); [remote enrollment spec](../spec/remote-enrollment.spec.md) | core nod |
+
+`M1.1` fix scope: verify the `IsoBuilder` port path and `LocalIsoBuilder`
+honour the requested format end to end (`raw-efi`, `qcow2`, ISO), returning a
+typed error for a format the builder cannot produce rather than silently
+building `isoImage`. Keep the existing day-0 contract and update tests/docs
+honestly. This is a prerequisite for `M2.1`.
+
+## 4. M2 — Device path (first end-to-end demo; depends on M1)
+
+| ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
+|---|---|---|---|---|---|---|
+| `M2.1` | `Later` | Self-installing image built through `nod iso --format` (`raw-efi`/`qcow2` etc.) with keys/root of trust, installing the system to disk and booting into the managed device | `M1.1` | VM test from a blank disk produces a bootable installed system in the requested format (full enrolment proven in `M2.2`); image contains no private key and preferably no reusable token; disk overwrite requires explicit confirmation or unattended setting; docs updated | [device images spec](../spec/device-images-and-profiles.spec.md); [user journeys](../architecture/user-journeys.md#the-first-ten-minutes) | core nod |
+| `M2.2` | `Later` | Enrollment end to end: operator command to issue/list/revoke a token; daemon/coordinator runtime handler for enrollment messages; device registers and appears in the dashboard; screenless/label/one-device-token UX per spec | `M1.3`, `DEC-2`, `DEC-6` screenless decision | NixOS VM test enrolls a new node through a relay without an inbound port; replay, concurrent redemption, expiry, revocation, wrong tenant, wrong pin, exhausted uses, lost-response retry and crash-around-consumption tests; token issuance not exposed over MCP; no token in logs/events/metrics/audit; policy and audit covered | [remote enrollment spec](../spec/remote-enrollment.spec.md); [ADR-092](../adr/092-remote-device-enrollment.md) | core nod (+ separate service repo for dashboard) |
+| `M2.3` | `Later` | Device-profile NixOS module: container image reference plus env/ports/volumes/restart settings becomes a complete system with digest pinning; foundation for templates P2/P3; no inbound port required | `M2.1`, `DEC-3` as needed | Profile evaluates without nod-specific tools and yields readable configuration; VM test with working and broken image later lands in `M2.4`; Podman/Docker and closure-vs-pulled image decisions resolved per spec; registry credentials use secret backends and never enter the Nix store; templates are thin layers over profiles | [device images spec](../spec/device-images-and-profiles.spec.md); [product plan P2/P3](product-plan.md#product-ideas) | core nod |
+| `M2.4` | `Later` | Container health mapped to systemd/health checks; failed release rolls back without operator action; readable errors without Nix knowledge; offline device catches up | `M2.2`, `M2.3` | VM test with working and broken image proves health failure, automatic rollback without operator action, offline device catch-up after reconnect, and errors naming the setting with raw Nix available as detail; health maps to `requiredUnits`/existing checks; rollback semantics align with ADR-091 if customer-held mode is active | [device images spec](../spec/device-images-and-profiles.spec.md); [health verdicts spec](../spec/health-verdicts.spec.md) | core nod |
+
+**M2 exit criteria (from the product plan).** The first demo has five steps:
+boot a prepared image on a real device; the device enrolls and appears in a
+minimal web dashboard; deploy a container by entering its image reference and
+settings; deploy a deliberately broken version; health checks fail, the device
+rolls back, and the dashboard shows why. Done when, per the
+[product plan § First demo](product-plan.md#first-demo):
+
+- a person without Nix knowledge completes steps 1–4 using only the UI and a
+  one-page guide;
+- the device needs no inbound port;
+- rollback in step 5 happens without operator action;
+- a device that was offline during a rollout catches up after reconnecting;
+- the flow is covered by a NixOS VM test and has run on physical hardware.
+
+Not in the demo: multi-tenancy, SSO, billing, ARM/SD images, and any
+augmentation direction the flow does not need.
+
+## 5. M3 — Demo (depends on M2)
+
+| ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
+|---|---|---|---|---|---|---|
+| `M3.1` | `Later` | Minimal web UI/API in the separate service repository: add a device with a token; see online/version/deviations; roll out a customer-signed release with rollback; see who changed what and when; customer-held signing workflow from ADR-091 (local signing tool; hosted UI is not sufficient authority); no multi-tenancy yet | `M2`, `M1.2` (`DEC-1`) | End-to-end UI demo flow with one-page guide; signing uses customer-run software and trusted-builder statement/digests; audit/evidence visible; service repo tests/acceptance; core remains self-hosted and complete | [product plan § Hosted service](product-plan.md#hosted-service-first-version); [customer-held spec](../spec/customer-held-deployment-authority.spec.md#signing-experience) | separate service repo (+ core contract) |
+| `M3.2` | `Later` | Physical hardware demo on `x86_64-linux`, one device type, one-page guide; execute and record the demo flow; measure install time, update time and closure size on slow links | `M3.1`, `M2` | Recorded run on physical hardware; measurements recorded and assumptions updated; guide validated by a person without Nix knowledge; demo done criteria met | [product plan § First demo](product-plan.md#first-demo); [assumptions](product-plan.md#assumptions-and-risks) | separate service repo + core nod / hardware |
+| `M3.3` | `Parallel` | User conversations and public presentation alongside M1–M3; validate demand without Nix knowledge and record findings | Can start early; public claims gated by implemented features and `DEC-6` items | Conversation notes/findings recorded; demand and alternatives evidence; no public target message before its missing parts are implemented | [product plan § Direction](product-plan.md#direction), [§ Sequence](product-plan.md#sequence); [business plan](business-plan.md) | maintainers / product |
+
+`M3.3` validates the assumptions in the
+[product plan § Assumptions and risks](product-plan.md#assumptions-and-risks)
+(teams want this without knowing Nix; container users value whole-system
+control; local signing is acceptable; Nix errors can be understandable;
+closure size is acceptable on slow links; alternatives comparison) and
+informs the entrance choice and demand decision. Resolve the `DEC-6` items
+relevant to the demo before public claims; do not use target messages (see
+[product plan § Direction](product-plan.md#direction)) before their missing
+parts are implemented.
+
+## 6. M4 — Pilots (depends on M3)
+
+| ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
+|---|---|---|---|---|---|---|
+| `M4.1` | `Later` | Isolated per-pilot instance, customer signing in use, long-running device reliability record, incident/rollback drills, support and retention needs defined | `M3`, `DEC-1`/`DEC-2`/`DEC-3`/`DEC-4` | One isolated instance per pilot; customer signing used; reliability record maintained over time; incident and rollback drills executed and recorded; support/retention documented | [product plan § Sequence](product-plan.md#sequence), [§ Hosted service](product-plan.md#hosted-service-first-version); [business plan](business-plan.md) | separate service repo + maintainers |
+| `M4.2` | `Later` | External security review before customer production use; negative tests for trust rules; fix findings | `M3`, `M4.1` preparation; `DEC-1` | Review scheduled/completed before customer production; negative tests for every trust rule (ADR-091 closed remote paths, replay/downgrade/expiry/wrong target/digest/crash, adversarial compromised coordinator and offline rollback VM; ADR-092 enrollment attacks and relay VM); findings fixed and re-reviewed | [product plan § Assumptions](product-plan.md#assumptions-and-risks); [ADR-091 § Proof](../adr/091-customer-held-deployment-authorization.md); [ADR-092 § Proof](../adr/092-remote-device-enrollment.md) | maintainers / core nod |
+| `M4.3` | `Later` | Operational readiness: production TLS gateway/coordinator/relay (currently only the in-repo loopback harness; no production service), operated cache/build as needed per `DEC-3`, backups/restore, upgrade path and compatibility promise, base/runtime update strategy per `DEC-4`, documented reliability/limits, Nix error clarity improvements from real failures | `DEC-3`, `DEC-4`, `M4.1` | Production gateway/coordinator/relay deployed and tested; backup/restore exercised; compatibility promise and upgrade path documented; base/runtime update mechanism documented/tested; Nix errors improved from recorded real failures; reliability/limits documented | [roadmap § Deferred](roadmap.md#deferred--future-roadmap); [product plan](product-plan.md); [user journeys](user-journeys.md#later-stages) | separate service repo + core nod |
+
+**Pilot entry criteria:** `DEC-1`, `DEC-2`, `DEC-3` and `DEC-4` resolved or
+accepted; `M1`–`M3` done; external security review scheduled or completed as
+required for the pilot's production use. Pilots run on isolated instances;
+do not build tenancy for them.
+
+## 7. M5 — Self-service platform (separate service repo, ordered by pilot needs; depends on M4)
+
+| ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
+|---|---|---|---|---|---|---|
+| `M5.1` | `Later` | Tenancy, accounts and SSO/OIDC/SCIM/RBAC in the service | `M4`, actual pilot need | Tenant isolation, account lifecycle, OIDC/SSO/SCIM and role checks tested in the service repo; core has no tenant logic | [product plan § Sequence](product-plan.md#sequence); [roadmap § Deferred](roadmap.md#deferred--future-roadmap) | separate service repo |
+| `M5.2` | `Later` | Billing, quotas, retention and reports | `M5.1`, pilot need | Billing/quota/retention/report flows implemented and tested in the service; no pricing/quota logic in core | [business plan](business-plan.md); [roadmap § Deferred](roadmap.md#deferred--future-roadmap) | separate service repo |
+| `M5.3` | `Later` | Hosted coordinator/relay/gateway/build services, secret vault, policy-signing service, dashboards, compliance support, and further templates P3 as pilot demand requires | `M5.1`, `M4` outcomes | Hosted services deployed and verified against the boundary below; templates P3 remain thin core profile layers and are ordered by actual pilot needs | [roadmap § Deferred](roadmap.md#deferred--future-roadmap); [business plan](business-plan.md); [product plan P3](product-plan.md#product-ideas) | separate service repo (+ core nod for P3 profile layers) |
+
+M5 ordering is determined by what pilots actually needed; do not build
+tenancy before it is needed (pilots run on isolated instances). Boundaries
+that remain binding:
+
+- Core stays complete and self-hosted; **no tenant, billing or SaaS logic in
+  core** ([ADR-069](../adr/069-coordinator-worker-and-self-hosted-boundary.md)).
+- The customer's Git repository remains canonical; service databases hold only
+  drafts and caches that can be exported.
+- Customer-held signing stays authoritative ([ADR-091](../adr/091-customer-held-deployment-authorization.md));
+  the hosted UI is not sufficient deployment authority.
+- Shared hosted builders that evaluate untrusted repository, block or agent
+  code need per-tenant or ephemeral isolation, no secrets during evaluation,
+  separated stores and caches, provenance and quotas.
+- Exit/export from hosted to self-hosted remains open and must keep device
+  identities and history (see [user journeys](user-journeys.md#one-product-growing-depth)
+  and `DEC-6`).
+
+## 8. Parallel planning and validation track — Nix configuration layer / "Never write Nix"
+
+Planning only. ADR-095 is **Proposed** and the specification's body still
+describes ADR-094's superseded in-place writing model (top update note added;
+rewrite belongs here). This track is separate from M1–M5 per the product plan:
+`CFG-1` needs nothing from M1–M3 and must not block the device demo; later
+slices may replace demo-specific forms where ready in time. **No implementation
+and no Phase 0 spike may start before the `CFG-0`/`DEC-5` deep design review
+completes and an accepted ADR + spec exist.** The new-feature trigger rule
+applies to starting any implementation in this track; `CFG-0` planning is the
+required next planning step regardless.
+
+| ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
+|---|---|---|---|---|---|---|
+| `CFG-0` | `Parallel` | Deep design review + use cases/edge cases (`DEC-5` scope); update/replace the spec (current body is superseded); decide ADR-095 status accept/change/reject | None (next planning step after this roadmap) | Reviewed design and use-case/edge-case catalogue; ADR-095 disposition recorded; revised spec or explicit rewrite plan; no code claimed | [ADR-095](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md) | core nod |
+| `CFG-1` | `Blocked on decision` | Phase 0 throwaway spike (no production code) against `nixfiles` + the nine evidence repositories; per-repo report including failures (no averages); go/change/reject gate | `CFG-0` / `DEC-5` outcome | Per-repo answers: extendability (`extendModules`/adapter/project hook); option metadata/effective values/origins via `nix eval --json` with cold/warm time and memory; ~20 worked cases produce the requested value on the exact scope with no unintended system diffs; repo-own options discovered/preferred (`nixfiles` PostgreSQL brings backup/monitoring); custom frameworks/hidden systems/macOS; idempotence, diff/base byte preservation, export/freeze; go/change/reject decision | [ADR-095 § Delivery phases](../adr/095-intent-compiled-configuration-overlays.md); [spec § Evidence](../spec/nix-configuration-layer.spec.md#evidence-from-nine-repositories) | core nod |
+| `CFG-2` | `Parked / on trigger` | Phase 1 read-only `check`/`explain`: structure-independent, no intent file; Entrance A and agents; may be the first deliverable if accepted | `CFG-1` outcome; accepted ADR/spec; trigger rule | Implemented slice behind off-by-default config with typed proof, tests/VM where applicable, verification matrix and docs | [ADR-095 Phase 1](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md) | core nod |
+| `CFG-3` | `Parked / on trigger` | Phase 2a greenfield intent compiler: profiles/templates/container systems (P2/P3/device entrance); first compiler slice before existing-repo overlays; may replace demo-specific forms if ready, must not block the demo | `CFG-2` or accepted plan; trigger rule | Typed intent → generated overlay → evaluation proof (`Value`/`Isolation`/`System`) for in-scope systems with no unintended diffs; tests/VM; docs | [ADR-095 Phase 2a](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
+| `CFG-4` | `Parked / on trigger` | Phase 2b existing-repository overlay compiler: prefer repo-own options, generated overlay modules/wrapper flake committed to the customer repo, proof, rollout, undo, export/freeze | `CFG-3`, `CFG-1` evidence; trigger rule | Overlay commits a reviewable diff to customer Git; repo stays buildable without nod; proof/conflict/forced-value handling; export/freeze produces standalone Nix; undo tested | [ADR-095 § 2–4](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
+| `CFG-5` | `Parked / on trigger` | Phase 3 forms/interfaces/policy/service integration: generated forms UI/CLI/MCP over typed operations; policies on resolved paths/systems; approvals/plan-hash; secret references only; service tenant integration; customer Git canonical | `CFG-3`/`CFG-4`; accepted plan; trigger rule | Same typed proposal from all surfaces; policy/approval/audit/plan-hash tests; no secret values; service DB drafts/caches only; docs/schemas | [ADR-095 § 8–9](../adr/095-intent-compiled-configuration-overlays.md) | core nod + separate service repo |
+| `CFG-6` | `Parked / on trigger` | Phase 4 building blocks: descriptor contract, conformance tests, versioned registry, provenance/signing, compatibility, curated trust | `CFG-4`; trigger rule | Block descriptor/version/conformance contract and tests; registry/provenance/signing/compatibility/trust policy documented and tested | [ADR-095 § 7 / Phase 4](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
+| `CFG-7` | `Parked / on trigger` | Phase 5 agent path: agents create modules/patches through the same typed operations with the same proof/policy/approval/audit; agents never approve or sign | `CFG-5`/`CFG-6`; trigger rule | Agent proposal path reuses typed operations; tests prove no approval/sign authority; audit attribution; no language model in deterministic core | [ADR-095 § 7](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
+
+`CFG-1` explicit constraints: throwaway tooling only; report each repository
+individually including failures; no average; must not block M1–M3; needs
+nothing from M1–M3; no implementation until the spike and ADR outcome are
+known, and no spike until `CFG-0` completes.
+
+## 9. Parked / on-trigger — Nix-augmentation directions (planning only, not committed)
+
+These nineteen [Nix augmentation](nix-augmentation.md) directions are
+**Proposed — planning only; no implementation claimed**. They are not ordered
+or committed here. Only graduation through the sequence above and an actual
+trigger (maintainer need, two independent prospective users, or a pilot
+blocker) promotes one into `Next`; do not start one merely because it appears
+in this roadmap.
+
+| ID | Direction | One-line outcome | Trigger / dependency note |
+|---|---|---|---|
+| `AUG-1` | [Supply-chain provenance](../spec/supply-chain-provenance.spec.md) | Portable signed provenance statements, offline/target verification and pluggable transparency-log contract | Policy/SBOM/federated-builder/provenance demand; feeds SBOM, builders, store policy, secrets |
+| `AUG-2` | [Agent-native Nix operations](../spec/agent-operations.spec.md) | Declarative agent operation plans over typed operations with typed observe/explain/draft/plan/apply and plan-bound least privilege | Agent demand (P5); natural early candidate after demo if pull exists, no second execution path |
+| `AUG-3` | [Store over Iroh and remote environments](../spec/store-over-iroh-and-remote-environments.spec.md) | Verified lazy NAR/tree streaming, lightweight client and remote-environment descriptors; optional non-core remote-store adapter | Remote-environment/large-closure demand; builds on store-path distribution; protocol risk |
+| `AUG-4` | [Attested secrets and workload identity](../spec/attested-secrets-workload-identity.spec.md) | Workload identity plus short-lived secret release leases; values never in logs/argv/config | Secret-lease demand; depends on stable identity/evidence and trusted closure/generation identity |
+| `AUG-5` | [Generation checkpoints and disaster recovery](../spec/generation-checkpoints-disaster-recovery.spec.md) | Signed full-stack checkpoints and declarative recovery plans with open snapshot/restore adapters | Recovery demand; depends on provenance/closure identity/integration reconciliation; highest blast radius |
+| `AUG-6` | [Nix SBOM and impact analysis](../spec/nix-sbom-and-impact-analysis.spec.md) | Offline software inventory/dependency graph, canonical SBOM adapters, advisory ingest and impact preview | User/enterprise impact/compliance demand; read-only early candidate; extends P6 evidence report |
+| `AUG-7` | [Elastic federated builders](../spec/elastic-federated-builders.spec.md) | Open builder provisioner/runtime descriptors, ephemeral builder provisioning and capacity hints/metering | Capacity/cost demand after federation/attestation; high protocol/Nix-compatibility risk |
+| `AUG-8` | [Nix evolution adoption](../spec/nix-evolution-adoption.spec.md) | Runtime Nix flavour/feature detection, gated behaviour and CppNix/Lix compatibility fixture matrix | Upstream feature demand (CA/dynamic/lazy-tree/external-build); low-risk recommended foundation |
+| `AUG-9` | [Deterministic shared evaluation cache](../spec/distributed-eval-cache.spec.md) | Canonical deterministic evaluation cache key, content-addressed entries and signed/verified serve | Evaluation-cost demand after feature profiles/input pinning; read-mostly, self-hosted |
+| `AUG-10` | [Signed flake-input mirror and private registry](../spec/flake-input-mirror-and-registry.spec.md) | Lock-pinned signed source bundles, self-hosted mirror and private registry | Flake-input reliability/offline/private-registry demand; feeds eval cache, updates, offline |
+| `AUG-11` | [Pre-rollout verification environments](../spec/pre-rollout-verification-environments.spec.md) | Declarative verification scenarios, ephemeral environments and evidence/gates before rollout | Pre-rollout test demand; reuses provisioner boundary; never mutates live hosts |
+| `AUG-12` | [Fleet static analysis](../spec/fleet-static-analysis.spec.md) | Open fleet fact model, validated rule packs and explainable preflight findings | Fleet preflight/CI demand; read-only early candidate; feeds service graphs/updates |
+| `AUG-13` | [Service-aware rolling upgrades](../spec/service-aware-rolling-upgrades.spec.md) | Workload/service dependency graph and workload-aware waves/cohorts over existing rollout primitives | Service-continuity demand after static/verification graphs; no second scheduler |
+| `AUG-14` | [Fleet bisect and change attribution](../spec/fleet-bisect-and-change-attribution.spec.md) | Read-only attribution timeline and bounded bisect plans using isolated verification oracle | Incident/change attribution demand after evidence/SBOM/verification |
+| `AUG-15` | [Capability-based zero-trust access](../spec/capability-zero-trust-access.spec.md) | Declared service descriptors and ephemeral capability sessions over existing Iroh; no shell/SSH/new listener | Remote-access demand; must keep no-shell/no-PTY/no-new-listener boundary |
+| `AUG-16` | [Hardware and node attestation](../spec/hardware-node-attestation.spec.md) | Open attester/verifier descriptors, challenge/nonce evidence and attestation-bound identity/gates | Hardware-trust/enterprise gate demand; feeds provenance, secrets, builders, rollout gates |
+| `AUG-17` | [Offline and air-gapped operations](../spec/offline-airgap-operations.spec.md) | Signed offline bundles, export/import over removable media/directories and offline-first reconciliation within authority | Air-gapped/offline-site demand; composes input mirror, store paths, checkpoints, permits; no CRDT merge |
+| `AUG-18` | [Nix-aware update and security automation](../spec/nix-update-automation.spec.md) | Discover/propose/verify updates and advisory gates as reviewable deterministic proposals; never auto-deploy | Update/advisory workflow demand after evidence/verification; forge adapters non-core |
+| `AUG-19` | [Trust domains and delegation](../spec/trust-domains-and-delegation.spec.md) | Explicit domain descriptors, isolated keys/policy/audit and scoped, expiring, revocable delegation grants | MSP/enterprise/multi-domain demand; precedes cross-organisation federation/offline delegation |
+
+Overlaps and possible first candidates (not scheduled, no commitment): P5 agent
+operations (`AUG-2`), P6 evidence report, pre-rollout verification (`AUG-11`),
+SBOM/provenance (`AUG-6`/`AUG-1`) and static analysis (`AUG-12`) could be
+natural first candidates after `M2`/the demo if pull exists, consistent with
+the [recommended first bets](nix-augmentation.md#recommended-first-bets).
+[dependency graph](nix-augmentation.md#dependency-graph-and-sequencing) applies
+if any direction graduates.
+
+Document-hygiene candidates with no active plan: the older Proposed ADRs
+[029](../adr/029-post-activation-health-verdicts.md),
+[030](../adr/030-provider-loading-and-protocol.md) and
+[031](../adr/031-configuration-model.md) (see `DOC-1`), and the older planned
+next features F5→F9 recorded in the
+[architecture roadmap](roadmap.md#deferred--future-roadmap) as planned and not
+started. Neither is committed work or an implementation claim; verify their
+described capabilities against the roadmap/specs before changing any status.
+
+## 10. Explicit deferred limits and non-goals
+
+These are recorded limits, not active backlog. They are pulled in only through
+a trigger and the graduation/decision rules; concise sources are linked rather
+than duplicating every micro-limit from the
+[architecture roadmap § Deferred / future roadmap](roadmap.md#deferred--future-roadmap)
+and [cache positioning § Explicit limits](cache-positioning.md#explicit-limits-and-deferrals).
+
+| ID | Category | Deferred limits / non-goals (summary) | Source |
+|---|---|---|---|
+| `LIM-1` | GitOps 2.0 follow-ups | Multi-writer consensus, leader election and shared rollout authority remain out of scope; no split of one atomic step and no Nix remote-store wire protocol; optional full `nod sync` remote-cycle/canary VM check not implemented (in-process cycle/gate tests exist); daemon permit/rollout/build counters are JSON+Prometheus while store-distribution counters are JSON-only in the snapshot | [roadmap § GitOps 2.0 follow-ups](roadmap.md#deferred--future-roadmap) |
+| `LIM-2` | Distributed Build limits | CppNix CA/dynamic/impure fixtures not live-tested (Lix rejects them typed); no periodic/background campaign retention pruning (pruning only on new campaign creation, fail-closed); no Nix remote-store-over-Iroh adapter (possible future separate non-core adapter); no federated capacity policy beyond explicit per-coordinator grants/one-slot reservation (no consensus/global fair-share); no straggler speculation; GC-root release best-effort; unacked retained build results persist until final ack/restart validation/state bounds | [roadmap § Distributed Build follow-ups](roadmap.md#deferred--future-roadmap) |
+| `LIM-3` | Store-path deferred items | CppNix not live-tested (Lix 2.95.4 tested; JSON shapes handled); optional >8 GiB heavy VM not in default gate; no WAN/public-relay benchmarks; historical per-stream-export benchmark not rerun after shared export cache; no automatic source rebuild on missing path; no Nix daemon remote-store protocol; no cross-node multi-writer state; no external discovery/availability registry for core (earlier-wave sources plan/rollout-derived); bounded in-memory membership/manifest/SCC state; root-keyed publication ownership without per-consumer refcount; some application modules use direct filesystem I/O; MCP pulls have no external cancel trigger; fixed exponential retry without jitter or source-advertised capacity negotiation; unacked retained results until ack/restart bounds; persistent import roots under `shared/store/roots/` need manual cleanup; live CLI Ctrl-C and MCP live-daemon routing not covered by `tests/store_path_cli.rs` | [roadmap § Store-path deferred](roadmap.md#deferred--future-roadmap) |
+| `LIM-4` | Cache deferred items | No TLS/mTLS termination in core (use a reverse proxy); no xz/bzip2 codecs; no multi-writer S3 coordination beyond single-writer-per-namespace (schema v2; v1 rejected without migration); no real-cloud S3 integration tests; no cargo-fuzz workspace or long soak campaigns; no public discovery/DHT/mDNS; no WAN/public-relay benchmarks; no transparency/provenance log beyond signed manifests/audit; no fleet-wide replication | [roadmap § Cache deferred](roadmap.md#deferred--future-roadmap); [cache positioning](cache-positioning.md#explicit-limits-and-deferrals) |
+| `LIM-5` | SaaS control-plane features | API/UI/OIDC/SSO/SCIM/RBAC, billing/quotas, hosted gateway/relay/build service, secret vault, policy-signing service, dashboards/compliance/support live in the separate service repository (`M4`/`M5`), not core; core has no tenant/vendor logic | [roadmap § Multi-tenant SaaS](roadmap.md#deferred--future-roadmap); [product plan](product-plan.md); [ADR-069](../adr/069-coordinator-worker-and-self-hosted-boundary.md) |
+| `LIM-6` | Network hardening benchmarks | No OS-level NAT rebinding/CGNAT/IPv6-only harnesses, WAN/public-relay benchmarks, long soak/leak testing or cargo-fuzz workspace; current tests cover loopback and local relay/TLS fixtures only | [roadmap § Network hardening](roadmap.md#deferred--future-roadmap) |
+| `LIM-7` | Production TLS gateway/coordinator service | Current checks use the in-repo loopback `nod-test-harness` gateway; no production gateway/coordinator service is deployed (operational readiness is `M4.3`) | [roadmap § Production gateway](roadmap.md#deferred--future-roadmap) |
+| `LIM-8` | Out-of-band lifecycle | Node runtime installation, enrollment-token delivery and rescue of unreachable machines remain external operator workflows; remote enrollment may move token issuance/consumption but ADR-092 must state which parts move from out-of-band | [roadmap § Out-of-band lifecycle](roadmap.md#deferred--future-roadmap); [remote enrollment spec](../spec/remote-enrollment.spec.md) |
+| `LIM-9` | Product non-goals | Not the right choice for managing Windows or macOS, running containers across a cluster, or updating an application without managing the system below it | [product plan § Direction](product-plan.md#direction) |
+
+## 11. Release, verification and docs gates (definition of done)
+
+No item is `Done` until its proof is executed and recorded. Never claim a
+check that was not run; record exact commands, method, counts and limits.
+
+### Standard code gate
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets --offline -- -D warnings`
+- Isolated full workspace tests: `--offline --no-fail-fast` with modest
+  parallelism (record the isolation method and exact passed/failed/ignored
+  counts; 7.2.0 baseline: 1843 passed, 0 failed, 14 ignored)
+- Schema snapshots: when contract DTOs change, run
+  `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots` and commit
+  `docs/reference/schemas/`; always confirm main and protocol snapshot suites
+  pass with no unexpected diff
+- `git diff --check`
+- `nix build .#default` (`--no-link --print-out-paths` as needed) and verify
+  `bin/nod --version`
+- `.#checks.x86_64-linux.module-eval`
+- Release commits also run the 13 VM checks plus `providers` where feasible,
+  sequentially/bounded if a single-process `nix flake check` is not feasible
+  (15 flake checks total: `providers`, `module-eval`, and `vm-daemon`,
+  `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`, `vm-gitops-distributed`,
+  `vm-gitops-federation`, `vm-store-path`, `vm-artifacts`, `vm-cache`,
+  `vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build`, `vm-cache-fleet`).
+  Record exact results and method; never claim a full single-process
+  `nix flake check` when it is infeasible (for example host memory limits).
+
+### Documentation and release gate
+
+- Update as applicable: ADRs/specs, `CHANGELOG.md`, `README.md`, architecture
+  roadmap, architecture overview, verification matrix, `docs/agent-guide.md`,
+  `docs/reference/configuration.md` and committed schema snapshots.
+- Version bump in root `Cargo.toml`, all eight workspace crates
+  (`crates/nod-*`), `Cargo.lock` and `flake.nix`; CHANGELOG release section
+  with no `Unreleased`; annotated tag; GitHub release; verify with
+  `gh release view`.
+- Do not use target product messages publicly before their missing parts are
+  implemented and `DEC-6` items are resolved.
+
+### nixfiles gate
+
+- `nix fmt`, `deadnix --fail`, `statix check`, `nix flake check` (29 checks,
+  bounded flags); pin the release with `nix flake update nod`.
+- Rollout state completed with no error; per-host checks: closure, nod
+  version, daemon active, 0 failed units, `node.toml` range, mesh-only
+  firewall rule, state `applied=verified`; `nod sync status --all --drift
+  --json` exits 0 with empty stderr; record integrations snapshot, Authentik
+  31/31, OpenChamber PID/start unchanged, swapfile/directives/nix defaults.
+- Coordinator-first out-of-band upgrade whenever a release makes `NodeConfig`
+  strict parsing reject new fields or introduces breaking changes.
+
+### Architecture invariants (AGENTS.md and binding ADRs)
+
+- Hexagonal four layers; domain is pure; no opaque `anyhow!` in core; typed
+  `NodError`/stable error codes.
+- `application/catalog.rs` is the single source of machine-facing operation
+  metadata/schemas/annotations; change operations in
+  `application/operations/`, never a second tool list; regenerate/commit
+  schema snapshots when contract DTOs change.
+- `docs/agent-guide.md` is embedded in the binary and served as `nod://guide`;
+  keep it self-contained and accurate.
+- Iroh (node protocol) is the only remote transport; no SSH, no hidden inbound
+  TCP listener; MCP exposes no shell/exec/ssh/repl/dashboard tools.
+- Verify machine-surface counts (currently 60 catalog operations, 59 MCP
+  tools, 30 read-only, 18 streaming as of 7.2.0) whenever operations change;
+  ADRs 047–050 remain binding for control-plane/agent-interface work.
+
+### Maintenance
+
+Update this document at every release and plan change; keep statuses honest;
+move completed items to a short `Done/recent` note and let the architecture
+roadmap/CHANGELOG carry the full record. The next review is at the next
+release. Decisions belong in ADRs/specs, not here; this document only orders
+and tracks their work.
+
+## 12. Recently completed (context, not backlog)
+
+| ID | Status | Item | Evidence / context |
+|---|---|---|---|
+| `DONE-1` | `Done/recent` | `nod` 7.2.0 release and rollout | Tag `v7.2.0` at commit `8da607d`; nixfiles integration commit `33fa4366`; 5 hosts healthy including `hom-wrk-01` catch-up; release gate recorded 1843 passed, 0 failed, 14 ignored; module-eval passed; 13 VM checks and `providers` were not rerun at the 7.2.0 release commit (documented in CHANGELOG/README/roadmap) |
+| `DONE-2` | `Done/recent` | ADR-093 standalone serving endpoint port range with in-band tickets live | Released in 7.2.0 with graceful lazy one-shot CLI endpoint shutdown; 7.1.1 client-port/diagnostics fixes and earlier capabilities remain documented in [roadmap](roadmap.md)/[CHANGELOG](../../CHANGELOG.md) |
+| `DONE-3` | `Done/recent` | ADR-095 documentation commit `1050551` (local) | Proposed intent-compiled configuration overlays; updates ADR-094, spec update note, product plan and roadmap; not yet on `origin/develop`, will be pushed with `REL-2` |
+| `DONE-4` | `In progress` | 7.2.1 fix commits `62b1621`/`dba17b8` under revision | `dba17b8` range-ticket pull-permit e2e test accepted; `62b1621` transport change requires the `REL-1` revision before release |
+
+Full implemented history stays in the [architecture roadmap](roadmap.md) and
+[CHANGELOG](../../CHANGELOG.md).

@@ -31,6 +31,10 @@
 > `nod.availability = "intermittent"` for client hosts remain in place; next
 > features (F5→F9) remain planned and not started. Nothing beyond the
 > completed capabilities below is claimed.
+>
+> **Ordered open work:** tracked in the living
+> [implementation roadmap](implementation-roadmap.md); this document keeps the
+> implemented capabilities and explicit limits.
 
 ## Implemented capabilities
 
@@ -434,6 +438,10 @@
   README/architecture/agent guide and verification matrix.
 
 ## Deferred / future roadmap
+
+Open ordered work is tracked in the living
+[implementation roadmap](implementation-roadmap.md); the entries below are
+explicit limits and uncommitted directions, not a committed sequence.
 
 - **Current release status**: `nod` 7.2.0 (2026-12-30) adds the optional
   bounded standalone serving endpoint port range (`transport.iroh.standalone_port_range`

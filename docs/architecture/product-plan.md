@@ -7,6 +7,7 @@
 > **Related:** [user journeys](user-journeys.md),
 > [business plan](business-plan.md),
 > [roadmap](roadmap.md),
+> [implementation roadmap](implementation-roadmap.md),
 > [Nix augmentation planning](nix-augmentation.md),
 > [ADR-021](../adr/021-day0-provisioning-and-scaffolding.md),
 > [ADR-064](../adr/064-node-protocol-and-ed25519-identity.md),
@@ -250,6 +251,9 @@ Its later slices replace demo-specific forms where they are ready in time.
 A feature outside this sequence starts only if the maintainers need it in their
 own operations, two prospective users raise the problem independently, or a
 pilot cannot start without it.
+
+Ordered open work, dependencies, acceptance and decision blockers are tracked
+in the living [implementation roadmap](implementation-roadmap.md).
 
 ## Open questions
 
