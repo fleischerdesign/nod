@@ -45,6 +45,40 @@ to the same flake, CLI and self-hosted engine.
 P2 is the leading idea because it removes the Nix requirement while keeping the
 whole operating system reproducible.
 
+### Idea details
+
+**Container to fleet (P2).** The user enters an image reference, environment,
+ports and volumes. nod resolves the image to a digest, generates a system from a
+device profile and shows the plan before anything changes.
+
+**Forms that write Nix (P4).** The user's Git repository stays the source of
+truth. Generated files are readable and formatted. Hand edits must survive the
+next form change; if a form cannot represent an edit, it says so instead of
+overwriting it.
+
+**Assisted operations (P5).** Example: "Install version 2.3 on all kiosks,
+starting with five." The agent uses the existing typed operations and produces a
+plan. It never approves or signs. Plans, approvals, audit and rollback make nod
+suitable for this, but demand is an assumption to test.
+
+**Evidence report (P6).** Built from the signed audit chain and rollout history.
+It states facts about devices and versions and does not claim compliance with
+any regulation. An SBOM can be added once
+[SBOM and impact analysis](../spec/nix-sbom-and-impact-analysis.spec.md) exists.
+
+### Further ideas, not scheduled
+
+| Idea | Why it may matter |
+|---|---|
+| Connectivity guard | Return to the previous system if a release cuts the device off from its coordinator (open question in ADR-091) |
+| Device replacement | Swap broken hardware and give the new device the old one's role |
+| Release channels | Test, pilot and production groups with promotion between them |
+| Update windows per site | Update a kiosk at night in its own time zone |
+| Fleet alerts | Report devices that are silent, outdated or repeatedly failing |
+| Convenience mode without customer keys | Easier start for small users; must be labelled as weaker, because the service could then deploy on its own |
+| ARM and SD images | Common for signage and gateways; follows the `x86_64-linux` demo |
+| Adoption of existing NixOS hosts | Lets current Nix users try the dashboard without reinstalling |
+
 ## First demo
 
 One uninterrupted flow on one device type. `x86_64-linux` is the proposed first
@@ -113,6 +147,31 @@ The web UI and other hosted parts are specified in the service repository.
 The boundary of ADR-069 stays unchanged: self-hosted nod remains complete, with
 no license gate, phone-home or tenant logic in the core. The service sells
 operation and convenience, not withheld core features.
+
+## Hosted service, first version
+
+Four functions are enough for the first version:
+
+1. add a device with a token;
+2. see whether it is online, which version it runs and whether it deviates;
+3. roll out a customer-signed release, with rollback;
+4. see who changed what and when.
+
+Pilots run on one isolated instance each. This avoids building tenancy before
+it is needed and limits the damage of a mistake.
+
+## Assumptions and risks
+
+| Assumption or risk | How it is tested or reduced |
+|---|---|
+| Teams with devices want this without knowing Nix | Conversations before and during M3; the demo test with a person who does not know Nix |
+| Container users value control of the whole system | Compare with the update process they use today |
+| A local signing step is acceptable | Watch pilots use it; measure where they give up |
+| Nix errors can be made understandable | Collect real failures during the demo and check each message |
+| Closure size is acceptable on slow links | Measure first install and typical update on the reference device |
+| Fast development outpaces review | External security review before customer production use; negative tests for every trust rule |
+| Frequent breaking releases deter users | State a compatibility promise and an upgrade path before pilots |
+| Alternatives already serve part of the need | Compete on whole-system reproducibility, rollback, self-hosting and customer-held keys |
 
 ## Sequence
 
