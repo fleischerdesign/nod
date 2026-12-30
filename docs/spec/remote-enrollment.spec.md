@@ -7,6 +7,7 @@
 > [ADR-064](../adr/064-node-protocol-and-ed25519-identity.md),
 > [ADR-065](../adr/065-iroh-transport-relays-and-tls-fallback.md),
 > [ADR-069](../adr/069-coordinator-worker-and-self-hosted-boundary.md),
+> [ADR-092](../adr/092-remote-device-enrollment.md) (proposed),
 > [identity and trust](node-protocol-identity-and-trust.spec.md),
 > [device images and profiles](device-images-and-profiles.spec.md).
 
@@ -52,29 +53,23 @@ into nod.
 
 ## Design
 
-### Protocol and state
+The design decisions are recorded in
+[ADR-092](../adr/092-remote-device-enrollment.md) and are not repeated here. In
+short:
 
-- A not-yet-enrolled peer may use only the enrollment exchange. Every other
-  message stays refused until enrollment has completed.
-- The presented request must prove possession of the token, not merely name its
-  `token_id`; the current request carries only the id. The ADR decides the
-  wire change.
-- The coordinator verifies token signature, expiry, tenant and trust domain,
-  consumption, node signature and nonce before writing state.
-- Hostname collisions are refused; replacement uses the existing explicit
-  re-enrollment path.
+- the coordinator issues, tracks and consumes tokens;
+- an unknown device may only enroll, and presents the complete signed token;
+- single-device tokens activate immediately, batch tokens leave devices pending
+  until an operator accepts them;
+- enrollment never grants deployment authority.
 
-### Trust, security, policy, approvals and audit
-
-- Token issue and revocation are policy-controlled and audited.
-- Token values never appear in logs, events, metrics or audit entries.
-- Enrollment attempts are rate-limited and bounded.
+Schemas, error codes, state versions and limits are specified here once the ADR
+is accepted.
 
 ### CLI, catalog, MCP and schemas
 
-Operations are defined once in the catalog. Whether token issue is exposed over
-MCP is an ADR decision; the proposed default is no, because the result is a
-credential.
+Operations are defined once in the catalog. Issuing a token is not exposed over
+MCP, because the result is a credential.
 
 ## Delivery phases and proof strategy
 
@@ -86,6 +81,8 @@ credential.
 
 ## Risks and open product decisions
 
-- May one token enroll a batch of devices, or strictly one device each?
-- Does a new device start active, or wait for explicit operator acceptance?
-- How are unique hostnames assigned to devices sharing one image?
+Protocol questions are listed in ADR-092. Product decisions that remain:
+
+- How does an operator recognise the right device in a list of pending ones?
+- Who creates the NixOS configuration for a newly accepted device: the operator,
+  or a profile assigned on acceptance?

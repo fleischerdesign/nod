@@ -7,6 +7,7 @@
 > [ADR-068](../adr/068-remote-trust-platform-policy-approvals-and-authority.md),
 > [ADR-069](../adr/069-coordinator-worker-and-self-hosted-boundary.md),
 > [ADR-079](../adr/079-signed-pull-permits-and-target-execution.md),
+> [ADR-091](../adr/091-customer-held-deployment-authorization.md) (proposed),
 > [pull permits](gitops-pull-permits.spec.md),
 > [coordinator authority](coordinator-authority-and-harness.spec.md),
 > [trust domains and delegation](trust-domains-and-delegation.spec.md),
@@ -21,7 +22,8 @@ the service is fully compromised.
 This does not hold today for a hosted coordinator. Under ADR-079 a target
 requires the authenticated peer to equal the permit signer, and with
 `authority.kind = "coordinator"` that signer is the configured coordinator. Its
-operator would hold deployment authority.
+operator would hold deployment authority. Automatic rollback of a pull target
+also depends on the coordinator, which issues a separate rollback permit.
 
 ## Relationship to existing capabilities and specifications
 
@@ -36,12 +38,13 @@ party within one organisation's fleet.
 
 ### Goals
 
-1. Separate *delivery* (who transports a permit) from *authorization* (who may
-   sign it).
-2. A target accepts a permit from a permitted relay only with a valid signature
-   from a customer-held key.
+1. Separate *scheduling* (when a target acts) from *authorization* (what may
+   run on it).
+2. A target activates a closure only with a valid authorization from a
+   customer-held key.
 3. No other remote path bypasses that rule.
-4. Automatic rollback works without a new customer signature.
+4. Automatic rollback works without a new customer signature and without a
+   reachable coordinator.
 5. Existing self-hosted coordinator setups keep their behaviour by default.
 
 ### Non-goals and limits
@@ -53,44 +56,33 @@ party within one organisation's fleet.
 
 ## Design
 
-### Protocol and verification
+The design decisions, including the closed list of remote paths, are recorded in
+[ADR-091](../adr/091-customer-held-deployment-authorization.md) and are not
+repeated here. In short:
 
-The candidate is an explicit authority mode in which the target checks the
-connected peer against a delivery allowlist and the permit signer against a
-separate authorization key set. The hosted service forwards permits as opaque
-signed documents. Existing epoch, sequence, nonce and expiry checks stay.
+- the coordinator keeps signing short-lived permits;
+- a customer key signs one authorization per release, covering host, closure
+  digest, action, release number and expiry;
+- the target requires both and refuses releases older than the last accepted;
+- rollback after a failing health check is decided on the target;
+- remote paths outside a small read-only set are refused.
 
-### Trust, security, policy, approvals and audit
-
-The ADR must close every alternative path for a delivery-only peer:
-
-- `exec.*` requests, including `exec.command`;
-- desired state and leases;
-- platform policy updates, revocation lists and delegation grants;
-- store trust: accepting closures must not imply permission to activate them.
-
-Rollback targets are limited to a generation the device previously ran under
-customer authorization. Audit entries record signer and delivering peer
-separately.
-
-### NixOS module and configuration
-
-Changing the authorization key set is itself a privileged change: it requires a
-deployment authorized by the current key, or local access.
+Schemas, error codes, state versions and module options are specified here once
+the ADR is accepted.
 
 ## Delivery phases and proof strategy
 
-1. **Threat model and ADR:** list every remote path that can change a device.
-2. **Verification:** separate delivery and authorization checks, with negative
-   tests for each path above.
+1. **ADR:** review and accept or revise ADR-091.
+2. **Verification:** authorization check, release ordering and closed remote
+   paths, with a negative test for each path.
 3. **Signing workflow:** customer-side signing, rotation and recovery.
 4. **Adversarial VM test:** a fully compromised coordinator cannot activate an
    unsigned closure; an authorized rollout and automatic rollback still work.
 
 ## Risks and open product decisions
 
-- Where does the key live for users without a CLI: browser, hardware token or a
-  small local agent? A browser UI served by the hosted service would let that
-  service influence what the user signs.
-- Who builds, and how does the customer verify what they sign?
-- What is the recovery path after key loss that does not become a backdoor?
+Protocol questions are listed in ADR-091. Product decisions that remain:
+
+- What does the local signing application look like for users without a CLI?
+- Who operates the trusted builder for customers who have none?
+- How is a customer guided to create and store the offline backup key?

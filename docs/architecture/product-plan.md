@@ -78,7 +78,7 @@ augmentation direction the flow does not need.
 | Connectivity | Outbound Iroh with relays and TLS fallback | Operated relay; soak tests behind real NAT/CGNAT |
 | Container | Any NixOS configuration can be deployed | Device-profile module mapping an image reference and settings to a system; image digest pinning |
 | Rollout | GitOps plans, canaries, pull permits, late catch-up for intermittent hosts | A service that turns UI input into commits and plans |
-| Health and rollback | systemd unit checks and automatic rollback | Container-level health mapped to those checks; messages readable without Nix knowledge |
+| Health and rollback | systemd unit checks and automatic rollback, triggered by the coordinator | Container-level health mapped to those checks; rollback on the device when the coordinator is unreachable; messages readable without Nix knowledge |
 | Overview | TUI dashboard, status, events, metrics, signed audit | Web UI and an API behind it |
 
 ## Proposed direction specifications (document index)
@@ -92,6 +92,12 @@ All are **Proposed — planning only; no implementation claimed** (2026-12-30):
    not hold in 7.1.1 and is a precondition for hosting customer fleets.
 3. [Device images and profiles](../spec/device-images-and-profiles.spec.md) —
    self-installing images and container-based device systems.
+
+Design decisions for the first two are drafted in
+[ADR-091](../adr/091-customer-held-deployment-authorization.md) and
+[ADR-092](../adr/092-remote-device-enrollment.md), both **Proposed**. ADR-091
+implies that customers sign releases with software they run themselves, so the
+hosted product cannot be browser-only.
 
 The web UI and other hosted parts are specified in the service repository.
 
@@ -110,8 +116,8 @@ operation and convenience, not withheld core features.
 
 ## Sequence
 
-1. **M1 — Foundations:** fix `nod iso --format`; ADR and spec for remote
-   enrollment; ADR for customer-held signing keys.
+1. **M1 — Foundations:** fix `nod iso --format`; review ADR-091 and
+   ADR-092; complete their specs.
 2. **M2 — Device path:** self-installing image, enrollment end to end,
    device-profile module, container health and rollback in a VM test.
 3. **M3 — Demo:** minimal web UI in the service repository, physical hardware,

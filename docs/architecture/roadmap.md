@@ -537,7 +537,9 @@ gaps against 7.1.1 and the split between this repository and the hosted
 service:
 
 - [Remote enrollment](../spec/remote-enrollment.spec.md)
+  ([ADR-092](../adr/092-remote-device-enrollment.md), proposed)
 - [Customer-held deployment authority](../spec/customer-held-deployment-authority.spec.md)
+  ([ADR-091](../adr/091-customer-held-deployment-authorization.md), proposed)
 - [Device images and profiles](../spec/device-images-and-profiles.spec.md)
 
 ### Proposed Nix-augmentation directions (planning only, not committed)
