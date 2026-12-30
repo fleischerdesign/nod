@@ -905,11 +905,31 @@ pub fn sync_lock_held(state_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nod_application::gitops_plan::{
+        earlier_wave_store_sources, earlier_wave_store_sources_with_local_node,
+    };
+    use nod_application::pull::{PullPermitRuntime, PullPermitWorker};
+    use nod_application::rollout::PullPermitDraft;
     use nod_domain::capability::NodeCapabilityId;
+    use nod_domain::gitops::{
+        GitOpsAuthority, GitOpsDistribution, GitOpsDistributionSource,
+        GitOpsDistributionSourceKind, GitOpsPlan, GitOpsSource, GitOpsWaves,
+        GITOPS_PLAN_SCHEMA_VERSION,
+    };
     use nod_domain::governance::PolicyDocument;
+    use nod_domain::health::{DeploymentReport, HealthVerdict};
     use nod_domain::host::HostEntity;
-    use nod_domain::ports::capability_executor::CapabilityRequest;
+    use nod_domain::identity::IdentityState;
+    use nod_domain::node_config::GitOpsPullAction;
+    use nod_domain::permit::PullPermitExecutionStatus;
+    use nod_domain::ports::capability_executor::{CapabilityExecutorPort, CapabilityRequest};
+    use nod_domain::ports::identity::NodeKeyStorePort;
+    use nod_domain::ports::pull_permit::PullPermitStatePort;
+    use nod_infrastructure::capabilities::load_capability_registry;
+    use nod_infrastructure::identity_store::{FileIdentityStateStore, FileNodeKeyStore};
+    use nod_infrastructure::transport::IrohEndpointTicket;
     use std::path::PathBuf;
+    use std::process::Command;
 
     fn test_governance(state_dir: &Path, allow: bool) -> Governance {
         let policy = allow.then(|| {
@@ -1420,6 +1440,565 @@ mod tests {
         );
         second.shutdown().await;
         assert!(second_iroh.is_closed());
+        daemon.close().await.unwrap();
+    }
+
+    struct RecordingDeployer {
+        activated: Mutex<Vec<(String, PathBuf, String)>>,
+    }
+
+    impl RecordingDeployer {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                activated: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DeployerPort for RecordingDeployer {
+        async fn check_reachability(&self, _: &HostEntity) -> Result<bool, NodError> {
+            Ok(true)
+        }
+        async fn current_closure(&self, _: &HostEntity) -> Result<Option<PathBuf>, NodError> {
+            Ok(None)
+        }
+        async fn deploy_and_activate(
+            &self,
+            host: &HostEntity,
+            closure: &Path,
+            action: &str,
+            _verbose: bool,
+        ) -> Result<DeploymentReport, NodError> {
+            self.activated.lock().unwrap().push((
+                host.name.clone(),
+                closure.to_path_buf(),
+                action.to_string(),
+            ));
+            Ok(DeploymentReport::healthy())
+        }
+        async fn rollback(&self, _: &HostEntity) -> Result<(), NodError> {
+            Ok(())
+        }
+        async fn observe_health(&self, _: &HostEntity) -> Result<HealthVerdict, NodError> {
+            Ok(HealthVerdict::Healthy)
+        }
+    }
+
+    fn nix_available_for_test() -> bool {
+        Command::new("nix")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    fn run_nix_for_test(command: &mut Command) -> String {
+        let output = command
+            .env("NIX_CONFIG", "build-users-group =")
+            .output()
+            .expect("nix command runs");
+        assert!(
+            output.status.success(),
+            "command failed: {command:?}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn pull_permit_range_ticket_rollout_pulls_closure_without_local_self_source() {
+        if !nix_available_for_test() {
+            eprintln!("skipping: nix CLI not available");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let source_store = temp.path().join("source-store");
+        let target_store = temp.path().join("target-store");
+        std::fs::create_dir_all(&source_store).unwrap();
+        std::fs::create_dir_all(&target_store).unwrap();
+        let base_file = temp.path().join("base.txt");
+        std::fs::write(&base_file, b"range pull permit base content\n").unwrap();
+        let base = run_nix_for_test(
+            Command::new("nix-store")
+                .arg("--store")
+                .arg(&source_store)
+                .arg("--add")
+                .arg(&base_file),
+        );
+        let refs_file = temp.path().join("refs.json");
+        std::fs::write(&refs_file, serde_json::to_vec(&vec![base.clone()]).unwrap()).unwrap();
+        let root_file = temp.path().join("root.txt");
+        std::fs::write(&root_file, b"range pull permit root content\n").unwrap();
+        let root = run_nix_for_test(
+            Command::new("nix")
+                .arg("store")
+                .arg("add-path")
+                .arg("--store")
+                .arg(&source_store)
+                .arg("--references-list-json")
+                .arg(&refs_file)
+                .arg("--name")
+                .arg("nod-range-pull-permit-fixture")
+                .arg(&root_file),
+        );
+
+        let source_keypair = NodeKeypair::from_secret_bytes([71; 32]);
+        let target_keypair = Arc::new(NodeKeypair::from_secret_bytes([72; 32]));
+        let source_id = source_keypair.node_id();
+        let target_id = target_keypair.node_id();
+        let source_key_path = temp.path().join("source.key");
+        FileNodeKeyStore::new(&source_key_path)
+            .store_atomic(&source_keypair)
+            .unwrap();
+
+        let flake = temp.path().join("flake");
+        std::fs::create_dir_all(&flake).unwrap();
+        let source_state = temp.path().join("source-state");
+        let (daemon, occupied_port) = occupied_loopback_port(73).await;
+        let range = free_loopback_range(2, occupied_port);
+        let source_config_path = temp.path().join("source.toml");
+        std::fs::write(
+            &source_config_path,
+            format!(
+                r#"
+[identity]
+key_path = "{}"
+
+[trust]
+tenant = "acme"
+trust_domain = "default"
+trust_anchors = ["{}"]
+
+[state]
+root = "{}"
+
+[capabilities]
+enabled = ["store.serve"]
+
+[transport.iroh]
+enabled = true
+relay_mode = "direct_only"
+bind_addr = "127.0.0.1"
+ipv4 = true
+ipv6 = false
+port = {occupied_port}
+standalone_port_range = {{ start = {}, end = {} }}
+
+[store]
+nix_store_root = "{}"
+
+[store.serve]
+enabled = true
+
+[store.trust]
+trusted_nodes = ["{}"]
+require_nix_signatures = false
+
+[peers.target]
+node_id = "{}"
+store_serve = true
+expected_capabilities = ["store.pull"]
+"#,
+                source_key_path.display(),
+                target_id.to_hex(),
+                source_state.display(),
+                range.start,
+                range.end,
+                source_store.display(),
+                target_id.to_hex(),
+                target_id.to_hex(),
+            ),
+        )
+        .unwrap();
+        let governance = test_governance(&source_state, true);
+        let (source_ctx, source_runtime) = governance
+            .production_with_node_config_and_artifacts(&flake, Some(&source_config_path))
+            .await
+            .unwrap();
+        let source_runtime = source_runtime.expect("standalone serving runtime");
+        let source_transport = source_runtime
+            .iroh
+            .as_ref()
+            .expect("standalone range endpoint")
+            .clone();
+        let source_bound_port = source_transport
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("standalone endpoint bound socket")
+            .port();
+        assert!(
+            source_bound_port >= range.start && source_bound_port <= range.end,
+            "bound port {source_bound_port} must be in {range}"
+        );
+        assert_ne!(source_bound_port, occupied_port);
+        let actual_ticket = source_transport.ticket().unwrap().encode().unwrap();
+        let parsed_ticket = IrohEndpointTicket::parse(&actual_ticket).unwrap();
+        assert!(parsed_ticket
+            .endpoint_addr()
+            .ip_addrs()
+            .any(|address| address.port() == source_bound_port));
+        assert_eq!(
+            source_runtime
+                .store_path_service()
+                .expect("store-path service")
+                .options()
+                .local_ticket
+                .as_deref(),
+            Some(actual_ticket.as_str())
+        );
+        assert!(
+            source_runtime.protocol_server.is_some(),
+            "serving runtime mounts node protocol store path server"
+        );
+
+        let local_node_config = source_ctx
+            .node_config()
+            .expect("source node config")
+            .clone();
+        let local_node_id = local_node_config
+            .identity
+            .node_id
+            .clone()
+            .expect("source identity node id");
+        assert_eq!(local_node_id, source_id.to_hex());
+
+        let stale_ticket = "nod-iroh:v1:stale-configured-fixed-daemon-port".to_string();
+        let target_name = "target".to_string();
+        let target_state = temp.path().join("target-state");
+        let target_config = NodeConfig::parse(&format!(
+            r#"
+[identity]
+node_id = "{}"
+
+[trust]
+tenant = "acme"
+trust_domain = "default"
+trust_anchors = ["{}"]
+
+[state]
+root = "{}"
+
+[capabilities]
+enabled = ["desired.gitops", "store.pull", "exec.activate", "exec.health", "exec.status"]
+
+[transport.iroh]
+enabled = true
+relay_mode = "direct_only"
+bind_addr = "127.0.0.1"
+ipv4 = true
+ipv6 = false
+port = 0
+
+[store]
+nix_store_root = "{}"
+
+[store.trust]
+trusted_nodes = ["{}"]
+require_nix_signatures = false
+
+[authority]
+kind = "local_gitops"
+
+[gitops.pull]
+enabled = true
+actions = ["switch"]
+"#,
+            target_id.to_hex(),
+            source_id.to_hex(),
+            target_state.display(),
+            target_store.display(),
+            source_id.to_hex(),
+        ))
+        .unwrap();
+        std::fs::create_dir_all(&target_state).unwrap();
+        let mut target_host = HostEntity::new(target_name.clone(), "", false);
+        target_host.nod_config.node = Some(target_config.clone());
+
+        let target_transport =
+            bind_standalone_serving_transport(&target_config, &target_keypair, &[])
+                .await
+                .unwrap();
+        let target_ticket = target_transport.ticket().unwrap().encode().unwrap();
+        target_host.peer_endpoint = target_ticket.clone();
+        target_host.node_id = Some(target_id);
+        target_host.expected_capabilities =
+            ["store.pull", "exec.activate", "exec.health", "exec.status"]
+                .iter()
+                .map(|capability| NodeCapabilityId::parse(capability).unwrap())
+                .collect();
+
+        let target_store_runtime = RuntimeStorePath::start(
+            &target_config,
+            Some(target_keypair.clone()),
+            Some(&target_transport),
+            None,
+        )
+        .await
+        .unwrap();
+        let target_store_service = target_store_runtime.service();
+
+        let identity_store: Arc<dyn IdentityStateStorePort> =
+            Arc::new(FileIdentityStateStore::for_state(&target_state));
+        let anchors = target_config.peer_trust_anchors().unwrap();
+        identity_store
+            .save(&IdentityState {
+                trust: TrustState::new(Some("acme".into()), Some("default".into()), &anchors),
+                ..Default::default()
+            })
+            .unwrap();
+        let permit_store = Arc::new(PrivatePullPermitStore::new(&target_state));
+        let pull_runtime = PullPermitRuntime::new(
+            permit_store.clone(),
+            target_name.clone(),
+            vec![GitOpsPullAction::Switch],
+        );
+        let remote_security = Arc::new(
+            RemoteSecurityService::new(
+                identity_store,
+                Arc::new(PrivateAuthorityStore::new(&target_state)),
+                Arc::new(PrivateApprovalStore::new(&target_state)),
+                Arc::new(PrivatePlatformPolicyStore::new(&target_state)),
+                None,
+                &target_config,
+            )
+            .unwrap()
+            .with_pull_permits(pull_runtime.clone()),
+        );
+        let security = RemoteSecurityService::protocol_context(
+            remote_security,
+            Arc::new(std::sync::RwLock::new(None)),
+            None,
+            None,
+        );
+
+        let target_policy = Arc::new(PolicySet::from_document(
+            PolicyDocument::from_toml_str(&format!(
+                r#"
+version = 1
+default = "deny"
+
+[[rules]]
+id = "pull-permit"
+actors = ["node:{}"]
+capabilities = ["store_pull", "store.pull", "exec.activate", "exec.health", "exec.status"]
+effect = "allow"
+"#,
+                source_id.to_hex()
+            ))
+            .unwrap(),
+        ));
+        let target_deployer = RecordingDeployer::new();
+        let target_ctx = Arc::new(
+            AppContext::new(
+                Arc::new(NixCliEvaluator::new()),
+                target_deployer.clone(),
+                target_deployer.clone(),
+            )
+            .with_actor(identity::current_actor())
+            .with_policy(Some(target_policy))
+            .with_state_dir(target_state.clone())
+            .with_node_config(target_config.clone())
+            .with_node_keypair(target_keypair.clone())
+            .with_store_path_service(target_store_service.clone())
+            .with_pull_permit_state(permit_store.clone()),
+        );
+        let registry = load_capability_registry(&target_config).unwrap();
+        let environment = detect_runtime_environment(&target_config);
+        let mut descriptor = target_config.descriptor(
+            env!("CARGO_PKG_VERSION"),
+            vec!["nod-node/1".into()],
+            &registry,
+            &environment,
+        );
+        descriptor.node_id = target_id.to_hex();
+        let target_executor: Arc<dyn CapabilityExecutorPort> = Arc::new(
+            LocalCapabilityHandler::new(
+                target_ctx.clone(),
+                target_state.clone(),
+                target_state.clone(),
+                target_config.clone(),
+                descriptor.clone(),
+            )
+            .with_enforce_capabilities(false)
+            .with_enforce_policy(false)
+            .with_journal(false),
+        );
+        let target_server = NodeProtocolServer::start(
+            target_transport.clone(),
+            target_config.clone(),
+            target_keypair.clone(),
+            descriptor,
+            target_executor.clone(),
+            security,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let source_router = source_ctx
+            .execution_router()
+            .expect("source execution router");
+        let closure = nod_domain::closure::RealizedClosure {
+            target: target_name.clone(),
+            path: PathBuf::from(&root),
+            provenance: None,
+        };
+        let mut local_host = HostEntity::new("dashboard", stale_ticket.clone(), false);
+        local_host.node_id = Some(source_id);
+        local_host.expected_capabilities = vec![NodeCapabilityId::parse("store.serve").unwrap()];
+        local_host.nod_config.node = Some(local_node_config);
+        let plan = GitOpsPlan {
+            schema_version: GITOPS_PLAN_SCHEMA_VERSION,
+            action: "switch".into(),
+            revision: "rev-range-pull".into(),
+            source: GitOpsSource {
+                remote: "origin".into(),
+                branch: "main".into(),
+                revision: "rev-range-pull".into(),
+                source_path: root.clone(),
+                digest: None,
+                pinned: true,
+            },
+            scope: nod_domain::control::ScopeSummary {
+                targets: vec![target_name.clone()],
+                all: false,
+                tag: None,
+                role: None,
+            },
+            targets: Vec::new(),
+            build_groups: Vec::new(),
+            distribution: vec![GitOpsDistribution {
+                host: target_name.clone(),
+                target_closure: root.clone(),
+                builder: None,
+                builder_node_id: None,
+                sources: vec![GitOpsDistributionSource {
+                    kind: GitOpsDistributionSourceKind::EarlierWaveStore,
+                    node_id: Some(source_id.to_hex()),
+                    requires_trust: vec![source_id.to_hex()],
+                    detail: Some("optional earlier-wave store source".into()),
+                }],
+            }],
+            waves: GitOpsWaves {
+                strategy: "all".into(),
+                batch_size: 0,
+                concurrency: 1,
+                fail_fast: false,
+                auto_rollback: false,
+                canary_host: None,
+                canary_hold_secs: 0,
+                require_canary_healthy: false,
+                last_hosts: Vec::new(),
+                waves: vec![vec!["dashboard".into()], vec![target_name.clone()]],
+            },
+            authority: GitOpsAuthority::default(),
+            distributed_build: None,
+            integrations: Vec::new(),
+            plan_hash: String::new(),
+        }
+        .with_hash();
+        let inventory = vec![local_host];
+        let unfiltered = earlier_wave_store_sources(&plan, &inventory);
+        let unfiltered_sources = unfiltered
+            .get(&target_name)
+            .expect("plan lists earlier-wave store source without local filter");
+        assert_eq!(unfiltered_sources.len(), 1);
+        assert_eq!(unfiltered_sources[0].source_ticket, stale_ticket);
+        let filtered =
+            earlier_wave_store_sources_with_local_node(&plan, &inventory, Some(&local_node_id));
+        assert!(
+            filtered.get(&target_name).is_none_or(Vec::is_empty),
+            "local node id must be excluded from earlier-wave store sources: {filtered:?}"
+        );
+        let earlier_sources = filtered.get(&target_name).map(Vec::as_slice).unwrap_or(&[]);
+        let (digest, sources) = source_router
+            .prepare_store_sources_with_digest(&target_host, &closure, earlier_sources)
+            .await
+            .unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].node_id, source_id);
+        assert_eq!(sources[0].source_ticket, actual_ticket);
+        assert!(
+            sources
+                .iter()
+                .all(|source| source.source_ticket != stale_ticket),
+            "stale configured fixed-port ticket must not be a permit source"
+        );
+        assert!(parsed_ticket
+            .endpoint_addr()
+            .ip_addrs()
+            .any(|address| address.port() == source_bound_port));
+
+        let permit = source_router
+            .issue_pull_permit(
+                &target_host,
+                PullPermitDraft {
+                    plan_hash: plan.plan_hash.clone(),
+                    revision: plan.revision.clone(),
+                    action: GitOpsPullAction::Switch,
+                    expected_closure: root.clone(),
+                    expected_closure_digest: digest.clone(),
+                    store_sources: sources.clone(),
+                    authority_epoch: 1,
+                    sequence: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(permit.store_sources, sources);
+        let ack = source_router
+            .send_pull_permit(&target_host, permit.clone())
+            .await
+            .unwrap();
+        assert!(ack.accepted && ack.queued, "permit ack: {ack:?}");
+        let queued = permit_store
+            .load()
+            .await
+            .unwrap()
+            .expect("permit was queued in target state");
+        assert_eq!(queued.pending.len(), 1);
+        assert_eq!(queued.pending[0].permit_id, permit.permit_id);
+        assert_eq!(queued.pending[0].store_sources, sources);
+
+        let worker =
+            PullPermitWorker::new(target_ctx.clone(), pull_runtime.clone(), target_executor);
+        let processed = worker.process_pending().await.unwrap();
+        assert_eq!(processed, 1);
+        let state = permit_store
+            .load()
+            .await
+            .unwrap()
+            .expect("permit result state");
+        assert!(state.pending.is_empty());
+        assert_eq!(state.results.len(), 1);
+        assert_eq!(
+            state.results[0].status,
+            PullPermitExecutionStatus::Succeeded,
+            "pull permit result: {:?}",
+            state.results[0]
+        );
+        assert_eq!(state.results[0].stage, "completed");
+
+        let summary = target_store_service.closure_summary(&root).await.unwrap();
+        assert_eq!(summary.closure_digest.to_hex(), digest);
+        let target_ports = target_store_service.ports();
+        assert!(target_ports.nix.query_path_metadata(&root).await.is_ok());
+        assert!(target_ports.nix.query_path_metadata(&base).await.is_ok());
+        let activated = target_deployer.activated.lock().unwrap().clone();
+        assert_eq!(activated.len(), 1);
+        assert_eq!(activated[0].0, target_name);
+        assert_eq!(activated[0].1, PathBuf::from(&root));
+        assert_eq!(activated[0].2, "switch");
+
+        target_server.shutdown().await;
+        target_store_runtime.shutdown().await;
+        target_transport.close().await.unwrap();
+        source_ctx.shutdown().await;
+        governance.shutdown().await;
+        source_runtime.shutdown().await;
         daemon.close().await.unwrap();
     }
 }
