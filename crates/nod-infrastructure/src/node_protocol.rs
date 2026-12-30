@@ -1603,6 +1603,12 @@ pub struct IrohRemoteNodePort {
 
 impl IrohRemoteNodePort {
     /// Builds a remote node client for the local node identity/config.
+    ///
+    /// The Iroh endpoint is bound lazily on first use with an ephemeral local
+    /// UDP port: this client only dials peers and never serves inbound
+    /// node-protocol or storage traffic, so it must not conflict with a local
+    /// `nod-daemon` that owns the configured fixed bind port. Serving runtimes
+    /// use [`Self::new_with_transport`] with their shared runtime endpoint.
     pub fn new(config: NodeConfig, keypair: Arc<NodeKeypair>) -> Self {
         let environment = detect_runtime_environment(&config);
         let mut descriptor = config.descriptor(
@@ -1679,10 +1685,20 @@ impl IrohRemoteNodePort {
                 "transport.iroh is not enabled for the local node client",
             ));
         }
+        // Outbound-only client endpoint: no NodeProtocolServer accept loop or
+        // store serving is attached to this lazy transport, peer connections
+        // are dialed with the peer's NodeAddr, and a running runtime's fixed
+        // listener and existing bidirectional connections are reused through
+        // new_with_transport rather than this endpoint. Binding port 0
+        // preserves the configured bind IP/IP family/relay mode/identity
+        // without competing with a local nod-daemon for its advertised port.
         let transport = IrohTransport::bind_with_options(
             &self.config.transport.iroh,
             &self.keypair,
-            IrohBindOptions::default(),
+            IrohBindOptions {
+                ephemeral_port: true,
+                ..Default::default()
+            },
         )
         .await
         .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
@@ -2357,6 +2373,7 @@ mod tests {
         CapabilitiesConfig, IrohTransportConfig, NodeConfig, TransportConfig,
     };
     use nod_domain::ports::capability_executor::CapabilityResult;
+    use nod_domain::ports::transport::TransportError;
     use serde_json::json;
 
     struct EchoExecutor {
@@ -2900,6 +2917,97 @@ mod tests {
         target_server.shutdown().await;
         coordinator_server.shutdown().await;
         let _ = coordinator_transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn lazy_client_uses_ephemeral_port_when_configured_port_is_occupied() {
+        let server_key = Arc::new(NodeKeypair::from_secret_bytes([111; 32]));
+        let client_key = Arc::new(NodeKeypair::from_secret_bytes([112; 32]));
+        let daemon_key = Arc::new(NodeKeypair::from_secret_bytes([113; 32]));
+        let mut server_config = iroh_config();
+        server_config.trust.trust_anchors = vec![client_key.node_id().to_hex()];
+        let server_transport = IrohTransport::bind(&server_config.transport.iroh, &server_key)
+            .await
+            .unwrap();
+        let server_ticket = server_transport.ticket().unwrap().encode().unwrap();
+        let (server, _server_state) = start_test_protocol_server(
+            server_key.clone(),
+            server_config.clone(),
+            server_transport.clone(),
+            &[client_key.node_id()],
+            &[builtin::EXEC_PROBE, builtin::EXEC_ROLLBACK],
+            Arc::new(EchoExecutor {
+                descriptor: descriptor(&server_config, &server_key),
+                calls: Mutex::new(Vec::new()),
+            }),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        // Simulate a local nod-daemon owning the configured fixed Iroh port.
+        let daemon_config = iroh_config();
+        let daemon = IrohTransport::bind(&daemon_config.transport.iroh, &daemon_key)
+            .await
+            .unwrap();
+        let occupied_port = daemon
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("daemon endpoint has a bound socket")
+            .port();
+        assert_ne!(occupied_port, 0);
+
+        let mut client_config = iroh_config();
+        client_config.trust.trust_anchors = vec![server_key.node_id().to_hex()];
+        client_config.transport.iroh.port = occupied_port;
+        let client = IrohRemoteNodePort::new(client_config.clone(), client_key.clone());
+        let peer = NodePeer {
+            host: "server".into(),
+            node_id: Some(server_key.node_id()),
+            endpoint: Some(server_ticket),
+            expected_capabilities: vec![
+                NodeCapabilityId::parse(builtin::EXEC_PROBE).unwrap(),
+                NodeCapabilityId::parse(builtin::EXEC_ROLLBACK).unwrap(),
+            ],
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.execute_capability(
+                &peer,
+                CapabilityRequest::new(
+                    NodeCapabilityId::parse(builtin::EXEC_PROBE).unwrap(),
+                    "target",
+                    json!({"reachable": true}),
+                ),
+                None,
+            ),
+        )
+        .await
+        .expect("lazy client operation timed out")
+        .expect("lazy client must reach the peer while the configured port is occupied");
+        assert_eq!(result.result["echo"]["reachable"], true);
+
+        // A serving/fixed bind on the same configured port still fails
+        // instead of silently falling back to an unreachable port.
+        let fixed_error = IrohTransport::bind(&client_config.transport.iroh, &client_key)
+            .await
+            .err()
+            .expect("fixed bind on the daemon's port must fail");
+        assert!(
+            matches!(fixed_error, TransportError::AddressInUse { .. }),
+            "got: {fixed_error:?}"
+        );
+        let message = fixed_error.to_string();
+        assert!(
+            message.contains(&format!("127.0.0.1:{occupied_port}")),
+            "got: {message}"
+        );
+        assert!(message.contains("nod-daemon"), "got: {message}");
+
+        server.shutdown().await;
+        let _ = server_transport.close().await;
+        daemon.close().await.unwrap();
     }
 
     #[tokio::test]

@@ -312,6 +312,14 @@ pub struct IrohBindOptions {
     /// Additional ALPNs advertised by the endpoint and dispatched to mounted
     /// protocol handlers (for example `iroh_blobs::ALPN`).
     pub additional_alpns: Vec<Vec<u8>>,
+    /// Bind the configured bind address(es), IP family and relay mode with
+    /// UDP port `0` instead of `config.port`.
+    ///
+    /// Intended only for outbound-only client endpoints (for example the lazy
+    /// one-shot CLI remote client) that never accept inbound node-protocol or
+    /// storage connections. Serving runtimes must keep the configured fixed
+    /// port because peers reach them through their advertised endpoint.
+    pub ephemeral_port: bool,
 }
 
 /// Shared registry of additional protocol handlers mounted on one endpoint.
@@ -448,37 +456,50 @@ impl IrohTransport {
             }
         }
 
+        let bind_port = if options.ephemeral_port {
+            0
+        } else {
+            config.port
+        };
+        let fixed_port = !options.ephemeral_port && bind_port != 0;
+        let mut bind_addresses = Vec::new();
         if !options.relay_only {
-            let port = config.port;
+            let port = bind_port;
             if let Some(bind_addr) = &config.bind_addr {
                 let ip: IpAddr = bind_addr.parse().map_err(|_| {
                     TransportError::Rejected(format!("invalid bind address `{bind_addr}`"))
                 })?;
-                builder = builder
-                    .bind_addr(SocketAddr::new(ip, port))
-                    .map_err(|error| {
-                        TransportError::Rejected(format!("invalid bind address: {error}"))
-                    })?;
+                let address = SocketAddr::new(ip, port);
+                builder = builder.bind_addr(address).map_err(|error| {
+                    TransportError::Rejected(format!("invalid bind address: {error}"))
+                })?;
+                bind_addresses.push(address);
             } else {
                 if config.ipv4 {
-                    builder = builder
-                        .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))
-                        .map_err(|error| {
-                            TransportError::Rejected(format!("invalid IPv4 bind address: {error}"))
-                        })?;
+                    let address = SocketAddr::from(([0, 0, 0, 0], port));
+                    builder = builder.bind_addr(address).map_err(|error| {
+                        TransportError::Rejected(format!("invalid IPv4 bind address: {error}"))
+                    })?;
+                    bind_addresses.push(address);
                 }
                 if config.ipv6 {
-                    builder = builder
-                        .bind_addr(SocketAddr::from(([0u16; 8], port)))
-                        .map_err(|error| {
-                            TransportError::Rejected(format!("invalid IPv6 bind address: {error}"))
-                        })?;
+                    let address = SocketAddr::from(([0u16; 8], port));
+                    builder = builder.bind_addr(address).map_err(|error| {
+                        TransportError::Rejected(format!("invalid IPv6 bind address: {error}"))
+                    })?;
+                    bind_addresses.push(address);
                 }
             }
         }
 
         let endpoint = builder.bind().await.map_err(|error| {
-            TransportError::Unavailable(format!("cannot bind Iroh endpoint: {error}"))
+            if fixed_port && bind_error_is_address_in_use(&error) {
+                TransportError::AddressInUse {
+                    address: describe_bind_addresses(&bind_addresses),
+                }
+            } else {
+                TransportError::Unavailable(format!("cannot bind Iroh endpoint: {error:#}"))
+            }
         })?;
         if endpoint.id() != expected_id {
             endpoint.close().await;
@@ -707,6 +728,27 @@ impl IrohTransport {
                 inner: inner.clone(),
             })))
             .await;
+    }
+}
+
+fn bind_error_is_address_in_use(error: &::iroh::endpoint::BindError) -> bool {
+    match error {
+        ::iroh::endpoint::BindError::Sockets { source, .. } => {
+            source.kind() == std::io::ErrorKind::AddrInUse
+        }
+        _ => false,
+    }
+}
+
+fn describe_bind_addresses(addresses: &[SocketAddr]) -> String {
+    if addresses.is_empty() {
+        "configured Iroh endpoint".to_string()
+    } else {
+        addresses
+            .iter()
+            .map(|address| address.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -1640,6 +1682,130 @@ mod tests {
         server_conn.close().await.unwrap();
         client.close().await.unwrap();
         server.close().await.unwrap();
+    }
+
+    fn direct_loopback_config() -> IrohTransportConfig {
+        IrohTransportConfig {
+            enabled: true,
+            relay_mode: IrohRelayMode::DirectOnly,
+            bind_addr: Some("127.0.0.1".into()),
+            ipv4: true,
+            ipv6: false,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_bind_conflict_reports_actionable_address_in_use_error() {
+        let config = direct_loopback_config();
+        let daemon = IrohTransport::bind(&config, &NodeKeypair::from_secret_bytes([23; 32]))
+            .await
+            .unwrap();
+        let port = daemon
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("daemon endpoint has a bound socket")
+            .port();
+        let address = format!("127.0.0.1:{port}");
+        let fixed = IrohTransportConfig { port, ..config };
+        let error = IrohTransport::bind(&fixed, &NodeKeypair::from_secret_bytes([24; 32]))
+            .await
+            .err()
+            .expect("fixed bind on an occupied port must fail");
+        match &error {
+            TransportError::AddressInUse { address: reported } => {
+                assert_eq!(reported, &address);
+            }
+            other => panic!("expected TransportError::AddressInUse, got {other:?}"),
+        }
+        let message = error.to_string();
+        assert!(message.contains(&address), "got: {message}");
+        assert!(message.contains("already in use"), "got: {message}");
+        assert!(message.contains("nod-daemon"), "got: {message}");
+        assert!(
+            message.contains("daemon control/rollout path"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("stop the conflicting process"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("transport.iroh.bind_addr/port"),
+            "got: {message}"
+        );
+        daemon.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ephemeral_port_option_binds_around_occupied_configured_port() {
+        let config = direct_loopback_config();
+        let daemon = IrohTransport::bind(&config, &NodeKeypair::from_secret_bytes([25; 32]))
+            .await
+            .unwrap();
+        let occupied_port = daemon
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("daemon endpoint has a bound socket")
+            .port();
+        let fixed = IrohTransportConfig {
+            port: occupied_port,
+            ..config.clone()
+        };
+        let client = IrohTransport::bind_with_options(
+            &fixed,
+            &NodeKeypair::from_secret_bytes([26; 32]),
+            IrohBindOptions {
+                ephemeral_port: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("outbound-only client must bind an ephemeral port");
+        let client_port = client
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("client endpoint has a bound socket")
+            .port();
+        assert_ne!(client_port, occupied_port);
+
+        let server = IrohTransport::bind(&config, &NodeKeypair::from_secret_bytes([27; 32]))
+            .await
+            .unwrap();
+        let endpoint = server.transport_endpoint().unwrap();
+        let accept = tokio::spawn({
+            let server = server.clone();
+            async move { server.accept().await }
+        });
+        let client_connection =
+            tokio::time::timeout(Duration::from_secs(5), client.connect(&endpoint))
+                .await
+                .expect("connect timeout")
+                .expect("client connects with an ephemeral local port");
+        let server_connection = tokio::time::timeout(Duration::from_secs(5), accept)
+            .await
+            .expect("accept timeout")
+            .unwrap()
+            .expect("accept failed");
+        assert_eq!(
+            client_connection.peer_identity(),
+            Some(NodeKeypair::from_secret_bytes([27; 32]).node_id())
+        );
+        assert_eq!(
+            server_connection.peer_identity(),
+            Some(NodeKeypair::from_secret_bytes([26; 32]).node_id())
+        );
+        client_connection.close().await.unwrap();
+        server_connection.close().await.unwrap();
+        client.close().await.unwrap();
+        server.close().await.unwrap();
+        daemon.close().await.unwrap();
     }
 
     #[tokio::test]

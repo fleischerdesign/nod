@@ -129,3 +129,71 @@ impl RuntimeArtifacts {
         self.cache.shutdown().await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nod_domain::node_config::{IrohRelayMode, IrohTransportConfig, TransportConfig};
+    use nod_domain::ports::transport::TransportPort;
+
+    #[tokio::test]
+    async fn standalone_serving_bind_conflict_returns_actionable_error_without_fallback() {
+        let daemon_config = IrohTransportConfig {
+            enabled: true,
+            relay_mode: IrohRelayMode::DirectOnly,
+            bind_addr: Some("127.0.0.1".into()),
+            ipv4: true,
+            ipv6: false,
+            ..Default::default()
+        };
+        let daemon_keypair = NodeKeypair::from_secret_bytes([31; 32]);
+        let daemon = IrohTransport::bind(&daemon_config, &daemon_keypair)
+            .await
+            .unwrap();
+        let occupied_port = daemon
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("daemon endpoint has a bound socket")
+            .port();
+
+        let config = NodeConfig {
+            transport: TransportConfig {
+                iroh: IrohTransportConfig {
+                    port: occupied_port,
+                    ..daemon_config
+                },
+                tls_fallback: None,
+            },
+            ..Default::default()
+        };
+        let keypair = NodeKeypair::from_secret_bytes([32; 32]);
+        let error = RuntimeArtifacts::start_standalone_iroh(&config, &keypair)
+            .await
+            .err()
+            .expect("serving runtime must fail when the configured port is occupied");
+        assert!(matches!(error, NodError::Config { .. }), "got: {error:?}");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("127.0.0.1:{occupied_port}")),
+            "got: {message}"
+        );
+        assert!(message.contains("already in use"), "got: {message}");
+        assert!(message.contains("nod-daemon"), "got: {message}");
+        assert!(
+            message.contains("daemon control/rollout path"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("stop the conflicting process"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("transport.iroh.bind_addr/port"),
+            "got: {message}"
+        );
+
+        daemon.close().await.unwrap();
+    }
+}

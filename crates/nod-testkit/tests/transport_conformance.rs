@@ -213,6 +213,7 @@ impl TransportFixture for IrohRelayFixture {
             relay_only: true,
             connect_timeout: Some(Duration::from_secs(1)),
             additional_alpns: Vec::new(),
+            ..Default::default()
         };
         let server =
             IrohTransport::bind_with_options(&self.config(), &server_key, options.clone()).await?;

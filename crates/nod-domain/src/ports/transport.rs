@@ -40,6 +40,13 @@ pub enum TransportError {
     /// Endpoint or transport unavailable.
     #[error("transport unavailable: {0}")]
     Unavailable(String),
+    /// A configured local bind address is already owned by another process
+    /// (typically the local `nod-daemon`).
+    #[error("bind address {address} is already in use; the local nod-daemon or another process owns it. Use the daemon control/rollout path instead of starting a standalone CLI runtime, stop the conflicting process, or change transport.iroh.bind_addr/port in the node configuration")]
+    AddressInUse {
+        /// Configured bind address(es), including the port.
+        address: String,
+    },
     /// Underlying I/O failure.
     #[error("transport I/O error: {0}")]
     Io(String),

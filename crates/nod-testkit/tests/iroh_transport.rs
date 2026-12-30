@@ -389,6 +389,7 @@ async fn bind_relay(
             relay_only: true,
             connect_timeout: Some(Duration::from_secs(1)),
             additional_alpns: Vec::new(),
+            ..Default::default()
         },
     )
     .await

@@ -1008,6 +1008,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cli_store_serving_fails_actionably_when_the_configured_port_is_occupied() {
+        let temp = tempfile::tempdir().unwrap();
+        let flake = temp.path().join("flake");
+        std::fs::create_dir_all(&flake).unwrap();
+        let state = temp.path().join("state");
+        let daemon_config = nod_domain::node_config::IrohTransportConfig {
+            enabled: true,
+            relay_mode: nod_domain::node_config::IrohRelayMode::DirectOnly,
+            bind_addr: Some("127.0.0.1".into()),
+            ipv4: true,
+            ipv6: false,
+            ..Default::default()
+        };
+        let daemon = IrohTransport::bind(&daemon_config, &NodeKeypair::from_secret_bytes([41; 32]))
+            .await
+            .unwrap();
+        let occupied_port = daemon
+            .endpoint()
+            .bound_sockets()
+            .into_iter()
+            .next()
+            .expect("daemon endpoint has a bound socket")
+            .port();
+        let config = temp.path().join("node.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[state]\nroot = \"{}\"\n\n[identity]\nkey_path = \"{}\"\n\n[capabilities]\nenabled = [\"store.serve\"]\n\n[store.serve]\nenabled = true\n\n[transport.iroh]\nenabled = true\nrelay_mode = \"direct_only\"\nbind_addr = \"127.0.0.1\"\nipv4 = true\nipv6 = false\nport = {}\n",
+                state.display(),
+                temp.path().join("node.key").display(),
+                occupied_port
+            ),
+        )
+        .unwrap();
+        let governance = test_governance(&state, false);
+        let error = governance
+            .production_with_node_config_and_artifacts(&flake, Some(&config))
+            .await
+            .err()
+            .expect("serving runtime must fail when the configured port is occupied");
+        assert!(matches!(error, NodError::Config { .. }), "got: {error:?}");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("127.0.0.1:{occupied_port}")),
+            "got: {message}"
+        );
+        assert!(message.contains("already in use"), "got: {message}");
+        assert!(message.contains("nod-daemon"), "got: {message}");
+        assert!(
+            message.contains("daemon control/rollout path"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("stop the conflicting process"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("transport.iroh.bind_addr/port"),
+            "got: {message}"
+        );
+
+        // The standalone store-path runtime binds the same configured fixed
+        // port for store CLI/MCP commands and must fail the same way.
+        let node_config = load_node_config(Some(&config)).unwrap();
+        let store_error = start_store_path_runtime(&node_config, true)
+            .await
+            .err()
+            .expect("store-path runtime must fail when the configured port is occupied");
+        assert!(
+            matches!(store_error, NodError::Config { .. }),
+            "got: {store_error:?}"
+        );
+        let store_message = store_error.to_string();
+        assert!(
+            store_message.contains(&format!("127.0.0.1:{occupied_port}")),
+            "got: {store_message}"
+        );
+        assert!(store_message.contains("nod-daemon"), "got: {store_message}");
+
+        daemon.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cli_store_serving_starts_a_protocol_server_on_its_endpoint() {
         let temp = tempfile::tempdir().unwrap();
         let flake = temp.path().join("flake");
