@@ -70,7 +70,7 @@ Enterprise needs shape the architecture now and the feature list later.
 | P2 | Container to fleet | Provide a container image and a few settings; nod generates the complete system |
 | P3 | Device templates | Kiosk, digital signage, IoT gateway, small office server |
 | P4 | Forms for Nix | The UI commits changes to the user's own Git repository; it builds without nod, so there is no lock-in |
-| P4a | Nix configuration layer | Use what Nix offers without writing Nix code; the basis for forms, commands and agents |
+| P4a | Nix configuration layer | Check any configuration change before it is applied, and make simple changes without writing Nix code |
 | P5 | Assisted operations | An agent proposes a rollout, nod shows the plan, a human approves |
 | P6 | Evidence report | Which device ran which version, when, and who approved it |
 
@@ -87,9 +87,10 @@ device profile and shows the plan before anything changes.
 truth. nod edits the existing files in place and shows the diff first.
 
 **Nix configuration layer (P4a).** The common basis for forms, commands and
-agents. It finds the place where a change belongs, edits it there and proves the
-result by evaluation. It treats every typed value alike, not only packages. Design and
-edge cases:
+agents. First it checks changes, whoever wrote them: which systems are affected
+and what differs. Then it makes simple changes itself, at the place where they
+belong. In nine examined repositories at most 40 % of past commits were simple
+enough for that. Design, evidence and edge cases:
 [specification](../spec/nix-configuration-layer.spec.md) and
 [ADR-094](../adr/094-intent-based-configuration-layer.md), both proposed.
 

@@ -41,7 +41,8 @@ language.
 
 1. Cover every part of Nix that exposes typed values, through open surface
    descriptors.
-2. Work with existing configurations as they are, without setup.
+2. Check changes in any configuration whose systems can be evaluated, and edit
+   where the structure allows it. State clearly when it does not.
 3. Change the place where a careful person would change it, and show the diff
    before writing.
 4. Show the real effect of a change before it is written or applied.
@@ -55,6 +56,68 @@ language.
 - No promise that every option has a good form. Some types are too open.
 - No management of application data.
 - No support for configurations without a flake in the first slices.
+
+## Evidence from nine repositories
+
+Nine public configurations with different structures were read, and up to 350
+recent commits of each were classified. This measures source code only. **No
+configuration was evaluated**, so nothing here shows that nod finds the right
+place.
+
+### How structures differ, and what breaks
+
+| Repository | Structure | What a simple approach gets wrong |
+|---|---|---|
+| [fleischerdesign/nixfiles](https://github.com/fleischerdesign/nixfiles) | own feature options, roles, scanned modules | upstream option bypasses the feature; user file is imported as a value |
+| [Misterio77/nix-config](https://github.com/Misterio77/nix-config) | features are files, activated by importing them | there is no switch to set; the edit is a line in `imports` |
+| [Mic92/dotfiles](https://github.com/Mic92/dotfiles) | host table in its own file, host-specific modules by import, macOS hosts | same, and shared files also reach macOS |
+| [mightyiam/infra](https://github.com/mightyiam/infra) | one file per topic contributes to named groups such as `nixos.modules.pc` | the path in the file is not the option path; `flake.nix` is generated |
+| [hlissner/dotfiles](https://github.com/hlissner/dotfiles) | host files are a custom format, translated into modules by a library | the host file is not a NixOS module |
+| [mitchellh/nixos-config](https://github.com/mitchellh/nixos-config) | few files, user file called as a function, macOS and Linux | list elements depend on the machine name; origin is probably lost |
+| [NixOS/infra](https://github.com/NixOS/infra) | several areas with separate wiring, a team | conventions differ within one repository |
+| [ryan4yin/nix-config](https://github.com/ryan4yin/nix-config) | host switches inline in a list in an output file, scanned directories | there is no host module file for them; system names are composed |
+| [jakehamilton/config](https://github.com/jakehamilton/config) | own project framework; the flake exposes only macOS systems | nod does not even find the NixOS systems |
+
+### How often a mechanical edit could be enough
+
+A commit counts as supported only if *all* its changes to configuration files fit
+the edit shapes below. Commits that touch only packages, libraries, tests or
+`flake.nix` are left out.
+
+| Repository | Commits | Supported shapes | Needs code | Files added or moved | Embedded text |
+|---|---|---|---|---|---|
+| fleischerdesign/nixfiles | 139 | 54 (39 %) | 63 | 12 | 10 |
+| Misterio77/nix-config | 198 | 78 (39 %) | 76 | 16 | 28 |
+| Mic92/dotfiles | 127 | 47 (37 %) | 59 | 14 | 7 |
+| mightyiam/infra | 293 | 116 (40 %) | 128 | 43 | 6 |
+| hlissner/dotfiles | 162 | 46 (28 %) | 87 | 15 | 14 |
+| mitchellh/nixos-config | 156 | 84 (54 %) | 52 | 13 | 7 |
+| NixOS/infra | 161 | 94 (58 %) | 48 | 10 | 9 |
+| ryan4yin/nix-config | 226 | 71 (31 %) | 117 | 23 | 15 |
+| jakehamilton/config | 182 | 70 (38 %) | 71 | 32 | 9 |
+| **Total** | **1,644** | **660 (40 %)** | **701 (43 %)** | **178 (11 %)** | **105 (6 %)** |
+
+The parser reproduced all 2,112 Nix files of these repositories exactly
+(for the first one without its checks).
+
+Reading the numbers correctly:
+
+- 40 % is an **upper bound** for what nod could write mechanically. It says
+  nothing about finding the place.
+- The authors are experts and often combine several changes in one commit.
+  Everyday requests of less experienced users may be simpler. That is an
+  assumption, not a result.
+- The classification is a rough script, not a reviewed study.
+
+### Conclusions
+
+1. No fixed set of layouts can cover this variety. nod must not contain a list of
+   known structures.
+2. **Checking is far more general than writing.** To check a change, nod needs
+   only the evaluated systems before and after. It does not matter how the
+   repository is organised or who wrote the change.
+3. Mechanical editing is a convenience for the simple share of changes. The rest
+   needs a person or an agent, and benefits from the same check.
 
 ## Coverage of Nix
 
@@ -197,6 +260,21 @@ Paths are lists of segments, because names such as `example.com` contain dots.
 No single source is sufficient. Origins name a file but not the exact position,
 so they are combined with the syntax index.
 
+**The path in a file is not always the option path.** A file may contribute to a
+named group, sit inside a custom wrapper or be translated by a library. nod
+therefore searches for the *end* of the path and treats the beginning as
+unknown.
+
+**If the origin is missing**, nod finds the place by experiment: it changes a
+candidate in a copy and observes which systems and values react. This needs no
+knowledge of the structure, but costs one evaluation per attempt, so the number
+of attempts is limited.
+
+**Which systems count.** Reach covers every system the repository builds,
+including macOS and standalone user environments that nod does not deploy.
+Otherwise nod would call a shared file "Linux only" and change a Mac unnoticed.
+If some systems cannot be evaluated, the preview says so.
+
 **2. Determine reach**
 
 For an existing definition, reach is the set of systems on which it appears as an
@@ -229,6 +307,8 @@ the inventory". Rules are data in the project configuration and are listed by
    declare an own switch in the same module.
 3. Test each switch in a copy: does the upstream value follow?
 4. Prefer the repository's own switch and state what else it brings.
+5. If there is no switch, look for a module file that defines the upstream value
+   and is imported by other systems. The proposal is then to import that file.
 
 If the request matches several different things, nod asks.
 
@@ -243,6 +323,7 @@ If the request matches several different things, nod asks.
 | `x = with pkgs; [ a ] ++ …;` | add to the literal part |
 | `a.b = { … };` | add inside the block |
 | `a.b.c = …;` as neighbours | add in the same dotted form |
+| `imports = [ ./a.nix ];` | add or remove a path to an existing file |
 | string with interpolation, function, `if` | show, do not edit |
 
 - The element notation is derived from its neighbours. If a name inside `with`
@@ -375,15 +456,19 @@ fixtures for the spike; none has been executed yet.
 | Two people edit at the same time | digest check, then a normal Git conflict |
 | Activation fails and the machine rolls back | the source still contains the change; nod marks it as failed and offers to reverse it before the next rollout |
 | Change could cut off access to the machine | highlighted when detectable; otherwise use a trial period |
+| Repository exposes its systems in an unusual way | the project configuration names an expression that returns them; without it nod reports that it finds no systems |
+| `flake.nix` or another file is generated | nod edits the source if the user names it, otherwise only shows the location |
+| Elements of a list depend on the machine | the element is shown with its condition; adding to the unconditional part is allowed |
+| Host file uses a custom format | found by experiment, or explained without an edit |
 | No place passes the proof | nothing is written; nod reports what it tried |
 
 ## Delivery phases and proof strategy
 
 ### Slice 0 — Spike
 
-Throwaway experiments against at least four real configurations: the example
-repository above, a minimal one, one with Home Manager and one based on a
-multi-host flake framework.
+Throwaway experiments against the nine repositories above and a minimal
+single-file configuration. Results are reported per repository, including
+failures; an average would hide structures that do not work at all.
 
 | Question | Needed result |
 |---|---|
@@ -398,26 +483,32 @@ multi-host flake framework.
 Replaying past commits is the most honest test, because their correct result is
 already known.
 
-### Slice 1 — Explain
+### Slice 1 — Check any change
 
-Read-only: value, origin, reach and the place nod *would* edit. This is useful by
-itself and tests the hardest part without risk.
+nod compares the evaluated systems before and after a change that somebody else
+wrote: a person, an agent or an update. It shows which systems are affected, which
+values changed and what was not intended. This works independently of the
+repository's structure and is useful without any editing.
 
-### Slice 2 — Edit
+### Slice 2 — Explain
+
+Read-only: value, origin, reach and the place nod *would* edit. This tests the
+hardest part without risk.
+
+### Slice 3 — Edit
 
 `set`, `unset`, `add` and `remove` for literals and lists on systems, with
 preview, proof and placement rules.
 
-### Slice 3 — More scopes
+### Slice 4 — More scopes
 
-User environments, groups of systems, inputs, verified patches from agents and
-review proposals.
+User environments, groups of systems, inputs and review proposals.
 
-### Slice 4 — Interfaces
+### Slice 5 — Interfaces
 
 Generated forms and MCP operations over the same proposals.
 
-### Slice 5 — Building blocks
+### Slice 6 — Building blocks
 
 Descriptor contract, conformance tests and a small first set of blocks.
 
@@ -428,6 +519,8 @@ Descriptor contract, conformance tests and a small first set of blocks.
   where possible.
 - **Memory.** The example repository notes several GiB for each complete host
   evaluation. System proofs must run one after another on small machines.
+- **Limited reach of mechanical edits.** At most 40 % of the examined commits fit.
+  The feature must not be advertised as "never write Nix again".
 - **Questions.** If nod asks too often, people will edit by hand. Replayed commits
   show how often this would happen.
 - **Metadata.** Origins and the module graph are only partly documented by

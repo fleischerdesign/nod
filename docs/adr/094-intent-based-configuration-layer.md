@@ -43,7 +43,19 @@ modules that implement them.
 That repository also documents evaluation times on one of its hosts: about 1
 second for a single value and about 50 seconds for a complete system.
 
+A second check compared nine public configurations with very different
+structures and 1,644 of their commits. At most 40 % of these commits could be
+written mechanically with the shapes proposed here (28 % to 58 % per repository).
+Several structures break simple assumptions: features activated by imports,
+host files in a custom format, files that contribute to named groups, and a
+repository whose NixOS systems do not appear in its flake. Details are in the
+[specification](../spec/nix-configuration-layer.spec.md#evidence-from-nine-repositories).
+
 ## Decision
+
+nod separates two abilities. **Checking** a change works on evaluated systems and
+is independent of how a repository is organised. **Writing** a change is a
+convenience for simple cases. Checking is the foundation and is built first.
 
 ### 1. Edit in place
 
@@ -99,6 +111,7 @@ nod performs only edits it can do without loss:
 
 - replace a literal value;
 - add or remove an element of a literal list, in the notation used there;
+- add or remove the import of an existing module file;
 - add or remove an assignment next to its siblings, in the nesting used there;
 - change a literal in a flake input and update the lock file.
 
@@ -108,14 +121,19 @@ with its location but not edited mechanically.
 
 ### 6. The same proof for changes from elsewhere
 
-A person or an agent may write a change that is beyond these shapes. nod accepts
-such a patch as input and runs the same proof. Writing new modules is thus
+Most changes in the examined repositories are beyond these shapes. A person or an
+agent writes them, and nod accepts the patch as input and runs the same proof. Writing new modules is thus
 possible with an agent, while nod judges the result by evaluation.
+
+The core is deterministic and needs no language model. The same repository state,
+request and placement rules lead to the same proposal. Language models stay
+outside and use the same operations as every other client.
 
 ### 7. Nix describes itself
 
 Options, types, descriptions, effective values and origins come from the
-evaluated configuration. Core code names no option, package, service or
+evaluated configuration. Where an origin is missing, nod finds the place by
+changing a copy and observing the result. Core code names no option, package, service or
 repository layout. Packages are one kind of value among many.
 
 ### 8. One path for all interfaces
@@ -125,8 +143,11 @@ a configuration to machines remain separate steps with separate authorization.
 
 ## Consequences
 
+- nod does not support every structure equally. It must recognise when it cannot
+  edit and still be able to check.
 - nod fits into existing repositories and respects their abstractions.
-- No setup is needed, and there is no nod-specific state to migrate or remove.
+- Common repositories need no setup; unusual ones name how to obtain their
+  systems. There is no nod-specific state to migrate or remove.
 - Users see a normal diff and can learn from it.
 - nod must run several evaluations for one change. Single-value checks can feel
   interactive; complete system comparisons cannot and must run in the background
@@ -152,7 +173,7 @@ a configuration to machines remain separate steps with separate authorization.
 
 ## Proof required before acceptance
 
-The parser results above are measured. Everything that depends on Nix evaluation
+The parser and commit results above are measured. Everything that depends on Nix evaluation
 is **not yet tested**: reach calculation, origins, own-option detection and the
 time for a complete proof. The spike in the
 [specification](../spec/nix-configuration-layer.spec.md#slice-0--spike) decides
