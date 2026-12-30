@@ -30,6 +30,7 @@ use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
     RemoteNodePort,
 };
+use nod_domain::ports::shutdown::ShutdownPort;
 use nod_domain::ports::store_path::StorePathServePort;
 use nod_domain::ports::transport::{StreamPort, TransportEndpoint, TransportPort};
 use nod_domain::time::now;
@@ -73,6 +74,10 @@ const CONNECTION_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on any single store-path stream frame write so a slow/stalled peer
 /// cannot pin export permits, leases or temp files indefinitely.
 const STORE_PATH_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on graceful shutdown of the lazy outbound client endpoint.
+/// Iroh `Endpoint::close` normally returns promptly once operations finish;
+/// this keeps a wedged peer from stalling process exit indefinitely.
+const CLIENT_ENDPOINT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn node_features() -> Vec<String> {
     NODE_REQUIRED_FEATURES
@@ -1599,6 +1604,7 @@ pub struct IrohRemoteNodePort {
     descriptor: NodeDescriptor,
     transport: Mutex<Option<Arc<IrohTransport>>>,
     tls_transport: Option<Arc<TlsFallbackTransport>>,
+    owns_transport: bool,
 }
 
 impl IrohRemoteNodePort {
@@ -1624,6 +1630,7 @@ impl IrohRemoteNodePort {
             descriptor,
             transport: Mutex::new(None),
             tls_transport: None,
+            owns_transport: true,
         }
     }
 
@@ -1647,6 +1654,7 @@ impl IrohRemoteNodePort {
             descriptor,
             transport: Mutex::new(Some(transport)),
             tls_transport: None,
+            owns_transport: false,
         }
     }
 
@@ -1671,6 +1679,33 @@ impl IrohRemoteNodePort {
             descriptor,
             transport: Mutex::new(None),
             tls_transport: Some(transport),
+            owns_transport: false,
+        }
+    }
+
+    /// Gracefully closes the lazy outbound Iroh endpoint owned by this client.
+    ///
+    /// The endpoint is taken out of the lazy slot once and closed through
+    /// [`IrohTransport::close`], which drains connections and endpoint actors
+    /// so dropping the last handle does not log an ungraceful-abort warning.
+    /// Repeated calls are no-ops. Clients built with
+    /// [`Self::new_with_transport`] or [`Self::new_with_tls`] do not own the
+    /// endpoint and are left untouched: the daemon or CLI serving runtime
+    /// owns and closes its shared endpoint.
+    pub async fn shutdown(&self) {
+        if !self.owns_transport {
+            return;
+        }
+        let transport = self.transport.lock().await.take();
+        if let Some(transport) = transport {
+            let result =
+                tokio::time::timeout(CLIENT_ENDPOINT_CLOSE_TIMEOUT, transport.close()).await;
+            if result.is_err() {
+                tracing::debug!(
+                    timeout_secs = CLIENT_ENDPOINT_CLOSE_TIMEOUT.as_secs(),
+                    "lazy client Iroh endpoint close timed out"
+                );
+            }
         }
     }
 
@@ -2186,6 +2221,13 @@ impl IrohRemoteNodePort {
                 "unexpected protocol message during build claim",
             )),
         }
+    }
+}
+
+#[async_trait]
+impl ShutdownPort for IrohRemoteNodePort {
+    async fn shutdown(&self) {
+        IrohRemoteNodePort::shutdown(self).await;
     }
 }
 
@@ -2917,6 +2959,53 @@ mod tests {
         target_server.shutdown().await;
         coordinator_server.shutdown().await;
         let _ = coordinator_transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn lazy_client_shutdown_closes_owned_endpoint_idempotently() {
+        let client_key = Arc::new(NodeKeypair::from_secret_bytes([114; 32]));
+        let config = iroh_config();
+        let client = IrohRemoteNodePort::new(config, client_key);
+        let transport = client.transport().await.unwrap();
+        assert!(!transport.is_closed());
+        assert!(transport.status().ready);
+
+        client.shutdown().await;
+        assert!(
+            transport.is_closed(),
+            "lazy client shutdown must close the owned Iroh endpoint"
+        );
+        assert!(!transport.status().ready);
+        assert!(
+            client.transport.lock().await.is_none(),
+            "the closed transport must be taken out of the lazy slot"
+        );
+
+        // A second shutdown is a no-op and must not fail or reopen anything.
+        client.shutdown().await;
+        assert!(transport.is_closed());
+        assert!(client.transport.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn shared_transport_client_shutdown_leaves_runtime_endpoint_open() {
+        let runtime_key = Arc::new(NodeKeypair::from_secret_bytes([115; 32]));
+        let client_key = Arc::new(NodeKeypair::from_secret_bytes([116; 32]));
+        let config = iroh_config();
+        let transport = IrohTransport::bind(&config.transport.iroh, &runtime_key)
+            .await
+            .unwrap();
+        let client = IrohRemoteNodePort::new_with_transport(config, client_key, transport.clone());
+
+        client.shutdown().await;
+        assert!(
+            !transport.is_closed(),
+            "a client over a shared runtime endpoint must not close it"
+        );
+        assert!(transport.status().ready);
+
+        transport.close().await.unwrap();
+        assert!(transport.is_closed());
     }
 
     #[tokio::test]

@@ -45,6 +45,7 @@ use nod_domain::ports::iso_builder::IsoBuilderPort;
 use nod_domain::ports::process::ProcessRunnerPort;
 use nod_domain::ports::pull_permit::PullPermitStatePort;
 use nod_domain::ports::secret::SecretPort;
+use nod_domain::ports::shutdown::ShutdownPort;
 use nod_domain::ports::store::StorePort;
 use nod_domain::ports::sync_lock::{RuntimeLockPort, SyncLockPort};
 use nod_domain::ports::sync_state::SyncStatePort;
@@ -102,6 +103,7 @@ pub struct AppContext {
     build_registry: Option<Arc<dyn BuildAdapterRegistryPort>>,
     build_coordinator: Option<Arc<crate::build_campaign::BuildCampaignCoordinator>>,
     node_keypair: Option<Arc<nod_domain::identity::NodeKeypair>>,
+    shutdown: Option<Arc<dyn ShutdownPort>>,
 }
 
 impl AppContext {
@@ -161,6 +163,7 @@ impl AppContext {
             build_registry: None,
             build_coordinator: None,
             node_keypair: None,
+            shutdown: None,
         }
     }
 
@@ -949,6 +952,21 @@ impl AppContext {
         self.node_keypair.clone()
     }
 
+    /// Binds the graceful shutdown hook for process-owned infrastructure.
+    pub fn with_shutdown(mut self, port: Arc<dyn ShutdownPort>) -> Self {
+        self.shutdown = Some(port);
+        self
+    }
+
+    /// Gracefully releases process-owned resources bound to this context (for
+    /// example a lazy outbound Iroh client endpoint). No-op when no shutdown
+    /// hook is bound. Implementations are idempotent.
+    pub async fn shutdown(&self) {
+        if let Some(port) = &self.shutdown {
+            port.shutdown().await;
+        }
+    }
+
     /// Binds the shared governance/state directory.
     pub fn with_state_dir(mut self, state_dir: std::path::PathBuf) -> Self {
         self.state_dir = Some(state_dir);
@@ -1271,6 +1289,33 @@ mod tests {
         fn emit(&self, event: nod_domain::event::Event) {
             self.events.lock().unwrap().push(event);
         }
+    }
+
+    struct RecordingShutdownPort {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ShutdownPort for RecordingShutdownPort {
+        async fn shutdown(&self) {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_delegates_to_the_bound_port_and_is_a_noop_when_unbound() {
+        let (eval, local, remote) = dependencies();
+        let bare = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(remote));
+        bare.shutdown().await;
+
+        let port = Arc::new(RecordingShutdownPort {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (eval, local, remote) = dependencies();
+        let ctx = AppContext::new(Arc::new(eval), Arc::new(local), Arc::new(remote))
+            .with_shutdown(port.clone());
+        ctx.shutdown().await;
+        assert_eq!(port.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

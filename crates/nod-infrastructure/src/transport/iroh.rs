@@ -602,10 +602,15 @@ impl IrohTransport {
         self.events.subscribe()
     }
 
+    /// Whether this transport endpoint has been closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst) || self.endpoint.is_closed()
+    }
+
     /// Current runtime status.
     pub fn status(&self) -> IrohTransportStatus {
         IrohTransportStatus {
-            ready: !self.closed.load(Ordering::SeqCst) && !self.endpoint.is_closed(),
+            ready: !self.is_closed(),
             node_id: self.node_id,
             ticket: self
                 .ticket()

@@ -107,6 +107,10 @@ impl NodMcpServer {
         let mut governance = self.governance.clone();
         if let Some(governance) = &mut governance {
             *governance = governance.reload_policy().map_err(ApiError::from)?;
+            // Each MCP invocation owns its context and closes it before
+            // returning; keep its lazy endpoint handles out of the process
+            // scope so long-lived servers do not accumulate them.
+            *governance = governance.with_fresh_shutdown_scope();
         }
         let mut resolved_actor: Option<Actor> = None;
         if agent_token_from_env().is_some() {
@@ -214,6 +218,9 @@ impl NodMcpServer {
                 match self.build_context_inner(id, &args, event_sink, true).await {
                     Ok((ctx, runtime)) => {
                         let result = execute_capability(id, &ctx, args).await;
+                        if let Some(app) = ctx.app_opt() {
+                            app.shutdown().await;
+                        }
                         if let Some(runtime) = runtime {
                             runtime.shutdown().await;
                         }
@@ -687,6 +694,7 @@ mod tests {
             audit_store: None,
             state_dir: state_dir.clone(),
             policy_loader: Some(Arc::new(loader)),
+            shutdown_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         let server = NodMcpServer::new(&flake, false).with_governance(governance);
         let actor = crate::domain::actor::Actor::default();
@@ -750,6 +758,7 @@ mod tests {
             audit_store: None,
             state_dir: shared.clone(),
             policy_loader: None,
+            shutdown_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         let server = NodMcpServer::new(&flake, false).with_governance(governance);
         let ctx = server

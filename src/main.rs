@@ -103,6 +103,7 @@ async fn main() -> std::process::ExitCode {
         }
     };
     let result = run(cli, &output, &governance, mcp_flake).await;
+    governance.shutdown().await;
     let outcome = if result.is_ok() {
         "completed"
     } else {

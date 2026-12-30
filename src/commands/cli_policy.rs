@@ -423,6 +423,7 @@ mod tests {
             audit_store: None,
             state_dir: std::path::PathBuf::from("/var/lib/nod"),
             policy_loader: None,
+            shutdown_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 

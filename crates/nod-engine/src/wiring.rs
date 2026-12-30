@@ -7,7 +7,7 @@
 //! in `main.rs`.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nod_application::artifacts::ArtifactService;
 use nod_application::build::InMemoryBuildAdapterRegistry;
@@ -30,6 +30,7 @@ use nod_domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::identity::IdentityStateStorePort;
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
+use nod_domain::ports::shutdown::ShutdownPort;
 use nod_domain::ports::store::StorePort;
 use nod_domain::ports::store_path::StorePathDistributionPort;
 use nod_domain::ports::transport::TransportPort;
@@ -339,6 +340,12 @@ fn production_with_config(
             keypair.clone(),
         )),
     };
+    let shutdown_port: Arc<dyn ShutdownPort> = remote_client.clone();
+    if iroh_transport.is_none() {
+        if let Some(governance) = governance {
+            governance.register_shutdown(shutdown_port.clone());
+        }
+    }
     let build_state_store = Arc::new(JsonBuildCampaignStore::new(&state_dir));
     let build_lock = Arc::new(FileBuildCampaignLock::new(&state_dir));
     let build_gc_roots = node_config
@@ -438,7 +445,8 @@ fn production_with_config(
                 .map(|gitops| gitops.build.clone())
                 .unwrap_or_default(),
         )
-        .with_node_config(node_config.clone());
+        .with_node_config(node_config.clone())
+        .with_shutdown(shutdown_port);
     if let Some(service) = artifact_service {
         ctx = ctx.with_artifact_service(service);
     }
@@ -466,6 +474,10 @@ pub struct Governance {
     pub state_dir: std::path::PathBuf,
     /// Policy loader used to reload the system+local policy set.
     pub policy_loader: Option<Arc<dyn PolicyLoaderPort>>,
+    /// Process-lifetime shutdown handles registered by one-shot CLI contexts
+    /// (lazy outbound client endpoints). Shared runtime-owned endpoints are not
+    /// registered; their runtimes close them.
+    pub shutdown_handles: Arc<Mutex<Vec<Arc<dyn ShutdownPort>>>>,
 }
 
 impl Governance {
@@ -502,7 +514,38 @@ impl Governance {
             audit_store: Some(audit_store),
             state_dir,
             policy_loader: Some(loader),
+            shutdown_handles: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Registers a process-owned handle to gracefully shut down when the
+    /// one-shot CLI invocation finishes.
+    pub fn register_shutdown(&self, handle: Arc<dyn ShutdownPort>) {
+        match self.shutdown_handles.lock() {
+            Ok(mut handles) => handles.push(handle),
+            Err(poisoned) => poisoned.into_inner().push(handle),
+        }
+    }
+
+    /// Gracefully shuts down every handle registered by contexts built through
+    /// this governance. Drains the registry so repeated calls are no-ops.
+    pub async fn shutdown(&self) {
+        let handles: Vec<Arc<dyn ShutdownPort>> = match self.shutdown_handles.lock() {
+            Ok(mut handles) => std::mem::take(&mut *handles),
+            Err(poisoned) => poisoned.into_inner().drain(..).collect(),
+        };
+        for handle in handles {
+            handle.shutdown().await;
+        }
+    }
+
+    /// Returns a governance clone with a fresh shutdown collection scope.
+    /// Long-lived adapters (MCP) use this per invocation so each call closes
+    /// its own endpoints instead of accumulating handles in the CLI scope.
+    pub fn with_fresh_shutdown_scope(&self) -> Self {
+        let mut next = self.clone();
+        next.shutdown_handles = Arc::new(Mutex::new(Vec::new()));
+        next
     }
 
     /// Reloads the effective system+local policy set using the configured
@@ -896,6 +939,7 @@ mod tests {
             audit_store: Some(audit_store),
             state_dir: state_dir.to_path_buf(),
             policy_loader: None,
+            shutdown_handles: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -967,6 +1011,58 @@ mod tests {
         assert_eq!(local.rules.len(), 1);
         assert_eq!(local.rules[0].id, "deny");
     }
+    struct RecordingShutdownPort {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ShutdownPort for RecordingShutdownPort {
+        async fn shutdown(&self) {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn governance_shutdown_runs_registered_handles_once_across_clones() {
+        let dir = tempfile::tempdir().unwrap();
+        let governance = test_governance(dir.path(), true);
+        let port = Arc::new(RecordingShutdownPort {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let clone = governance.clone();
+        clone.register_shutdown(port.clone());
+
+        governance.shutdown().await;
+        assert_eq!(port.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        governance.shutdown().await;
+        assert_eq!(
+            port.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "shutdown registry must drain so later calls are no-ops"
+        );
+    }
+
+    #[tokio::test]
+    async fn production_registers_the_lazy_client_shutdown_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let flake = dir.path().join("flake");
+        std::fs::create_dir_all(&flake).unwrap();
+        let state = dir.path().join("state");
+        let config = write_cli_node_config(dir.path(), &state, false);
+        let governance = test_governance(&state, true);
+        let ctx = governance
+            .production_with_node_config(&flake, Some(&config))
+            .unwrap();
+        assert_eq!(
+            governance.shutdown_handles.lock().unwrap().len(),
+            1,
+            "lazy client endpoint must be registered for graceful CLI shutdown"
+        );
+        ctx.shutdown().await;
+        governance.shutdown().await;
+        assert!(governance.shutdown_handles.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn cli_local_store_serve_uses_bound_store_path_service() {
         let temp = tempfile::tempdir().unwrap();
@@ -1102,6 +1198,10 @@ mod tests {
             .production_with_node_config_and_artifacts(&flake, Some(&config))
             .await
             .unwrap();
+        assert!(
+            governance.shutdown_handles.lock().unwrap().is_empty(),
+            "runtime-owned shared endpoints must not be registered for client shutdown"
+        );
         let runtime = runtime.expect("store serving runtime");
         assert!(runtime.iroh.is_some(), "CLI serving endpoint must be bound");
         assert!(

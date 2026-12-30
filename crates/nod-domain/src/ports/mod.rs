@@ -31,6 +31,7 @@ pub mod policy_loader;
 pub mod process;
 pub mod pull_permit;
 pub mod secret;
+pub mod shutdown;
 pub mod store;
 pub mod store_path;
 pub mod sync_lock;

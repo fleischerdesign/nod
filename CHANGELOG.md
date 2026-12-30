@@ -9,6 +9,16 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 > 29 read-only tools and 17 streaming operations). Counts cited in older
 > release sections below are historical for those releases.
 
+## Unreleased
+
+- **One-shot CLI Iroh client graceful shutdown**: one-shot CLI commands that
+  open the lazily bound outbound client Iroh endpoint now close it explicitly
+  through `Endpoint::close` before process exit, draining iroh connections and
+  actors instead of dropping the endpoint and emitting iroh's
+  `Endpoint dropped without calling Endpoint::close. Aborting ungracefully.`
+  stderr error. Shared daemon and CLI serving-runtime endpoints remain owned
+  and closed by their runtimes.
+
 ## 7.1.1 — 2026-12-30
 
 Patch release fixing operator CLI and diagnostics issues: one-shot CLI Iroh
