@@ -83,6 +83,277 @@
       moduleDeviceImageBadRoot = mkModuleConfig ({ ... }: {
         nod.deviceImage.enable = true;
       });
+      moduleDeviceProfileDisabledBaseline = lib.nixosSystem {
+        inherit system;
+        modules = [
+          self.nixosModules.default
+          ({ ... }: {
+            system.stateVersion = "24.11";
+            fileSystems."/" = {
+              device = "/dev/null";
+              fsType = "ext4";
+            };
+            boot.loader.grub.enable = false;
+            disabledModules = [ ./modules/nixos/device-profile.nix ];
+          })
+        ];
+      };
+      deviceProfileDigest = "sha256:" + lib.concatStrings (lib.replicate 64 "a");
+      deviceProfileArchivePath = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-archive.tar";
+      deviceProfileBase = {
+        enable = true;
+        image = {
+          name = "registry:5000/fixture/app";
+          digest = deviceProfileDigest;
+        };
+        containers.app = { };
+      };
+      mkDeviceProfile = profileExtra: mkModuleConfig ({ ... }: {
+        nod.deviceProfile = lib.recursiveUpdate deviceProfileBase profileExtra;
+      });
+      moduleDeviceProfileDisabled = mkModuleConfig ({ ... }: {
+        nod.deviceProfile.enable = false;
+      });
+      moduleDeviceProfileFixture = mkDeviceProfile {
+        image.tag = "v1";
+        registryAuth = {
+          username = "fixture";
+          passwordFile = "/run/secrets/registry-password";
+        };
+        environment = {
+          APP_MODE = "production";
+          HTTP_PORT = "8080";
+        };
+        environmentFiles = [ "/run/secrets/app.env" ];
+        containers.app = {
+          command = [
+            "--listen"
+            "8080"
+          ];
+          entrypoint = "/app/run.sh";
+          ports = [
+            { container = 8080; }
+            {
+              container = 9090;
+              host = 9091;
+              protocol = "udp";
+              address = "0.0.0.0";
+            }
+          ];
+          volumes = {
+            cache = {
+              path = "/cache";
+              readOnly = true;
+            };
+            data = {
+              path = "/data";
+            };
+          };
+          user = {
+            uid = 1000;
+            gid = 1000;
+          };
+          network = "bridge";
+          restart = "on-failure";
+          resources.memoryMiB = 64;
+        };
+      };
+      moduleDeviceProfileArchive = mkDeviceProfile {
+        image = {
+          digest = null;
+          archive = deviceProfileArchivePath;
+          tag = "archive";
+        };
+      };
+      moduleDeviceProfileRestartNever = mkDeviceProfile {
+        containers.app.restart = "never";
+      };
+      moduleDeviceProfilePathLiteral = mkDeviceProfile {
+        registryAuth = {
+          username = "fixture";
+          passwordFile = ./pw;
+        };
+      };
+      moduleDeviceProfileNoContainers = mkModuleConfig ({ ... }: {
+        nod.deviceProfile = deviceProfileBase // {
+          containers = { };
+        };
+      });
+      moduleDeviceProfileBackendDocker = mkModuleConfig ({ ... }: {
+        nod.deviceProfile = deviceProfileBase;
+        virtualisation.oci-containers.backend = "docker";
+      });
+      deviceProfileNegativeFixtures = [
+        {
+          message = "nod.deviceProfile.containers is set while nod.deviceProfile.enable = false; set nod.deviceProfile.enable = true to activate the profile";
+          system = mkDeviceProfile {
+            enable = false;
+          };
+        }
+        {
+          message = "nod.deviceProfile.enable = true requires at least one container in nod.deviceProfile.containers";
+          system = moduleDeviceProfileNoContainers;
+        }
+        {
+          message = "nod.deviceProfile requires virtualisation.oci-containers.backend = \"podman\" (Docker is not supported in this slice)";
+          system = moduleDeviceProfileBackendDocker;
+        }
+        {
+          message = "nod.deviceProfile.image.name must be a fully qualified lowercase image name without tag or digest (registry/repository, max 255 characters)";
+          system = mkDeviceProfile {
+            image.name = "Registry:5000/Fixture/App";
+          };
+        }
+        {
+          message = "nod.deviceProfile.image.digest is required unless nod.deviceProfile.image.archive is set (pin a sha256 digest, for example from: skopeo inspect --format '{{.Digest}}' docker://<name>:<tag>)";
+          system = mkDeviceProfile {
+            image = {
+              digest = null;
+              archive = null;
+            };
+          };
+        }
+        {
+          message = "nod.deviceProfile.image must not set both digest and archive";
+          system = mkDeviceProfile {
+            image = {
+              archive = deviceProfileArchivePath;
+              tag = "archive";
+            };
+          };
+        }
+        {
+          message = "nod.deviceProfile.image.digest must be sha256:<64 lowercase hex> (for example from: skopeo inspect --format '{{.Digest}}' docker://<name>:<tag>)";
+          system = mkDeviceProfile {
+            image.digest = "sha256:not-a-digest";
+          };
+        }
+        {
+          message = "nod.deviceProfile.image.tag must match Docker tag grammar ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$";
+          system = mkDeviceProfile {
+            image.tag = "bad tag";
+          };
+        }
+        {
+          message = "nod.deviceProfile.image.tag is required when nod.deviceProfile.image.archive is set (the archive is loaded as <name>:<tag>)";
+          system = mkDeviceProfile {
+            image = {
+              digest = null;
+              archive = deviceProfileArchivePath;
+              tag = null;
+            };
+          };
+        }
+        {
+          message = "nod.deviceProfile.registryAuth is not allowed when nod.deviceProfile.image.archive is set (archive images are loaded from the store, not pulled from a registry)";
+          system = mkDeviceProfile {
+            image = {
+              digest = null;
+              archive = deviceProfileArchivePath;
+              tag = "archive";
+            };
+            registryAuth = {
+              username = "fixture";
+              passwordFile = "/run/secrets/registry-password";
+            };
+          };
+        }
+        {
+          message = "nod.deviceProfile.registryAuth.passwordFile must not point into /nix/store (use a runtime secret path such as /run/secrets/registry-password)";
+          system = mkDeviceProfile {
+            registryAuth = {
+              username = "fixture";
+              passwordFile = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-registry-password";
+            };
+          };
+        }
+        {
+          message = "nod.deviceProfile.environmentFiles must not point into /nix/store (use runtime secret paths such as /run/secrets/app.env)";
+          system = mkDeviceProfile {
+            environmentFiles = [ "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-app.env" ];
+          };
+        }
+        {
+          message = "nod.deviceProfile.stateDir must match ^/[A-Za-z0-9._/-]+$ and must not be \"/\" (choose a dedicated directory such as /var/lib/nod-profile)";
+          system = mkDeviceProfile {
+            stateDir = "/";
+          };
+        }
+        {
+          message = "nod.deviceProfile.stateDir must not be under /nix/store (profile state is runtime data, not store content)";
+          system = mkDeviceProfile {
+            stateDir = "/nix/store/profile-state";
+          };
+        }
+        {
+          message = "nod.deviceProfile.stateDir must not be under /var/lib/nod (the nod daemon owns that directory; use a separate path such as /var/lib/nod-profile)";
+          system = mkDeviceProfile {
+            stateDir = "/var/lib/nod/profile";
+          };
+        }
+        {
+          message = "nod.deviceProfile.environment.\"bad-key\" must match ^[A-Za-z_][A-Za-z0-9_]*$";
+          system = mkDeviceProfile {
+            environment."bad-key" = "x";
+          };
+        }
+        {
+          message = "nod.deviceProfile.containers.\"Bad_Name\" is not a valid container name (must match ^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$)";
+          system = mkDeviceProfile {
+            containers."Bad_Name" = { };
+          };
+        }
+        {
+          message = "nod.deviceProfile.containers.app.ports requires nod.deviceProfile.containers.app.network = \"bridge\"";
+          system = mkDeviceProfile {
+            containers.app = {
+              network = "host";
+              ports = [ { container = 8080; } ];
+            };
+          };
+        }
+        {
+          message = "nod.deviceProfile.containers.app.ports address must be an IPv4 literal such as 127.0.0.1";
+          system = mkDeviceProfile {
+            containers.app.ports = [
+              {
+                container = 8080;
+                address = "localhost";
+              }
+            ];
+          };
+        }
+        {
+          message = "nod.deviceProfile.containers.app.ports must not duplicate address, host port and protocol";
+          system = mkDeviceProfile {
+            containers.app.ports = [
+              { container = 8080; }
+              { container = 8080; }
+            ];
+          };
+        }
+        {
+          message = "nod.deviceProfile.containers.app.volumes.\"Bad_Vol\" is not a valid volume name (must match ^[a-z][a-z0-9_-]{0,62}$)";
+          system = mkDeviceProfile {
+            containers.app.volumes."Bad_Vol" = {
+              path = "/data";
+            };
+          };
+        }
+        {
+          message = "nod.deviceProfile.containers.app.volumes must use unique container paths";
+          system = mkDeviceProfile {
+            containers.app.volumes = {
+              first = {
+                path = "/data";
+              };
+              second = {
+                path = "/data";
+              };
+            };
+          };
+        }
+      ];
       moduleEnabled = mkModuleConfig ({ ... }: {
         nod.daemon = {
           enable = true;
@@ -1107,6 +1378,63 @@
         assert builtins.any (a: !a.assertion && a.message == "nod.deviceImage: nod.node.identity.keyPath must not point into /nix/store (the image contains no private keys)") moduleDeviceImageSecretStore.config.assertions;
         assert builtins.any (a: !a.assertion && a.message == "nod.deviceImage.install.overwrite = \"allow\" requires nod.deviceImage.install.unattended = true") moduleDeviceImageOverwriteAllow.config.assertions;
         assert builtins.any (a: !a.assertion && lib.hasInfix "deviceImage owns the disk layout" a.message) moduleDeviceImageBadRoot.config.assertions;
+        assert moduleDeviceProfileDisabled.config.system.build.toplevel.drvPath == moduleDeviceProfileDisabledBaseline.config.system.build.toplevel.drvPath;
+        assert !(moduleDeviceProfileDisabled.config.virtualisation.oci-containers.containers ? app);
+        assert !(moduleDeviceProfileDisabled.config.systemd.services ? podman-app);
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleDeviceProfileFixture.config.assertions) == 0;
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleDeviceProfileArchive.config.assertions) == 0;
+        assert moduleDeviceProfileFixture.config.nod.deviceProfile == builtins.fromJSON (builtins.readFile ./tests/fixtures/device-profile.nod.json);
+        assert builtins.toJSON moduleDeviceProfileFixture.config.nod.deviceProfile == builtins.toJSON (builtins.fromJSON (builtins.readFile ./tests/fixtures/device-profile.nod.json));
+        assert moduleDeviceProfileFixture.config.nod.deviceProfile.registryAuth.registry == "registry:5000";
+        assert moduleDeviceProfileFixture.config.nod.deviceProfile.stateDir == "/var/lib/nod-profile";
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.backend == "podman";
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.image == "registry:5000/fixture/app@${deviceProfileDigest}";
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.imageFile == null;
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.pull == "missing";
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.cmd == [ "--listen" "8080" ];
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.entrypoint == "/app/run.sh";
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.environment == { APP_MODE = "production"; HTTP_PORT = "8080"; };
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.environmentFiles == [ "/run/secrets/app.env" ];
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.ports == [ "127.0.0.1:8080:8080" "0.0.0.0:9091:9090/udp" ];
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.volumes == [ "/var/lib/nod-profile/app/cache:/cache:ro" "/var/lib/nod-profile/app/data:/data" ];
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.user == "1000:1000";
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.networks == [ ];
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.extraOptions == [ "--memory=64m" ];
+        assert moduleDeviceProfileFixture.config.virtualisation.oci-containers.containers.app.login == { registry = "registry:5000"; username = "fixture"; passwordFile = "/run/secrets/registry-password"; };
+        assert moduleDeviceProfileFixture.config.systemd.services."podman-app".serviceConfig.Restart == "on-failure";
+        assert moduleDeviceProfileFixture.config.systemd.services."podman-app".serviceConfig.RestartSec == "2s";
+        assert moduleDeviceProfileFixture.config.systemd.services."podman-app".serviceConfig.RestartSteps == 6;
+        assert moduleDeviceProfileFixture.config.systemd.services."podman-app".serviceConfig.RestartMaxDelaySec == "60s";
+        assert moduleDeviceProfileFixture.config.systemd.services."podman-app".startLimitIntervalSec == 0;
+        assert builtins.elem "d /var/lib/nod-profile 0755 root root -" moduleDeviceProfileFixture.config.systemd.tmpfiles.rules;
+        assert builtins.elem "d /var/lib/nod-profile/app 0755 root root -" moduleDeviceProfileFixture.config.systemd.tmpfiles.rules;
+        assert builtins.elem "d /var/lib/nod-profile/app/cache 0750 1000 1000 -" moduleDeviceProfileFixture.config.systemd.tmpfiles.rules;
+        assert builtins.elem "d /var/lib/nod-profile/app/data 0750 1000 1000 -" moduleDeviceProfileFixture.config.systemd.tmpfiles.rules;
+        assert moduleDeviceProfileFixture.config.networking.firewall.allowedTCPPorts == [ ];
+        assert moduleDeviceProfileFixture.config.networking.firewall.allowedUDPPorts == [ ];
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.image == "registry:5000/fixture/app:archive";
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.imageFile == deviceProfileArchivePath;
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.pull == "never";
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.cmd == [ ];
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.entrypoint == null;
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.environment == { };
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.environmentFiles == [ ];
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.ports == [ ];
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.volumes == [ ];
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.user == null;
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.networks == [ ];
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.extraOptions == [ ];
+        assert moduleDeviceProfileArchive.config.virtualisation.oci-containers.containers.app.login.username == null;
+        assert moduleDeviceProfileArchive.config.systemd.services."podman-app".serviceConfig.Restart == "always";
+        assert moduleDeviceProfileArchive.config.systemd.services."podman-app".startLimitIntervalSec == 0;
+        assert moduleDeviceProfileRestartNever.config.systemd.services."podman-app".serviceConfig.Restart == "no";
+        assert !(moduleDeviceProfileRestartNever.config.systemd.services."podman-app".serviceConfig ? RestartSec);
+        assert !(moduleDeviceProfileRestartNever.config.systemd.services."podman-app".serviceConfig ? RestartSteps);
+        assert !(moduleDeviceProfileRestartNever.config.systemd.services."podman-app".serviceConfig ? RestartMaxDelaySec);
+        assert builtins.all (
+          case: builtins.any (a: !a.assertion && a.message == case.message) case.system.config.assertions
+        ) deviceProfileNegativeFixtures;
+        assert !(builtins.tryEval moduleDeviceProfilePathLiteral.config.nod.deviceProfile.registryAuth.passwordFile).success;
         assert builtins.elem integrationProviderFixture moduleIntegrations.config.systemd.services.nod-daemon.path;
         assert lib.hasInfix "test -e" moduleIntegrations.config.systemd.services.nod-daemon.preStart;
         assert builtins.any (key: lib.hasSuffix "integration-desired.json.drv" key) (builtins.attrNames (builtins.getContext moduleIntegrations.config.systemd.services.nod-daemon.preStart));

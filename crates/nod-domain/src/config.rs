@@ -16,6 +16,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::capability::NodeCapabilityId;
@@ -270,6 +271,231 @@ pub struct DeviceImageConfig {
     pub layout: DeviceImageLayoutConfig,
 }
 
+/// Container network mode (`options.nod.deviceProfile.containers.<name>.network`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceProfileNetwork {
+    /// Podman's default bridge network; published ports are allowed.
+    #[default]
+    Bridge,
+    /// Share the host network namespace; no published ports.
+    Host,
+    /// No network namespace; no published ports.
+    None,
+}
+
+impl DeviceProfileNetwork {
+    /// Stable lowercase label used in config.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceProfileNetwork::Bridge => "bridge",
+            DeviceProfileNetwork::Host => "host",
+            DeviceProfileNetwork::None => "none",
+        }
+    }
+}
+
+/// Container restart policy
+/// (`options.nod.deviceProfile.containers.<name>.restart`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeviceProfileRestart {
+    /// Restart always without giving up retrying.
+    #[default]
+    Always,
+    /// Restart on failure without giving up retrying.
+    OnFailure,
+    /// Never restart and disable backoff.
+    Never,
+}
+
+impl DeviceProfileRestart {
+    /// Stable kebab-case label used in config.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceProfileRestart::Always => "always",
+            DeviceProfileRestart::OnFailure => "on-failure",
+            DeviceProfileRestart::Never => "never",
+        }
+    }
+}
+
+/// Published container port protocol
+/// (`options.nod.deviceProfile.containers.<name>.ports[].protocol`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceProfilePortProtocol {
+    /// TCP (default).
+    #[default]
+    Tcp,
+    /// UDP.
+    Udp,
+}
+
+impl DeviceProfilePortProtocol {
+    /// Stable lowercase label used in config.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceProfilePortProtocol::Tcp => "tcp",
+            DeviceProfilePortProtocol::Udp => "udp",
+        }
+    }
+}
+
+/// Image reference and delivery mode
+/// (1:1 with `options.nod.deviceProfile.image`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceProfileImageConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub digest: Option<String>,
+    #[serde(default)]
+    pub archive: Option<String>,
+}
+
+/// Optional registry login for pulled images
+/// (1:1 with `options.nod.deviceProfile.registryAuth`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceProfileRegistryAuthConfig {
+    #[serde(default)]
+    pub registry: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password_file: String,
+}
+
+/// One published port
+/// (1:1 with a `options.nod.deviceProfile.containers.<name>.ports` entry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceProfilePortConfig {
+    #[serde(default)]
+    pub container: u16,
+    #[serde(default)]
+    pub host: Option<u16>,
+    #[serde(default)]
+    pub protocol: DeviceProfilePortProtocol,
+    #[serde(default = "default_device_profile_port_address")]
+    pub address: String,
+}
+
+fn default_device_profile_port_address() -> String {
+    "127.0.0.1".to_string()
+}
+
+impl Default for DeviceProfilePortConfig {
+    fn default() -> Self {
+        Self {
+            container: 0,
+            host: None,
+            protocol: DeviceProfilePortProtocol::Tcp,
+            address: default_device_profile_port_address(),
+        }
+    }
+}
+
+/// One named persistent volume
+/// (1:1 with a `options.nod.deviceProfile.containers.<name>.volumes` entry).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceProfileVolumeConfig {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Numeric container user
+/// (1:1 with `options.nod.deviceProfile.containers.<name>.user`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceProfileUserConfig {
+    #[serde(default)]
+    pub uid: u32,
+    #[serde(default)]
+    pub gid: u32,
+}
+
+/// Resource limits for a profile container
+/// (1:1 with `options.nod.deviceProfile.containers.<name>.resources`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceProfileResourcesConfig {
+    #[serde(default, rename = "memoryMiB")]
+    pub memory_mib: Option<u32>,
+}
+
+/// One profile container
+/// (1:1 with `options.nod.deviceProfile.containers.<name>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceProfileContainerConfig {
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+    #[serde(default)]
+    pub ports: Vec<DeviceProfilePortConfig>,
+    #[serde(default)]
+    pub volumes: BTreeMap<String, DeviceProfileVolumeConfig>,
+    #[serde(default)]
+    pub user: Option<DeviceProfileUserConfig>,
+    #[serde(default)]
+    pub network: DeviceProfileNetwork,
+    #[serde(default)]
+    pub restart: DeviceProfileRestart,
+    #[serde(default)]
+    pub resources: DeviceProfileResourcesConfig,
+}
+
+/// Device profile options (1:1 with `options.nod.deviceProfile`).
+///
+/// Plain data mirror for host discovery and configuration. NixOS module
+/// assertions remain the validation authority; this mirror rejects unknown
+/// fields and invalid enum spellings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceProfileConfig {
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default)]
+    pub image: DeviceProfileImageConfig,
+    #[serde(default)]
+    pub registry_auth: Option<DeviceProfileRegistryAuthConfig>,
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    #[serde(default)]
+    pub environment_files: Vec<String>,
+    #[serde(default)]
+    pub containers: BTreeMap<String, DeviceProfileContainerConfig>,
+    #[serde(default = "default_device_profile_state_dir")]
+    pub state_dir: String,
+}
+
+fn default_device_profile_state_dir() -> String {
+    "/var/lib/nod-profile".to_string()
+}
+
+impl Default for DeviceProfileConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            image: DeviceProfileImageConfig::default(),
+            registry_auth: None,
+            environment: BTreeMap::new(),
+            environment_files: Vec::new(),
+            containers: BTreeMap::new(),
+            state_dir: default_device_profile_state_dir(),
+        }
+    }
+}
+
 /// The full flake `config.nod` surface (ADR-004 tier 3). Deserializes from
 /// Nix-evaluated JSON (camelCase).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +526,9 @@ pub struct NodConfig {
     /// Self-installing device image options (off by default).
     #[serde(default)]
     pub device_image: DeviceImageConfig,
+    /// Device profile container options (off by default).
+    #[serde(default)]
+    pub device_profile: DeviceProfileConfig,
     /// Node runtime configuration when the flake embeds `nod.node`.
     #[serde(
         default,
@@ -741,6 +970,163 @@ mod tests {
             assert!(
                 serde_json::from_str::<NodConfig>(payload).is_err(),
                 "invalid deviceImage payload must be rejected: {payload}"
+            );
+        }
+    }
+
+    const DEVICE_PROFILE_FIXTURE: &str =
+        include_str!("../../../tests/fixtures/device-profile.nod.json");
+
+    #[test]
+    fn device_profile_fixture_round_trips_through_nod_config() {
+        let profile: DeviceProfileConfig =
+            serde_json::from_str(DEVICE_PROFILE_FIXTURE).expect("fixture deserializes");
+        assert!(profile.enable);
+        assert_eq!(profile.image.name, "registry:5000/fixture/app");
+        assert_eq!(profile.image.tag.as_deref(), Some("v1"));
+        assert_eq!(
+            profile.image.digest.as_deref(),
+            Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert!(profile.image.archive.is_none());
+        let auth = profile.registry_auth.as_ref().expect("registry auth");
+        assert_eq!(auth.registry, "registry:5000");
+        assert_eq!(auth.username, "fixture");
+        assert_eq!(auth.password_file, "/run/secrets/registry-password");
+        assert_eq!(
+            profile.environment.get("APP_MODE").map(String::as_str),
+            Some("production")
+        );
+        assert_eq!(profile.environment_files, vec!["/run/secrets/app.env"]);
+        assert_eq!(profile.state_dir, "/var/lib/nod-profile");
+
+        let app = profile.containers.get("app").expect("app container");
+        assert_eq!(
+            app.command,
+            Some(vec!["--listen".to_string(), "8080".to_string()])
+        );
+        assert_eq!(app.entrypoint.as_deref(), Some("/app/run.sh"));
+        assert_eq!(app.network, DeviceProfileNetwork::Bridge);
+        assert_eq!(app.restart, DeviceProfileRestart::OnFailure);
+        assert_eq!(
+            app.user.as_ref().map(|u| (u.uid, u.gid)),
+            Some((1000, 1000))
+        );
+        assert_eq!(app.resources.memory_mib, Some(64));
+        assert_eq!(app.ports.len(), 2);
+        assert_eq!(app.ports[0].container, 8080);
+        assert_eq!(app.ports[0].host, None);
+        assert_eq!(app.ports[0].protocol, DeviceProfilePortProtocol::Tcp);
+        assert_eq!(app.ports[0].address, "127.0.0.1");
+        assert_eq!(app.ports[1].container, 9090);
+        assert_eq!(app.ports[1].host, Some(9091));
+        assert_eq!(app.ports[1].protocol, DeviceProfilePortProtocol::Udp);
+        assert_eq!(app.ports[1].address, "0.0.0.0");
+        assert_eq!(
+            app.volumes
+                .get("cache")
+                .map(|v| (v.path.as_str(), v.read_only)),
+            Some(("/cache", true))
+        );
+        assert_eq!(
+            app.volumes
+                .get("data")
+                .map(|v| (v.path.as_str(), v.read_only)),
+            Some(("/data", false))
+        );
+
+        let encoded = serde_json::to_value(&profile).unwrap();
+        let expected: serde_json::Value = serde_json::from_str(DEVICE_PROFILE_FIXTURE).unwrap();
+        assert_eq!(encoded, expected);
+        let round_trip: DeviceProfileConfig = serde_json::from_value(encoded).unwrap();
+        assert_eq!(round_trip, profile);
+
+        let wrapped = format!(
+            r#"{{"build":{{}},"rollout":{{}},"healthChecks":{{"systemd":{{}}}},"hooks":{{}},"deviceProfile":{DEVICE_PROFILE_FIXTURE}}}"#
+        );
+        let nod: NodConfig = serde_json::from_str(&wrapped).unwrap();
+        assert_eq!(nod.device_profile, profile);
+        assert_eq!(serde_json::to_value(&nod.device_profile).unwrap(), expected);
+    }
+
+    #[test]
+    fn device_profile_config_defaults_for_missing_fields() {
+        let nod = serde_json::from_str::<NodConfig>(
+            r#"{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(nod.device_profile, DeviceProfileConfig::default());
+        assert_eq!(
+            nod.device_profile,
+            serde_json::from_str::<DeviceProfileConfig>("{}").unwrap()
+        );
+        assert!(!nod.device_profile.enable);
+        assert_eq!(nod.device_profile.state_dir, "/var/lib/nod-profile");
+        assert!(nod.device_profile.registry_auth.is_none());
+        assert!(nod.device_profile.environment.is_empty());
+        assert!(nod.device_profile.environment_files.is_empty());
+        assert!(nod.device_profile.containers.is_empty());
+
+        let partial = serde_json::from_str::<DeviceProfileConfig>(
+            r#"{
+              "enable": true,
+              "image": {"name": "registry:5000/fixture/app"},
+              "containers": {
+                "app": {
+                  "ports": [{"container": 8080}]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(partial.state_dir, "/var/lib/nod-profile");
+        assert!(partial.image.tag.is_none());
+        assert!(partial.image.digest.is_none());
+        assert!(partial.image.archive.is_none());
+        let app = partial.containers.get("app").unwrap();
+        assert_eq!(app.command, None);
+        assert_eq!(app.entrypoint, None);
+        assert_eq!(app.user, None);
+        assert_eq!(app.network, DeviceProfileNetwork::Bridge);
+        assert_eq!(app.restart, DeviceProfileRestart::Always);
+        assert_eq!(app.resources.memory_mib, None);
+        assert!(app.volumes.is_empty());
+        let port = &app.ports[0];
+        assert_eq!(port.container, 8080);
+        assert_eq!(port.host, None);
+        assert_eq!(port.protocol, DeviceProfilePortProtocol::Tcp);
+        assert_eq!(port.address, "127.0.0.1");
+
+        assert_eq!(DeviceProfileNetwork::Bridge.as_str(), "bridge");
+        assert_eq!(DeviceProfileNetwork::Host.as_str(), "host");
+        assert_eq!(DeviceProfileNetwork::None.as_str(), "none");
+        assert_eq!(DeviceProfileRestart::Always.as_str(), "always");
+        assert_eq!(DeviceProfileRestart::OnFailure.as_str(), "on-failure");
+        assert_eq!(DeviceProfileRestart::Never.as_str(), "never");
+        assert_eq!(DeviceProfilePortProtocol::Tcp.as_str(), "tcp");
+        assert_eq!(DeviceProfilePortProtocol::Udp.as_str(), "udp");
+    }
+
+    #[test]
+    fn device_profile_config_rejects_unknown_fields_and_bad_enums() {
+        let base = r#""build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{}"#;
+        for profile in [
+            r#"{"enable":true,"unknown":1}"#,
+            r#"{"image":{"name":"registry:5000/fixture/app","tagName":"v1"}}"#,
+            r#"{"registryAuth":{"username":"u","passwordFile":"/run/secret","extra":true}}"#,
+            r#"{"containers":{"app":{"bogus":true}}}"#,
+            r#"{"containers":{"app":{"ports":[{"container":8080,"tcp":true}]}}}"#,
+            r#"{"containers":{"app":{"volumes":{"data":{"path":"/data","rw":false}}}}}"#,
+            r#"{"containers":{"app":{"user":{"uid":1,"gid":1,"name":"x"}}}}"#,
+            r#"{"containers":{"app":{"resources":{"memoryMiB":64,"cpu":1}}}}"#,
+            r#"{"containers":{"app":{"network":"overlay"}}}"#,
+            r#"{"containers":{"app":{"restart":"unless-stopped"}}}"#,
+            r#"{"containers":{"app":{"ports":[{"container":8080,"protocol":"sctp"}]}}}"#,
+        ] {
+            let payload = format!(r#"{{{base},"deviceProfile":{profile}}}"#);
+            assert!(
+                serde_json::from_str::<NodConfig>(&payload).is_err(),
+                "invalid deviceProfile payload must be rejected: {profile}"
             );
         }
     }

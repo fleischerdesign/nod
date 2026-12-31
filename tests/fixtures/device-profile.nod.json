@@ -1,0 +1,64 @@
+{
+  "enable": true,
+  "image": {
+    "name": "registry:5000/fixture/app",
+    "tag": "v1",
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "archive": null
+  },
+  "registryAuth": {
+    "registry": "registry:5000",
+    "username": "fixture",
+    "passwordFile": "/run/secrets/registry-password"
+  },
+  "environment": {
+    "APP_MODE": "production",
+    "HTTP_PORT": "8080"
+  },
+  "environmentFiles": [
+    "/run/secrets/app.env"
+  ],
+  "containers": {
+    "app": {
+      "command": [
+        "--listen",
+        "8080"
+      ],
+      "entrypoint": "/app/run.sh",
+      "ports": [
+        {
+          "container": 8080,
+          "host": null,
+          "protocol": "tcp",
+          "address": "127.0.0.1"
+        },
+        {
+          "container": 9090,
+          "host": 9091,
+          "protocol": "udp",
+          "address": "0.0.0.0"
+        }
+      ],
+      "volumes": {
+        "cache": {
+          "path": "/cache",
+          "readOnly": true
+        },
+        "data": {
+          "path": "/data",
+          "readOnly": false
+        }
+      },
+      "user": {
+        "uid": 1000,
+        "gid": 1000
+      },
+      "network": "bridge",
+      "restart": "on-failure",
+      "resources": {
+        "memoryMiB": 64
+      }
+    }
+  },
+  "stateDir": "/var/lib/nod-profile"
+}

@@ -129,6 +129,37 @@ The script has a pure `--plan-only --lsblk-json` mode plus a pure
 `--validate-seed` check, and the VM proofs are `tests/nixos/vm-image-install.nix`
 (P1 seeded raw medium) and `tests/nixos/vm-enrollment.nix`.
 
+**Device profile module (ADR-097, M2.3).** `nod.deviceProfile` turns one
+digest-pinned container image plus settings into a Podman-backed NixOS system
+through upstream `virtualisation.oci-containers` and `podman-<name>.service`.
+It is a pure NixOS module (no nod tools, off by default, `.nod.toml` cannot
+override it). `image.name` is a fully qualified lowercase
+`<registry>/<repository>` without tag or digest. Pulled mode requires
+`image.digest = "sha256:..."` (hint `skopeo inspect --format '{{.Digest}}'
+docker://<name>:<tag>`) and renders `name@digest` with `pull = "missing"`,
+never `tag@digest`; archive mode sets an in-store `image.archive`, requires
+`image.tag`, and renders `imageFile` with `pull = "never"` and `name:tag`.
+`registryAuth` (`registry` defaults to the image registry, `username`,
+`passwordFile`) maps to upstream login only for pulled images;
+`passwordFile` and `environmentFiles` are absolute runtime path strings (Nix
+path literals are rejected and `/nix/store` is refused; they work with any
+secret backend and never enter the store or logs). `environment` is
+non-secret. Each `containers.<name>` supports `command`, `entrypoint`, `ports`
+(IPv4 address default `127.0.0.1`, host default = container port, bridge only,
+never edits the firewall), named `volumes` under `stateDir` (default
+`/var/lib/nod-profile`, tmpfiles 0755 root directories and 0750 volume
+directories owned by `user` or root), numeric `user`, `network`
+bridge/host/none, `restart` always/on-failure/never (`Restart=` at
+`mkOverride 90`; `always`/`on-failure` retry without giving up with
+`RestartSec=2s`, `RestartSteps=6`, `RestartMaxDelaySec=60s`,
+`StartLimitIntervalSec=0`) and `resources.memoryMiB` (`--memory=<n>m`).
+Limits: `x86_64-linux` proof, rootful Podman only, no compose/rootless/Docker,
+no IPv6 bind addresses or arbitrary host paths/devices/privileges, no image
+pruning, no container health/rollback (M2.4), no configuration/profile
+generation or forms (CFG-3/M3.1), no reproducibility claim; `vm-device-profile`
+is the offline two-node proof (TLS registry, digest pinning, archive mode,
+secret leak checks).
+
 Configuration is strict; unknown fields, aliases and legacy names are
 rejected:
 

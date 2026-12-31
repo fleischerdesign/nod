@@ -516,7 +516,10 @@ let
       null;
 in
 {
-  imports = [ ./device-image.nix ];
+  imports = [
+    ./device-image.nix
+    ./device-profile.nix
+  ];
 
   options.nod = {
 
