@@ -429,8 +429,9 @@ carries `enrollmentPin`.
    blank target, installed-same, non-empty refusal, ambiguous target, image
    scan). Phase 3b implements installer seed validation/copy (seeded P1
    medium in `vm-image-install`, pure seed checks in `device-image-plan`) and
-   the remote enrollment flow in `vm-enrollment`; the full profile/UI demo
-   follows in M2.3/M3.
+   the remote enrollment flow in `vm-enrollment`; phase 2a adds the profile
+   module and `vm-device-profile` in M2.3, while the full UI/config-generation
+   demo follows in CFG-3/M3.
 4. **Hardware:** the full demo on the reference device; no reference hardware
    is selected by phase 2a (it is validated in QEMU on `x86_64-linux`).
 

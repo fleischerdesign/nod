@@ -85,7 +85,10 @@ repository.
   [hardware and node attestation](hardware-node-attestation.spec.md).
 - No automatic NixOS configuration generation or profile resolution in this
   slice. An operator assigns an existing configuration/profile reference at
-  acceptance; the device-profile module is M2.3.
+  acceptance; the M2.3 profile module (`nod.deviceProfile`, ADR-097) supplies
+  typed host-profile options for hand-written configuration, not automatic
+  resolution. Configuration/profile generation and resolution for accepted
+  devices are CFG-3/M3.1.
 - No multi-coordinator registry federation or automatic coordinator migration in
   this slice. Each coordinator is its own registry; moving a device to another
   coordinator needs a new pin/token.
@@ -662,7 +665,8 @@ all checks happen before writing state:
   only: only devices active in that registry can be replaced; locally-enrolled
   or static flake hosts are rejected with `enrollment.re_enrollment_target`.
   Hostname conflicts are checked against the registry only, not against flake
-  hosts (configuration/profile resolution follows in M2.3).
+  hosts (configuration/profile resolution is CFG-3/M3.1; the M2.3 profile
+  module provides only the host-side `nod.deviceProfile` contract).
 - Key rotation (`RotationStatement`) remains the existing dual-signed same-key
   lifecycle path; re-enrollment is the explicit replacement path when a new key
   must be accepted by an operator. Local `reenroll_replace` semantics for
@@ -671,7 +675,9 @@ all checks happen before writing state:
   acceptance the coordinator knows the device, but rollout permits, policy,
   approval, authority and trust rules still apply; the operator assigns an
   existing NixOS configuration/profile reference, and no configuration is
-  generated automatically (M2.3 profile module follows later).
+  generated automatically. The M2.3 `nod.deviceProfile` module (ADR-097)
+  supplies the host-side container profile; automatic configuration/profile
+  resolution and generation are CFG-3/M3.1.
 
 ## 7. Configuration and NixOS module options
 
@@ -1105,11 +1111,13 @@ status/config errors.
   core. Hardware attestation and hardware-serial labels are deferred.
 - **Operator configuration/profile assignment details:** acceptance records an
   optional hostname and opaque `profile` reference to an existing NixOS
-  configuration/profile; it does not generate, edit or resolve configuration.
-  How the profile module maps container/profile settings to a system is M2.3
-  and the hosted dashboard interaction is in the separate service repository.
-  Deployment still requires a matching fleet host configuration, policy,
-  permits/authority and (where enabled) ADR-091 authorization.
+  configuration/profile; it does not generate, edit or resolve configuration
+  and M2.3 does not change that (its `nod.deviceProfile` module only provides
+  typed host-side container profile options). Automatic configuration/profile
+  resolution and generation are CFG-3/M3.1; the hosted dashboard interaction is
+  in the separate service repository. Deployment still requires a matching
+  fleet host configuration, policy, permits/authority and (where enabled)
+  ADR-091 authorization.
 - **Backup/restore procedure:** back up
   `<state>/private/enrollment-registry.json` together with the coordinator node
   identity key (`<state>/private/node.key`), treating both as
@@ -1129,6 +1137,7 @@ status/config errors.
   coordinator after issuance; operators revoke and issue a new token.
 - **Honest limits:** the dashboard/pairing UI lives in the separate service
   repository; hardware attestation and hardware-serial labels are deferred;
-  profile resolution/assignment generation is M2.3; there is no
+  profile resolution/assignment generation is CFG-3/M3.1 (the M2.3
+  `nod.deviceProfile` module provides host-side options only); there is no
   multi-coordinator registry federation; qcow2 seed-token delivery is not
   supported (seed semantics apply to the installer raw/medium path).

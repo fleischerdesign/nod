@@ -11,6 +11,59 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **Device profile NixOS module (M2.3, ADR-097)**: adds the off-by-default,
+  pure NixOS `nod.deviceProfile` module (`modules/nixos/device-profile.nix`,
+  imported by `modules/nixos/default.nix`) mapping one fully qualified image
+  plus environment/ports/volumes/restart/limits to upstream
+  `virtualisation.oci-containers` and `podman-<name>.service` without nod
+  tools. Pulled images require `image.digest = "sha256:<64 hex>"` (assertion
+  hint uses `skopeo inspect --format '{{.Digest}}' docker://<name>:<tag>`) and
+  render `name@sha256:<digest>` with `pull = "missing"` (never `tag@digest`);
+  opt-in archive mode (`image.archive`, `image.tag` required) loads an
+  in-store OCI/docker archive via `imageFile` with `pull = "never"` and
+  `name:tag`; exactly one of digest/archive. Optional `registryAuth`
+  (`registry` defaults to the image registry, `username`, runtime-string
+  `passwordFile`) maps to upstream `login.*` only for pulled images and never
+  enters the store/evaluation/logs; path literals are rejected as type errors
+  and `/nix/store` paths are refused. Non-secret `environment` and runtime
+  `environmentFiles` apply to every container. `containers.<name>` supports
+  `command`, `entrypoint`, IPv4/loopback-default bridge-only `ports` (no
+  firewall edits; unique address/host/protocol), named `volumes` under
+  `stateDir` (default `/var/lib/nod-profile`, tmpfiles 0755 root dirs and 0750
+  volume dirs owned by `user` or root; unique absolute paths), numeric `user`,
+  `network` bridge/host/none, `restart` always/on-failure/never (`Restart=` at
+  `mkOverride 90`; retries never give up with `RestartSec=2s`,
+  `RestartSteps=6`, `RestartMaxDelaySec=60s`, `StartLimitIntervalSec=0`;
+  `never` disables backoff) and `resources.memoryMiB` (`--memory=<n>m`).
+  Assertions name each setting with hints; disabled hosts emit no settings and
+  keep the module-disabled toplevel drv path (containers set while disabled
+  fail). `NodConfig` gains a strict camelCase `DeviceProfileConfig` mirror
+  shared with `tests/fixtures/device-profile.nod.json` (unknown fields/bad
+  enums rejected, missing-field defaults). Proof: Rust config tests, expanded
+  `module-eval` fixtures/assertions (exact rendered fields, archive mode,
+  shared fixture equality, negative fixture per assertion, `builtins.tryEval`
+  refusal of a `./pw` passwordFile path literal) and new offline two-VM
+  `vm-device-profile` check (CNCF distribution registry with test CA
+  TLS/runtime htpasswd and deterministic no-IFD OCI fixtures pushed via the
+  registry API; device firewall on, ~1.5 GiB RAM, no nod daemon): boot without
+  secrets fails login and retries without staying failed; runtime secrets
+  start pinned v1 (uid 1000, 64 MiB memory limit, 1000:1000 volume files);
+  another node reaches 0.0.0.0:8081 but not loopback 8080; `podman kill`
+  restarts with persistent counter; moving tag v1 to v2 and removing the
+  local image still pulls v1 by digest; v2 specialization updates while
+  keeping data; registry stopped + switch back to booted v1 starts offline;
+  archive specialization loads the store archive offline; random secrets are
+  absent from journal/`systemctl show`/`/etc`, `/run/containers/0/auth.json`
+  is root-only 0600 and the nod package is not in the closure (all phases
+  passed in 190.61 s test-script time); isolated full workspace tests 1976
+  passed/0 failed/15 ignored (87 sections), schema snapshots unchanged. No
+  CLI, catalog, MCP, daemon, protocol or schema changes; `DEC-3` does not gate
+  M2.3. Limits: `x86_64-linux` proof, rootful Podman only (no Docker/
+  rootless/compose), no IPv6 bind addresses, arbitrary host paths/devices/
+  privileges or image pruning, no nod-delivered credentials, no container
+  health/rollback/readable errors/offline catch-up (M2.4), no configuration/
+  profile generation or forms (CFG-3/M3.1; enrollment `profile` references
+  remain opaque), no bit-for-bit reproducibility claim.
 - **Remote device enrollment end to end (M2.2, ADR-092, DEC-6 screenless)**:
   adds the signed schema-v1 token/request/response model with domain
   separation, display code/label rules, registry state machine and limits;
@@ -51,7 +104,9 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   `session_limited` with unchanged registry bytes, P5 re-enrollment acceptance
   revokes old key and old handshake refused, P6 capability call refused by
   default-deny policy). Limits: dashboard/pairing UI lives in the separate
-  service repository; profile assignment/resolution is M2.3; hardware
+  service repository; configuration/profile assignment generation/resolution is
+  CFG-3/M3.1 (the M2.3 profile module supplies host-side `nod.deviceProfile`
+  options only; enrollment `profile` references stay opaque); hardware
   attestation and qcow2 seed delivery remain out of scope. The installer
   accepts an operator-delivered seed token at `/nod-seed/enrollment.token` on
   the medium ESP (using an existing ESP mount such as `/boot` or a temporary

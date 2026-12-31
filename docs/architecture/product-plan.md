@@ -163,10 +163,10 @@ augmentation direction the flow does not need.
 
 | Step | Available today | Missing |
 |---|---|---|
-| Image | `nod iso` builds the host's requested format (`isoImage`, `raw` or `qcow`); the 7.1.1 `--format` defect is fixed in M1.1 (unreleased). `nod.deviceImage` (M2.1, ADR-096) builds a self-installing layout-v1 image for `x86_64-linux` UEFI (raw/qcow2) and installs offline to disk; private keys/tokens stay out of the image | No device-profile module; enrollment (M2.2); no ARM/SD, Disko, ISO or reproducibility claim |
+| Image | `nod iso` builds the host's requested format (`isoImage`, `raw` or `qcow`); the 7.1.1 `--format` defect is fixed in M1.1 (unreleased). `nod.deviceImage` (M2.1, ADR-096) builds a self-installing layout-v1 image for `x86_64-linux` UEFI (raw/qcow2) and installs offline to disk; private keys/tokens stay out of the image | No ARM/SD, Disko, ISO or reproducibility claim |
 | Enrollment | Signed one-time tokens, local token-file enrollment in the daemon, enrollment wire messages | No operator command to issue tokens, and no runtime handler for the enrollment messages: a device cannot yet register itself with a coordinator |
 | Connectivity | Outbound Iroh with relays and TLS fallback | Operated relay; soak tests behind real NAT/CGNAT |
-| Container | Any NixOS configuration can be deployed | Device-profile module mapping an image reference and settings to a system; image digest pinning |
+| Container | `nod.deviceProfile` (M2.3, ADR-097) maps a digest-pinned container image plus env/ports/volumes/restart settings to a Podman-backed NixOS system; opt-in in-store archive mode; runtime credential files only; any NixOS configuration can be deployed | UI/config generation and profile resolution for accepted devices (CFG-3/M3.1); container health mapping and automatic rollback (M2.4); no rootless/Docker/compose in M2.3 |
 | Rollout | GitOps plans, canaries, pull permits, late catch-up for intermittent hosts | A service that turns UI input into commits and plans |
 | Health and rollback | systemd unit checks and automatic rollback, triggered by the coordinator | Container-level health mapped to those checks; rollback on the device when the coordinator is unreachable; messages readable without Nix knowledge |
 | Overview | TUI dashboard, status, events, metrics, signed audit | Web UI and an API behind it |
@@ -185,10 +185,12 @@ claim implementation:
    **ADR-091 Accepted 2026-12-31, normative spec complete (M1.2);
    implementation not started.**
 3. [Device images and profiles](../spec/device-images-and-profiles.spec.md) —
-   self-installing images and container-based device systems. **Phase 3a
-   self-installing image (M2.1, layout v1) implemented per
+   self-installing images and container-based device systems. **Phase 2a
+   device-profile module (M2.3) implemented per
+   [ADR-097](../adr/097-device-profile-module.md); phase 3a self-installing
+   image (M2.1, layout v1) implemented per
    [ADR-096](../adr/096-self-installing-device-image.md); phase 3b enrollment
-   remains M2.2 and device-profile phases remain proposed.**
+   is M2.2; phase 2b health/rollback remains proposed for M2.4.**
 4. [Nix configuration layer](../spec/nix-configuration-layer.spec.md) — change
    any typed part of a Nix configuration without writing code. **ADR-095
    revision 2 Accepted with CFG-1 conditions; CFG-1 spike complete; CFG-2
@@ -248,8 +250,8 @@ it is needed and limits the damage of a mistake.
 1. **M1 — Foundations:** `nod iso --format` fixed (M1.1, unreleased); review
    ADR-091 and ADR-092; complete their specs.
 2. **M2 — Device path:** self-installing image (M2.1 done, ADR-096),
-   enrollment end to end (M2.2), device-profile module (M2.3), container health
-   and rollback in a VM test (M2.4).
+   enrollment end to end (M2.2), device-profile module (M2.3 done, ADR-097),
+   container health and rollback in a VM test (M2.4).
 3. **M3 — Demo:** minimal web UI in the service repository, physical hardware,
    one-page guide.
 4. **M4 — Pilots:** one isolated instance per pilot, long-running devices with a

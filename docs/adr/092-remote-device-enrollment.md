@@ -96,8 +96,9 @@ it is never identity or proof and cannot authorize anything.
 
 At acceptance the operator assigns an existing NixOS configuration or profile
 (and host name when needed). No configuration is generated automatically in this
-first slice; the profile module follows later (M2.3). Enrollment never grants
-deployment authority.
+first slice; the host-side profile module is M2.3 (ADR-097) while
+configuration/profile resolution and generation stay CFG-3/M3.1. Enrollment
+never grants deployment authority.
 
 ### 7. Enrollment grants no deployment authority
 

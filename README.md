@@ -267,12 +267,13 @@ across 74 test-result sections, schema snapshots 2 passed, `nix build` output
 with earlier slice 9 and security/review follow-up evidence at `50391d6`,
 `c1cbcf8` and `b42675c`, recorded in `docs/verification-matrix.md`.
 `nix flake check` runs
-the 17 checks: `providers`, `module-eval`, `device-image-plan` and the
-deterministic offline `vm-daemon`, `vm-image-install`,
-`vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`, `vm-gitops-distributed`,
-`vm-gitops-federation`, `vm-store-path`, `vm-artifacts`, `vm-cache`,
-`vm-cache-peer`, `vm-cache-rollout`, `vm-cache-build` and `vm-cache-fleet`
-VM tests (`pkgs.testers.nixosTest`). The >8 GiB `vm-store-path-heavy` check is
+the 19 checks: `providers`, `module-eval`, `device-image-plan` and the
+deterministic offline `vm-daemon`, `vm-image-install`, `vm-enrollment`,
+`vm-device-profile`, `vm-fleet`, `vm-gitops-build`, `vm-gitops-pull`,
+`vm-gitops-distributed`, `vm-gitops-federation`, `vm-store-path`,
+`vm-artifacts`, `vm-cache`, `vm-cache-peer`, `vm-cache-rollout`,
+`vm-cache-build` and `vm-cache-fleet` VM tests
+(`pkgs.testers.nixosTest`). The >8 GiB `vm-store-path-heavy` check is
 optional/tagged under `legacyPackages.<system>.vm-store-path-heavy`, not in
 the default gate. VM tests use loopback/local self-hosted relays only and
 exercise systemd/state/identity, direct/local-relay Iroh fleet
@@ -314,7 +315,7 @@ Hexagonal architecture in workspace crates:
 - [Changelog](CHANGELOG.md) — release history and migration notes (including the 6.0.0 store-path breaking changes, 6.0.1/6.0.2/6.0.3/6.0.4 fixes, the 7.0.0 integration/provider protocol v2 breaking changes, the 7.1.0 availability-aware verification/transport fixes, the 7.1.1 CLI/port/diagnostics fixes and the 7.2.0 standalone serving port range/in-band tickets)
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
 - [Nix configuration layer](docs/spec/nix-configuration-layer.spec.md) and [ADR-095](docs/adr/095-intent-compiled-configuration-overlays.md) — ADR-095 revision 2 accepted with CFG-1 conditions (2026-12-31); CFG-1 spike complete, CFG-2 read-only `check`/`explain` implementation contract complete, implementation pending: typed intent data, a vendored Nix loader and one explicit anchor (or overlay repository), paired base/candidate evaluation proof, derived ownership and hand-written Nix as a first-class input channel; supersedes ADR-094's in-place writing model while retaining the check/evidence direction
-- [Device images and profiles](docs/spec/device-images-and-profiles.spec.md) and [ADR-096](docs/adr/096-self-installing-device-image.md) — self-installing device image layout v1 (`nod.deviceImage`, M2.1) implemented on `x86_64-linux` UEFI with raw/qcow2 outputs, offline installer, public-only trust manifest and VM proof; no private keys/tokens, Disko, ARM/SD or ISO replacement, and enrollment/device-profile phases remain M2.2/proposed
+- [Device images and profiles](docs/spec/device-images-and-profiles.spec.md), [ADR-096](docs/adr/096-self-installing-device-image.md) and [ADR-097](docs/adr/097-device-profile-module.md) — self-installing device image layout v1 (`nod.deviceImage`, M2.1) on `x86_64-linux` UEFI with raw/qcow2 outputs, offline installer, public-only trust manifest and VM proof; remote enrollment M2.2; device-profile module (`nod.deviceProfile`, M2.3/ADR-097) mapping a digest-pinned container image plus environment/ports/volumes/restart settings to a Podman-backed NixOS system with opt-in archive mode, runtime credentials and offline VM proof; phase 2b health/rollback remains M2.4; no private keys/tokens, Disko, ARM/SD, ISO replacement, Docker/rootless/compose, config generation (CFG-3/M3.1) or reproducibility claim
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
 - [Implementation roadmap](docs/architecture/implementation-roadmap.md) — living ordered backlog of open work, dependencies, acceptance and decision blockers
 - [Product plan](docs/architecture/product-plan.md) — proposed planning only (not implemented): direction, first demo, gap analysis and proposed direction specs

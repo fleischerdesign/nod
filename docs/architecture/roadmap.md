@@ -268,6 +268,40 @@
   module-eval fixtures/assertions, Rust config/hint tests and
   `tests/nixos/vm-image-install.nix`.
 
+### Device profile module (M2.3, ADR-097)
+- Off-by-default `nod.deviceProfile` NixOS module maps one digest-pinned
+  container image plus environment/ports/volumes/restart/limits to a
+  Podman-backed system through upstream `virtualisation.oci-containers`
+  (`podman-<name>.service`); pure NixOS module with no nod tools and unchanged
+  disabled toplevel.
+- Pulled images use `name@sha256:<digest>` and `pull = "missing"` (digest
+  required; never `tag@digest`); opt-in archive mode loads an in-store
+  OCI/docker archive via `imageFile` with `pull = "never"` and `name:tag`.
+  `registryAuth` (`registry` default from image name, `username`,
+  `passwordFile`) maps to upstream login; `passwordFile`/`environmentFiles`
+  are runtime path strings (no Nix path literals, not `/nix/store`) and never
+  enter the store, evaluation or logs. Ports default to loopback `127.0.0.1`
+  and never edit the firewall; named volumes live under `stateDir` with
+  tmpfiles ownership; restart `always`/`on-failure` retries forever
+  (`Restart=` at `mkOverride 90`, `RestartSec=2s`, `RestartSteps=6`,
+  `RestartMaxDelaySec=60s`, `StartLimitIntervalSec=0`); `memoryMiB` maps to
+  `--memory=<n>m`.
+- `NodConfig` has a strict camelCase `DeviceProfileConfig` mirror shared with
+  `tests/fixtures/device-profile.nod.json`; assertions give per-setting
+  messages and the module-eval check proves disabled toplevel equality,
+  rendered fields, archive mode, one negative fixture per assertion and
+  refusal of a path literal. `tests/nixos/vm-device-profile.nix` proves the
+  offline two-node flow (TLS registry with runtime htpasswd, boot retry without
+  secrets, pulled digest, loopback/0.0.0.0 port behavior, kill/restart
+  persistence, tag move still pinned, v2 specialization, offline switch back,
+  archive specialization, leak/auth-file checks and no nod package in the
+  closure).
+- Limits: `x86_64-linux` proof, rootful Podman only (no Docker/rootless/
+  compose), no IPv6 bind addresses or arbitrary host paths/devices/privileges,
+  no image pruning, no nod-delivered credentials, no health mapping/rollback
+  or readable errors (M2.4), no configuration/profile generation or forms
+  (CFG-3/M3.1), no reproducibility claim.
+
 ### Node runtime, capabilities and open model
 - Unified `nod` binary / `nod daemon` runtime with systemd unit, private/shared
   state permissions, UDS control socket and peer-credential authorization;
@@ -601,10 +635,12 @@ against 7.1.1 and the split between this repository and the hosted service:
   ([ADR-091](../adr/091-customer-held-deployment-authorization.md), **accepted
   2026-12-31, normative spec complete; implementation not started**)
 - [Device images and profiles](../spec/device-images-and-profiles.spec.md)
-  (phase 3a self-installing image layout v1 implemented in M2.1 per
+  (phase 2a device-profile module implemented in M2.3 per
+  [ADR-097](../adr/097-device-profile-module.md); phase 3a self-installing
+  image layout v1 implemented in M2.1 per
   [ADR-096](../adr/096-self-installing-device-image.md); phase 3b enrollment
-  M2.2 and device-profile phases proposed; no private keys/tokens, Disko,
-  ARM/SD, ISO or reproducibility claim)
+  M2.2 done; phase 2b health/rollback proposed for M2.4; no private
+  keys/tokens, Disko, ARM/SD, ISO or reproducibility claim)
 - [Nix configuration layer](../spec/nix-configuration-layer.spec.md)
   ([ADR-095](../adr/095-intent-compiled-configuration-overlays.md), **accepted
   revision 2 with CFG-1 conditions 2026-12-31; CFG-1 spike complete, CFG-2

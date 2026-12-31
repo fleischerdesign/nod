@@ -622,7 +622,7 @@ rollback-generation anti-replay is part of this slice.
 Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
 `expectedCapabilities`, `roles`, `tags`, `availability` (`always-on` default or
 `intermittent`; ADR-090), `dependsOn`, `description`, `build`, `rollout`,
-`healthChecks`, `hooks`, `daemon`, `node`, `deviceImage`).
+`healthChecks`, `hooks`, `daemon`, `node`, `deviceImage`, `deviceProfile`).
 
 `options.nod.deviceImage` (off by default, ADR-096, layout v1) builds a
 self-installing installer medium for `x86_64-linux` hosts and owns
@@ -659,6 +659,61 @@ reproducibility claim. The full contract
 is in
 [device-images-and-profiles.spec.md](../spec/device-images-and-profiles.spec.md)
 and [ADR-096](../adr/096-self-installing-device-image.md).
+
+`options.nod.deviceProfile` (off by default, ADR-097, M2.3) maps one container
+image plus settings to a Podman-backed NixOS system using upstream
+`virtualisation.oci-containers` (`backend = mkDefault "podman"`, asserted
+Podman) and `podman-<name>.service` units. It is a pure NixOS module: no nod
+tools, no dependency on `deviceImage`, no change to `healthChecks`, and
+`.nod.toml` cannot override it. Disabled hosts emit no profile settings and
+keep the same toplevel drv path as with the module disabled; setting
+`containers` while disabled fails an assertion. Enabled hosts require at least
+one container and validate every setting with `nod.deviceProfile...` assertion
+messages. Options:
+
+- `image.name` (fully qualified lowercase `<registry>/<repository>` without
+  tag/digest, max 255 characters; registry is `localhost[:port]`, dotted
+  domain optional port or `host:port`), `image.tag` (Docker tag metadata;
+  required in archive mode), `image.digest` (`sha256:<64 lowercase hex>`;
+  required unless archive; exactly one of digest/archive; assertion hint uses
+  `skopeo inspect --format '{{.Digest}}' docker://<name>:<tag>`), and
+  `image.archive` (in-store OCI/docker archive; opt-in archive mode).
+- `registryAuth` (optional; pulled images only): `username`, `passwordFile`
+  (absolute runtime path string, safe characters, not `/nix/store`, Nix path
+  literals rejected), and `registry` (defaults to the registry part of
+  `image.name`). Maps to upstream `login.*`; credentials never enter the
+  store, evaluation or logs and work with any runtime secret backend.
+- `environment` (attrs of non-secret strings; keys match
+  `^[A-Za-z_][A-Za-z0-9_]*$`), `environmentFiles` (list of runtime path
+  strings with the same path rules; upstream `--env-file`).
+- `stateDir` (default `/var/lib/nod-profile`; absolute safe path, not `/`,
+  `/nix/store` or under `/var/lib/nod`). tmpfiles creates it and per-container
+  directories `0755 root` and volume directories `0750` owned by the
+  container user or root.
+- `containers.<name>` (name matches
+  `^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$`, unit `podman-<name>.service`):
+  `command` (null/list), `entrypoint` (null/string), `ports` (list of
+  `{ container; host = container default; protocol = tcp default \| udp;
+  address = 127.0.0.1 default IPv4 literal }`, bridge network only, no
+  duplicate `(address, host, protocol)`, never edits the firewall),
+  `volumes.<v>` (volume name `^[a-z][a-z0-9_-]{0,62}$` to
+  `{ path = absolute not / no :; readOnly = false }`, unique container paths,
+  mounted from `<stateDir>/<container>/<v>`), `user` (null or numeric
+  `{ uid; gid }` 0..4294967294), `network` (`bridge` default, `host`, `none`),
+  `restart` (`always` default, `on-failure`, `never`; systemd `Restart=` at
+  `mkOverride 90`, always/on-failure add `RestartSec=2s`, `RestartSteps=6`,
+  `RestartMaxDelaySec=60s`, `startLimitIntervalSec=0`; never adds no backoff)
+  and `resources.memoryMiB` (null or 16..1048576, adds `--memory=<n>m`).
+
+Pulled images use `<name>@sha256:<digest>` with `pull = "missing"`; archive
+mode uses `imageFile` with `pull = "never"` and `<name>:<tag>`. `NodConfig`
+carries a strict camelCase `DeviceProfileConfig` mirror shared with
+`tests/fixtures/device-profile.nod.json`. Limits: `x86_64-linux` proof, no
+Docker/rootless/compose, no IPv6 bind addresses, arbitrary host paths/devices/
+privileges or image pruning, no health mapping/rollback (M2.4), no config
+generation/forms (CFG-3/M3.1), no reproducibility claim. Contract and proof:
+[device-images-and-profiles.spec.md](../spec/device-images-and-profiles.spec.md)
+and [ADR-097](../adr/097-device-profile-module.md).
 `options.nod.node.enrollment` mirrors `[enrollment]` (`tokenFile`,
 `coordinatorNodeId`, `coordinatorAddresses`, `trustAnchor`, `remote`,
 `displayLabel`, `retryIntervalSecs`, `maxBackoffSecs`), and
