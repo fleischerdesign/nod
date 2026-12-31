@@ -224,9 +224,12 @@ The version 1 registry document *(new)* contains:
   `reject_reason`, `expired_at`, `revoked_at`, `revocation_reason`, optional
   `profile` (operator-assigned existing profile/config reference).
 - `hostnames: Map<hostname, NodeId>`: active hostname index only.
-- `rate_limits: Map<NodeId, RateWindow>`: bounded per-node-id request-rate
-  window *(new)*; pruned when expired; a fixed table of at most 4096 entries
-  is retained.
+- `counters`: persisted transition counters *(new)*: `token_issued`,
+  `token_revoked`, `uses_accepted`, `devices_rejected`, `devices_expired` and
+  `devices_replaced`. Gauges are derived on read; request-path counters live
+  in the daemon runtime snapshot (section 9). Per-node-id rate windows and the
+  replay nonce guard are in-memory daemon state, not persisted registry
+  records.
 
 Token status is derived: `revoked` if `revoked_at` is set, `expired` if
 `now >= expires_at`, else `active`.
@@ -280,9 +283,13 @@ Token lifecycle:
   request is first accepted; retries NEVER extend it.
 - `cleanup(now)` is deterministic and runs at the start of every registry read
   or mutation (`enrollment_status`, lists, issue, revoke, accept, reject, and
-  enrollment request handling) plus an optional periodic task. It marks expired
-  pending device/use records `expired`, records `expired_at`, and prunes
-  eligible token/rate records, saving atomically when changed.
+  enrollment request handling). Reads apply cleanup to an in-memory view
+  without writing (ReadOnly/Pure). Every mutation applies cleanup first and
+  persists the resulting document atomically. The daemon also runs a periodic
+  cleanup task every 60 seconds that persists changes and records audit and
+  `enrollment_expired` events exactly once. Cleanup marks expired pending
+  device/use records `expired`, records `expired_at`, and prunes eligible
+  token records; there are no persisted rate records to prune.
 - Expired pending devices are rejected by cleanup: they disappear from the
   pending list, default accept/reject fails `enrollment.pending_expired`, and a
   late device request fails `enrollment.pending_expired`. Their token use
@@ -322,11 +329,19 @@ Token lifecycle:
 - New optional feature constant *(new)*: `remote-enrollment-v1`, negotiated as
   an optional feature in the existing signed `NodeHello`/`NodeHelloAck` feature
   intersection. Required features remain unchanged (`capabilities-v1`).
-- Peers that implement it advertise `remote-enrollment-v1`. Old peers do not
-  negotiate it and continue to work for non-enrollment messages.
+- Peers that implement it advertise `remote-enrollment-v1` in `NodeHello`
+  features unconditionally; the ack echoes it when offered. Admission is
+  config-dependent: active registry devices and existing trust anchors get a
+  full session, while pending/rejected/expired/unknown keys get a limited
+  session only when enrollment is enabled and the peer offered the feature.
+  Old peers do not negotiate it and continue to work for non-enrollment
+  messages.
 - `EnrollmentRequest`/`EnrollmentResponse` message tags remain
   `enrollment_request`/`enrollment_response`; their payloads are schema version
-  1 *(new)*. The old `token_id`-only request is NOT accepted under the feature.
+  1 and carried as boxed `EnrollmentRequestV1`/`EnrollmentResponseV1` values
+  *(new)*. The old `token_id`-only request is NOT accepted under the feature;
+  legacy `EnrollmentRequest`/`EnrollmentResponse` remain only in the local
+  `enrollment.token_file` path.
 - An enrollment message on a session that did not negotiate
   `remote-enrollment-v1` is rejected with `capability.version_mismatch` before
   any state change. A device client refuses to send before messaging when the
@@ -381,9 +396,22 @@ token signature, nonce or credential material.
   coordinator bindings. Revoked/replaced keys are refused at handshake with
   `enrollment.key_revoked`. Unknown peers without the feature keep the
   existing reject-before-session behaviour (auth failure, no state change).
+  Admission is decided once during handshake verification via a read-only
+  enrollment gate port over the coordinator registry: registry-active keys are
+  admitted to a full session; pending/rejected/expired/unknown keys get a
+  limited session when the feature was negotiated, enrollment is enabled and
+  bindings match; revoked keys are refused with `enrollment.key_revoked`.
+  Nothing is copied into `identity-state.json`. The enrollment handler runs in
+  the daemon's `NodeProtocolServer`; `CoordinatorWorker::with_enrollment`
+  exposes the same service to the harness and a future hosted service.
 - A limited session permits **exactly one exchange**: one `EnrollmentRequest`
   followed by one `EnrollmentResponse` or `OperationError`; the server closes
-  the stream immediately afterwards. No other message is permitted.
+  the stream immediately afterwards. No other message is permitted. A full
+  session accepts an `EnrollmentRequest` only as an idempotent retry for an
+  existing `(token_id, node_id)` use and closes the stream afterwards; a new
+  token/request from an already-known active key is rejected
+  `enrollment.duplicate_node` / `enrollment.request_mismatch` and never
+  consumes a use.
 - In a limited session ANY message other than that single `EnrollmentRequest`
   (for example `OperationRequest`, `Heartbeat`, `Presence`,
   `CapabilitiesUpdate`, `PolicyUpdate`, `TrustUpdate`, `KeyRotation`,
@@ -422,8 +450,10 @@ all checks happen before writing state:
    `enrollment.invalid_request` (or protocol malformed-frame handling).
 2. **Rate limit:** per node id (`rate_limit_per_minute`); over limit:
    `enrollment.rate_limited` (retryable, hint with retry-after seconds), no
-   state write. Pending-cap capacity is checked at the transition step before
-   write.
+   state write. Every request that passes step 1 is counted. The rate window
+   (at most 4096 node ids) and the nonce guard (8192 entries, kept until
+   request expiry plus 60 seconds skew) are in-memory daemon state with no disk
+   write. Pending-cap capacity is checked at the transition step before write.
 3. **Token signature:** token schema version/structural fields; local
    coordinator id equals token `coordinator_node_id` (`enrollment.wrong_coordinator`);
    Ed25519 verification over the token domain (`enrollment.token_signature_invalid`).
@@ -461,10 +491,11 @@ all checks happen before writing state:
    (`enrollment.duplicate_node`), revoked key (`enrollment.key_revoked`),
    pending conflict (`enrollment.pending_conflict`), pending cap
    (`enrollment.pending_limit`).
-9. **Nonce:** node id + request nonce must not be in the bounded replay guard
-   (at least 8192 entries, TTL covering request window); duplicate is
-   `enrollment.nonce_replay`. Nonce and rate accounting commit in the same
-   transaction; earlier failed validation does not consume a nonce.
+9. **Nonce:** node id + request nonce must not be in the bounded in-memory
+   replay guard (8192 entries, TTL request expiry + 60 seconds skew); duplicate
+   is `enrollment.nonce_replay`. A nonce is recorded only after the durable
+   commit succeeds or a successful idempotent read returns; earlier failed
+   validation and storage failures do not consume a nonce.
 10. **Atomic state transition:** apply the transition from section 3.3 under
     the lock, write/fsync/rename/fsync directory, commit nonce/rate/metrics,
     unlock, then send the response and close. No state is written before all
@@ -499,41 +530,87 @@ all checks happen before writing state:
 ## 5. Device behaviour, display code and local state
 
 - With `[enrollment].remote = true`, the device loads its token file once
-  (regular file, symlink rejected; errors never print file contents), validates
-  the token locally against the pinned coordinator key and configured
-  tenant/trust domain/time window before connecting, and requires the node
-  identity key (`[identity]` or generated `private/node.key`).
+  (regular file only: `symlink_metadata` then `O_NOFOLLOW` open, max 16 KiB;
+  errors report only the category `io`, `json` or `schema`, never file
+  contents or serde text), validates the token locally against the pinned
+  coordinator key and configured tenant/trust domain/time window before
+  connecting, and requires the configured node identity key.
 - The device connects outbound using configured transport addresses/tickets.
   It sends one request per session as in section 4.3 and retries with
   exponential backoff between `retry_interval_secs` and `max_backoff_secs`.
   It never opens an inbound port and never accepts enrollment from a peer.
+  A background worker performs the exchange without blocking daemon startup or
+  its control socket and stops with the daemon.
 - Display code *(new)*: generated locally with a CSPRNG as exactly 6 characters
   from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (unambiguous, uppercase; no
   `0/1/I/L/O`). The device generates a new code at most once per 10 seconds,
   persists it in `<state>/private/enrollment-pending.json` (schema version 1,
-  mode `0600`) with `token_id`, `node_id`, `display_label`, a local first
-  attempt time, and after the first pending response the coordinator's
-  `first_seen_at`/`pending_expires_at`; it reuses the same code and label for
-  every retry of the same pending enrollment. A new code is generated only
-  after the previous pending flow ends (active, rejected, expired or a
-  different token id).
+  mode `0600`) with `token_id`, `node_id`, `coordinator_node_id`,
+  `display_code`, `display_label`, `hostname`, `labels`, `code_generated_at`,
+  `local_first_attempt_at`, and after the first pending response the
+  coordinator's `first_seen_at`/`pending_expires_at` and last error code; the
+  whole flow (code, label, hostname, labels) is frozen for every retry of the
+  same pending enrollment. A new code is generated only after the previous
+  pending flow ends (active, rejected, expired or a different token id).
 - Device label *(new)*: `[enrollment].display_label` if set, otherwise the OS
   hostname; 1..=64 printable characters. It is shown with the code; it is not
-  identity.
+  identity. The same device label may be used by multiple batch devices; code,
+  node id prefix, first-seen time and the operator list disambiguate them.
+- Device local state, status and display without a screen *(new, DEC-6)*:
+  provisioning/Entrance A uses a host-bound single-device token in
+  `enrollment.token_file` and activates immediately; image devices always use
+  a batch token delivered as the seed file `/nod-seed/enrollment.token` on the
+  installer medium (schema v1, `kind = batch`, `coordinator_node_id` equal to
+  the image's enrollment pin, not expired; otherwise the installer refuses
+  `seed-invalid`). The installer copies a valid seed to
+  `/mnt/var/lib/nod/private/enrollment.token` (mode `0600`, owner `nod`) after
+  the guard-path check and before the installed marker rename; the medium
+  keeps its seed for further devices. qcow2 seeding is not supported. On every
+  local enrollment state change the device writes the line
+  `nod-enroll: state=<state> code=<code|-> label="<label>" node=<first 12 hex>
+  expires=<rfc3339|->` to `/dev/console` (ttyS0 and tty1), the journal and the
+  non-secret status file `<state>/enrollment-status.json` (mode `0644`,
+  schema version 1: `state`, `code`, `label`, `node_id`,
+  `coordinator_node_id`, `pending_expires_at`, `last_error_code`; never the
+  token), and emits an `enrollment_local_state` event. LED/QR/local page/audio
+  and printed labels are out of core and read this status file; no core
+  pairing UI exists. A screenless device is recognised by accepting it by
+  `node_id` (never by code): leaving a screenless device booted and enumerated
+  without operator output onboards one device at a time, and exactly one new
+  pending entry appears with `first_seen_at` at boot. The display code is
+  always a human label, never authorization.
 - On `pending` response the device verifies the response and records
-  `pending_expires_at`, emits a local pending event/log containing the display
-  code and label, and retries until active or a terminal error
-  (`pending_rejected`, `pending_expired`, `token_expired`, `token_revoked`,
-  `key_revoked`, etc.). It clears the pending file on terminal outcomes.
+  `pending_expires_at`, emits a local pending event/log/status line containing
+  the display code and label, and retries until active or a terminal error.
+  Pending polling waits `min(retry_interval_secs * 2^n, 30)` seconds after each
+  pending response (`PENDING_POLL_CAP_SECS = 30`) so operator acceptance is
+  observed within 30 seconds. Retryable errors — `enrollment.busy`,
+  `enrollment.rate_limited` (honouring a retry-after hint),
+  `enrollment.pending_limit`, `enrollment.storage`, transport/handshake
+  failures and `enrollment.token_not_yet_valid` (clock skew) — back off up to
+  `max_backoff_secs` with ±10% jitter. Terminal errors —
+  `enrollment.pending_rejected`, `enrollment.pending_expired`,
+  `enrollment.token_expired`, `enrollment.token_revoked`,
+  `enrollment.token_unknown`, `enrollment.token_exhausted`,
+  `enrollment.key_revoked`, `enrollment.wrong_*`, `enrollment.invalid_token`,
+  `enrollment.request_mismatch`, `enrollment.re_enrollment_*`,
+  `enrollment.hostname_conflict`, `enrollment.duplicate_node`,
+  `enrollment.pending_conflict`, `enrollment.session_limited` and
+  `capability.version_mismatch` — clear the pending file, set status
+  `failed:<code>` and idle until reload or token file inode/mtime change.
 - On `active` response the device verifies signature, coordinator pin,
   node/token ids, nonce, tenant/domain, hostname and status, then atomically
   records its own active enrollment identity in the existing private
   `identity-state.json` (enrollment record and own hostname key state, matching
-  the local path's active record) and clears the pending file. It does NOT add
-  trust anchors, authorization keys, peers, policy grants or deployment
-  authority; those stay from the image/deployed configuration (ADR-064/ADR-091).
+  the local path's active record; it checks its own node entry status rather
+  than hostname, adds an `EnrolledNode` and registers the active hostname key
+  like the local path, does not modify `used_tokens`, and adds no new identity
+  state fields) and clears the pending file. It does NOT add trust anchors,
+  authorization keys, peers, policy grants or deployment authority; those stay
+  from the image/deployed configuration (ADR-064/ADR-091).
 - The device never logs, emits in events or persists the token credential
-  outside the configured token file.
+  outside the configured token file. Errors and logs never contain the token
+  document, signature or nonce.
 
 ## 6. Naming, re-enrollment and operator acceptance
 
@@ -581,6 +658,11 @@ all checks happen before writing state:
   new key already active elsewhere fails `enrollment.duplicate_node`; a token
   whose old host/node changed before acceptance is rejected as above;
   re-enrollment pending replacement never takes over before acceptance.
+- Re-enrollment targets are resolved from the coordinator enrollment registry
+  only: only devices active in that registry can be replaced; locally-enrolled
+  or static flake hosts are rejected with `enrollment.re_enrollment_target`.
+  Hostname conflicts are checked against the registry only, not against flake
+  hosts (configuration/profile resolution follows in M2.3).
 - Key rotation (`RotationStatement`) remains the existing dual-signed same-key
   lifecycle path; re-enrollment is the explicit replacement path when a new key
   must be accepted by an operator. Local `reenroll_replace` semantics for
@@ -612,14 +694,17 @@ Validation and behaviour:
 
 - Pinned coordinator id is `coordinator_node_id` if set, otherwise
   `trust_anchor`; if both are set and differ, configuration fails. Remote mode
-  requires the pin and at least one address.
+  requires the pin, at least one address, configured node identity, an enabled
+  Iroh transport and configured tenant/trust-domain bindings.
 - `remote = false` (default) keeps the existing local token-file enrollment
   path and legacy token schema unchanged. A schema-version-1 remote token in
   `token_file` with `remote = false` is a configuration error directing the
   operator to enable remote enrollment.
 - `remote = true` requires a schema-version-1 token; a legacy token is rejected
   with `enrollment.invalid_token`/configuration error. The token file is never
-  rendered inline in `/etc/nod/node.toml` or the Nix store.
+  rendered inline in `/etc/nod/node.toml` or the Nix store; the token loader
+  enforces a regular file, symlink rejection, the 16 KiB limit and category-only
+  errors.
 - Local pending state lives at `<state>/private/enrollment-pending.json`
   (mode `0600`, schema version 1); it contains no token credential. The local
   first attempt time is stored until a pending response replaces it with the
@@ -636,7 +721,15 @@ Validation and behaviour:
 
 New subtable under the existing coordinator role configuration *(new)*; the
 coordinator signing key is the node identity key and `coordinator.node_id`
-must equal it; `trust.tenant` and `trust.trust_domain` must be non-empty:
+must equal it; `trust.tenant` and `trust.trust_domain` must be non-empty. A
+node is an enrollment coordinator only when `[coordinator] enabled = true`,
+`coordinator.node_id` equals its own identity key and
+`[coordinator.enrollment] enabled = true`. When `identity.node_id` is pinned,
+equality is checked at configuration time; otherwise it is checked at daemon
+start after the node key is loaded (the CLI coordinator surface checks the same
+invariant). A mismatch is `NodError::config`. The coordinator enrollment and
+CLI operator path runs as root or the `nod` service user; the private state
+directory is `0700` and registry files are `0600`.
 
 | Key | Type | Default | Bounds / validation |
 |---|---|---|---|
@@ -711,10 +804,19 @@ Notes:
 - Credential non-exposure: the complete token document is returned only in the
   `enrollment_token_issue` result (`data.token`), printed once in human CLI mode
   with a "store this token now; it will not be shown again" warning, or written
-  once by `--token-out`. It MUST NOT appear in logs, stderr, audit entries,
-  events, metrics, error messages/hints/details, token/device status or list
-  outputs. Audit/events carry `token_id` only. `enrollment_tokens` never returns
-  signature or nonce.
+  once by `--token-out`. `--token-out` is exclusive with printing the credential:
+  the file is created exclusively (`create_new`, mode `0600`, `O_NOFOLLOW`,
+  fsynced and directory-synced), refuses symlinks or an existing path, and the
+  result carries `data.token = null` and `data.token_out = <path>` while the
+  human path prints only the path. Envelope/error sanitising must never strip
+  the issue result's `data.token` (it is the one allowed credential return),
+  while MCP/daemon logs never record it. It MUST NOT appear in logs, stderr,
+  audit entries, events, metrics, error messages/hints/details, token/device
+  status or list outputs. Audit/events carry `token_id` only.
+  `enrollment_tokens` never returns signature or nonce. The client reads
+  `OperationError.error.code` directly; protocol-to-domain error mapping
+  preserves `enrollment.*` codes. Device-side terminal/retryable classification
+  follows section 5 (A9).
 - Schemas committed under `docs/reference/schemas/`: new
   `enrollment_*.input.json`/`output.json` for every operation, new protocol
   `enrollment_token.schema.json`, updated
@@ -746,7 +848,9 @@ Notes:
   coordinator worker/library records through the audit port, and the hosted
   service persists equivalent records.
 - **Events:** new daemon/coordinator event variants *(new)* with payloads
-  containing no token material:
+  containing no token material (device local changes also emit
+  `enrollment_local_state` with state, code, label, node ids, hostname,
+  timestamps and last error code):
 
   | Event | Payload (secret-free) |
   |---|---|
@@ -765,7 +869,22 @@ Notes:
   `idempotent_retries_total`, `rate_limited_total`, `devices_rejected_total`,
   `devices_expired_total`, `devices_replaced_total`,
   `registry_lock_timeouts_total`; gauges `devices_pending`, `devices_active`,
-  `tokens_active`. No token ids, node ids or display codes as metric labels.
+  `tokens_active`. Persisted transition counters live in registry `counters`
+  (`token_issued`, `token_revoked`, `uses_accepted`, `devices_rejected`,
+  `devices_expired`, `devices_replaced`), gauges are derived on read, and
+  request-path counters (`requests_total`, `requests_rejected_total`,
+  `idempotent_retries_total`, `rate_limited_total`,
+  `registry_lock_timeouts_total`) are exposed in daemon
+  `RuntimeSnapshot.metrics` (`daemon_metrics` schema changes). No token ids,
+  node ids or display codes as metric labels.
+- **Events from CLI operator operations:** CLI-run operator operations emit
+  events only when the process has an event sink (daemon/hosted service). The
+  signed audit log is authoritative and reaches the daemon through
+  `DaemonAuditStore`; device-request transitions and periodic cleanup always
+  emit audit and events inside the daemon. Device local state changes emit
+  `enrollment_local_state` (secret-free payload: state, token_id, node_id,
+  coordinator id, hostname, display code/label, timestamps and last error
+  code).
 - **Display code is not authorization:** no policy or exchange check branches
   on `display_code` except format; matching a displayed code never makes a
   request valid, and `enrollment_device_accept` takes `node_id`, not the code.
@@ -846,11 +965,18 @@ status/config errors.
 - Existing local device token use and coordinator snapshot are independent of
   the new registry. Backups must include the registry with the coordinator
   identity key (section 3.4).
-- Implementation follow-ups (not changes in this spec-only decision): update
-  `docs/reference/configuration.md`, NixOS module metadata fixtures,
-  `docs/reference/schemas/` snapshots (catalog, protocol, node-config),
-  catalog/MCP count assertions (currently 60 catalog operations/59 MCP tools),
-  agent guide/help text and verification matrix when code lands.
+- Implementation follow-ups: update `docs/reference/configuration.md`,
+  NixOS module metadata fixtures, `docs/reference/schemas/` snapshots (catalog,
+  protocol, node-config), catalog/MCP count assertions (now 67 catalog
+  operations / 65 MCP tools on the default surface; 69 / 67 with the
+  experimental config-layer feature), agent guide/help text and verification
+  matrix when code lands. The new schema snapshots include
+  `protocol/enrollment_token.schema.json` and updated request/response/message/
+  envelope, `node-config`, and `daemon_metrics`/`daemon_status` snapshots.
+- Wire compatibility (A18): tags `enrollment_request`/`enrollment_response`
+  stay unchanged; payloads become boxed `EnrollmentRequestV1`/
+  `EnrollmentResponseV1` under `remote-enrollment-v1`. The old payloads are
+  not accepted remotely and are retained only for the local domain path.
 
 ## 12. Proof and verification plan
 
@@ -909,9 +1035,11 @@ status/config errors.
    excludes `enrollment_token_issue`; policy denial and required approval for
    mutating ops; audit entries for every transition; events and metrics payloads;
    capture logs/stdout/stderr/audit/events/metrics/errors and assert no token
-   document, signature or nonce appears; issue credential returned once; list/
-   status metadata only; `--token-out` mode `0600` and symlink/overwrite
-   refusal.
+   document, signature or nonce appears (envelope sanitising keeps the issue
+   result's `data.token` and never strips it; MCP/daemon logs never record it);
+   issue credential returned once; list/status metadata only; `--token-out`
+   mode `0600`, fsync, `O_NOFOLLOW`, symlink/overwrite refusal and
+   `data.token = null` / `data.token_out = path`.
 9. **Compatibility:** legacy local token-file enrollment still passes its
    existing tests; self-hosted config without enrollment options behaves
    identically; schema snapshots check fails if new/changed DTOs are not
@@ -921,11 +1049,22 @@ status/config errors.
 
 - New NixOS VM test `tests/nixos/vm-enrollment.nix` *(new; test infrastructure
   only)*: coordinator VM with nod daemon/coordinator enrollment enabled and its
-  node key, a local self-hosted Iroh relay with TLS (same fixture pattern as
-  `tests/nixos/vm-fleet.nix`), and a device VM with outbound-only Iroh
-  configured to the relay (direct paths blocked/unavailable), no inbound port
-  or listener, `[enrollment].remote = true`, token file, pinned coordinator
-  node id/address and node identity.
+  node key (fixed/pinned key file), a local self-hosted Iroh relay with TLS
+  (same fixture pattern as `tests/nixos/vm-fleet.nix`), and a device VM with
+  outbound-only loopback-bound Iroh configured to the relay (direct paths
+  blocked/unavailable), firewall with no open ports, no inbound listener,
+  `[enrollment].remote = true`, token file, pinned coordinator node
+  id/address and node identity. Phase 0 covers the legacy local
+  `enrollment.token_file` path (no prior VM covered it). P1 single-device token
+  activates immediately and writes registry/identity state with no token in the
+  journal; P2 wipe key/identity then batch token pending, console/journal code
+  equals device list code, operator accept activates within 30 s; P3 single
+  token replay with a new key fails `token_exhausted`; P4 harness
+  `enrollment-probe --message heartbeat` yields `session_limited` with registry
+  bytes unchanged; P5 re-enrollment requires acceptance and revokes the old key
+  (old handshake refused); P6 enrollment alone grants no authority (capability
+  call refused by default-deny policy). Budget: under 10 minutes KVM, 1 GiB per
+  VM; also re-run `vm-fleet` and `vm-daemon`.
 - Flow: issue a single-device or batch token via CLI on the coordinator;
   boot/start the device; assert it sends enrollment over the relay, prints/
   emits display code + label, and appears in `nod coordinator enrollment device
@@ -948,12 +1087,22 @@ status/config errors.
 - **No hardware attestation:** TPM/Secure Boot or hardware-bound keys are not
   required or verified in this slice; see
   [hardware and node attestation](hardware-node-attestation.spec.md).
-- **Pending-code UX and screenless devices:** how the 6-character code and
-  device label are shown without a screen (label printed by the image, LED
-  pattern, local page, serial console, or dashboard pairing) is not finalised;
-  DEC-6 covers the screenless decision. The core contract is the display code
-  and label in the request/event/list; the first slice exposes them via device
-  event/status/log and operator CLI list, with no dedicated pairing UI in core.
+- **Screenless devices (DEC-6 resolved 2026-12-31):** self-provisioned/Entrance
+  A devices use a host-bound single-device token via `enrollment.token_file`
+  and activate immediately with no recognition step. Image devices always use a
+  batch token; the device writes code and label to `/dev/console`
+  (ttyS0+tty1), journal, status file `<state>/enrollment-status.json` (mode
+  `0644`, secret-free: state, code, label, node_id, coordinator id,
+  pending_expires_at, last error code) and an `enrollment_local_state` event on
+  every state change, and the status/console line is
+  `nod-enroll: state=<state> code=<code|-> label="<label>" node=<first 12 hex>
+  expires=<rfc3339|->`. With no output at all, onboard one device at a time:
+  exactly one new pending entry appears with `first_seen_at` at boot and is
+  accepted by `node_id`, never by code. LED/QR/local page/audio/printed label
+  read the status file and live out of core; the dashboard in the separate
+  service repository reads the list operation. There is no core pairing UI.
+  Display-code and other recognition UX beyond this contract remain out of
+  core. Hardware attestation and hardware-serial labels are deferred.
 - **Operator configuration/profile assignment details:** acceptance records an
   optional hostname and opaque `profile` reference to an existing NixOS
   configuration/profile; it does not generate, edit or resolve configuration.
@@ -961,13 +1110,25 @@ status/config errors.
   and the hosted dashboard interaction is in the separate service repository.
   Deployment still requires a matching fleet host configuration, policy,
   permits/authority and (where enabled) ADR-091 authorization.
-- **Backup/restore procedure:** restoring an older registry can re-enable
-  tokens consumed after that backup until expiry/use/revocation state is
-  restored; the operational runbook (backup key+registry, offline restore,
-  revoke/replace unexpired tokens) must be documented when implemented. No
-  registry rollback-generation anti-replay is part of this slice.
+- **Backup/restore procedure:** back up
+  `<state>/private/enrollment-registry.json` together with the coordinator node
+  identity key (`<state>/private/node.key`), treating both as
+  security-sensitive state (private permissions, encrypted/offline copies).
+  Restore offline with the coordinator stopped using an atomic file replace of
+  both files; never edit or merge registry JSON by hand. Restoring an older
+  registry can re-enable tokens consumed after that backup until
+  expiry/use/revocation state is restored; operators must understand that risk
+  and revoke or replace all unexpired tokens (or wait for expiry) after a
+  restore. No registry rollback-generation anti-replay is part of this slice.
+  The runbook is documented in `docs/reference/configuration.md` and the
+  embedded agent guide.
 - **Sybil/rate-limit limits:** per-node-id rate limiting and pending/token caps
   are the only abuse bounds without attestation; hosted quotas remain outside
   core (ADR-069 boundary).
 - **Lost token recovery:** token credentials are not recoverable from the
   coordinator after issuance; operators revoke and issue a new token.
+- **Honest limits:** the dashboard/pairing UI lives in the separate service
+  repository; hardware attestation and hardware-serial labels are deferred;
+  profile resolution/assignment generation is M2.3; there is no
+  multi-coordinator registry federation; qcow2 seed-token delivery is not
+  supported (seed semantics apply to the installer raw/medium path).

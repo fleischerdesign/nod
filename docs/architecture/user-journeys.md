@@ -140,7 +140,20 @@ Consequences for today:
 
 ## Open questions
 
-1. What does a device without screen and label show or do to be recognised?
+1. ~~What does a device without screen and label show or do to be recognised?~~
+   **Resolved 2026-12-31 (DEC-6 screenless decision):** provisioning/Entrance
+   A devices get a host-bound single-device token via
+   `enrollment.token_file` and activate immediately with no recognition step.
+   Image devices always use a batch token and write
+   `nod-enroll: state=<state> code=<ABCDEF> label="<label>" node=<first 12 hex>
+   expires=<rfc3339>` to `/dev/console` (ttyS0+tty1), the journal and the
+   non-secret status file `<state>/enrollment-status.json` (also exposed as an
+   `enrollment_local_state` event); LED/QR/local page/audio/printed label and
+   the dashboard live outside core and read that status file or the device
+   list operation. A screenless device with no output at all is onboarded one
+   at a time: exactly one new pending entry appears with `first_seen_at` at
+   boot and is accepted by node id, never by the display code. The code remains
+   a human label, not a credential.
 2. Which entrance does the website lead with, given that A brings recommendation
    and B brings revenue?
 3. Does history move from hosted to self-hosted in full, including signatures?

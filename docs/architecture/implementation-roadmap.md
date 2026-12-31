@@ -94,7 +94,7 @@ section's notes; it is never implied to be implemented.
 | Area | Current state |
 |---|---|
 | Now / in flight | `REL-1` done (`307f514` + re-review SHIP); `REL-2` done/recent (v7.2.1 released `ef2a0d2`); `REL-3` done/recent (rollout epoch 41 at `5b0c5761`; all 5 hosts verified incl. `hom-wrk-01`; sync status all healthy/not drifted); `DOC-1` done/recent |
-| Decision blockers | `DEC-1`/`DEC-2` resolved 2026-12-31 (ADR-091/092 accepted, specs complete); `DEC-3`, `DEC-4`, `DEC-6` open; `DEC-5` resolved by CFG-0 |
+| Decision blockers | `DEC-1`/`DEC-2` resolved 2026-12-31 (ADR-091/092 accepted, specs complete); `DEC-6` screenless row resolved 2026-12-31 (other rows remain open); `DEC-3`, `DEC-4` open; `DEC-5` resolved by CFG-0 |
 | Next sequence | `M1.1`/`M1.2`/`M1.3`/`M2.1` done/recent; `M2.2` next in the device path (not yet unblocked for implementation) |
 | Committed sequence | `M2.1` done/recent; `M2.2` → `M2.3` → `M2.4` then `M3` → `M4` → `M5` (`Later`; gated by decisions and earlier milestones) |
 | Parallel planning track | `CFG-0` done; `CFG-1` done/recent (spike + GO with conditions); ADR-095 revision 2 **accepted with conditions 2026-12-31**; `CFG-2` done/recent (read-only `config_check`/`config_explain` implemented off by default with tests/docs); `CFG-3`–`CFG-7` parked |
@@ -367,7 +367,7 @@ roadmap itself, but each must be analysed in the review):
 | Open question | Decide / validate by |
 |---|---|
 | Is a local signing step acceptable? | `M1.2` design; watch pilots in `M4` (assumption to measure) |
-| How is a screenless device recognised (code/label/one-device token)? | `M2.2` |
+| How is a screenless device recognised (code/label/one-device token)? | **Resolved 2026-12-31 (M2.2, DEC-6 screenless row):** Entrance A/self-provisioned devices use a host-bound single-device `enrollment.token_file` and activate immediately; image devices always use a batch token and write the `nod-enroll: state=… code=… label="…" node=<first12> expires=…` line to `/dev/console` (ttyS0+tty1), journal, `<state>/enrollment-status.json` (0644, secret-free) and `enrollment_local_state` events; LED/QR/local page/audio/printed label and dashboard are out of core and read that file/list; a no-output device is onboarded one at a time by accepting the one new pending entry by node id, never by code. DEC-6 overall stays Blocked on the other mapped questions |
 | Which entrance does the website lead with? | `M3.3` |
 | Does history move from hosted to self-hosted in full, including signatures? | `M4.3` before exit/self-hosted claims |
 | Can Nix errors be made understandable from real failures? | `M2.4` readable errors; collect real failures in `M3.2`/`M4.3` |
@@ -383,6 +383,26 @@ an accepted device, pending-device retention and screenless recognition)
 remain in the linked specs and must be resolved in `DEC-1`/`DEC-2` or the `M1`
 specification work. The scope of the 7.2.1 gate and review notes is tracked in
 `REL-2`/`REL-1`, not duplicated as a separate decision.
+
+**DEC-6 screenless resolution (2026-12-31, M2.2):** the screenless-device row
+is resolved by the contract recorded in
+[remote-enrollment.spec.md](../spec/remote-enrollment.spec.md) sections 5, 7
+and 13 and the implementation decisions A1–A19 there: Entrance A/self-provided
+devices use a host-bound single-device token from `enrollment.token_file` and
+activate immediately; image devices always use a batch token delivered as the
+installer seed `/nod-seed/enrollment.token` (copied to
+`<state>/private/enrollment.token` mode 0600 owner `nod` after guard checks,
+before the installed marker; schema v1, batch kind, coordinator pin match and
+not expired, else installer `seed-invalid`; qcow2 seeding unsupported); the
+device writes the secret-free `nod-enroll: state=… code=… label="…"
+node=<first12> expires=…` line to `/dev/console` (ttyS0+tty1), journal and
+`<state>/enrollment-status.json` (0644) and emits `enrollment_local_state` on
+state changes; pending polling caps at 30 s with the retryable/terminal error
+split; a no-output device is onboarded one at a time by accepting its one new
+pending entry by node id (never by code); LED/QR/local page/audio/printed label
+and the dashboard live in the service/external layer reading the status file
+or device list. DEC-6 as a row remains `Blocked on decision` for the other
+mapped questions.
 
 ## 3. Next — M1 Foundations
 
