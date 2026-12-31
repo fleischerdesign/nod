@@ -1759,6 +1759,11 @@
           nodModule = self.nixosModules.default;
         });
 
+        vm-device-health-rollback = pkgs.testers.nixosTest (import ./tests/nixos/vm-device-health-rollback.nix {
+          inherit pkgs nod;
+          nodModule = self.nixosModules.default;
+        });
+
         vm-daemon = pkgs.testers.nixosTest (import ./tests/nixos/vm-daemon.nix {
           inherit pkgs nod;
           nodModule = self.nixosModules.default;

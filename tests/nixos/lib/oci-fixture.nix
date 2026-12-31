@@ -117,6 +117,11 @@ let
 
   v1 = mkImage { version = "v1"; };
   v2 = mkImage { version = "v2"; };
+  v1b = mkImage { version = "v1b"; };
+  crashLoop = mkImage { version = "crash-loop"; };
+  http500 = mkImage { version = "http-500"; };
+  v4 = mkImage { version = "v4"; };
+  v5 = mkImage { version = "v5"; };
   archiveImage = mkImage { version = "archive"; };
   archive = mkArchive {
     image = archiveImage;
@@ -128,8 +133,15 @@ in
     repository
     emptyLayerDigest
     emptyLayer
+    mkImage
+    mkArchive
     v1
     v2
+    v1b
+    crashLoop
+    http500
+    v4
+    v5
     archiveImage
     archive
     ;
