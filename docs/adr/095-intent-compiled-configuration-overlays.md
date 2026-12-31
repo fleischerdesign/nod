@@ -174,7 +174,9 @@ The module system adds definitions; it cannot remove another module's
 definitions. Therefore the operation set is:
 
 - `set` — ordinary definition, priority 100.
-- `add` — list/attrset merge definition, priority 100, optional `order`.
+- `add` — list/attrset merge definition, priority 100; list order explicit
+  and deterministic (default append, optional `order`), never left to module
+  order.
 - `override` — explicit, recorded `mkForce` definition, priority 50; preview
   shows shadowed base definitions; "back to default" only via representable
   `default` kind, labelled override.
@@ -231,10 +233,20 @@ EvalEnvironment, system, query)`; commits change source hash, so cross-proposal
 reuse is an optimization to measure. Full-system/closure proof reuses existing
 plan machinery; the plan records the proposal digest.
 
-**Source coupling (F10):** intent commits change the flake's `self` store path;
-repositories embedding `self`/`./.` change `drvPath`s everywhere. Proof reports
-`changed: source_coupling` and attributes via closure diff; never claims
-isolation or failure without attribution. Spike R3 measures the share.
+**Source and cross-system coupling (F10):** intent commits change the flake's
+`self` store path; repositories embedding `self`/`./.` change `drvPath`s
+everywhere (`source_coupling`). In-scope changes can also legitimately alter
+out-of-scope systems through fleet-wide references such as a monitoring host
+deriving scrape configs from all systems (`cross_system_reference`); R2
+observed this on `nixfiles`. Proof reports the class and attributes via
+closure diff (`source_coupling`, `cross_system_reference` with dependency path,
+or `unintended_effect`); never claims isolation or failure without
+attribution. Spike R3 measures the share.
+
+**IFD:** evaluation requiring import-from-derivation (observed on `nixfiles`
+hosts via `bun2nix`/`openchamber`) is gated by policy and a pinned
+builder/cache in the eval sandbox; otherwise the result is
+`unprovable(ifd_unavailable)`, never an accidental host build or silent pass.
 
 Evidence core committed now: `ProposalDigest` = canonical hash of `{base
 SourceSnapshot, lock digest, intent-set digest, loader version, resolved scope,

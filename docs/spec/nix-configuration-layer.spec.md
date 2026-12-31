@@ -608,7 +608,7 @@ definitions. Operations therefore describe what Nix can actually do:
 | Operation | Nix effect | Priority | Rules |
 |---|---|---|---|
 | `set` | ordinary definition | 100 | Sets the option to a typed value. Equal-priority base definition may conflict loudly. |
-| `add` | list/attrset merge definition | 100 | Adds list elements or attrset keys; optional `order` maps to `mkOrder`. Merge conflicts follow Nix type semantics. |
+| `add` | list/attrset merge definition | 100 | Adds list elements or attrset keys. List order MUST be explicit/deterministic (default append via `mkAfter`/`mkOrder`, optional `order` override) rather than relying on module order; merge conflicts follow Nix type semantics. |
 | `override` | `lib.mkForce` definition | 50 | Explicit, recorded override. The preview shows the base definitions it will shadow. Used also for "back to default" only via `default` kind and only if the default serializes. Never called `unset`. |
 | `exclude-module` | `disabledModules` entry | n/a | Coarse: removes the module (and its option declarations) from the system. Proof lists the fallout. Accepts file path or module key per adapter capability. |
 | `retract` | delete nod's intent file | n/a | Always clean; only affects nod-owned definitions. Does not remove hand-written definitions. |
@@ -629,12 +629,16 @@ Rules for all operations:
 - **Equal priority conflict** (e.g. base 100 + intent `set` 100 on a
   non-mergeable type) is the desired loud coexistence behaviour: Nix evaluation
   fails, state `conflicting{files}`, nothing is auto-resolved.
-- **Lists/attrsets:** `add` merges; list order via `order`/`mkOrder`.
-  Removing an element or key contributed by the base cannot filter it from
-  inside the same fixpoint; it requires a **snapshot override** (`override`
-  with a value computed from the base minus the element) only with an explicit
-  `freeze` acknowledgment stored in the intent. The proof flags later base
-  additions as shadowed.
+- **Lists/attrsets:** `add` merges; list order is wrapped explicitly by the
+  loader (default append, optional `order`/`mkOrder`) because Nix merges list
+  definitions in module order otherwise—R2 confirmed hand vs intent module
+  order can differ and reverse the list (see §11.3). Weak-list replacement
+  drops base elements; the proof reports the lost elements and must not claim
+  an `add` preserved the base. Removing an element or key contributed by the
+  base cannot filter it from inside the same fixpoint; it requires a
+  **snapshot override** (`override` with a value computed from the base minus
+  the element) only with an explicit `freeze` acknowledgment stored in the
+  intent. The proof flags later base additions as shadowed.
 - **Static per-system dispatch:** the loader applies definitions only to named
   systems. Never `mkIf (role ∈ config…)` across heterogeneous hosts (F6).
 - **Role/tag selectors** are resolved against the base evaluation when the
@@ -681,7 +685,7 @@ Both channels remain first-class in the same repository and system:
 |---|---|
 | Hand edit and intent on the same scalar, same priority | Both at 100 on non-mergeable type → evaluation fails loudly; `conflicting` names both files. Nothing written. |
 | Hand edit under a nod `override` | Silently shadowed in Nix, but paired evaluation detects and reports `shadowed{files}`. Only `nod check` sees it; pure Nix does not. |
-| Same list | `add` merges; order via optional `order`. Adopting elements at 100 duplicates them, so adoption requires releasing the hand definition or using `override`. |
+| Same list | `add` merges with explicit deterministic order (default append; optional `order`). Adopting elements at 100 duplicates them, so adoption requires releasing the hand definition or using `override`. |
 | Same attrset | Merges per key; leaf conflicts behave as scalars. |
 | Base `mkForce` (50) against nod `override` | Refused; nod never goes below 50. |
 | Hand-edited "generated file" | No generated file exists in managed form; editing intent JSON is editing data, validated and proven. |
@@ -709,17 +713,29 @@ Every proposal yields typed per-system results:
 
 - I3 reuses the existing plan pipeline (`resolve_closures`, `closure_diff`) and
   `nix/closure_diff.rs`; no second closure pipeline is built.
-- **Source coupling (F10):** committing intent files changes the flake's
-  `self` store path; repositories that embed `self`/`./.` change `drvPath`s on
-  all systems even for an intent that touches no host. Report
-  `changed: source_coupling` and attribute via closure diff; never report
-  "isolated" or "failed" without attribution. Spike R3 measures the share.
+- **Source and cross-system coupling:** committing intent files changes the
+  flake's `self` store path; repositories embedding `self`/`./.` change
+  `drvPath`s on all systems even for an intent that touches no host
+  (`changed: source_coupling`). Independently, in-scope changes can legitimately
+  alter out-of-scope systems through fleet-wide references (for example a
+  monitoring host whose scrape config is derived from every system's services;
+  R2 observed this in `nixfiles`: enabling PostgreSQL on `cld-ops-01` changed
+  `cld-edge-01`'s closure). Proof must attribute out-of-scope closure changes
+  via closure diff into `source_coupling`, `cross_system_reference` (with the
+  dependency path) or `unintended_effect`; I2 still checks the target path;
+  policy decides whether a transitive cross-system effect is accepted or
+  requires scope expansion. Never report "isolated" or "failed" without
+  attribution. Spike R3 measures the shares.
 - **Determinism:** an `EvalEnvironment` descriptor goes into every cache key
   and evidence. `--impure` repositories yield `unprovable(impure)` or evidence
-  marked non-deterministic; never a silent pass. IFD is off by default and
-  needs a builder when enabled; unfree is read from the repository's own
-  configuration; hidden/non-evaluable systems are `not_evaluated(reason)` and
-  `unprovable` for isolation.
+  marked non-deterministic; never a silent pass. IFD is off in the eval
+  sandbox unless policy enables it with a builder/cache; repositories whose
+  evaluation requires IFD (R4 observed `nixfiles` hosts building
+  `bun2nix`/`openchamber` during evaluation) either provision those
+  derivations in the pinned environment or yield `unprovable(ifd_unavailable)`
+  —never a silent pass or an accidental host build. Unfree is read from the
+  repository's own configuration; hidden/non-evaluable systems are
+  `not_evaluated(reason)` and `unprovable` for isolation.
 - **Caching:** keyed by `(source narHash, lock, EvalEnvironment, system,
   query)`. Any commit changes the source hash, so Nix's own eval cache does not
   help across proposals; reuse between commits (e.g. upstream option metadata)
@@ -1063,7 +1079,7 @@ normative for specs, tests and UI copy.
 | Situation | Rule |
 |---|---|
 | Defaults/weak/strong/force/override/order | Read from evaluation; fixed intent ladder; no recomputation or base-dependent priorities |
-| List replace vs merge | `add` merges; weak-list replacement traps shown; snapshot override needs `freeze` acknowledgment |
+| List replace vs merge | `add` merges with explicit deterministic order; weak-list replacement drops and reports lost elements (not proven as merge); snapshot override needs `freeze` acknowledgment |
 | Attrset recursion | Merges per key; leaf conflicts as scalars |
 | Equal-priority conflict | Loud evaluation failure + `conflicting{files}`; nothing auto-resolved |
 | Already set / overruled / shadowed | Derived states with definitions; `overrules-hand`/`shadowed` from paired evaluation |
@@ -1097,6 +1113,8 @@ normative for specs, tests and UI copy.
 | Nix evolution/rename/deprecation | Surface adapter handles; `check` proposes migration; never auto-apply |
 | Eval sandbox / foreign code | Pure, locked fetches, IFD off, cgroup limits, no secrets, per-tenant ephemeral in service |
 | Source coupling (`self`/`./.`) | Report `changed: source_coupling`; attribute via closure diff; never claim isolation without attribution (F10) |
+| Cross-system references (monitoring/aggregators) | Out-of-scope closure can legitimately change when an in-scope service changes; attribute `cross_system_reference` with dependency path via closure diff; I2 target path still checks; policy decides acceptance/scope expansion |
+| IFD in repository evaluation | Eval sandbox IFD off unless policy enables with builder/cache; provision pinned derivations or report `unprovable(ifd_unavailable)`; never accidental host build |
 
 ### 10.4 Scope and placement
 
@@ -1368,10 +1386,71 @@ this repository; CFG-1 remains in progress).**
   R4/CFG-4:** some evaluable hosts use IFD; proof/eval sandboxes must either
   provision/pin these derivations or enable IFD with a builder/cache, and
   "IFD off by default" makes such hosts `unprovable` unless policy/config
-  provisions them. Recorded as a spike finding; no design change decided yet.
-- **Still open:** R2 trap cases, R1/R3 on the remaining eight evidence
-  repositories, full R4 paired-eval budgets, R5–R9; no production code and no
-  result outside the per-repository report above.
+  provisions them. Design clarified in §7.7 (IFD gated by policy + pinned
+  builder/cache or `unprovable(ifd_unavailable)`), still needs R2/R4 validation.
+- **Still open:** R1/R3 on the remaining eight evidence repositories, full R4
+  paired-eval budgets, R5–R9; no production code and no result outside the
+  per-repository report above.
+
+**2026-12-31 — R2 trap cases (synthetic mini-flake + `nixfiles`; zero false
+"proven" observed; trap findings recorded).**
+
+- **Setup:** throwaway synthetic flake `/tmp/opencode/cfg-1-r2-*` using the
+  same pinned nixpkgs (`f4a03c0`) with custom typed options (`bool`, `int`,
+  `listOf str`, `attrsOf int`, freeform `attrs`, `attrsOf submodule`) wired
+  into `environment.etc."cfg1.json".text = builtins.toJSON config.cfg1` so
+  effective changes affect the system `drvPath`; candidate uses the R2 loader
+  with operations `set`/`add`/`override`/`exclude-module`/`retract` at fixed
+  priorities 100/50; hand ground truth is the equivalent hand-written module
+  in a parallel copy. 15 main cases plus separate `exclude-module` and F3
+  origin probes; logs in `/tmp/opencode/cfg-1-r2-synthetic-results*.log`.
+- **Proven / hand-equal (cfg + drvPath):** `01 set bool`, `02 already-set`,
+  `04 override over base normal`, `06 set over mkDefault`, `07 override over
+  mkDefault`, `10 attrsOf merge`, `11 freeform attrs merge`, `12 mkIf dynamic
+  derived value`, `14 retract no-op`, `15 attrsOf submodule`.
+- **Loud failures / traps (not proven):** `03` equal-priority conflict fails
+  evaluation (conflicting definitions); `05` override vs base `mkForce` fails
+  evaluation (equal priority 50; locked/refusal path, no silent win); `13`
+  `mkIf false { undeclared option }` fails evaluation even with false
+  condition (F6 confirmed); `09` `add` list at 100 against base `mkDefault`
+  list drops the base element (`["b"]`, not `["a","b"]`) — proof must report
+  lost elements and must not claim the add preserved the base.
+- **List order finding (case `08`):** `add` at 100 merged both elements but
+  produced `["b","a"]` vs hand `["a","b"]` because Nix orders equal-priority
+  list definitions by module order; intent modules imported via the anchor
+  sort differently than a hand module. Spec §7.4 now requires explicit
+  deterministic list order (default append, optional `order`/`mkOrder`).
+- **`exclude-module`:** `disabledModules` matched both a top-level module
+  passed in the flake module list and a module imported via `imports`
+  (`cfg1.top`/`cfg1.flag` became default, matching hand removal). Path
+  identity works in this setup; module-key form still adapter-specific.
+- **F3 shadowing:** with base `number = 1` and intent `override = 5`,
+  candidate `options.cfg1.number.files` shows only `nod/intents/case.json`
+  and hides the base file; base evaluation shows the base file. Paired
+  evaluation is required and can detect `overrules-hand`; a single eval
+  cannot.
+- **`nixfiles` cases:** `postgresql` on `cld-ops-01` (false→true, restic
+  enabled) gives effective feature + PostgreSQL/backup true and `drvPath`
+  identical to the hand-edited ground truth
+  (`yksvx9p7c7yic8fjipbxmh42vp8bbc82-...drv`). `postgresql` on `hom-wrk-01`
+  sets options true but the full-system proof fails the backup-provider
+  assertion (no backup provider on that host), so it must be refused/blocked
+  at level 4 — a real assertion trap. `postgresql` on `cld-edge-01` (already
+  true) is `already-set`; isolated candidate `drvPath` equals base.
+- **Cross-system reference finding:** enabling `postgresql` on `cld-ops-01`
+  also changed `cld-edge-01`'s `drvPath` even though `cld-edge-01` had no
+  own effective change (isolated cld-edge intent is same as base). Derivation
+  diff traced it to `prometheus.yml` scrape config on `cld-edge-01`, which is
+  derived from all hosts and gained the `cld-ops-01:5432` target. This is a
+  legitimate `cross_system_reference`, not source coupling or failure; spec
+  §7.7/§10.3 now require attribution into `source_coupling` /
+  `cross_system_reference` / `unintended_effect` and policy decision on
+  transitive acceptance.
+- **Minor finding:** custom option conflicts that are not referenced by the
+  system closure raise only when the option is forced (level 2 target query);
+  after wiring `cfg1` into the closure, conflict also fails `drvPath`. Level 2
+  must force the target path; level 4/drvPath alone is not a sufficient
+  conflict detector for unused options.
 
 ## 12. Delivery phases and roadmap mapping
 
@@ -1446,7 +1525,7 @@ CFG-1 spike gates pass.
 |---|---|
 | False proof destroys trust | R2 zero false "proven"; paired evaluation; typed results; raw details |
 | Evaluation cost/memory | R4 budgets; on-demand queries; background full eval; reuse plan pipeline; cache key per environment |
-| Source coupling invalidates closure isolation | R3; attribute `source_coupling`; fallback to I1+I2 plus in-scope level 4 labelled weaker |
+| Source/cross-system coupling invalidates closure isolation | R3; attribute `source_coupling` vs `cross_system_reference` vs `unintended_effect`; policy decides transitive acceptance; fallback to I1+I2 plus in-scope level 4 labelled weaker |
 | Loader is a small interpreter with repository-wide blast radius | Minimal pure loader, versioned, conformance suite, fail-closed, preview/export readable Nix; R5 comparison |
 | Metadata missing/version drift | `per_instance_origin` capability; honest "origin unavailable"; no guessing; AUG-8 fixture matrix |
 | Hidden/unevaluable systems | Project expression/adapter; `not_evaluated`/`unprovable`; never silently drop |
