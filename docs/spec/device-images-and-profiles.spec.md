@@ -1,9 +1,11 @@
-# nod — Device Images and Profiles Specification (Proposed)
+# nod — Device Images and Profiles Specification
 
-> **Status:** Proposed for phase 2b (health, rollback, errors, offline catch-up,
-> M2.4) and later. Phase 2a (device-profile module, M2.3) is implemented
-> according to [ADR-097](../adr/097-device-profile-module.md). Phase 3a
-> (self-installing device image, M2.1) is implemented according to
+> **Status:** Phase 2a (device-profile module, M2.3) and phase 2b (container
+> health, automatic device-local rollback, readable errors and offline
+> catch-up, M2.4) are implemented according to
+> [ADR-097](../adr/097-device-profile-module.md) and
+> [ADR-098](../adr/098-device-local-health-rollback-and-readable-errors.md).
+> Phase 3a (self-installing device image, M2.1) is implemented according to
 > [ADR-096](../adr/096-self-installing-device-image.md). Phase 3b (remote
 > enrollment and installer seed delivery) is implemented in M2.2.
 > **Date:** 2026-12-31
@@ -17,6 +19,7 @@
 > [ADR-092](../adr/092-remote-device-enrollment.md),
 > [ADR-096](../adr/096-self-installing-device-image.md),
 > [ADR-097](../adr/097-device-profile-module.md),
+> [ADR-098](../adr/098-device-local-health-rollback-and-readable-errors.md),
 > [day-0 provisioning](day0-provisioning-and-scaffolding.spec.md),
 > [health verdicts](health-verdicts.spec.md),
 > [remote enrollment](remote-enrollment.spec.md).
@@ -36,10 +39,10 @@ image and a few settings into a managed device. In 7.1.1:
 - there is no module that maps a container image to a complete system.
 
 The format defect was independent of this proposal and is fixed; the
-device-profile module (phase 2a, M2.3) and the self-installing image (phase 3a,
-M2.1) are implemented and documented below as normative contracts, and phase
-3b (M2.2) is implemented. Phase 2b (health, rollback, readable errors and
-offline catch-up, M2.4) and later phases remain proposed.
+device-profile module (phase 2a, M2.3), phase 2b (health, rollback, readable
+errors and offline catch-up, M2.4), the self-installing image (phase 3a, M2.1)
+and phase 3b (M2.2) are implemented and documented below as normative
+contracts. Later phases remain proposed.
 
 ## Relationship to existing capabilities and specifications
 
@@ -86,7 +89,8 @@ possible.
 
 This section is normative for the implemented `nod.deviceProfile` module
 (ADR-097). Phase 2b (container health mapped to checks, automatic rollback,
-readable errors and offline catch-up) remains proposed for M2.4.
+readable errors and offline catch-up) is normative in the next section
+(ADR-098).
 
 ### Module contract (`options.nod.deviceProfile`)
 
@@ -175,10 +179,169 @@ and the nod package is not in `nix-store -qR /run/current-system`.
 `x86_64-linux` is the tested platform. No compose/multi-file orchestration, no
 rootless Podman, no Docker, no IPv6 port addresses, no arbitrary host paths,
 devices, privileges or capabilities, no image pruning, no nod-delivered
-credentials, no health mapping/rollback (phase 2b, M2.4), no configuration
-generation/forms (CFG-3/M3.1; enrollment `profile` remains an opaque reference)
-and no bit-for-bit reproducibility claim. Registry mirrors/layout rewriting
-are not profile features; the fully qualified image name is used as given.
+credentials, no configuration generation/forms (CFG-3/M3.1; enrollment
+`profile` remains an opaque reference) and no bit-for-bit reproducibility
+claim. Registry mirrors/layout rewriting are not profile features; the fully
+qualified image name is used as given. Container health, automatic local
+rollback, readable setting-named errors and offline catch-up are phase 2b
+(M2.4, ADR-098).
+
+## Phase 2b — Container health, local rollback and readable errors (M2.4)
+
+This section is normative for the M2.4 implementation (ADR-098). It adds no
+second deployment path and no extra daemon: container health maps onto the
+existing `nod.healthChecks` contract and the existing target pull worker.
+
+### Container health mapping (`nod.deviceProfile.containers.<name>.health`)
+
+`containers.<name>.health` is a submodule (only active when
+`nod.deviceProfile.enable = true`; disabled hosts keep an unchanged toplevel):
+
+| Option | Type / default | Contract |
+|---|---|---|
+| `enable` | bool, `true` | Enables the health mapping for this container. When false the other fields must stay default/unset and the container contributes only its `podman-<name>.service` required unit. |
+| `http` | null or `{ path = "/", port = null, expectedStatus = 200 }`, `null` | Readiness HTTP check. `path` starts with `/` and is a safe path without whitespace/control characters; `port` is `1..65535` or null (defaults to the container's first published TCP host port); `expectedStatus` is `100..599` (default `200`). Maps to one `nod.healthChecks.httpProbes` entry with URL `http://<address>:<effective port><path>`, where `<address>` is `127.0.0.1` when the published address is `0.0.0.0` or loopback, otherwise the published IPv4 address. Requires `network = "bridge"` with a matching published TCP port (or `network = "host"`, where the port is required) and is refused for `network = "none"`. |
+| `tcpPort` | null or `1..65535`, `null` | Readiness TCP check. Maps to `nod.healthChecks.tcpPorts`. Requires a published port or `network = "host"`; refused for `network = "none"`. |
+| `startupSecs` | int `0..=3600`, `30` | Per-container startup settle allowance. `nod.healthChecks.settleSecs` is set with `mkDefault` to the maximum of all enabled containers' `health.startupSecs`. |
+| `startTimeoutSecs` | int `1..=3600`, `300` | Finite `systemd.services.podman-<name>.serviceConfig.TimeoutStartSecs` written at `mkOverride 90`, so a hanging image pull fails the unit instead of hanging the system switch. |
+
+Every `podman-<name>.service` is added to
+`nod.healthChecks.systemd.requiredUnits`. Failed units, stuck `activating`
+units, auto-restart loops and restart-counter increases above the allowed
+increase (`nod.healthChecks.systemd.maxRestarts`, default 0) are health
+problems. Podman's own `--health-cmd`/`sdnotify=healthy` is not used: it depends
+on tools inside the image and has no upstream start timeout.
+
+The profile fills the internal option `nod.healthChecks.origins` (attrs of
+problem label to setting name) with `podman-<name>.service` →
+`nod.deviceProfile.containers.<name>`, `http <url>` →
+`nod.deviceProfile.containers.<name>.health.http`, and `tcp port <port>` →
+`nod.deviceProfile.containers.<name>.health.tcpPort`. Assertions name the
+setting path and give a hint (for example "requires a published TCP port or
+network = \"host\"").
+
+### Health contract file and settle window
+
+`nod.healthChecks` gains:
+
+- `settleSecs` (unsigned int, default `0` = existing behaviour): when greater
+  than zero, the target samples health every 2 seconds until the window elapses,
+  fails early if a required unit is `failed` or a restart counter rises beyond
+  the allowance, and otherwise judges the final sample (readiness must pass).
+- `origins` (internal attrs of string, default `{}`): problem label → setting
+  name for readable findings. It is emitted in `config.nod` and in the health
+  contract file.
+
+When `nod.daemon.enable` and `nod.node.gitops.pull.enabled` are true, the
+module writes `/etc/nod/health.json` (mode 0644) with schema
+`nod-health/v1`:
+
+```json
+{
+  "schema": "nod-health/v1",
+  "healthChecks": { "...": "same camelCase fields as options.nod.healthChecks" },
+  "origins": { "podman-web.service": "nod.deviceProfile.containers.web" }
+}
+```
+
+The target daemon loads this file from `<closure>/etc/nod/health.json` for
+activation and from `/run/current-system/etc/nod/health.json` for health and
+rollback status; a missing file means the existing default checks. Restart
+counters for units the activation switch touched are compared with a sample
+taken immediately after the switch, not with the pre-activation baseline.
+Existing hosts with `gitops.pull` gain the file on their next system build;
+other hosts are unchanged.
+
+### Automatic device-local rollback
+
+Add `gitops.pull.local_rollback` (`nod.node.gitops.pull.localRollback`, default
+derived from `config.nod.deviceProfile.enable`; existing pull targets stay
+false/unchanged). In customer-held mode (future) the same switch defaults true;
+the customer-held spec's former `authority.local_rollback` field is superseded
+by this setting (ADR-098).
+
+- **Capture:** before activating, the pull worker persists the running closure
+  in the private rollback state file.
+- **Trigger:** only a post-activation `Degraded` verdict returned by an
+  activation this execution performed with `switch` or `test`.
+  `DegradedPreExisting`, `Unverified`, `PendingReboot`, health probe errors,
+  pre-activation failures, activation command failures and `boot` actions never
+  trigger local rollback. An already-active target closure is not re-activated.
+- **Action:** activate the captured closure under the existing deployment lock
+  (`switch`, or `test` for a `test` release) and judge it again with the same
+  settle window. Volumes under the profile `stateDir` are not restored.
+- **Outcome:** one rollback attempt per failed permit; a restored system that is
+  again `Degraded` records `rollback_unhealthy` and stops. The failed target
+  closure enters a bounded quarantine (16 entries); a later permit for the same
+  closure fails `gitops.pull_closure_quarantined` without activation. A new
+  closure is not blocked. A first boot with no captured closure records
+  `skipped` with reason `no_previous_closure`. A coordinator `Rollback` permit
+  whose expected closure is already running is a successful no-op.
+- **State:** `<state-dir>/private/pull-local-rollback.json`, schema 1, mode
+  0600, atomic temp+fsync+rename+fsync-directory writes. Fields: `schemaVersion`,
+  optional `inFlight` record with durable `stage` (`activating`, `observing`,
+  `rolling_back`, `done`), `outcomes` (bounded 64) and `quarantine` (bounded 16).
+  `pull-permits.json` stays schema v2.
+- **Operation, event, audit, metrics:** local rollback activates with operation
+  id `gitops-permit:<id>:local-rollback` under the permit actor chain and plan
+  hash. Event `PullLocalRollback { permit_id, target, outcome, reason_code }`;
+  audit operation `rollback`; metrics `nod_pull_local_rollbacks_total{outcome}`
+  and `nod_pull_health_verdicts_total{verdict}` without host or closure labels.
+  No container logs are included in events, audit or state.
+
+`PullPermitExecutionRecord` gains optional `findings` (bounded
+`HealthFinding { problem, setting?, summary }`) and `local_rollback`
+(`LocalRollbackOutcome { permit_id, status, previous_closure, reason_code,
+detail, finished_at }`). `PullPermitStatus` gains a `local_rollback` summary
+(enabled, in-flight, outcomes, quarantine) and `nod sync pull-status`/daemon
+status display it. A `Degraded` activation is recorded as status `failed` at
+stage `health` with the raw verdict in `health` and the structured local
+rollback outcome. Existing v2 permit state and `gitops-permit-v2` wiring are
+unchanged.
+
+### Offline catch-up proof
+
+An `availability = "intermittent"` device that is unreachable during a rollout
+stays pending and does not block the verified marker (ADR-090). On reconnect the
+existing catch-up path issues a permit for the current head closure, never
+intermediate revisions; replays are idempotent through permit sequence and the
+already-active check. No new offline transport or permit format is added.
+
+### Readable evaluation errors
+
+`nod_domain::nix_diagnostics::classify(raw)` is pure. It extracts a normalized
+setting path (`nod...`, stripping an `options.` prefix) from `Failed assertions:`
+lines, messages starting `nod.`/`options.nod.`, and upstream missing-option and
+wrongly-typed-option errors, and returns a readable message plus the raw input.
+`ErrorBody` gains `setting: Option<String>` and `raw_detail: Option<String>`
+(the last 16 KiB of Nix output). Human CLI output shows the readable message and
+setting (and points to `--json` for raw detail); JSON/MCP envelopes carry the
+raw detail. Health findings map problems through `origins` so a finding reads
+for example `` `podman-web.service` from setting
+`nod.deviceProfile.containers.web` keeps restarting ``.
+
+### M2.4 proof and limits
+
+- `module-eval`: health options render `requiredUnits`, `httpProbes`,
+  `tcpPorts`, `settleSecs`, `origins`, `TimeoutStartSecs`, health contract file
+  JSON, disabled-profile toplevel equality, and one negative fixture per new
+  assertion.
+- Rust tests: settle window and early failure, post-switch restart counter
+  sampling, every rollback trigger/non-trigger, `no_previous_closure`,
+  `rollback_unhealthy`, quarantine, rollback no-op, crash resume for each
+  in-flight stage, v2 permit state compatibility, diagnostics classifier and
+  no secrets in events/audit.
+- `tests/nixos/vm-device-health-rollback.nix` (flake check
+  `vm-device-health-rollback`): two VMs (coordinator relay/registry/daemon plus
+  a firewall-on, ~1.5 GiB, intermittent device) prove healthy v1b, crash-loop
+  and HTTP-500 images roll back automatically with findings naming settings and
+  volume data kept, quarantine refusal of the failed closure, and offline
+  catch-up to the head closure (v5 only, no non-loopback listener).
+- Limits: no Podman native health checks or container logs; rollback does not
+  restore application data (schema migrations the old image cannot read remain
+  an application limit); boot/kernel-level failures and boot counting are
+  M3+/DEC-4; physical hardware is M3.2; the broken-build nod-binary replacement
+  case is covered by crash-resume unit tests, not the VM.
 
 ## Phase 3a — Self-installing device image (layout v1, M2.1)
 
@@ -417,12 +580,14 @@ carries `enrollmentPin`.
 
 1. **Format fix (done in M1.1, unreleased):** honour `--format` or return a
    typed error; unit tests.
-2. **Profile (phase 2a M2.3 done; phase 2b M2.4 proposed):** phase 2a
+2. **Profile (phase 2a M2.3 done; phase 2b M2.4 done):** phase 2a
    implements the typed container profile module (`nod.deviceProfile`, ADR-097)
    with digest pinning, opt-in archive mode, runtime credentials and
    `vm-device-profile` (module-eval fixtures plus two-node offline VM proof).
-   Phase 2b remains the container health mapping, VM test with a working and a
-   broken image, and automatic rollback.
+   Phase 2b (ADR-098) adds the container health mapping, local rollback state
+   and findings, readable diagnostics, and the two-VM
+   `vm-device-health-rollback` proof with healthy, crash-loop, HTTP-500 and
+   offline catch-up phases.
 3. **Self-installing image (M2.1, phase 3a done; M2.2, phase 3b seed done):**
    phase 3a provides the layout-v1 module/installer, pure plan check, module
    evaluation checks and `tests/nixos/vm-image-install.nix` (raw/qcow2 medium,
@@ -473,5 +638,7 @@ questions:
   proven on `x86_64-linux` in QEMU only.
 
 Remaining risks: image pull latency/size and closure growth are measured in
-M3.2; container health/rollback and readable errors are M2.4; opened ports
-remain explicit operator choices because the profile never edits the firewall.
+M3.2; container health, device-local rollback and readable errors are specified
+and implemented in phase 2b (M2.4, ADR-098) with the limits listed there; opened
+ports remain explicit operator choices because the profile never edits the
+firewall.

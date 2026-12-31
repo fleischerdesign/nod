@@ -129,8 +129,11 @@ later be referenced by provenance without depending on it.
   closed. Future P-256/phone hardware keys and multi-signature/threshold
   policies are additive later.
 - **Local rollback:** enabled by default in customer-held mode on a `Degraded`
-  health verdict; no new signature, no coordinator. Non-customer-held modes
-  keep coordinator-signed rollback behaviour unchanged in M1.2.
+  health verdict; no new signature, no coordinator. The single setting is
+  `[gitops.pull].local_rollback` (default true in customer-held mode; ADR-098
+  supersedes the earlier proposed `authority.local_rollback` field). A
+  non-customer-held target follows the same setting; existing pull targets keep
+  the M2.4 default (derived from `nod.deviceProfile.enable`, false otherwise).
 - **Coordinator contact loss:** not an unhealthy verdict by default; offline
   devices keep running. Optional local service/health checks stay separate.
 - **Closed remote paths:** ADR-091 section 4 enforced fail-closed before policy;
@@ -165,12 +168,12 @@ authorization_keys = [                      # 2..=16 distinct Ed25519 public key
   "<backup public key 64 hex>",
 ]
 max_validity_days = 30                      # 1..=365, default 30
-local_rollback = true                       # default true
 
 # Existing pull executor activation remains required:
 [gitops.pull]
 enabled = true
 actions = ["switch"]                        # non-empty subset of switch,test,boot only
+local_rollback = true                       # default true in customer-held mode (ADR-098)
 ```
 
 Field contract:
@@ -181,9 +184,9 @@ Field contract:
 | `authority.coordinator_node_id` | 64 lowercase hex Ed25519 public key | required in `customer_held` | scheduling/delivery peer only; MUST be valid NodeId hex and MUST NOT be an authorization key, trust anchor, configured peer node id, local node identity or enrollment trust anchor |
 | `authority.authorization_keys` | list of 64 lowercase hex public keys | none/empty outside mode | non-empty and **2..=16** distinct keys in mode; each valid Ed25519 public key; separate namespace from node identity keys; MUST NOT overlap local node id, coordinator, trust anchors, configured peers or enrollment anchors |
 | `authority.max_validity_days` | integer | 30 | 1..=365; local policy cap; a document with `expires_at - issued_at` exceeding this is rejected |
-| `authority.local_rollback` | boolean | true | local rollback on failing `Degraded` health verdict in customer-held mode |
 | `gitops.pull.enabled` | boolean | false | MUST be true in customer-held mode |
 | `gitops.pull.actions` | list | `["switch"]` | MUST be a non-empty unique subset of `switch`, `test`, `boot`; `rollback` is rejected in customer-held mode |
+| `gitops.pull.local_rollback` | boolean | true in customer-held mode (otherwise derived from `nod.deviceProfile.enable`; false for existing pull targets) | local rollback on failing `Degraded` health verdict; single setting owned by ADR-098, supersedes `authority.local_rollback` |
 
 Strict cross-field validation fails (typed `NodError::Config`) when:
 
@@ -207,13 +210,12 @@ Strict cross-field validation fails (typed `NodError::Config`) when:
    These would expose a remote path outside ADR-091 section 4 or act on a
    repository outside the authorization check.
 5. `customer_held` fields (`authorization_keys` non-empty, `max_validity_days`
-   explicitly set, `local_rollback` explicitly false) are present with another
-   `authority.kind`.
+   explicitly set) are present with another `authority.kind`.
 6. Required pull-executor preconditions from ADR-079 are missing: node identity,
    `[transport.iroh] enabled = true`, `desired.gitops`, `store.pull`,
    `exec.health`, `exec.status`, and `exec.activate`; `exec.rollback` is also
-   required when `local_rollback = true` (local capability invocation, not a
-   remote grant).
+   required when `gitops.pull.local_rollback = true` (local capability
+   invocation, not a remote grant).
 7. Unknown fields anywhere under `[authority]`, `[gitops.pull]` or protocol
    documents are rejected by strict parsing.
 
@@ -241,7 +243,7 @@ option extension; names follow existing camelCase module style)*:
 | `nod.node.authority.kind` | enum adds `"customer_held"` | `authority.kind` |
 | `nod.node.authority.authorizationKeys` | list of node-id-hex strings, default `[]` | `authority.authorization_keys` |
 | `nod.node.authority.maxValidityDays` | int 1..=365, default 30 | `authority.max_validity_days` |
-| `nod.node.authority.localRollback` | bool, default true | `authority.local_rollback` |
+| `nod.node.gitops.pull.localRollback` | bool or null; explicit value maps to `gitops.pull.local_rollback`; module derives default true in customer-held mode and from `config.nod.deviceProfile.enable` otherwise (ADR-098) | `gitops.pull.local_rollback` |
 | `nod.node.gitops.pull.actions` | existing enum list; module assertion rejects `rollback` when kind is `customer_held` | `gitops.pull.actions` |
 
 Module evaluation MUST assert the same preconditions as the Rust validator
@@ -663,9 +665,10 @@ activation:
   `test`, the active closure/profile, since `test` does not persistently switch
   generations). This capture is local and does not require a signature or
   coordinator.
-- **Action:** when `authorization.local_rollback = true` (default), invoke the
-  local rollback/restore capability without a remote permit, authorization
-  document or coordinator connection; restore the captured pre-activation
+- **Action:** when `gitops.pull.local_rollback = true` (default true in
+  customer-held mode; ADR-098), invoke the local rollback/restore capability
+  without a remote permit, authorization document or coordinator connection;
+  restore the captured pre-activation
   closure/generation under the existing deployment lock/durable activation
   flow. No new customer signature is required because that closure was already
   installed/authorized. For `test`, restore/re-apply the previously active
@@ -685,8 +688,9 @@ activation:
   `highest_release` (see release floor).
 - **Failure:** if rollback fails, record the failure and stop; do not loop,
   retry indefinitely or fall back to a remote rollback permit (which is refused
-  in this mode). If `local_rollback = false`, record the `Degraded` failure and
-  do not attempt rollback; there is still no remote rollback permission.
+  in this mode). If `gitops.pull.local_rollback = false`, record the `Degraded`
+  failure and do not attempt rollback; there is still no remote rollback
+  permission.
 - **Non-customer-held modes:** unchanged in M1.2 — coordinator-signed rollback
   permits and existing behaviour remain; revisiting that default is out of
   scope.
@@ -987,8 +991,9 @@ checks pass). Required negative and adversarial cases:
 6. **Offline rollback VM:** coordinator unreachable after activation; failing
    `Degraded` health verdict triggers local rollback back to captured previous
    closure without signature/permit/contact; health after rollback observed;
-   audit/status record; `local_rollback = false` records failure without remote
-   fallback; contact loss alone does not trigger rollback; `DegradedPreExisting`/
+   audit/status record; `gitops.pull.local_rollback = false` records failure
+   without remote fallback; contact loss alone does not trigger rollback;
+   `DegradedPreExisting`/
    `Unverified`/`PendingReboot` do not trigger rollback.
 7. **Signing workflow/trust boundary:** builder statement tamper (summary,
    targets, digests, actions, checks, undo, signer, algorithm, unknown fields)
