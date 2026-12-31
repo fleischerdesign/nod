@@ -533,14 +533,18 @@ Loader contract:
 
 ### 7.2 One anchor or overlay repository, never a side wrapper flake (D2)
 
-The base repository receives **one explicit anchor per output/surface
-builder** that wires the loader into that output family, or—when the base is
-read-only, remote, generated or otherwise not editable—the systems are exposed
-through an **overlay repository** that pins the base as a flake input and
-re-exports the systems. A repository with NixOS plus standalone Home Manager
-builders has one anchor site in each builder (R1 observed this on
-`Mic92/dotfiles`); multiple anchor sites are not multiple truths as long as
-every deployable output of a claimed surface includes its loader.
+The base repository receives **one explicit anchor per output/surface builder
+or independently wired builder area** that wires the loader into that output
+family, or—when the base is read-only, remote, generated or otherwise not
+editable—the systems are exposed through an **overlay repository** that pins
+the base as a flake input and re-exports the systems. A repository with NixOS
+plus standalone Home Manager builders has one anchor site in each builder (R1
+observed this on `Mic92/dotfiles`); a monolithic flake-parts repo with four
+independently wired areas needed four plumbing sites (R1 observed this on
+`NixOS/infra`); multiple anchor sites are not multiple truths as long as every
+deployable output of a claimed surface includes its loader. Hidden systems are
+discovered through the adapter/project expression (R1 exposed six hidden NixOS
+systems in `jakehamilton/config` this way).
 
 - The anchor is a module list entry or a repository-own extension point
   (`extendModules` where available). It is not a second flake in front of the
@@ -1501,6 +1505,53 @@ coupling evidence `/tmp/opencode/cfg-1-repos-a-attribution.txt`.
   IFD (marker wiring works); malformed-JSON parse error context vs final
   one-line message needs adapter handling. Group B (4 repos) still running;
   R4–R9 remain.
+
+**2026-12-31 — R1/R3 on evidence repositories group B (remaining 4 of 8
+remaining; scratch only; per-repo report).**
+
+Setup per repo: fresh clone in `/tmp/opencode/cfg-1-repos-b-<name>`, scratch
+branch `cfg-1-spike`, shared loader/anchor + `probe-noop` intent; anchor
+plumbing edits only, decision files untouched; logs under
+`/tmp/opencode/cfg-1-repos-b-<name>-*.log`.
+
+| Repo | Rev | Systems | Anchor site (plumbing only) | Marker | R1 | R3 drvPath | Notes/coupling |
+|---|---|---|---|---|---|---|---|
+| mitchellh/nixos-config | `baee9904` | 3 NixOS + 3 darwin | `lib/mksystem.nix` shared module list; uses existing `_module.args.currentSystemName` | `[]` ×6 | **PASS** | SAME 6/6 (0 %) | All six toplevels evaluated incl. darwin; HM user file function-called → origin may be unavailable |
+| NixOS/infra | `aa596e5f` | 22 NixOS + 15 darwin | 4 independent flake-parts areas via `extendModules` (`build/`, `builders/`, `non-critical-infra/`, `macs/`) | `[]` ×37 | **PASS** | SAME 37/37 (0 %) | `core01` offline required one online IFD bootstrap retry (R4/IFD finding); `colmenaHive` derives from wrapped configs but was not separately marker-probed |
+| ryan4yin/nix-config | `0df8d80c` | 15 NixOS + 2 darwin | `outputs/default.nix` `extendModules` over merged `nixosConfigurations`/`darwinConfigurations`; loader outside scanned `outputs/*/src` | `[]` ×17 | **PASS** | **partial**: normal baseline evaluable only for `akane` (SAME); auxiliary `--override-input mysecrets` path: 14/14 comparable SAME; 3 aarch64 systems blocked by cross-arch IFD hooks | 12 systems need private `mysecrets` input (no SSH access); marker works even when toplevel fails (does not force secrets/IFD) — isolation for those is `unprovable`, not assumed; 0 changed among comparable |
+| jakehamilton/config | `bf9898e2` | flake exposes 1 darwin (`halite`); project expression exposes 6 hidden NixOS + 1 darwin (7 total) | `nilla.nix` wraps `project.systems.*` via `extendModules`; flake.nix untouched | `[]` ×7 | **PASS** (hidden via project expression) | **partial**: `halite` CHANGED — source coupling proven by control commit (text-only commit also changes it); 3 hidden NixOS SAME; 3 hidden NixOS fail upstream (nodejs-20 insecure, `substituteAll` removed, `yarn2nix` removed) | `halite` embeds `builtins.toPath ./DefaultKeyBinding.dict` source path (`nilla/systems/macos/.../default.nix:52`); among 4 evaluable systems 1/4 = 25 % changed; flake-only discovery would miss 6 hidden NixOS systems |
+
+- **R1 result group B / all nine:** anchor works in all four group-B repos
+  without decision-file edits; combined with group A and `nixfiles`, **R1
+  passed on all nine evidence repositories** for host systems with these
+  standing caveats: one anchor site per output builder/independently wired
+  area (Mic92 HM second site, NixOS/infra four areas), hidden systems require
+  a project expression (jakehamilton), evaluator selection must be explicit
+  (mightyiam CppNix), overlay-repository mode was not needed/exercised, and
+  standalone HM profiles were not wired in this pass.
+- **R3 result group B / nine-repo summary:** source coupling observed in 4 of
+  9 repos: Misterio77 7/7 (100 %), Mic92 8/8 (100 %), hlissner 6/6 (100 %),
+  jakehamilton `halite` 1/4 evaluable (25 %); 0 % in `nixfiles` (0/5),
+  mightyiam (0/6), mitchellh (0/6), NixOS/infra (0/37), ryan4yin comparable
+  (0). Exact derivations/control commit attributed every changed case to
+  source metadata/path embedding; closure-diff attribution can separate it
+  from real change. **Implication:** the ~20 % threshold is exceeded in
+  several real repositories; I3 MUST always report closure-diff attribution
+  (`source_coupling` / `cross_system_reference` / `unintended_effect`), never
+  raw drvPath equality as isolation proof. Cases with unevaluable systems
+  (private inputs, cross-arch IFD, upstream repo errors) are
+  `not_evaluated(reason)` and their isolation is `unprovable`.
+- **R2 extra case:** option with `apply = x: x + 1`: intent set 5 yields
+  effective 6; hand set 5 also 6; proof must report effective value 6 and
+  definition-level intent 5, not claim 5 in force (final value transforms are
+  read from evaluation, hand ground truth matches).
+- **Still open after R1–R3:** full R4 paired-eval budgets (partial data above),
+  R5 loader vs generated comparison, R6 metadata coverage/time/RSS, R7
+  surfaces (inputs, non-flake, devshells, flake outputs, HM mount; darwin
+  anchors/markers observed on 4 repos but cross-arch toplevel evaluation is
+  mixed), R8 shadowing check 100 % (synthetic F3 detection works; broader
+  fixtures pending), R9 repo-own PostgreSQL preference/`brings`; no production
+  code.
 
 ## 12. Delivery phases and roadmap mapping
 
