@@ -94,10 +94,15 @@ The design therefore separates three things:
   or verified patches.
 - nod does not promise that every option has a form, that every configuration
   is evaluable, or that evaluation is cheap. It promises to say so honestly.
-- No configuration of systems without an evaluable flake in the first slices;
-  a project expression or overlay-repository adapter may expose hidden ones.
-- No application data management, no Windows support. macOS/nix-darwin scope
-  is decided by the CFG-1 spike (unverified `extendModules`, see section 7.3).
+- Systems must be evaluable to be proven. Flakes are the first surface;
+  non-flake configurations (`default.nix`/`configuration.nix`/legacy
+  expressions) are a committed surface through an adapter or project
+  expression and remain unverified until CFG-1 (R7). They are not silently
+  dropped.
+- No application data management, no Windows support. nix-darwin is a
+  committed surface; the extension mechanism and deployment scope are verified
+  by CFG-1 (R7, `extendModules` unverified). If extension fails, an
+  anchor/overlay alternative must be designed—not the surface dropped.
 - Core stays complete and self-hosted with no tenant, billing or SaaS logic
   (ADR-069).
 
@@ -304,6 +309,54 @@ SystemRef {
   base_view: Handle,            // handle for paired base evaluation
 }
 ```
+
+### 5.2 Completeness contract: everything Nix offers
+
+"Complete" means **capability parity, not form parity**:
+
+1. **Nothing Nix can express is taken away.** Any hand-written Nix (module
+   system, language, packages, outputs, custom frameworks) stays valid, is
+   checked/explained by nod, and continues to build with plain Nix. New logic
+   always has a path: base Nix, pinned building block, or verified patch
+   proposal.
+2. **Every configuration decision has a path.** Where evaluated metadata
+   provides structured option types, intent is the typed path; where it does
+   not, symbolic references/`ValuePath` rules apply; where typed data cannot
+   express the decision, a block parameterises the logic; where even that is
+   impossible, a verified patch changes it. A request that cannot be proven
+   gets an honest refusal, never a silent gap.
+3. **No hidden holes.** Every Nix capability area below has a named surface,
+   path and verification state. A surface that is not yet proven is marked
+   unproven/read-only in docs and UI until the CFG-1 spike or later slice
+   proves it; dropping a committed area requires an explicit maintainer
+   decision and breaks the completeness claim.
+4. **The typed/intent layer is not a replacement for the Nix language.** A
+   form cannot express every Nix function, derivation or computation.
+   Complete means the system can *do* and *check* everything Nix can do, with
+   typed intents/blocks where they fit and code where they do not—never
+   "every Nix expression becomes a form without writing code".
+
+| Nix capability area | Examples | Path in this design | Verification / limit |
+|---|---|---|---|
+| Module system core | options/types/submodules, `mkIf`/`mkMerge`/`mkOrder`/`mkOverride`/`mkDefault`, `imports`, `disabledModules`, `extendModules`, custom modules/options, assertions, warnings | Hand Nix/blocks always evaluate and are checked; intents add definitions at fixed priorities; structured option values use intent; non-representable values use symbolic/block/patch | Loader/check covers any change; R2 zero false proofs; F6 static dispatch rule |
+| Nix language and arbitrary logic | functions, `let`, laziness, `builtins`, operators, new derivations, custom builders, `specialArgs`, `_module.args`, module functions | Code path (base Nix, pinned block, verified patch); `explain`/`check` for any change; never embedded in intent JSON | Proof/policy/approval for patches; no code in intents (`fromJSON`) |
+| NixOS system and services | boot/hardware/disks, users/groups/SSH, networking/firewall, systemd units/timers, containers/VMs, specialisations, `system.build`, services, freeform settings | Evaluated option descriptors → intent where structured; freeform/`ValuePath` symbolic/block; destructive/privileged flagged | Structured type metadata R6; definition+value proof; R2 cases |
+| Home Manager | standalone `homeConfigurations`, NixOS module mount, shared modules, dotfiles/packages/services | Surface adapter + mounts; intent on HM option paths; standalone `extendModules` verified (F8); nested mount verified by R7 | Mount contract; per-instance origins R6 |
+| nix-darwin | `darwinConfigurations`, system options, macOS hosts | Committed surface via adapter; `extendModules`/anchor/overlay alternative | Unverified until R7; explain/check only if evaluable before proof |
+| Flakes, inputs and lock | `inputs` (flake/path/follows/submodules), `flake.lock`, `nixConfig`, flake check; pin/follow/update | Separate narrow input surface: proven literal edit + lock update or sub-flake; input changes use existing ADR-014 path | R7 on Lix and CppNix; never claimed before proof; no anchor can add inputs |
+| Flake outputs | `packages`, `apps`, `checks`, `formatter`, `templates`, `nixosModules`/`darwinModules`/HM modules, `overlays`, devShells, images, tests | Option-based outputs use options/intents; block outputs (devshell/image/test/template); non-option outputs use hand Nix/block/patch; `check` covers any output change | Blocks declare options as interface; output changes proven; R7 checks outputs |
+| Overlays, packages, unfree, cache settings | `overlays`, package override/patch, `nixpkgs.config`, `allowUnfree`, `nix.settings`, substituters, trusted users, GC, `nix.registry`, experimental features | System/option surfaces where declared (intent with trust/policy flags); package/overlay logic via blocks/patches; trust warnings mandatory | Policy v2 on resolved paths; unfree read from repo config; R6 metadata |
+| Development environments | `mkShell`, flake-utils/numtide devshell/devenv-style shells, remote environments | Option-based shells via intent; plain `mkShell`/tooling via block that declares its options; remote environments later (AUG-3) surface | Block conformance; devshell block R7 |
+| Tests, images, containers, VMs and other buildables | `nixosTests`, ISO/raw/qcow2 images, OCI containers, VM configs, specialisations | Option/parameter intent, blocks, device profiles; existing `nod iso`/VM pipeline; destructive image/storage flags | U1/U2 acceptance; VM tests; format handling M1.1 |
+| Non-flake and legacy configurations | `default.nix`, `configuration.nix` imported directly, `shell.nix`, legacy expressions | Surface adapter/project expression discovers systems and anchor via imports; overlay repo fallback; check/explain on any evaluated system | Committed surface; anchor/eval verified by R7; refusal only if genuinely unevaluable |
+| Nix evaluation features | pure/impure, IFD, fetchers, unfree, CppNix/Lix, structured attrs, lazy trees, content-addressed/dynamic derivations, external builders | `EvalEnvironment` records features/settings; code/eval features stay available; honest `unprovable`/`not_evaluated` where cannot prove; AUG-8 fixture matrix | R2/R6; never silent pass on impure/unevaluable; feature gating |
+| Secrets and external integrations | secret backends, service declarations, DNS/login integrations | Symbolic secret reference only; integrations existing ADR-088/089 path | Secret never in eval/store/log; policy on release |
+| Nix CLI/build workflows | `nix build/run/shell/develop/flake check` usage | Definitions covered by surfaces; nod build/rollout/plan uses existing Nix paths; `check` proves any change | No reimplementation of Nix CLI; plain Nix still works without nod |
+
+Completeness is **not** a promise that every Nix construct is a typed form;
+it is a promise that no Nix capability is lost, every declaration/change can
+be evaluated, explained and proven, and every gap is named and closed by a
+surface, block or patch path.
 
 ## 6. Domain model and ports
 
@@ -874,6 +927,8 @@ documentation, not marketing claims.
 | U2.9 | Config vs system vs data rollback; checkpoints/DR | `retract`/undo re-proves config; generation rollback separate; checkpoints as attachment/hook |
 | U2.10 | Adopt existing values; export/freeze and exit | Claim + optional proven release patch; freeze yields standalone Nix; drvPath equality or attributed source coupling; plain build works |
 | U2.11 | Hand-written Nix continues | Base files untouched; plain `nix build` includes intents via anchor/loader; hand edit + intent conflict/shadow behavior per section 7.6 |
+| U2.12 | Non-flake/legacy configuration | Adapter/project expression discovers systems; anchor via imports or overlay repo; check/explain/prove work; honest refusal only if unevaluable (R7) |
+| U2.13 | Arbitrary Nix language, packages, functions, outputs | Code path via base Nix, pinned block or verified patch; check/explain/prove/policy/approval; hand Nix remains full language; flake outputs covered as in 5.2 |
 
 ### U3 — Governed team, SaaS, enterprise
 
@@ -969,8 +1024,12 @@ normative for specs, tests and UI copy.
 
 | Situation | Rule |
 |---|---|
-| Flake vs non-flake | Evaluable flakes first; non-flake stubborn case refused with reason |
+| Flake vs non-flake | Flakes first surface; non-flake/legacy configs use adapter or project expression, anchor via imports or overlay repo; committed surface verified by R7; refuse only if genuinely unevaluable |
 | Pure/impure, IFD, fetchers, unfree | `EvalEnvironment` records settings; impure → `unprovable`/non-deterministic evidence; IFD gated with builder; unfree from repo config |
+| `specialArgs`, `_module.args`, custom module functions | Code path in base/blocks/patches; `check`/`explain` evaluate normally; typed intent only where option descriptors exist; never guess semantics |
+| Flake outputs without options (`packages`, `apps`, `checks`, `formatter`, `templates`) | Blocks with option interface or hand Nix/patch; `check` covers output changes; no fake form |
+| `nixConfig` in flake, `nix.settings`, registry, GC, trusted users | System/option surface or dedicated config adapter; trust warning and policy; never silently weaken trust settings |
+| Structured attrs, lazy trees, CA/dynamic derivations, external builders | Evaluation/build features stay available; `EvalEnvironment` records enabled features; AUG-8 compatibility matrix; honest `unprovable` where proof cannot cover |
 | Existing evaluation errors | Show existing problem first; never write/edit |
 | Warnings | Collected, attributed, shown; not hidden |
 | Huge option tree (memory/time) | On-demand subtree queries; R6 threshold (8 GB RSS → subtree only); background full eval |
@@ -1138,7 +1197,7 @@ D5 for one real repository without touching `nod` or `nixfiles`.
 | **R4** | Paired-evaluation cost | Warm/cold time and RSS for levels 1–3(I2) per scope (1, 5, all systems); I3 and level 4 per system versus `nod plan` | **Kill gate before implementation.** Interactive budget: p95 ≤ 10 s warm for ≤5 systems, ≤2 GB RSS. Over 30 s → interactive model changes. |
 | R5 | Loader vs generated Nix | Implement both for 5 cases; compare review readability, `_file` attribution, byte stability, injection surface | Change D1 only if loader cannot express a case generated Nix can |
 | R6 | Metadata coverage | Per repository: share of option paths with structured types; freeform share; `valueMeta` availability; full-tree extraction time and RSS | Full tree over 8 GB RSS → on-demand subtree queries only |
-| R7 | Inputs, HM, darwin, devshells | Add-input via literal edit vs sub-flake (Lix **and** CppNix); HM nested mount; darwin `extendModules`; devshell block | Per surface: works, or recorded as out of scope with reason |
+| R7 | Inputs, HM, darwin, devshells, non-flake, flake outputs | Add-input via literal edit vs sub-flake (Lix **and** CppNix); HM nested mount; darwin `extendModules`/anchor/overlay; devshell block; non-flake adapter/project expression; outputs (`packages`/`apps`/`checks`/`formatter`/`templates`) via blocks/options | Per committed surface: works, or an alternative extension/adapter is designed; dropping a committed surface requires explicit maintainer decision and breaks the completeness claim |
 | R8 | Shadowing detection | Hand edit under a nod override; verify `check` flags it from paired evaluation | Must flag 100 % of constructed cases |
 | R9 | Own-option preference | nixfiles PostgreSQL: diff upstream values between base and candidate to derive "brings" | Backup and monitoring appear as brought effects |
 

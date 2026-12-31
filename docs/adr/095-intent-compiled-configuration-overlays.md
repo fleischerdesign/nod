@@ -142,13 +142,31 @@ typed `query(system, Query) → Observation`, capabilities
 
 Surfaces: NixOS (`extendModules` verified, F1); Home Manager standalone
 (`extendModules` verified, F8) and nested HM as a mount inside the host
-surface; nix-darwin unverified pending spike R7 (only explain/check if
-evaluable until proven); flake inputs use a separate narrow surface (literal
+surface; nix-darwin is a committed surface whose `extendModules`/anchor/overlay
+mechanism is verified by R7 (only explain/check if evaluable until proven);
+non-flake/legacy configurations are a committed surface through an adapter or
+project expression (R7); flake inputs use a separate narrow surface (literal
 edit plus lock, or sub-flake; R7 decides) because no anchor can add inputs;
-devshells/images/tests/packages only where an option system exists, otherwise
-blocks with their own option interface; generated/framework flakes fall back to
-overlay-repo mode; hidden systems via project expression; custom frameworks via
-adapter only. No framework or option names in core.
+flake outputs (packages/apps/checks/formatter/templates) and devshells, images,
+tests and containers use option surfaces where they exist, otherwise blocks
+with their own option interface and hand Nix/patches; generated/framework
+flakes fall back to overlay-repo mode; hidden systems via project expression;
+custom frameworks via adapter only. No framework or option names in core.
+
+**Completeness guarantee.** "Complete" means capability parity, not form
+parity: nothing Nix can express is taken away (hand-written base, blocks,
+verified patches; everything evaluable is checkable and explainable), every
+configuration decision has a typed intent, symbolic/block or patch path, and
+no capability area is silently omitted. A surface that is not yet proven is
+labelled unproven/read-only; dropping a committed surface requires an explicit
+maintainer decision and breaks the completeness claim. Arbitrary Nix
+functions/derivations/computations remain code; the typed intent layer does
+not promise that every Nix expression becomes a form. The per-area matrix
+(module system, Nix language, NixOS, Home Manager, nix-darwin, flakes/inputs/
+outputs, overlays/packages/cache settings, devshells, tests/images/containers/
+VMs, non-flake configs, evaluation features, secrets/integrations, Nix CLI
+workflows) is normative in the
+[specification §5.2](../spec/nix-configuration-layer.spec.md#52-completeness-contract-everything-nix-offers).
 
 ### 4. Operations follow Nix semantics; fixed priority ladder (D3)
 
@@ -318,9 +336,12 @@ failures, no averages. Kill gates before any implementation:
 | **R4** | Paired-evaluation cost | **Kill gate.** Interactive budget p95 ≤ 10 s warm for ≤5 systems, ≤2 GB RSS; over 30 s → interactive model changes. |
 
 R5–R9 shape the spec afterwards: loader vs generated Nix (5 cases), metadata
-coverage/time/RSS (8 GB RSS → on-demand subtree queries only), inputs/HM/
-darwin/devshells per surface, shadowing detection 100 % of constructed cases,
-PostgreSQL own-option preference deriving "brings" (backup/monitoring).
+coverage/time/RSS (8 GB RSS → on-demand subtree queries only), committed
+surfaces per R7 (inputs, HM mounts, nix-darwin, devshells, non-flake configs,
+flake outputs — works, or an alternative extension/adapter is designed;
+dropping a committed surface requires explicit maintainer decision), shadowing
+detection 100 % of constructed cases, PostgreSQL own-option preference deriving
+"brings" (backup/monitoring).
 All thresholds are proposals for maintainers. First reversible experiment:
 R1 + R3 on `nixfiles` in a scratch copy, ~60 lines loader/anchor, one empty
 intent, marker and `drvPath` comparison for the five hosts.
