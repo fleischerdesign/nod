@@ -5,7 +5,7 @@
 > specifications remain authoritative for decisions and contracts).
 > **Date:** 2026-12-31
 > **Deciders / maintainers:** maintainers
-> **State:** `develop` at `ef2a0d2` (v7.2.1) plus current release/operations context.
+> **State:** `develop` at `cad7f8b` (v7.2.1 plus local CFG/M1.1 commits) plus current release/operations context.
 > **Related:** [product plan](product-plan.md),
 > [user journeys](user-journeys.md),
 > [business plan](business-plan.md),
@@ -93,7 +93,7 @@ section's notes; it is never implied to be implemented.
 
 | Area | Current state |
 |---|---|
-| Now / in flight | `REL-1` done (`307f514` + re-review SHIP); `REL-2`/`REL-3` in progress (7.2.1 release/rollout); `DOC-1` done/recent |
+| Now / in flight | `REL-1` done (`307f514` + re-review SHIP); `REL-2` done/recent (v7.2.1 released `ef2a0d2`); `REL-3` in progress (epoch 40 `ed993e4c`: 4/5 hosts verified, `hom-wrk-01` offline/pending; post-rollout docs update pending); `DOC-1` done/recent |
 | Decision blockers | `DEC-1`–`DEC-4`, `DEC-6`; `DEC-5` resolved by CFG-0 (2026-12-31) |
 | Next sequence | `M1.1` done/recent (unreleased local commit); `M1.2`/`M1.3` blocked on `DEC-1`/`DEC-2` |
 | Committed sequence | `M2` → `M3` → `M4` → `M5` (all `Later`; gated by decisions and earlier milestones) |
@@ -105,8 +105,8 @@ section's notes; it is never implied to be implemented.
 | ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
 |---|---|---|---|---|---|---|
 | `REL-1` | `Done/recent` | Correct the 7.2.1 Iroh transport change after the independent review verdict DON'T SHIP; keep the accepted pull-permit range-ticket test | Independent review findings | Re-review verdict SHIP on `307f514`; targeted tests repeated; full standard gate passes at the release commit | Commits `62b1621`, `dba17b8`, `307f514`; review handoff; [ADR-093](../adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md) | core nod |
-| `REL-2` | `In progress` | Release `nod` 7.2.1 with corrected transport work, accepted test, and local ADR-095 documentation commit `1050551` | `REL-1`, release documentation updates (`DOC-1`) | Version bump, CHANGELOG, honest doc updates, gate at exact release commit, fast-forward push, annotated tag `v7.2.1`, GitHub release, `gh release view` verified | [CHANGELOG](../../CHANGELOG.md); [verification matrix](../verification-matrix.md); [product plan](product-plan.md) | core nod |
-| `REL-3` | `In progress` | Pin nixfiles to `v7.2.1`, gate it and complete the rollout across all five hosts | `REL-2` | nixfiles gate passes; rollout state completed; all per-host and integration checks pass and are recorded | nixfiles repository; [ADR-093](../adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md) | nixfiles |
+| `REL-2` | `Done/recent` | Release `nod` 7.2.1 with corrected transport work, accepted test, and local ADR-095 documentation commit `1050551` | `REL-1`, release documentation updates (`DOC-1`) | Released `ef2a0d2` with standard gate (1855 passed/0 failed/14 ignored), schema 2/2, `nod 7.2.1`, module-eval and all 15 flake checks sequentially; tag `v7.2.1` and GitHub release verified | [CHANGELOG](../../CHANGELOG.md); [verification matrix](../verification-matrix.md); [product plan](product-plan.md) | core nod |
+| `REL-3` | `In progress` | Pin nixfiles to `v7.2.1`, gate it and complete the rollout across all five hosts | `REL-2` | nixfiles gate passed at pin `ed993e4c` (29 checks); rollout epoch 40 completed; 4/5 hosts verified (`cld-edge-01`, `cld-ops-01`, `hom-srv-01`, `mob-nb-01`) on `nod 7.2.1` with daemon active/0 failed/range/firewall; `hom-wrk-01` offline (`unreachable`/pending, 30-min watcher expired); post-rollout docs update pending | nixfiles repository; [ADR-093](../adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md) | nixfiles |
 | `DOC-1` | `Done/recent` | Bring documentation in line with ADR-094/095 and the living roadmap; verify older Proposed ADR disposition | None; partly supports `REL-2` | Links resolve; overview ADR list and README configuration-layer entry repaired; spec body rewritten in CFG-0; roadmap linked from product plan/roadmap/overview/README; ADRs 029/030/031 disposition recorded | [overview](overview.md); [README](../../README.md); [nix-configuration-layer spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md); [ADR-095](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
 
 ### REL-1 — 7.2.1 transport correction
