@@ -268,4 +268,87 @@ assert_field "$out" decision refuse "other image non-empty"
 assert_field "$out" reason target-not-empty "other image reason"
 assert_field "$out" targetState non-empty "other image state"
 
+# Enrollment seed token validation (pure --validate-seed mode).
+seed_pin="ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c"
+other_pin="8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+seed_now=1700000000
+
+mk_seed() {
+  local out="$1"
+  local schema="$2"
+  local kind="$3"
+  local pin="$4"
+  local issued="$5"
+  local expires="$6"
+  local extra="${7:-}"
+  jq -n \
+    --argjson schema "$schema" \
+    --arg kind "$kind" \
+    --arg pin "$pin" \
+    --arg issued "$issued" \
+    --arg expires "$expires" \
+    --argjson extra "$extra" \
+    '{
+      schema_version: $schema,
+      token_id: "0123456789abcdef0123456789abcdef",
+      kind: $kind,
+      tenant: "acme",
+      trust_domain: "default",
+      coordinator_node_id: $pin,
+      issued_by: "user:operator",
+      issued_at: $issued,
+      expires_at: $expires,
+      max_uses: 2,
+      nonce: ("11" * 32),
+      signature: ("22" * 64)
+    } + $extra' > "$out"
+}
+
+seed_valid="$WORK/seed-valid.json"
+mk_seed "$seed_valid" 1 "batch" "$seed_pin" "2023-11-14T21:13:20Z" "2023-11-14T23:13:20Z" '{}'
+seed_out=$("$NOD_INSTALL" --validate-seed "$seed_valid" --enrollment-pin "$seed_pin" --now "$seed_now")
+[ "$seed_out" = "seed-valid" ] || { echo "FAIL seed valid: $seed_out" >&2; exit 1; }
+
+check_seed_invalid() {
+  local label="$1"
+  local file="$2"
+  local pin="$3"
+  set +e
+  local output
+  output=$("$NOD_INSTALL" --validate-seed "$file" --enrollment-pin "$pin" --now "$seed_now" 2>&1)
+  local rc=$?
+  set -e
+  if [ "$rc" -eq 0 ] || [ "$output" != "seed-invalid" ]; then
+    echo "FAIL seed invalid (${label}): rc=${rc} output=${output}" >&2
+    exit 1
+  fi
+}
+
+mk_seed "$WORK/seed-schema2.json" 2 "batch" "$seed_pin" "2023-11-14T21:13:20Z" "2023-11-14T23:13:20Z" '{}'
+check_seed_invalid "schema" "$WORK/seed-schema2.json" "$seed_pin"
+mk_seed "$WORK/seed-single.json" 1 "single_device" "$seed_pin" "2023-11-14T21:13:20Z" "2023-11-14T23:13:20Z" '{}'
+check_seed_invalid "single-device" "$WORK/seed-single.json" "$seed_pin"
+mk_seed "$WORK/seed-pin.json" 1 "batch" "$other_pin" "2023-11-14T21:13:20Z" "2023-11-14T23:13:20Z" '{}'
+check_seed_invalid "pin" "$WORK/seed-pin.json" "$seed_pin"
+mk_seed "$WORK/seed-expired.json" 1 "batch" "$seed_pin" "2023-11-14T20:13:20Z" "2023-11-14T22:13:20Z" '{}'
+check_seed_invalid "expired" "$WORK/seed-expired.json" "$seed_pin"
+mk_seed "$WORK/seed-uses.json" 1 "batch" "$seed_pin" "2023-11-14T21:13:20Z" "2023-11-14T23:13:20Z" '{"max_uses": 0}'
+check_seed_invalid "max-uses" "$WORK/seed-uses.json" "$seed_pin"
+mk_seed "$WORK/seed-bound.json" 1 "batch" "$seed_pin" "2023-11-14T21:13:20Z" "2023-11-14T23:13:20Z" '{"host_binding": "bound-host"}'
+check_seed_invalid "host-binding" "$WORK/seed-bound.json" "$seed_pin"
+printf '{"token_id":"legacy","tenant":"acme","trust_domain":"default","coordinator_node_id":"%s","issued_at":"2023-11-14T21:13:20Z","expires_at":"2023-11-14T23:13:20Z","nonce":"%s","signature":"%s"}\n' \
+  "$seed_pin" "$(printf '11%.0s' $(seq 1 32))" "$(printf '22%.0s' $(seq 1 64))" > "$WORK/seed-legacy.json"
+check_seed_invalid "legacy" "$WORK/seed-legacy.json" "$seed_pin"
+printf 'not-json\n' > "$WORK/seed-bad.json"
+check_seed_invalid "bad-json" "$WORK/seed-bad.json" "$seed_pin"
+check_seed_invalid "missing" "$WORK/seed-missing.json" "$seed_pin"
+set +e
+output=$("$NOD_INSTALL" --validate-seed "$seed_valid" --now "$seed_now" 2>&1)
+rc=$?
+set -e
+if [ "$rc" -ne 2 ] || ! grep -q -- "--enrollment-pin" <<<"$output"; then
+  echo "FAIL seed no-pin: rc=${rc} output=${output}" >&2
+  exit 1
+fi
+
 echo "device-image-plan: all checks passed"

@@ -205,9 +205,16 @@ nix develop -c cargo test --release -p nod-infrastructure \
   - `nix build --no-link --print-out-paths .#checks.x86_64-linux.device-image-plan`
     passed with new seed-token validation cases (valid; schema v1, batch kind,
     matching pin, unexpired/date window, max_uses/binding constraints, JSON
-    parse and missing-file refusals). VM `vm-image-install` seeded P1 +
-    `vm-enrollment`/`vm-fleet`/`vm-daemon` reruns are recorded with the final
-    M2.2/M2.1 seed commit gate.
+    parse and missing-file refusals).
+  - Seeded `vm-image-install` (`nix build --impure --expr` with the cached
+    M2.2 `/nix/store/3d5xjq45dqni479rwypk8dykip9j8z5m-nod-7.2.1` product
+    binary and current `flake.nixosModules.default`) passed all P1/P2a/P2b/
+    P3/P4/P5 phases in 263.00 s: P1 used a raw medium with a dynamic
+    schema-v1 batch seed at `/nod-seed/enrollment.token` on its ESP; P2a
+    asserted `/var/lib/nod/private/enrollment.token` mode 0600 `nod:nod`,
+    `/var/lib/nod/private` 0700, `/var/lib/nod` 0750, installed token id
+    equals the seed id and `nod-daemon.service` active on first boot, with
+    existing P2a/P2b/P3/P4/P5 checks unchanged.
 - **CFG-2 read-only config check/explain (2026-12-31, local `develop`, run on
   `mob-nb-01`)**:
   - `nix develop --command cargo fmt --all -- --check` passed.

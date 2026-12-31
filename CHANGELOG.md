@@ -54,7 +54,8 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   service repository; profile assignment/resolution is M2.3; hardware
   attestation and qcow2 seed delivery remain out of scope. The installer
   accepts an operator-delivered seed token at `/nod-seed/enrollment.token` on
-  the medium ESP (`schema_version = 1`, `kind = batch`, coordinator pin equal
+  the medium ESP (using an existing ESP mount such as `/boot` or a temporary
+  read-only mount; `schema_version = 1`, `kind = batch`, coordinator pin equal
   to the image enrollment pin, unexpired, else `seed-invalid` before writes),
   keeps the medium seed, and copies it after guard verification and before the
   installed marker rename to `/var/lib/nod/private/enrollment.token` (0600

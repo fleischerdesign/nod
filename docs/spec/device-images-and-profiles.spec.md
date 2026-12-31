@@ -3,7 +3,8 @@
 > **Status:** Proposed — planning only for the device-profile phases; phase 3a
 > (self-installing device image, M2.1) is implemented according to
 > [ADR-096](../adr/096-self-installing-device-image.md). Phase 3b (remote
-> enrollment) remains M2.2 and the profile phases remain proposed.
+> enrollment and installer seed delivery) is implemented in M2.2; the profile
+> phases remain proposed.
 > **Date:** 2026-12-31
 > **Related:** [product plan](../architecture/product-plan.md),
 > [roadmap](../architecture/roadmap.md),
@@ -65,7 +66,8 @@ produces an ordinary `nixosConfiguration`; there is no second deployment path.
 - Layout v1 has no Disko, no ISO replacement, no automatic rollback/recovery
   in the installer and no bit-for-bit reproducibility claim.
 - No private keys, SSH host keys, machine-id or reusable enrollment tokens in
-  a distributed image. M2.2 (phase 3b) owns seed tokens and remote enrollment.
+  a distributed image. M2.2 (phase 3b) implements seed tokens on the installer
+  medium and remote enrollment.
 
 ## Design
 
@@ -257,8 +259,11 @@ machine-id or reusable enrollment token. First boot creates the node key at
 `nod.node.identity.keyPath` (default `/var/lib/nod/private/node.key`, mode
 0600, owner `nod`) and `installed.json` records `installedAt`. The self-hosted
 local build is ADR-091's "insert keys locally" path. M2.1 does not claim
-enrollment: M2.2 (phase 3b) owns seed tokens at `/nod-seed/enrollment.token`,
-display codes and remote enrollment.
+enrollment: M2.2 (phase 3b) implements installer seed delivery at
+`/nod-seed/enrollment.token` (medium ESP), display codes and remote enrollment.
+The installer copies a valid seed to `<target>/var/lib/nod/private/enrollment.token`
+(mode 0600, owner `nod`) after the guard-path check and before the installed
+marker rename; the medium keeps its seed for further devices.
 
 ### CLI and configuration mirror
 
@@ -279,15 +284,32 @@ with serde defaults; unknown fields and invalid enum values are rejected.
   files, not a reproducibility promise across rebuilds.
 - No installer rollback/recovery; a partially written target requires a retry
   or manual wipe. Automatic selection requires exactly one eligible disk.
-- No private keys/tokens in the image; no remote enrollment until M2.2.
+- No private keys/tokens baked into the image; seed tokens are delivered on
+  the installer medium ESP by the operator, never built into the image.
 
-### Phase 3b — Enrollment and first-boot UX (M2.2, not implemented)
+### Phase 3b — Enrollment seed and first-boot UX (M2.2 implemented)
 
-Phase 3b adds the seed token at `/nod-seed/enrollment.token` (batch token
-only in a distributed image), display code and coordinator enrollment per
+The installer reads an optional seed token from the installer medium ESP at
+`/nod-seed/enrollment.token` (resolved from the medium disk via `lsblk`; an
+existing ESP mount such as systemd's `/boot` auto-mount is read directly,
+otherwise the ESP is mounted read-only temporarily and unmounted during
+cleanup), validates schema version 1, `kind = "batch"`, the image's enrollment pin
+(`enrollmentPin` in install.json from the configured coordinator pin) and
+non-expiry (seconds/JSON field bounds; invalid seeds refuse `seed-invalid`
+before any disk write), and keeps the medium seed for further devices. After
+`nixos-install`, guard-path verification and before the installed marker
+rename, it copies a valid seed to
+`/mnt/var/lib/nod/private/enrollment.token` with mode `0600` and owner
+`nod:nod` (creating `0750`/`0700` state/private directories for the target
+`nod` user), leaving no token in `/nix/store` or the image root filesystem.
+qcow2 seed-token delivery is not supported (seed semantics apply to the
+raw/medium path). Display codes, coordinator enrollment, pending/status/console
+output and retry behavior follow
 [ADR-092](../adr/092-remote-device-enrollment.md) and
-[remote-enrollment.spec.md](remote-enrollment.spec.md). Phase 3a installs an
-image that boots without claiming enrollment.
+[remote-enrollment.spec.md](remote-enrollment.spec.md). The `nod-image-install`
+script also exposes a pure `--validate-seed FILE --enrollment-pin PIN
+[--now EPOCH]` check used by `device-image-plan` tests; `node.install.json`
+carries `enrollmentPin`.
 
 ## Delivery phases and proof strategy
 
@@ -295,11 +317,14 @@ image that boots without claiming enrollment.
    typed error; unit tests.
 2. **Profile:** container module and health mapping; VM test with a working and
    a broken image, including automatic rollback.
-3. **Self-installing image (M2.1, phase 3a done; M2.2, phase 3b proposed):**
+3. **Self-installing image (M2.1, phase 3a done; M2.2, phase 3b seed done):**
    phase 3a provides the layout-v1 module/installer, pure plan check, module
    evaluation checks and `tests/nixos/vm-image-install.nix` (raw/qcow2 medium,
    blank target, installed-same, non-empty refusal, ambiguous target, image
-   scan). Phase 3b adds the VM test from blank disk to enrolled node.
+   scan). Phase 3b implements installer seed validation/copy (seeded P1
+   medium in `vm-image-install`, pure seed checks in `device-image-plan`) and
+   the remote enrollment flow in `vm-enrollment`; the full profile/UI demo
+   follows in M2.3/M3.
 4. **Hardware:** the full demo on the reference device.
 
 ## Trust, security, policy, approvals and audit

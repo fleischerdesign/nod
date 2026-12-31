@@ -120,7 +120,8 @@ for empty/partial-same (or non-empty with allow). Layout v1 is GPT/EFI
 Only public trust material is in the image; first boot creates
 `/var/lib/nod/private/node.key`. Phase 3b/M2.2 implements installer seed
 delivery: an optional `/nod-seed/enrollment.token` on the installer medium ESP
-(schema v1 batch, matching image enrollment pin, unexpired; else
+(read via an existing ESP mount such as `/boot` or a temporary read-only
+mount; schema v1 batch, matching image enrollment pin, unexpired; else
 `seed-invalid` before writes) is copied after guard verification and before
 the installed marker rename to `/var/lib/nod/private/enrollment.token` (0600
 owner `nod`), keeping the medium seed; qcow2 seed delivery is unsupported.

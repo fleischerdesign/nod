@@ -45,6 +45,12 @@ let
     minDiskSizeMiB = cfg.install.minDiskSizeMiB;
   };
 
+  enrollmentPin =
+    if node.enrollment.coordinatorNodeId != null then
+      node.enrollment.coordinatorNodeId
+    else
+      node.enrollment.trustAnchor;
+
   # Public trust material recorded in the manifest (never private keys or
   # tokens). ADR-091 authorization keys are not part of layout v1.
   trust = {
@@ -122,6 +128,7 @@ let
       --argjson layout ${lib.escapeShellArg (builtins.toJSON layoutSettings)} \
       --argjson install ${lib.escapeShellArg (builtins.toJSON installSettings)} \
       --argjson guardPaths ${lib.escapeShellArg (builtins.toJSON guardPaths)} \
+      --argjson enrollmentPin ${lib.escapeShellArg (builtins.toJSON enrollmentPin)} \
       --argjson minDiskSizeMiB "$min_mib" \
       '{
         schema: $schema,
@@ -132,7 +139,8 @@ let
         hostName: $hostName,
         layout: $layout,
         install: ($install + {minDiskSizeMiB: $minDiskSizeMiB}),
-        guardPaths: $guardPaths
+        guardPaths: $guardPaths,
+        enrollmentPin: $enrollmentPin
       }' > $out
   '';
 

@@ -77,12 +77,27 @@ let
         };
         nod.node = {
           identity.keyPath = "/var/lib/nod/private/node.key";
-          trust.trustAnchors = [
-            "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1"
-          ];
+          trust = {
+            tenant = "acme";
+            trustDomain = "default";
+            trustAnchors = [
+              "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1"
+            ];
+          };
           enrollment = {
+            tokenFile = "/var/lib/nod/private/enrollment.token";
             coordinatorNodeId = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c";
             trustAnchor = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c";
+            coordinatorAddresses = [ "nod-iroh:v1:image-seed-test" ];
+            remote = true;
+            displayLabel = "Image Device";
+          };
+          transport.iroh = {
+            enabled = true;
+            bindAddr = "127.0.0.1";
+            ipv4 = true;
+            ipv6 = false;
+            port = 0;
           };
           coordinator = {
             enabled = true;
@@ -152,6 +167,8 @@ in
     dd = "${pkgs.coreutils}/bin/dd"
     sha256sum = "${pkgs.coreutils}/bin/sha256sum"
     debugfs = "${pkgs.e2fsprogs}/bin/debugfs"
+    mmd = "${pkgs.mtools}/bin/mmd"
+    mcopy = "${pkgs.mtools}/bin/mcopy"
     ovmf_firmware = "${pkgs.OVMF.firmware}"
     ovmf_variables = "${pkgs.OVMF.variables}"
 
@@ -334,13 +351,55 @@ in
     print("scanning image and manifests")
     raw_manifest = scan_image()
 
-    # P1: raw installer medium + blank 4 GiB target.
-    print("P1: install raw image to blank target")
+    # P1: seeded raw installer medium + blank 4 GiB target.
+    print("P1: install seeded raw image to blank target")
     target1 = make_raw(os.path.join(work, "target1.raw"))
-    medium1 = make_overlay(os.path.join(raw_dir, "nod-device.img"), "raw", "medium-p1.qcow2")
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    seed_token = {
+        "schema_version": 1,
+        "token_id": "0123456789abcdef0123456789abcdef",
+        "kind": "batch",
+        "tenant": "acme",
+        "trust_domain": "default",
+        "coordinator_node_id": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+        "issued_by": "user:test",
+        "issued_at": (now_utc - dt.timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "expires_at": (now_utc + dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "max_uses": 2,
+        "host_binding": None,
+        "replaces_node_id": None,
+        "nonce": "11" * 32,
+        "signature": "22" * 64,
+    }
+    seed_file = os.path.join(work, "enrollment.token")
+    with open(seed_file, "w") as f:
+        json.dump(seed_token, f)
+    medium1 = os.path.join(work, "medium-p1-seeded.raw")
+    run_host([
+        qemu_img, "convert", "-f", "raw", "-O", "raw",
+        os.path.join(raw_dir, "nod-device.img"), medium1,
+    ])
+    esp_info = run_host([sgdisk, "-i", "1", medium1]).stdout
+    esp_first_match = re.search(r"First sector:\s+(\d+)", esp_info)
+    esp_last_match = re.search(r"Last sector:\s+(\d+)", esp_info)
+    assert esp_first_match is not None and esp_last_match is not None, esp_info
+    esp_first = int(esp_first_match.group(1))
+    esp_last = int(esp_last_match.group(1))
+    esp_file = os.path.join(work, "medium-p1-esp.vfat")
+    run_host([
+        dd, f"if={medium1}", f"of={esp_file}", "bs=512",
+        f"skip={esp_first}", f"count={esp_last - esp_first + 1}",
+        "conv=sparse", "status=none",
+    ])
+    run_host([mmd, "-i", esp_file, "::/nod-seed"])
+    run_host([mcopy, "-i", esp_file, seed_file, "::/nod-seed/enrollment.token"])
+    run_host([
+        dd, f"if={esp_file}", f"of={medium1}", "bs=512",
+        f"seek={esp_first}", "conv=notrunc", "status=none",
+    ])
     m = create_machine(
         start_command([
-            ("medium", medium1, "qcow2", False, "NODMEDIUM01"),
+            ("medium", medium1, "raw", False, "NODMEDIUM01"),
             ("target", target1, "raw", False, "NODTARGET01"),
         ]),
         name="p1",
@@ -390,6 +449,11 @@ in
     assert "installedAt" in installed, installed
 
     assert m.succeed("stat -c '%a %U' /var/lib/nod/private/node.key").strip() == "600 nod"
+    assert m.succeed("stat -c '%a %U:%G' /var/lib/nod/private/enrollment.token").strip() == "600 nod:nod"
+    assert m.succeed("stat -c '%a %U:%G' /var/lib/nod/private").strip() == "700 nod:nod"
+    assert m.succeed("stat -c '%a %U:%G' /var/lib/nod").strip() == "750 nod:nod"
+    installed_seed = json.loads(m.succeed("cat /var/lib/nod/private/enrollment.token"))
+    assert installed_seed["token_id"] == seed_token["token_id"], installed_seed
     node_mtime = int(m.succeed("stat -c %Y /var/lib/nod/private/node.key").strip())
     installed_epoch = int(
         m.succeed(f"date -u -d '{installed['installedAt']}' +%s").strip()

@@ -647,8 +647,9 @@ installer script reports
 `nod-install: result=<installed|already-installed|refused|failed> reason=<code> stage=<stage>`;
 installed-same never writes, busy refuses and non-empty disks require
 `overwrite = "allow"`. Optional installer seed delivery reads a schema-v1
-batch token at `/nod-seed/enrollment.token` on the installer medium ESP,
-validates schema/kind/pin/non-expiry (`seed-invalid` before writes; pin from
+batch token at `/nod-seed/enrollment.token` on the installer medium ESP (using
+an existing mount such as the installer's `/boot` ESP auto-mount, or a
+temporary read-only mount), validates schema/kind/pin/non-expiry (`seed-invalid` before writes; pin from
 the configured coordinator pin in `install.json`), and copies it after
 guard-path verification and before the installed marker rename to
 `<target>/var/lib/nod/private/enrollment.token` (0600, owner `nod`); the

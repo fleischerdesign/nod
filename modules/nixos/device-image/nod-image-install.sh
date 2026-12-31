@@ -14,10 +14,15 @@ CONFIG_FILE="${NOD_IMAGE_INSTALL_CONFIG:-/etc/nod-image/install.json}"
 LSBLK_FILE=""
 PROBE_JSON_FILE=""
 MEDIUM_OVERRIDE=""
+VALIDATE_SEED_FILE=""
+VALIDATE_SEED_PIN=""
+VALIDATE_SEED_NOW=""
 NOD_NIXOS_INSTALL="${NOD_NIXOS_INSTALL:-nixos-install}"
 WORK_DIR=""
 MOUNTED_ROOT=false
 MOUNTED_BOOT=false
+MEDIUM_ESP_MOUNT=""
+MEDIUM_SEED_ROOT=""
 CURRENT_STAGE="init"
 RESULT_REPORTED=false
 
@@ -34,6 +39,7 @@ unattended="false"
 overwrite="empty-only"
 after_install="reboot"
 min_disk_mib=""
+enrollment_pin=""
 guard_paths=()
 
 DISK_JSON=""
@@ -65,6 +71,9 @@ Options:
   --lsblk-json FILE     lsblk JSON input for --plan-only.
   --probe-json FILE     Optional read-only probe fixture for --plan-only.
   --medium PATH         Boot medium path for --plan-only.
+  --validate-seed FILE  Validate a seed token file without installing.
+  --enrollment-pin HEX  Image enrollment pin for --validate-seed.
+  --now EPOCH           Override the current time for --validate-seed.
   -h, --help            Show this help.
 EOF
 }
@@ -97,6 +106,68 @@ cleanup_mounts() {
     umount /mnt 2>/dev/null || true
     MOUNTED_ROOT=false
   fi
+  unmount_medium_seed
+}
+
+unmount_medium_seed() {
+  if [ -n "${MEDIUM_ESP_MOUNT:-}" ]; then
+    umount "$MEDIUM_ESP_MOUNT" 2>/dev/null || true
+    rmdir "$MEDIUM_ESP_MOUNT" 2>/dev/null || true
+    MEDIUM_ESP_MOUNT=""
+  fi
+  MEDIUM_SEED_ROOT=""
+}
+
+validate_seed_file() {
+  local file="$1"
+  local pin="$2"
+  local now_epoch="${3:-}"
+  if [ -z "$pin" ] || [ ! -f "$file" ] || [ -L "$file" ]; then
+    return 1
+  fi
+  local size
+  size=$(stat -c %s "$file" 2>/dev/null || true)
+  if [ -z "$size" ] || [ "$size" -le 0 ] || [ "$size" -gt 16384 ]; then
+    return 1
+  fi
+  if ! jq -e --arg pin "$pin" '
+    type == "object"
+    and .schema_version == 1
+    and .kind == "batch"
+    and (.coordinator_node_id | type == "string")
+    and .coordinator_node_id == $pin
+    and (.token_id | type == "string" and length >= 1 and length <= 256)
+    and (.tenant | type == "string" and length > 0)
+    and (.trust_domain | type == "string" and length > 0)
+    and (.issued_by | type == "string" and length >= 1 and length <= 256)
+    and (.max_uses | type == "number" and . >= 1 and . <= 1000 and floor == .)
+    and ((has("host_binding") | not) or .host_binding == null)
+    and ((has("replaces_node_id") | not) or .replaces_node_id == null)
+    and (.nonce | type == "string" and length == 64)
+    and (.signature | type == "string" and length == 128)
+    and (.issued_at | type == "string" and length > 0)
+    and (.expires_at | type == "string" and length > 0)
+  ' "$file" >/dev/null 2>&1; then
+    return 1
+  fi
+  local issued_at expires_at issued_epoch expires_epoch
+  issued_at=$(jq -r '.issued_at // empty' "$file" 2>/dev/null || true)
+  expires_at=$(jq -r '.expires_at // empty' "$file" 2>/dev/null || true)
+  if [ -z "$issued_at" ] || [ -z "$expires_at" ]; then
+    return 1
+  fi
+  issued_epoch=$(date -u -d "$issued_at" +%s 2>/dev/null || true)
+  expires_epoch=$(date -u -d "$expires_at" +%s 2>/dev/null || true)
+  if [ -z "$issued_epoch" ] || [ -z "$expires_epoch" ] || [ "$expires_epoch" -le "$issued_epoch" ]; then
+    return 1
+  fi
+  if [ -z "$now_epoch" ]; then
+    now_epoch=$(date -u +%s)
+  fi
+  if [ "$now_epoch" -ge "$expires_epoch" ]; then
+    return 1
+  fi
+  return 0
 }
 
 cleanup() {
@@ -231,6 +302,7 @@ load_config() {
   overwrite=$(jq -r '.install.overwrite // "empty-only"' "$CONFIG_FILE")
   after_install=$(jq -r '.install.afterInstall // "reboot"' "$CONFIG_FILE")
   min_disk_mib=$(jq -r '.install.minDiskSizeMiB // ""' "$CONFIG_FILE")
+  enrollment_pin=$(jq -r '.enrollmentPin // ""' "$CONFIG_FILE")
   mapfile -t guard_paths < <(jq -r '.guardPaths[]?' "$CONFIG_FILE")
 
   if [ -z "$image_id" ] || [ -z "$root_label" ] || [ -z "$esp_label" ] \
@@ -510,6 +582,100 @@ find_medium() {
     refuse "medium-unknown" "medium" "cannot determine the whole disk of ${root_source}"
   fi
   printf '/dev/%s\n' "$pkname"
+}
+
+medium_esp_partition() {
+  local listing
+  listing=$(lsblk -J -b -o name,path,type,fstype,label,partlabel "$medium" 2>/dev/null || true)
+  if [ -z "$listing" ]; then
+    return 1
+  fi
+  local path
+  path=$(jq -r '
+    def descendants: . , ((.children // [])[] | descendants);
+    [ .blockdevices[]
+      | objects
+      | descendants
+      | objects
+      | select(.type == "part")
+      | select(
+          ((.fstype // "") == "vfat")
+          or ((.fstype // "") == "fat")
+          or ((.label // "") == "ESP")
+          or ((.partlabel // "") == "ESP")
+          or ((.partlabel // "") == "nod-esp")
+        )
+      | (.path // ("/dev/" + (.name // "")))
+    ] | .[0] // empty
+  ' <<<"$listing")
+  if [ -z "$path" ]; then
+    return 1
+  fi
+  printf '%s\n' "$path"
+}
+
+prepare_seed_token() {
+  local esp
+  esp=$(medium_esp_partition || true)
+  if [ -z "$esp" ] || [ ! -b "$esp" ]; then
+    return 0
+  fi
+  local seed_root
+  local mounted_at
+  mounted_at=$(findmnt -rn -o TARGET --source "$esp" 2>/dev/null | head -n1 || true)
+  if [ -n "$mounted_at" ]; then
+    seed_root="$mounted_at"
+  else
+    local mount_point
+    mount_point=$(mktemp -d /run/nod-image-seed.XXXXXX)
+    if ! mount -o ro "$esp" "$mount_point" 2>/dev/null; then
+      rmdir "$mount_point" 2>/dev/null || true
+      return 0
+    fi
+    MEDIUM_ESP_MOUNT="$mount_point"
+    seed_root="$mount_point"
+  fi
+  local seed="$seed_root/nod-seed/enrollment.token"
+  if [ ! -e "$seed" ] && [ ! -L "$seed" ]; then
+    unmount_medium_seed
+    return 0
+  fi
+  if ! validate_seed_file "$seed" "$enrollment_pin" ""; then
+    refuse "seed-invalid" "$CURRENT_STAGE" "enrollment seed token on the installer medium is invalid"
+  fi
+  MEDIUM_SEED_ROOT="$seed_root"
+}
+
+target_nod_owner() {
+  local uid gid
+  uid=$(awk -F: '$1 == "nod" { print $3; exit }' /mnt/etc/passwd 2>/dev/null || true)
+  gid=$(awk -F: '$1 == "nod" { print $4; exit }' /mnt/etc/passwd 2>/dev/null || true)
+  if [ -z "$uid" ] || [ -z "$gid" ]; then
+    return 1
+  fi
+  printf '%s:%s\n' "$uid" "$gid"
+}
+
+install_seed_token() {
+  if [ -z "$MEDIUM_SEED_ROOT" ]; then
+    return 0
+  fi
+  local seed="$MEDIUM_SEED_ROOT/nod-seed/enrollment.token"
+  if ! validate_seed_file "$seed" "$enrollment_pin" ""; then
+    refuse "seed-invalid" "verify" "enrollment seed token on the installer medium is invalid"
+  fi
+  local owner uid gid
+  if ! owner=$(target_nod_owner); then
+    fail "verify-failed" "verify" "installed system has no nod service user for the enrollment seed"
+  fi
+  uid="${owner%%:*}"
+  gid="${owner##*:}"
+  install -d -m 0750 -o "$uid" -g "$gid" /mnt/var/lib/nod ||
+    fail "verify-failed" "verify" "cannot create the target nod state directory"
+  install -d -m 0700 -o "$uid" -g "$gid" /mnt/var/lib/nod/private ||
+    fail "verify-failed" "verify" "cannot create the target nod private directory"
+  install -m 0600 -o "$uid" -g "$gid" "$seed" /mnt/var/lib/nod/private/enrollment.token ||
+    fail "verify-failed" "verify" "cannot copy the enrollment seed token to the target"
 }
 
 target_candidates_json() {
@@ -804,6 +970,7 @@ real_install() {
 
   CURRENT_STAGE="verify"
   verify_installation "$payload"
+  install_seed_token
 
   local installed_at
   installed_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -830,6 +997,7 @@ real_install() {
   MOUNTED_BOOT=false
   umount /mnt
   MOUNTED_ROOT=false
+  unmount_medium_seed
   sync
 
   CURRENT_STAGE="finish"
@@ -864,6 +1032,18 @@ main() {
         MEDIUM_OVERRIDE="${2:?--medium requires a device}"
         shift 2
         ;;
+      --validate-seed)
+        VALIDATE_SEED_FILE="${2:?--validate-seed requires a path}"
+        shift 2
+        ;;
+      --enrollment-pin)
+        VALIDATE_SEED_PIN="${2:?--enrollment-pin requires a hex node id}"
+        shift 2
+        ;;
+      --now)
+        VALIDATE_SEED_NOW="${2:?--now requires an epoch second}"
+        shift 2
+        ;;
       -h|--help)
         usage
         exit 0
@@ -874,6 +1054,19 @@ main() {
         ;;
     esac
   done
+
+  if [ -n "$VALIDATE_SEED_FILE" ]; then
+    if [ -z "$VALIDATE_SEED_PIN" ]; then
+      printf 'nod-image-install: --validate-seed requires --enrollment-pin\n' >&2
+      exit 2
+    fi
+    if validate_seed_file "$VALIDATE_SEED_FILE" "$VALIDATE_SEED_PIN" "$VALIDATE_SEED_NOW"; then
+      printf 'seed-valid\n'
+      exit 0
+    fi
+    printf 'seed-invalid\n'
+    exit 1
+  fi
 
   load_config
 
@@ -894,6 +1087,7 @@ main() {
     medium=$(find_medium)
     udevadm settle || true
     lsblk_collect "$LSBLK_FILE"
+    prepare_seed_token
   fi
 
   CURRENT_STAGE="select"

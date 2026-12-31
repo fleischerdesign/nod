@@ -466,7 +466,7 @@ config/hint tests, schema snapshots unchanged, and `vm-image-install`
 (P1/P2a/P2b/P3/P4/P5; KVM). Limits: `x86_64-linux` UEFI layout v1 only, no
 Disko/ARM/SD/ISO replacement/rollback/recovery/bit-for-bit reproducibility
 claim; image carries public material only and first boot creates the node key;
-enrollment is M2.2 phase 3b. Proof record is in
+enrollment seed delivery and remote enrollment are M2.2. Proof record is in
 [verification matrix](../verification-matrix.md).
 
 `M2.2` resolution (2026-12-31, unreleased local commits on `develop`): the
