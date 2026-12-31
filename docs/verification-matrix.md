@@ -112,6 +112,43 @@ nix develop -c cargo test --release -p nod-infrastructure \
   The optional >8 GiB `vm-store-path-heavy` check is exposed under
   `legacyPackages.<system>.vm-store-path-heavy` and is not built by the
   default `nix flake check` gate.
+- **7.2.1 release gate and five-host rollout (2026-12-31, `mob-nb-01` / fleet)**:
+  - Release commit `ef2a0d233ab1ca19f4ea06b434327abe009fedcf` (`v7.2.1`, tag and
+    GitHub release verified). Standard gate at exact commit: fmt, clippy
+    `--all-targets -D warnings`, isolated workspace tests **1855 passed, 0
+    failed, 14 ignored** (76 suites), schema snapshots 2/2, `git diff
+    --check`, `nix build .#default` → `nod 7.2.1`, `module-eval`; all 15 flake
+    checks (`module-eval`, `providers`, 13 VM checks) passed sequentially
+    (~26m40s; `vm-fleet` passed twice including rebuild after the transport
+    fix).
+  - nixfiles `main` pin `ed993e4c456d386e2247de93cd9c56cf856eadb2` passed its
+    gate (fmt/deadnix/statix, 29 flake checks). Rollout epoch 41 completed at
+    `5b0c5761ec335fd8c4493f4724763ca118aaf9dd` (nixfiles advanced by an
+    unrelated OpenChamber change); share state version 3
+    `last_applied_rev == last_verified_rev == 5b0c5761…`, verified history
+    includes `ed993e4c` and `5b0c5761`.
+  - Live per-host checks all five hosts (`cld-edge-01`, `cld-ops-01`,
+    `hom-srv-01`, `hom-wrk-01`, `mob-nb-01`): `nod 7.2.1`, daemon `active`,
+    0 failed units, `standalone_port_range` `start = 4101`/`end = 4109`,
+    mesh-only UDP 4100–4109 nft rules (2 matches: IPv4+IPv6), daemon/port
+    4100 listener; `hom-wrk-01` came online and caught up automatically to
+    closure `skd1rxm…`.
+  - `nod sync status --all --drift --json` on `cld-ops-01`: rc 0, empty
+    stderr, `ok:true`, local/remote/applied/verified = `5b0c5761…`; all five
+    hosts `pending:false`, `drifted:false`, `unreachable:false`,
+    `health.verdict:healthy`, `current == target`.
+  - Daemon journal records `installed verified integration snapshot
+    revision=5b0c5761… integrations=2`; Authentik `cld-edge-01`
+    `authentik-provider-directory.service` `Result=success` and
+    `verified 31/31` (latest 2026-12-31 07:39:43 +01:00).
+  - Earlier live one-shot `nod build` on `cld-ops-01` (7.2.1 binary, at
+    `ed993e4c`) bound port 4101 while the daemon held 4100, with no
+    `AddressInUse`/ungraceful-drop stderr; the 5b0c5761 change is unrelated to
+    nod. `mob-nb-01` OpenChamber was restarted by the operator during the
+    session (PID/start changed from the old baseline, service active);
+    swapfile 32G active, directives 01+02 unchanged, Nix defaults unchanged.
+  - Residual: none for `REL-3`; earlier 30-minute watcher timeout is
+    superseded by the live five-host verification.
 - **M1.1 `nod iso --format` fix (2026-12-31, unreleased local `develop`
   commit, run on `mob-nb-01`)**:
   - `nix develop --offline -c cargo fmt --all -- --check` passed.
