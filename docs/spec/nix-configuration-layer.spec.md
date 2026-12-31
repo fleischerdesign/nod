@@ -605,14 +605,34 @@ Surface rules:
   until then darwin is out of scope for writes and only explain/check if
   evaluable. ADR-095 revision 1 §6's "no macOS" sentence is replaced by this
   explicit decision process.
-- **Flake inputs** — the `inputs` attribute is a literal in `flake.nix`; no
-  module anchor can add an input. Honest options: a narrow, proven in-place
-  edit of the `inputs` literal plus `nix flake lock` (ADR-094 shape, separate
-  input surface with its own proof), or a nod-owned whole sub-flake. Spike R7
-  decides; the surface is never advertised before it is proven.
+- **Flake inputs** — the `inputs` attribute is a literal in `flake.nix`; R7
+  confirmed no module anchor can add an input. For editable base repos the
+  narrow input surface is a **minimal literal edit of `inputs` plus
+  `nix flake lock`**, proven as a separate atomic change (1-line source diff,
+  reviewable lock node, identical lock on Lix and CppNix when inputs are git/
+  absolute path pins). Evaluation/check MUST use `--no-update-lock-file` (and
+  no auto-writing of the lock) from a pinned clean source snapshot; bare
+  `--no-write-lock-file` still evaluates a transient computed lock and is
+  insufficient. Relative `path:` inputs are flavour-divergent (CppNix mutable
+  lock vs Lix hash-pinned; locks incompatible) and must be rejected or
+  adapter-special-cased. For read-only/generated bases, overlay-repository/
+  sub-flake mode with a pinned non-relative base URL is the fallback; it is a
+  separate deploy root and must obey the single-deploy-root rule.
+- **Flake outputs** — `packages`/`checks` are intent surfaces where an option
+  module exists; `apps` command definitions, `formatter`, and `templates` have
+  no flake option system and stay hand Nix or are wrapped by a block with its
+  own declared options plus hand-written flake output wiring (R7 demonstrated
+  an option-driven package matching hand ground truth and a block-provided
+  formatter). No generic fake core option surface for outputs is created;
+  `check`/explain compares output attrs/drvPaths.
 - **Devshells, images, tests, packages** — only option-based outputs are
   option surfaces; plain `mkShell`/`packages.*` are covered by blocks that
-  declare an option interface, wired by the anchor.
+  declare an option interface, wired by the anchor. R7 demonstrated a
+  devshell block (`packages`, `env`, `shellHook` options) producing
+  `devShells.<system>.default` where intent and hand ground truth had equal
+  `drvPath`, byte-identical `nix print-dev-env`, and working `nix develop`
+  shell contents. Proof for devshells needs `nix develop`/`print-dev-env` or
+  equivalent output check because `nix flake check` does not build devShells.
 - **Generated/framework flake** (`mightyiam/infra`, `jakehamilton/config`,
   snowfall-style frameworks) — anchor placement is an adapter concern; when the
   flake is generated, overlay-repo mode is the fallback.
@@ -699,8 +719,10 @@ observations:
 - `conflicting{files}`, `invalid{type}`, `unprovable{reason}`.
 
 Localise failures with per-path `tryEval` probes and keep raw Nix error text as
-detail. Never parse error messages across Lix/CppNix; `tryEval` coverage of
-every type error is unverified and part of the spike.
+detail. Never parse error messages across Lix/CppNix. R7 found `tryEval`
+catches `throw` but did not catch a missing-attribute error on both flavours;
+loaders must use explicit attribute traversal/validation for lookups and fail
+closed rather than relying on `tryEval` alone.
 
 A pure-Nix flake check cannot detect hand edits shadowed by a nod `override`
 because Nix hides the loser (F3). `nod check` must run in CI for that guarantee;
@@ -767,8 +789,12 @@ Every proposal yields typed per-system results:
   evaluation requires IFD (R4 observed `nixfiles` hosts building
   `bun2nix`/`openchamber` during evaluation) either provision those
   derivations in the pinned environment or yield `unprovable(ifd_unavailable)`
-  —never a silent pass or an accidental host build. Unfree is read from the
-  repository's own configuration; hidden/non-evaluable systems are
+  —never a silent pass or an accidental host build. Evaluation/proof runs
+  against a pinned clean source snapshot with `--no-update-lock-file` and no
+  lock-writing side effects (R7: `--no-write-lock-file` alone still evaluates a
+  transient computed lock); lock freshness is a proof item and a dirty tree or
+  missing lock entry is reported, never repaired silently. Unfree is read from
+  the repository's own configuration; hidden/non-evaluable systems are
   `not_evaluated(reason)` and `unprovable` for isolation.
 - **Caching:** keyed by `(source narHash, lock, EvalEnvironment, system,
   query)`. Any commit changes the source hash, so Nix's own eval cache does not
@@ -1132,6 +1158,9 @@ normative for specs, tests and UI copy.
 |---|---|
 | Flake vs non-flake | Flakes first surface; non-flake/legacy configs use adapter or project expression, anchor via imports or overlay repo; R7 verified project-expression adapter; raw non-flake `nixos-rebuild` bypasses project expression unless anchor import/overlay root used — adapter must keep one deployable truth; refuse only if genuinely unevaluable |
 | HM sharedModules with per-user scope | Shared modules work for host-scoped/all-user mounts; per-user filtering via `config.home.username`/`_module.args.name` in `imports` recurses; use per-user static adapter handle with prefix `home-manager.users.<user>` |
+| Flake lock freshness during proof | Run evaluation/proof with `--no-update-lock-file` and a clean pinned source snapshot; bare `--no-write-lock-file` can compute a transient lock; missing/stale lock is a typed failure, never an automatic write; commit `flake.nix` + `flake.lock` atomically |
+| Relative `path:` flake inputs | Lix hash-pins, CppNix writes a mutable lock and follows edits; locks incompatible → reject or adapter-special-case; use git/absolute pinned inputs for portable locks |
+| `tryEval` missed errors | R7: `tryEval` catches `throw` but missed a missing-attribute error on Lix and CppNix; explicit attr traversal/validation and fail-closed loader errors are required |
 | Pure/impure, IFD, fetchers, unfree | `EvalEnvironment` records settings; impure → `unprovable`/non-deterministic evidence; IFD gated with builder; unfree from repo config |
 | `specialArgs`, `_module.args`, custom module functions | Code path in base/blocks/patches; `check`/`explain` evaluate normally; typed intent only where option descriptors exist; never guess semantics |
 | Flake outputs without options (`packages`, `apps`, `checks`, `formatter`, `templates`) | Blocks with option interface or hand Nix/patch; `check` covers output changes; no fake form |
@@ -1650,9 +1679,61 @@ plumbing edits only, decision files untouched; logs under
     recursion; host-scoped/all-user shared mount works but cannot enforce
     per-user selectors — per-user static handle required. HM activation/build
     not run.
-  - *Still open from R7:* flake inputs, flake outputs, devshell block (R7a
-    running); standalone HM anchor wiring not exercised; overlay-repo mode not
-    exercised.
+  - *R7a flake inputs/flake outputs/devshell results (2026-12-31):*
+    - **Flake inputs:** `/tmp/opencode/cfg-1-r7a-inputs`. Literal edit of
+      `inputs` (1 inserted line, formatting preserved) + `nix flake lock`
+      (13-line lock diff) works on both Lix 2.95.4 and CppNix 2.35.6:
+      byte-identical idempotent lock (`sha256 91751e06...`), eval/build/check
+      rc 0, module from added input wired by the existing anchor, marker `[]`,
+      base repo untouched. Dirty tree warns; package `drvPath` equal dirty vs
+      committed. Lock freshness: `--no-update-lock-file` fails rc 1 on both
+      when lock is stale; `--no-write-lock-file` still evaluates a transient
+      computed lock (rc 0); plain eval auto-writes `flake.lock`. Git and
+      absolute `path:` inputs pin consistently across flavours; relative
+      `path:` inputs are flavour-divergent (Lix hash-pinned vs CppNix mutable
+      lock, locks rejected across flavours) and must be rejected/special-
+      cased. Sub-flake wrapper with relative base fails on both; `git+file`
+      base wrapper works on both with identical lock (`sha256 665e4243...`),
+      same toplevel `drvPath` as literal edit, base untouched, but is a
+      second deploy root (overlay-repo semantics). Adding `inputs` inside
+      `nod/anchor.nix` fails (`unsupported attribute inputs`): no module anchor
+      can add an input.
+    - **Flake outputs:** `/tmp/opencode/cfg-1-r7a-outputs`. Option-driven
+      package (`cfg1.pkg.*` → `packages.default`) base drv
+      `4s0r8bc9...drv`; intent and hand both `49adrax2...drv`
+      (`cfg1-r7a-pkg-demo-1.2.3`), identical on both flavours; marker values
+      match; non-option outputs (`apps`, `formatter`, `templates`) stayed
+      hand Nix and unchanged; `nix flake show`, `flake check --no-build` and
+      full `flake check` passed on both; block-provided formatter
+      (`cfg1.formatter.message` option + flake wiring) produced equal
+      intent/hand drv `52w431j1...drv` and printed the configured message.
+      `nix flake check` evaluates packages/apps/formatter/templates/devShells
+      but builds only `checks`; package build proven separately with
+      `nix build`.
+    - **Devshell block:** `/tmp/opencode/cfg-1-r7a-devshell`. Block declares
+      `cfg1.devshell.{packages,env,shellHook}` and flake wiring maps to
+      `devShells.<system>.default = pkgs.mkShell {...}`. Intent and hand
+      produced equal devShell drv `dpj9pvqr...drv`, equal config-check drv
+      `j5qny8zl...drv`, **byte-identical `nix print-dev-env`** (Lix and
+      CppNix), and `nix develop` ran GNU hello 2.12.3 with env
+      `CFG1_GREETING=hello-from-intent` and hook `CFG1_HOOK_RAN=1`. Failure
+      cases fail closed (unknown package names intent; undefined option names
+      `nod/intents/...`). `nix flake check` does not build devShells, so
+      `nix develop`/`print-dev-env` proof is required. Block author needs a
+      module declaring options + descriptor manifest (non-derived metadata) +
+      flake output wiring; loader/anchor name no option/block/package-specific
+      names.
+    - **Cross-cutting R7 findings:** `builtins.tryEval` caught `throw` but not
+      a missing-attribute error on both flavours (`cfg-1-r7a-tryeval-probe.log`)
+      → loaders must use explicit attribute traversal/fallback fail-closed;
+      proof must use `--no-update-lock-file` and pinned clean source (not just
+      `--no-write-lock-file`); relative `path:` inputs are not cross-flavour
+      portable; `nix flake check` builds checks only, not devShells/packages.
+    - **Open R7 decisions:** input surface choice literal edit+lock (editable
+      base) vs overlay/sub-flake (read-only/generated base) needs maintainer
+      confirmation; relative `path:` inputs reject vs special-case; concrete
+      block→flake output wiring/descriptor manifest schema; standalone HM
+      anchor wiring and overlay-repo mode were not exercised.
 - **R8 (constructed hand-under-override case):** base view (no intents) with
   hand module `cfg1.number = 2` shows value 2 and `files=[".../hand.nix"]`;
   candidate with the same hand module plus intent `override=5` shows value 5
@@ -1673,14 +1754,59 @@ plumbing edits only, decision files untouched; logs under
   byte stability would depend on a renderer not yet built. D1 (data + loader)
   retained; a committed generated-Nix alternative would still need a
   regeneration check and remains rejected.
-- **R7 still open:** flake inputs surface, flake outputs, devshell blocks
-  (R7a); standalone HM anchor wiring and overlay-repo mode were not exercised.
+- **R7 status:** all committed surfaces exercised in scratch — NixOS, nested
+  HM mount, non-flake project expression, flake inputs (literal edit+lock and
+  overlay/sub-flake), flake outputs (option package + block formatter),
+  devshell block, darwin anchors/markers, hidden systems via project
+  expression; standalone HM anchor wiring and overlay-repo mode not exercised.
 - **Kill-gate snapshot:** R1 **passed 9/9 with caveats**; R2 **passed ~21
   cases with zero false "proven"**; R3 **passed only with mandatory
   closure-diff attribution** (source coupling in 4/9, all attributed); R4
-  **partial** (interactive budget met on nixfiles; full I3/level4/plan
-  comparison open). No production code; ADR-095 remains Proposed pending full
-  R4/R7 and remaining spike items.
+  **partial** (interactive budget met on nixfiles; cross-repo warm queries
+  0.61–1.13 s/host; full I3/level4/`nod plan` comparison open). R5–R9 evidence
+  recorded with open items above. No production code; ADR-095 remains Proposed
+  until maintainers decide.
+
+### 11.4 CFG-1 outcome summary and go/change/reject recommendation
+
+**Recommendation: GO with conditions** for ADR-095 revision 2 and the
+configuration-layer direction; ADR status remains **Proposed** and the
+maintainer acceptance decision is separate (graduation rule). The spike's kill
+gates:
+
+| Gate | Result | Condition / residual |
+|---|---|---|
+| R1 anchor/overlay per repo | **Pass 9/9** | one anchor site per output builder/independently wired area; hidden systems via project expression; overlay-repo mode not exercised; standalone HM anchor not wired |
+| R2 zero false "proven" | **Pass** (~21 trap/worked cases) | explicit deterministic list order; force target option for conflicts; `tryEval` not sole validation; `apply` transforms read final value |
+| R3 source coupling / I3 | **Pass with mandatory attribution** | source coupling in 4/9 repos (up to 100 %); closure-diff attribution + control commit separated all changed cases; raw drvPath equality never isolation proof; cross-system references attributed too |
+| R4 interactive budget | **Partial** | nixfiles scope-5 paired 7.26–7.28 s, ≤239 MB; cross-repo warm query 0.61–1.13 s, 210–272 MB; full toplevel 12–29 s/host warm; `nod plan` comparison blocked by missing node identity; other-repo paired scope-5 p95 not measured; batching likely needed for some repos |
+| R5–R9 shaping | **Evidence recorded** | R5 loader retains D1; R6 16.3k–17.7k options, ~1 s warm, 211–329 MB, 8 repos; R7 all surfaces exercised with open decisions (inputs literal vs overlay, relative path reject, block output wiring schema); R8 paired detection works; R9 repo option distinguishable from upstream and preferred; `valueMeta` per nixpkgs/jakehamilton hidden R6 remain |
+
+**Conditions for implementation (CFG-2+):**
+
+1. Keep D1–D8; intents data + vendored loader, one anchor per output builder or
+   overlay-repo mode, no generated-Nix truth, fixed operations/priorities,
+   derived ownership, proof levels/evidence/ports, schema versioning, Policy
+   v2.
+2. Mandatory closure-diff attribution into `source_coupling` /
+   `cross_system_reference` / `unintended_effect`; policy decides transitive
+   acceptance; unevaluable systems are `not_evaluated` and isolation
+   `unprovable`.
+3. Explicit deterministic list ordering for `add`; conflicts force target
+   option; `tryEval` never sole validation.
+4. Evaluation/proof always from pinned clean source with
+   `--no-update-lock-file` and no lock-writing side effects; input surface uses
+   minimal literal edit + lock (editable base) or overlay root (read-only
+   base); relative `path:` inputs rejected/special-cased; cross-flavour lock
+   verified.
+5. Explicit evaluator flavour/features per repo (`EvalEnvironment`); IFD
+   gated by policy + pinned builder/cache or `unprovable(ifd_unavailable)`.
+6. HM per-user static adapter handle; non-flake project-expression/overlay
+   deploy root rule; block own options + declared output wiring/descriptor
+   manifest (schema to specify); devshell/output proof uses
+   `nix develop`/`print-dev-env`/`nix build`, not just `flake check`.
+7. Maintainers decide the open R7 policy choices and accept/change/reject
+   ADR-095 before CFG-2; no implementation before that acceptance.
 
 ## 12. Delivery phases and roadmap mapping
 
