@@ -1,10 +1,11 @@
 # nod — Device Images and Profiles Specification (Proposed)
 
-> **Status:** Proposed — planning only for the device-profile phases; phase 3a
+> **Status:** Proposed for phase 2b (health, rollback, errors, offline catch-up,
+> M2.4) and later. Phase 2a (device-profile module, M2.3) is implemented
+> according to [ADR-097](../adr/097-device-profile-module.md). Phase 3a
 > (self-installing device image, M2.1) is implemented according to
 > [ADR-096](../adr/096-self-installing-device-image.md). Phase 3b (remote
-> enrollment and installer seed delivery) is implemented in M2.2; the profile
-> phases remain proposed.
+> enrollment and installer seed delivery) is implemented in M2.2.
 > **Date:** 2026-12-31
 > **Related:** [product plan](../architecture/product-plan.md),
 > [roadmap](../architecture/roadmap.md),
@@ -15,6 +16,7 @@
 > [ADR-091](../adr/091-customer-held-deployment-authorization.md),
 > [ADR-092](../adr/092-remote-device-enrollment.md),
 > [ADR-096](../adr/096-self-installing-device-image.md),
+> [ADR-097](../adr/097-device-profile-module.md),
 > [day-0 provisioning](day0-provisioning-and-scaffolding.spec.md),
 > [health verdicts](health-verdicts.spec.md),
 > [remote enrollment](remote-enrollment.spec.md).
@@ -34,8 +36,10 @@ image and a few settings into a managed device. In 7.1.1:
 - there is no module that maps a container image to a complete system.
 
 The format defect was independent of this proposal and is fixed; the
-self-installing image (phase 3a, M2.1) is implemented and documented below as
-a normative layout-v1 contract. The remaining phases below are still proposed.
+device-profile module (phase 2a, M2.3) and the self-installing image (phase 3a,
+M2.1) are implemented and documented below as normative contracts, and phase
+3b (M2.2) is implemented. Phase 2b (health, rollback, readable errors and
+offline catch-up, M2.4) and later phases remain proposed.
 
 ## Relationship to existing capabilities and specifications
 
@@ -77,6 +81,104 @@ The profile is an optional module. It must evaluate without nod-specific tools
 and keep generated configuration readable, so a user can take it over by hand.
 Container health maps to `requiredUnits` and the existing systemd checks where
 possible.
+
+## Phase 2a — Device profile module (M2.3)
+
+This section is normative for the implemented `nod.deviceProfile` module
+(ADR-097). Phase 2b (container health mapped to checks, automatic rollback,
+readable errors and offline catch-up) remains proposed for M2.4.
+
+### Module contract (`options.nod.deviceProfile`)
+
+The module is `modules/nixos/device-profile.nix`, imported from
+`modules/nixos/default.nix`, and is off by default. It is a pure NixOS module:
+evaluation works with plain `nix eval`/`nixos-rebuild` and no nod tools, and
+rendered configuration uses upstream `virtualisation.oci-containers` with
+Podman plus `systemd.services.podman-*`. Disabled hosts emit no profile
+settings and their toplevel drv path equals a host with the module disabled via
+`disabledModules`. The module has no dependency on `nod.deviceImage`, does not
+change `nod.healthChecks`, and `.nod.toml` cannot override profile options.
+
+| Option | Type / default | Contract |
+|---|---|---|
+| `enable` | bool, `false` | Enables the profile; requires at least one container. Setting `containers` while disabled fails an assertion. |
+| `image.name` | string, `""` | Fully qualified lowercase image name without tag/digest: `<registry>/<repository>`, max 255 characters. Registry is `localhost[:port]`, dotted domain with optional port, or `host:port`; path segments are lowercase. |
+| `image.digest` | null or `sha256:<64 lowercase hex>`, `null` | Required for pulled images; exactly one of `digest` and `archive` must be set. The hint names `skopeo inspect --format '{{.Digest}}' docker://<name>:<tag>`. |
+| `image.archive` | null or Nix-store path, `null` | Opt-in archive mode: in-store OCI/docker archive loaded with upstream `imageFile`, `pull = "never"`, image reference `<name>:<tag>`. `digest` must be null and `tag` is required. |
+| `image.tag` | null or Docker tag, `null` | Docker tag grammar `^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`. Metadata only for pulled images (never used in the pulled reference); required in archive mode. |
+| `registryAuth` | null or `{ registry, username, passwordFile }`, `null` | Optional login for pulled images only (asserted against archive mode). `registry` defaults to the registry part of `image.name`; `username` is not secret. `passwordFile` is a runtime path string (absolute, safe characters, not `/nix/store`; Nix path literals are rejected). Maps to upstream `login.*`; the password is read at service start and never enters the store, evaluation or logs. |
+| `environment` | attrsOf string, `{}` | Non-secret environment applied to every container. Keys match `^[A-Za-z_][A-Za-z0-9_]*$`; values appear in the store, unit and discovery. |
+| `environmentFiles` | list of runtime path strings, `[]` | Same path rules as `passwordFile` (no `/nix/store`, path literals rejected); passed as upstream `--env-file`. Works with any secret backend. |
+| `stateDir` | path string matching `^/[A-Za-z0-9._/-]+$`, default `/var/lib/nod-profile` | Must not be `/`, `/nix/store` or under `/var/lib/nod`. tmpfiles creates it (0755 root), per-container directories (0755 root) and volume directories (0750 owned by container `uid:gid` or root). |
+| `containers.<name>` | attrsOf submodule, `{}` | Container name matches `^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$`; unit `podman-<name>.service`. At least one container is required when enabled. |
+| `containers.<name>.command` | null or list of strings, `null` | Upstream `cmd`; null uses image default. |
+| `containers.<name>.entrypoint` | null or string, `null` | Upstream `entrypoint`. |
+| `containers.<name>.ports` | list of `{ container, host, protocol, address }`, `[]` | `container` 1..65535; `host` defaults to `container`; `protocol` is `tcp` (default) or `udp`; `address` is an IPv4 literal defaulting to `127.0.0.1`. Only allowed with `network = "bridge"`. No duplicate `(address, host, effective protocol)`. Publishing never modifies `networking.firewall`. |
+| `containers.<name>.volumes.<v>` | attrsOf submodule, `{}` | Volume name matches `^[a-z][a-z0-9_-]{0,62}$`; `path` is absolute, not `/`, without `:`; `readOnly` defaults to false. Container paths must be unique per container. Maps to `<stateDir>/<container>/<v>:<path>[:ro]`. |
+| `containers.<name>.user` | null or `{ uid, gid }`, `null` | `uid`/`gid` in 0..4294967294; maps to `-u uid:gid`. Null uses image default. |
+| `containers.<name>.network` | `bridge` (default), `host`, `none` | Maps to upstream `networks` (`[]`, `["host"]`, `["none"]`). Only `bridge` allows `ports`. |
+| `containers.<name>.restart` | `always` (default), `on-failure`, `never` | `systemd` `Restart=` at `mkOverride 90` (`always`/`on-failure`/`no`). `always`/`on-failure` add `RestartSec=2s`, `RestartSteps=6`, `RestartMaxDelaySec=60s`, `startLimitIntervalSec=0` so systemd never gives up retrying. `never` adds no backoff and no start limit. |
+| `containers.<name>.resources.memoryMiB` | null or int 16..1048576, `null` | Adds upstream extra option `--memory=<n>m`. |
+
+When enabled, `virtualisation.oci-containers.backend` is set with
+`mkDefault "podman"` and an assertion requires Podman (Docker is not supported
+in this slice; no rootless mode). Pulled images use
+`<name>@sha256:<digest>` and `pull = "missing"` (never `tag@digest`). Archive
+mode uses upstream `imageFile` with `pull = "never"` and `<name>:<tag>`.
+Rendered containers are readable upstream `virtualisation.oci-containers`
+entries under `podman-<name>.service`.
+
+### Assertions
+
+Assertions run when enabled (except the disabled-with-containers check):
+at least one container; backend is Podman; image name format; digest required
+unless archive; exactly one of digest/archive; digest and tag grammar; tag
+required with archive; no registryAuth with archive; no `/nix/store` paths for
+`passwordFile`, `environmentFiles` or `stateDir`; `stateDir` not `/`; `stateDir`
+not under `/var/lib/nod`; environment key grammar; container name grammar;
+ports only with bridge; IPv4 port address; unique port `(address, host,
+protocol)`; volume name grammar; unique container volume paths. Messages name
+`nod.deviceProfile...` and include a hint, following the `nod.deviceImage`
+style. Nix types reject Nix path literals for runtime path options and validate
+enum/range/format types.
+
+### Rust mirror and proof
+
+`NodConfig` carries a strict camelCase `DeviceProfileConfig` mirror
+(`#[serde(default)]`, camelCase submodules, enums for network/restart/protocol,
+no floats, archive as `Option<String>`). `tests/fixtures/device-profile.nod.json`
+is shared by Rust tests and the `module-eval` check (full payload round trip,
+unknown field and bad enum rejection, missing field defaults, and equality with
+evaluated `config.nod.deviceProfile`). `module-eval` also proves the disabled
+toplevel drv path equals the module-disabled baseline, exact rendered
+oci-containers/login/restart/tmpfiles fields, no extra firewall ports, archive
+mode fields, one negative fixture per assertion message, and that a `./pw` path
+literal for `passwordFile` is refused (`builtins.tryEval`).
+
+The VM check `vm-device-profile` runs two offline nodes (`registry` with a
+CNCF distribution registry, test CA TLS and runtime htpasswd; `device` with
+firewall on, ~1.5 GiB RAM and no nod daemon) and proves: boot without secrets
+fails login and retries without staying failed; runtime secret files enable the
+pinned digest and serve v1 on loopback with uid 1000, a 64 MiB memory limit and
+1000:1000 persistent volume files; another node reaches host port 8081
+(`0.0.0.0`) but not port 8080 (loopback default); `podman kill` restarts and
+increments the persistent counter; moving the v1 tag to v2 and removing the
+local image still pulls the pinned v1 digest; a v2 specialization runs the new
+image while keeping data; switching back to the booted v1 with the registry
+stopped starts offline from the local image; an archive specialization loads
+the store archive offline; random secrets are absent from `journalctl -b`,
+`systemctl show` and `/etc`, `/run/containers/0/auth.json` is root-only 0600,
+and the nod package is not in `nix-store -qR /run/current-system`.
+
+### Limits and deferred decisions
+
+`x86_64-linux` is the tested platform. No compose/multi-file orchestration, no
+rootless Podman, no Docker, no IPv6 port addresses, no arbitrary host paths,
+devices, privileges or capabilities, no image pruning, no nod-delivered
+credentials, no health mapping/rollback (phase 2b, M2.4), no configuration
+generation/forms (CFG-3/M3.1; enrollment `profile` remains an opaque reference)
+and no bit-for-bit reproducibility claim. Registry mirrors/layout rewriting
+are not profile features; the fully qualified image name is used as given.
 
 ## Phase 3a — Self-installing device image (layout v1, M2.1)
 
@@ -315,8 +417,12 @@ carries `enrollmentPin`.
 
 1. **Format fix (done in M1.1, unreleased):** honour `--format` or return a
    typed error; unit tests.
-2. **Profile:** container module and health mapping; VM test with a working and
-   a broken image, including automatic rollback.
+2. **Profile (phase 2a M2.3 done; phase 2b M2.4 proposed):** phase 2a
+   implements the typed container profile module (`nod.deviceProfile`, ADR-097)
+   with digest pinning, opt-in archive mode, runtime credentials and
+   `vm-device-profile` (module-eval fixtures plus two-node offline VM proof).
+   Phase 2b remains the container health mapping, VM test with a working and a
+   broken image, and automatic rollback.
 3. **Self-installing image (M2.1, phase 3a done; M2.2, phase 3b seed done):**
    phase 3a provides the layout-v1 module/installer, pure plan check, module
    evaluation checks and `tests/nixos/vm-image-install.nix` (raw/qcow2 medium,
@@ -325,7 +431,8 @@ carries `enrollmentPin`.
    medium in `vm-image-install`, pure seed checks in `device-image-plan`) and
    the remote enrollment flow in `vm-enrollment`; the full profile/UI demo
    follows in M2.3/M3.
-4. **Hardware:** the full demo on the reference device.
+4. **Hardware:** the full demo on the reference device; no reference hardware
+   is selected by phase 2a (it is validated in QEMU on `x86_64-linux`).
 
 ## Trust, security, policy, approvals and audit
 
@@ -343,9 +450,27 @@ carries `enrollmentPin`.
 Errors name the setting that caused them. Raw Nix output stays available as
 detail but is not the primary message.
 
-## Risks and open product decisions
+## Risks and resolved/remaining product decisions
 
-- Podman or Docker as the runtime?
-- Which device is the reference hardware?
-- Offline devices: are container images part of the closure, or pulled on the
-  device? The closure route reuses verified distribution but grows the store.
+Phase 2a (M2.3, ADR-097) resolves the runtime, image-delivery and credential
+questions:
+
+- **Podman or Docker:** Podman, rootful, through upstream
+  `virtualisation.oci-containers`. No Docker backend and no rootless mode in
+  this slice.
+- **Closure vs pulled images:** pulled on the device by digest by default
+  (`name@sha256:<digest>`, `pull = "missing"`); an explicitly in-store
+  archive is the opt-in offline/closure route (`imageFile`, `pull = "never"`).
+  Images do not silently enter the host closure.
+- **Registry credentials:** runtime path strings only; never Nix paths, store
+  paths or evaluated values. The profile works with any secret backend that
+  materializes the file; no nod-delivered secret store.
+- **Namespaces/mirrors:** the fully qualified `<registry>/<repository>` is used
+  as given; no implicit namespace prefix or registry-mirror rewriting is
+  performed by the profile.
+- **Reference hardware:** still open for the physical demo (M3.2); M2.3 is
+  proven on `x86_64-linux` in QEMU only.
+
+Remaining risks: image pull latency/size and closure growth are measured in
+M3.2; container health/rollback and readable errors are M2.4; opened ports
+remain explicit operator choices because the profile never edits the firewall.
