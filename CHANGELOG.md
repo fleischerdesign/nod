@@ -11,6 +11,56 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **Remote device enrollment end to end (M2.2, ADR-092, DEC-6 screenless)**:
+  adds the signed schema-v1 token/request/response model with domain
+  separation, display code/label rules, registry state machine and limits;
+  the coordinator `EnrollmentService` with in-memory per-node rate windows,
+  bounded nonce guard, durable `private/enrollment-registry.json` store
+  (flock, temp+fsync+rename, fail-closed corrupt/binding checks), audit
+  `identity` transitions, secret-free events and persisted/metric metrics;
+  seven catalog operations (default surface 67 operations / 65 MCP tools / 33
+  read-only; 69/67/35 with `[config_layer]`), `nod coordinator enrollment
+  status|token issue|list|revoke|device list|accept|reject` CLI, policy/
+  approval enforcement, one-time credential return with exclusive 0600
+  `--token-out` (`data.token = null`/`data.token_out`), `enrollment_token_issue`
+  excluded from MCP and schema snapshots
+  (`enrollment_*.json`, `protocol/enrollment_token.schema.json`, updated
+  protocol/node-config/daemon metrics snapshots). The optional
+  `remote-enrollment-v1` protocol feature carries boxed v1 payloads, admits
+  active registry devices/anchors to full sessions, unknown/pending/rejected/
+  expired keys to one-exchange limited sessions (any other message or missing
+  feature refused `capability.version_mismatch`/`enrollment.session_limited`),
+  refuses revoked keys at handshake, and (with the daemon handler/cleanup
+  task/metrics) keeps full-session enrollment retry-only. Device mode
+  (`[enrollment] remote = true`) validates sanitized token files (regular
+  file, no symlink, <=16 KiB, category-only `io`/`json`/`schema` errors) and
+  runs the background worker with frozen pending flow/display code reuse
+  (10 s generation floor), 30 s pending poll cap, retryable/terminal backoff,
+  `nod-enroll:` console/journal/status output (0644 secret-free status file),
+  `enrollment_local_state` events, active identity-state persistence and
+  re-enrollment acceptance/old-key revocation; token credentials/signatures/
+  nonces never enter logs, audit, events, metrics, errors or list/status
+  outputs. NixOS module options/assertions mirror `node.enrollment.*` and
+  `node.coordinator.enrollment.*`; docs/agent guide/help/configuration
+  reference/backup-restore runbook and roadmap M2.2 updated. Proof: domain/
+  infrastructure/application/CLI/worker tests, loopback Iroh e2e, schema
+  snapshots, module-eval, and the new two-VM relay-only `vm-enrollment` check
+  (P0 legacy local token path, P1 immediate single-device activation with no
+  token in journal, P2 batch pending code/label match and accept within 30 s,
+  P3 single-token replay `token_exhausted`, P4 unknown-key heartbeat
+  `session_limited` with unchanged registry bytes, P5 re-enrollment acceptance
+  revokes old key and old handshake refused, P6 capability call refused by
+  default-deny policy). Limits: dashboard/pairing UI lives in the separate
+  service repository; profile assignment/resolution is M2.3; hardware
+  attestation and qcow2 seed delivery remain out of scope. The installer
+  accepts an operator-delivered seed token at `/nod-seed/enrollment.token` on
+  the medium ESP (`schema_version = 1`, `kind = batch`, coordinator pin equal
+  to the image enrollment pin, unexpired, else `seed-invalid` before writes),
+  keeps the medium seed, and copies it after guard verification and before the
+  installed marker rename to `/var/lib/nod/private/enrollment.token` (0600
+  owner `nod`, parsing the target `nod` uid/gid); a pure `--validate-seed`
+  check and seeded `vm-image-install` P1 prove it, with qcow2 seed delivery
+  unsupported.
 - **Self-installing device image (M2.1, ADR-096, layout v1)**: adds the
   off-by-default `nod.deviceImage` NixOS module
   (`modules/nixos/device-image.nix`, installer system in

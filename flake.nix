@@ -1316,6 +1316,11 @@
           nodModule = self.nixosModules.default;
         });
 
+        vm-enrollment = pkgs.testers.nixosTest (import ./tests/nixos/vm-enrollment.nix {
+          inherit pkgs nod;
+          nodModule = self.nixosModules.default;
+        });
+
         vm-gitops-build = pkgs.testers.nixosTest (import ./tests/nixos/vm-gitops-build.nix {
           inherit pkgs nod;
         });

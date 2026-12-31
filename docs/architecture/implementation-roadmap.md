@@ -95,8 +95,8 @@ section's notes; it is never implied to be implemented.
 |---|---|
 | Now / in flight | `REL-1` done (`307f514` + re-review SHIP); `REL-2` done/recent (v7.2.1 released `ef2a0d2`); `REL-3` done/recent (rollout epoch 41 at `5b0c5761`; all 5 hosts verified incl. `hom-wrk-01`; sync status all healthy/not drifted); `DOC-1` done/recent |
 | Decision blockers | `DEC-1`/`DEC-2` resolved 2026-12-31 (ADR-091/092 accepted, specs complete); `DEC-6` screenless row resolved 2026-12-31 (other rows remain open); `DEC-3`, `DEC-4` open; `DEC-5` resolved by CFG-0 |
-| Next sequence | `M1.1`/`M1.2`/`M1.3`/`M2.1` done/recent; `M2.2` next in the device path (not yet unblocked for implementation) |
-| Committed sequence | `M2.1` done/recent; `M2.2` → `M2.3` → `M2.4` then `M3` → `M4` → `M5` (`Later`; gated by decisions and earlier milestones) |
+| Next sequence | `M1.1`/`M1.2`/`M1.3`/`M2.1`/`M2.2` done/recent; `M2.3` next in the device path (profile module; gated by `DEC-3` where applicable) |
+| Committed sequence | `M2.1`/`M2.2` done/recent; `M2.3` → `M2.4` then `M3` → `M4` → `M5` (`Later`; gated by decisions and earlier milestones) |
 | Parallel planning track | `CFG-0` done; `CFG-1` done/recent (spike + GO with conditions); ADR-095 revision 2 **accepted with conditions 2026-12-31**; `CFG-2` done/recent (read-only `config_check`/`config_explain` implemented off by default with tests/docs); `CFG-3`–`CFG-7` parked |
 | Parked / limits | `AUG-1`–`AUG-19`, `LIM-1`–`LIM-9` (not active work) |
 
@@ -438,7 +438,7 @@ run (no NixOS image fixture in this change); no version bump (unreleased).
 | ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
 |---|---|---|---|---|---|---|
 | `M2.1` | `Done/recent` | Self-installing device image layout v1 (ADR-096): `nod.deviceImage` owns `system.build.raw`/`qcow` (single raw source), public-only `nod-image/v1` manifest and `SHA256SUMS`, minimal offline installer with target selection/classification/confirmation state machine, strict `DeviceImageConfig` mirror and `nod iso` raw/qcow failure hint; installs the system to disk and boots it | `M1.1` | Pure `device-image-plan` check, module-eval fixtures/assertions, Rust config/hint tests and VM `vm-image-install` (raw P1 to blank 4 GiB and reboot; P2a/P2b first/second boot checks incl. node key/installed.json/image scan/checksums; qcow2 P3 installed-same overlay unchanged; P4 non-empty refusal unchanged; P5 ambiguous-target no writes); image contains no private key/reusable token/SSH host key; overwrite requires explicit confirmation or unattended/allow setting; docs updated. Full enrollment remains `M2.2` | [device images spec](../spec/device-images-and-profiles.spec.md); [ADR-096](../adr/096-self-installing-device-image.md); [user journeys](../architecture/user-journeys.md#the-first-ten-minutes) | core nod |
-| `M2.2` | `Later` | Enrollment end to end: operator command to issue/list/revoke a token; daemon/coordinator runtime handler for enrollment messages; device registers and appears in the dashboard; screenless/label/one-device-token UX per spec | `M1.3`, `DEC-2`, `DEC-6` screenless decision | NixOS VM test enrolls a new node through a relay without an inbound port; replay, concurrent redemption, expiry, revocation, wrong tenant, wrong pin, exhausted uses, lost-response retry and crash-around-consumption tests; token issuance not exposed over MCP; no token in logs/events/metrics/audit; policy and audit covered | [remote enrollment spec](../spec/remote-enrollment.spec.md); [ADR-092](../adr/092-remote-device-enrollment.md) | core nod (+ separate service repo for dashboard) |
+| `M2.2` | `Done/recent` | Enrollment end to end: operator command to issue/list/revoke a token; daemon/coordinator runtime handler for enrollment messages; device registers and appears in the dashboard; screenless/label/one-device-token UX per spec | `M1.3`, `DEC-2`, `DEC-6` screenless decision | NixOS VM test enrolls a new node through a relay without an inbound port; replay, concurrent redemption, expiry, revocation, wrong tenant, wrong pin, exhausted uses, lost-response retry and crash-around-consumption tests; token issuance not exposed over MCP; no token in logs/events/metrics/audit; policy and audit covered | [remote enrollment spec](../spec/remote-enrollment.spec.md); [ADR-092](../adr/092-remote-device-enrollment.md) | core nod (+ separate service repo for dashboard) |
 | `M2.3` | `Later` | Device-profile NixOS module: container image reference plus env/ports/volumes/restart settings becomes a complete system with digest pinning; foundation for templates P2/P3; no inbound port required | `M2.1`, `DEC-3` as needed | Profile evaluates without nod-specific tools and yields readable configuration; VM test with working and broken image later lands in `M2.4`; Podman/Docker and closure-vs-pulled image decisions resolved per spec; registry credentials use secret backends and never enter the Nix store; templates are thin layers over profiles | [device images spec](../spec/device-images-and-profiles.spec.md); [product plan P2/P3](product-plan.md#product-ideas) | core nod |
 | `M2.4` | `Later` | Container health mapped to systemd/health checks; failed release rolls back without operator action; readable errors without Nix knowledge; offline device catches up | `M2.2`, `M2.3` | VM test with working and broken image proves health failure, automatic rollback without operator action, offline device catch-up after reconnect, and errors naming the setting with raw Nix available as detail; health maps to `requiredUnits`/existing checks; rollback semantics align with ADR-091 if customer-held mode is active | [device images spec](../spec/device-images-and-profiles.spec.md); [health verdicts spec](../spec/health-verdicts.spec.md) | core nod |
 
@@ -468,6 +468,36 @@ Disko/ARM/SD/ISO replacement/rollback/recovery/bit-for-bit reproducibility
 claim; image carries public material only and first boot creates the node key;
 enrollment is M2.2 phase 3b. Proof record is in
 [verification matrix](../verification-matrix.md).
+
+`M2.2` resolution (2026-12-31, unreleased local commits on `develop`): the
+remote-enrollment specification and ADR-092 are implemented in hexagonal
+layers and documented in the [verification matrix](../verification-matrix.md):
+signed schema-v1 token/request/response documents with domain separation and
+display code/label rules; durable flock-serialized coordinator registry,
+device/pending/token state machine, cleanup and limits; coordinator
+`EnrollmentService` with in-memory rate/nonce guards, audit/events/metrics;
+seven catalog operations, `nod coordinator enrollment` CLI, MCP exposure
+(issue excluded) and schema snapshots; optional `remote-enrollment-v1`
+protocol feature with boxed v1 payloads and one-exchange limited sessions for
+unknown/pending/rejected/expired keys through the read-only registry gate;
+daemon coordinator handler, cleanup task and metrics; background device
+enrollment worker with sanitized token loaders, frozen pending display flow,
+30-second pending poll cap, retryable/terminal backoff, console/journal/status
+output, `enrollment_local_state` events, active identity persistence and
+re-enrollment; plus installer seed-delivery support
+(`/nod-seed/enrollment.token`). Proof includes domain/infrastructure/
+application/CLI/worker/e2e tests, schema snapshots, module-eval, the new
+two-VM relay-only `vm-enrollment` check (P0 legacy local path, P1
+single-device immediate activation, P2 batch pending/accept within 30 s with
+console/journal/status/list code match, P3 single-token replay
+`token_exhausted`, P4 unknown-key heartbeat `session_limited` with unchanged
+registry bytes, P5 re-enrollment acceptance revokes old key and old-key
+handshake refused, P6 active device capability call refused by default-deny
+policy) and re-run `vm-fleet`/`vm-daemon`. Limits: the hosted dashboard/UI,
+LED/QR/local page/audio/printed-label recognition and hardware attestation
+remain outside core (dashboard in the separate service repository); profile
+assignment/resolution is M2.3; qcow2 seed-token delivery is not supported; no
+multi-coordinator registry federation.
 
 **M2 exit criteria (from the product plan).** The first demo has five steps:
 boot a prepared image on a real device; the device enrolls and appears in a

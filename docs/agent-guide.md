@@ -118,10 +118,15 @@ for empty/partial-same (or non-empty with allow). Layout v1 is GPT/EFI
 (`nod-esp` ef00 + `nod-root` 8304), offline `nixos-install`, verification,
 `installed.json` marker, no rollback, no Disko/ARM/ISO/reproducibility claim.
 Only public trust material is in the image; first boot creates
-`/var/lib/nod/private/node.key`. Phase 3b/M2.2 owns seed tokens
-(`/nod-seed/enrollment.token`) and remote enrollment; M2.1 makes no enrollment
-claim. The script has a pure testable `--plan-only --lsblk-json` mode and the
-VM proof is `tests/nixos/vm-image-install.nix`.
+`/var/lib/nod/private/node.key`. Phase 3b/M2.2 implements installer seed
+delivery: an optional `/nod-seed/enrollment.token` on the installer medium ESP
+(schema v1 batch, matching image enrollment pin, unexpired; else
+`seed-invalid` before writes) is copied after guard verification and before
+the installed marker rename to `/var/lib/nod/private/enrollment.token` (0600
+owner `nod`), keeping the medium seed; qcow2 seed delivery is unsupported.
+The script has a pure `--plan-only --lsblk-json` mode plus a pure
+`--validate-seed` check, and the VM proofs are `tests/nixos/vm-image-install.nix`
+(P1 seeded raw medium) and `tests/nixos/vm-enrollment.nix`.
 
 Configuration is strict; unknown fields, aliases and legacy names are
 rejected:
@@ -146,7 +151,9 @@ rejected:
   `/etc/nod/node.toml`)** sections: `labels`, `tags`, `roles`; `[identity]`
   (`key_path` absolute, pinned `node_id`); `[enrollment]` (`token_file`
   path-only secret, `coordinator_node_id`, `coordinator_addresses`,
-  `trust_anchor`); `[trust]` (`tenant`, `trust_domain`, `trust_anchors`,
+  `trust_anchor`, `remote` default false, `display_label`,
+  `retry_interval_secs`, `max_backoff_secs`); `[trust]` (`tenant`,
+  `trust_domain`, `trust_anchors`,
   optional `revocation_file`); `[[peers]]` entries under `[peers.<name>]`
   (`node_id`, optional `endpoint` ticket, `expected_capabilities`, explicit
   `namespaces` cache grants, `store_serve` core store-path serving grant and
@@ -163,7 +170,9 @@ rejected:
   `capability_descriptors`; the old `providers.reconcile` key is rejected);
   optional `[gitops]` (complete worker/build/pull
   settings with strict scope validation; see the GitOps section below),
-  `[coordinator]`, `[authority]`, `[lease]`; optional `[build]` (distributed
+  `[coordinator]` (including `[coordinator.enrollment]` `enabled`,
+  `pending_ttl_secs`, `max_pending_devices`, `max_tokens`,
+  `rate_limit_per_minute`), `[authority]`, `[lease]`; optional `[build]` (distributed
   builder/coordinator config; see the Distributed build section below);
   `[exec.command]` (`enabled`
   default false, `timeout_secs`); `[store]` (core store-path distribution:
@@ -404,6 +413,10 @@ root are rejected.
 | `private/platform-policy.json` | `0600` | signed platform policy layer |
 | `private/pull-permits.json` | `0600` | target pull-permit queue, latest/result history, epoch/sequence watermarks (schema v2) |
 | `private/build/state.json` | `0600` | builder lease/fencing/nonce/result replay state (schema v2, bounded histories) |
+| `private/enrollment-registry.json`, `private/enrollment.lock` | `0600` | coordinator enrollment tokens/uses/devices registry (schema v1) and lock |
+| `private/enrollment-pending.json` | `0600` | device frozen pending enrollment flow (schema v1, no token credential) |
+| `private/enrollment.token` | `0600` | device/installer enrollment token file (never rendered inline, <=16 KiB, regular file) |
+| `<state-dir>/enrollment-status.json` | `0644` | device secret-free enrollment state (`state`, `code`, `label`, node/coordinator ids, pending expiry, last error) |
 | `<state-dir>/audit.pub` | `0644` | public audit verification key |
 | `<state-dir>/shared` | `2770` (setgid) | group-writable operational shared state (`0660` files) |
 | `shared/state.json` | `0660` | reconciler state document (schema v3; internal memory including bounded `verified_history` for `nod sync rollback`) |
@@ -434,7 +447,7 @@ root are rejected.
   committed under `docs/reference/schemas/`; regenerate with
   `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`.
 
-The v1 catalog contains **60 operations**: `capabilities_list`, `fleet_status`,
+The v1 catalog contains **67 operations**: `capabilities_list`, `fleet_status`,
 `fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`,
 `sync_status`, `pull_status`, `sync_plan`, `sync_apply`, `sync_rollback`, `daemon_status`, `daemon_metrics`,
 `daemon_fleet_status`, `daemon_ownership`, `daemon_events`, `daemon_trigger`,
@@ -448,13 +461,17 @@ The v1 catalog contains **60 operations**: `capabilities_list`, `fleet_status`,
 `cache_rebuild_index`, `cache_peers`, `cache_fetch`, `cache_prefetch`,
 `cache_keys`, `cache_key_rotate`, `cache_key_retire`, `cache_key_revoke`,
 `cache_scrub`, `cache_repair`, `build_plan`, `build_status`, `build_cancel`,
-`build_builders`, `build_queue` and `build_leases`. They are also the MCP tool
-names except `capabilities_list` (59 MCP tools; 30 read-only with
-`--read-only`; 18 declare `streaming_events: true` including `build_plan`).
-Enabling the off-by-default `[config_layer]` gate adds the two read-only CFG-2
-operations `config_check` and `config_explain` (62 catalog operations, 61 MCP
-tools, 32 read-only tools with `--read-only`); with the gate off those
-operations and tools are absent and the counts above are unchanged.
+`build_builders`, `build_queue`, `build_leases`, `enrollment_status`,
+`enrollment_tokens`, `enrollment_token_issue`, `enrollment_token_revoke`,
+`enrollment_devices`, `enrollment_device_accept` and
+`enrollment_device_reject`. They are also the MCP tool names except
+`capabilities_list` and the credential-returning `enrollment_token_issue` (65
+MCP tools; 33 read-only with `--read-only`; 18 declare `streaming_events:
+true` including `build_plan`). Enabling the off-by-default `[config_layer]`
+gate adds the two read-only CFG-2 operations `config_check` and
+`config_explain` (69 catalog operations, 67 MCP tools, 35 read-only tools with
+`--read-only`); with the gate off those operations and tools are absent and
+the counts above are unchanged.
 `open_world` is true for operations that may interact with external entities —
 node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
 and false for purely local metadata, audit, approval-request or coordinator
@@ -1606,11 +1623,11 @@ global flags):
 - Catalog/MCP read-only inspection: `build_plan`, `build_status`,
   `build_builders`, `build_queue`, `build_leases` (no duplicate CLI leaf for
   the last three; `build_builders`/`build_queue`/`build_leases` are MCP-only
-  read-only tools). `build_cancel` is destructive/open approval. Catalog is 60
-  operations, 59 MCP tools, 30 read-only tools, 18 streaming operations
+  read-only tools). `build_cancel` is destructive/open approval. Catalog is
+  67 operations, 65 MCP tools, 33 read-only tools, 18 streaming operations
   (`build_plan`, `sync_rollback`) by default; enabling `[config_layer]` adds
-  the two read-only CFG-2 operations `config_check`/`config_explain` (62
-  operations, 61 MCP tools, 32 read-only). `--node-config` binds the configured `state.root` for
+  the two read-only CFG-2 operations `config_check`/`config_explain` (69
+  operations, 67 MCP tools, 35 read-only). `--node-config` binds the configured `state.root` for
   build/store/artifact CLI paths rather than relying on the ambient default
   state.
 
@@ -1916,8 +1933,10 @@ targets use the pull config; runtime-only nodes need neither flake nor scope.
 
 Startup order: validate options, acquire `shared/runtime.lock` (every daemon)
 and `shared/sync.lock` only when a GitOps worker is enabled, run
-enrollment/identity/revocation setup and security service wiring, bind and
-serve the control socket with lifecycle `starting`, then for a GitOps worker
+enrollment/identity/revocation setup (including remote token schema checks)
+and security service wiring, bind and serve the control socket with lifecycle
+`starting`, start the background device enrollment worker and coordinator
+cleanup task when configured, then for a GitOps worker
 run ownership preflight and self-check, load integration entries when the
 integration loop is enabled, start configured transports, core store-path
 distribution (when enabled or a store capability is enabled), artifact/cache
@@ -2076,6 +2095,78 @@ routing and audit collection) and the minimal Iroh/TLS test harness live in
 the `nod-coordinator` crate; they are not a SaaS control-plane product. The
 in-repo test harness (`nod-test-harness`) is test infrastructure only.
 
+## Coordinator remote enrollment (ADR-092)
+
+With `[coordinator.enabled] = true`, `coordinator.node_id` equal to the node
+identity key and `[coordinator.enrollment] enabled = true`, the daemon serves
+the optional `remote-enrollment-v1` protocol feature and persists the
+coordinator registry at `<state>/private/enrollment-registry.json` (schema v1,
+0600, flock-serialized atomic saves; `enrollment.lock` 0600). Active registry
+devices and trust anchors get full sessions; pending/rejected/expired/unknown
+keys offering the feature get one-exchange limited sessions (only one
+`EnrollmentRequest`, then the stream closes; any other message is refused
+`enrollment.session_limited`); revoked keys are refused at handshake
+`enrollment.key_revoked`. Full-session enrollment requests are idempotent
+retries for an existing `(token_id, node_id)` use only. Enrollment adds no
+trust anchor, policy rule, peer or deployment authority.
+
+Operator CLI and catalog operations (`group: Coordinator`; mutating operations
+are policy-authorized, audited as `AuditOperation::identity()` and
+secret-free):
+
+```text
+nod coordinator enrollment status [--state-dir PATH]
+nod coordinator enrollment token list [--state active|revoked|expired|all] [--state-dir PATH]
+nod coordinator enrollment token issue --kind single-device|batch [--host HOST]
+    [--replace-node-id ID] [--max-uses N] [--ttl-secs S] [--token-out PATH] [--state-dir PATH]
+nod coordinator enrollment token revoke TOKEN_ID [--reason TEXT] [--state-dir PATH]
+nod coordinator enrollment device list [--state pending|active|rejected|expired|revoked|all] [--state-dir PATH]
+nod coordinator enrollment device accept NODE_ID [--hostname NAME] [--profile REF] [--state-dir PATH]
+nod coordinator enrollment device reject NODE_ID [--reason TEXT] [--state-dir PATH]
+```
+
+Issue returns the signed schema-v1 credential once (`data.token`); with
+`--token-out` it writes exclusively to a 0600 `O_NOFOLLOW` file (refusing
+symlinks/existing paths) and returns `token: null`/`token_out`. Credentials,
+signatures and token nonces never appear in logs, audit, events, metrics,
+errors, status or token/device lists; `enrollment_token_issue` is not
+MCP-exposed. `enrollment_token_revoke` cancels pending uses and leaves active
+devices active; `enrollment_device_accept` atomically revokes the old key for
+re-enrollment and may assign an existing hostname/profile reference (no
+configuration generation). Backup
+`<state>/private/enrollment-registry.json` together with
+`<state>/private/node.key` as security-sensitive state; restore offline with
+the coordinator stopped via atomic replace, and revoke/replace all unexpired
+tokens afterward because an older backup can re-enable consumed tokens until
+their recorded state/expiry.
+
+With `[enrollment] remote = true`, the device daemon validates the schema-v1
+token file locally (regular file, no symlink, <=16 KiB, category-only
+`io`/`json`/`schema` errors) against the pinned coordinator, configured
+tenant/trust-domain and time window, then runs the exchange in a background
+worker. It persists the frozen pending flow in
+`<state>/private/enrollment-pending.json` (schema v1, 0600), reuses the display
+code/label/hostname/labels across retries and restarts, generates a code at
+most once per 10 s, polls pending at
+`min(retry_interval_secs * 2^n, 30)` seconds, and applies backoff with ±10%
+jitter to retryable errors (`busy`, `rate_limited` with retry-after hint,
+`pending_limit`, `storage`, `token_not_yet_valid`, transport/handshake
+failures); terminal errors (`pending_rejected`, `pending_expired`, token
+errors, `wrong_*`, `invalid_token`, `request_mismatch`, `re_enrollment_*`,
+`hostname_conflict`, `duplicate_node`, `pending_conflict`, `session_limited`,
+`capability.version_mismatch`) clear the pending file, set
+`failed:<code>`, and idle until reload or token-file inode/mtime change. On
+every local state change it writes
+`nod-enroll: state=<state> code=<code|-> label="<label>" node=<first12>
+expires=<rfc3339|->` to `/dev/console` (ttyS0+tty1), the journal, the
+secret-free `<state>/enrollment-status.json` (schema v1, 0644) and an
+`enrollment_local_state` event. Active responses record the `EnrolledNode` and
+hostname key state in `private/identity-state.json` without touching
+`used_tokens` or adding trust/policy/peer authority. Legacy local
+`enrollment.token_file` (`remote = false`) remains unchanged; a schema-v1
+token there is a config error and a legacy token with `remote = true` is
+rejected `enrollment.invalid_token`.
+
 ## MCP server
 
 Start the stdio MCP server:
@@ -2093,9 +2184,10 @@ call: the policy is reloaded atomically (invalid policy fails closed before
 the operation) and `NOD_AGENT_TOKEN` is resolved per call through the local
 daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 
-- **Tools**: all catalog operations except `capabilities_list` (59 tools; 30
-  remain with `--read-only`; with `[config_layer]` enabled the CFG-2 read-only
-  tools `config_check` and `config_explain` are added: 61 tools, 32 read-only),
+- **Tools**: all catalog operations except `capabilities_list` and the
+  credential-returning `enrollment_token_issue` (65 tools; 33 remain with
+  `--read-only`; with `[config_layer]` enabled the CFG-2 read-only tools
+  `config_check` and `config_explain` are added: 67 tools, 35 read-only),
   in deterministic order, with the operation id as the tool name. Direct calls
   to the CFG-2 tools while the gate is off return an error envelope with
   `config.feature_disabled`. `capabilities_list` is not a tool: calling it returns an
@@ -2109,8 +2201,10 @@ daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
   and `cache_prefetch`; false for `audit_list`, `approval_request`,
   `pull_status`, `build_status`/`build_builders`/`build_queue`/
   `build_leases`, the
-  `coordinator_*` tools and the local cache admin/verify/key/scrub tools among
-  the exposed tools). Descriptions state scope requirements and side effects.
+  `coordinator_*` tools, the read-only enrollment tools
+  (`enrollment_status`, `enrollment_tokens`, `enrollment_devices`) and the
+  local cache admin/verify/key/scrub tools among the exposed tools).
+  Descriptions state scope requirements and side effects.
   Read-only tools include `daemon_metrics`, `daemon_ownership`, `pull_status`,
   `build_plan`, `build_status`, `build_builders`, `build_queue`, `build_leases`,
   the `coordinator_*` tools and the cache read-only tools `cache_status`,

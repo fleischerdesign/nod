@@ -76,9 +76,9 @@ intents_dir = "nod/intents"     # optional; relative, non-empty, no `..`
 against hand-written Nix; no path is hardcoded in domain or application code.
 With the flag off, `nod config check`/`nod config explain` return
 `config.feature_disabled` (exit 2) before any evaluation, and the catalog/MCP
-surface omits the two operations (default surface stays 60 catalog operations,
-59 MCP tools, 30 read-only tools; enabled adds two operations/tools: 62
-catalog operations, 61 MCP tools, 32 read-only tools). `nod config` bare and
+surface omits the two operations (default surface is 67 catalog operations,
+65 MCP tools and 33 read-only tools; enabled adds two operations/tools: 69
+catalog operations, 67 MCP tools and 35 read-only tools). `nod config` bare and
 `nod check` (the repository quality gate) are unchanged. There is no CLI flag,
 environment variable, JSON input field or NixOS module/NodeConfig key that
 enables CFG-2.
@@ -285,7 +285,7 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 |---|---|
 | root | `labels` (non-empty keys), `tags` (tokens), `roles` (open validated labels) |
 | `[identity]` | optional absolute `key_path` (otherwise `<state.root>/private/node.key`, `0600`), optional pinned 64-hex `node_id` |
-| `[enrollment]` | optional absolute `token_file` (token read out of band, never inline), `coordinator_node_id` (64-hex), `coordinator_addresses` (non-empty strings), `trust_anchor` (64-hex coordinator pin) |
+| `[enrollment]` | optional absolute `token_file` (token read out of band, never inline; regular file, no symlink, <=16 KiB; legacy schema for the local path, schema v1 for remote), `coordinator_node_id` (64-hex), `coordinator_addresses` (non-empty strings), `trust_anchor` (64-hex coordinator pin), `remote` (bool, default false; requires `token_file`, a matching pin, `coordinator_addresses`, node identity, enabled Iroh and tenant/trust-domain), `display_label` (optional 1..=64 printable chars; default OS hostname), `retry_interval_secs` (1..=300, default 5), `max_backoff_secs` (`>= retry_interval_secs`, <=3600, default 300) |
 | `[trust]` | optional `tenant`, `trust_domain`, unique 64-hex `trust_anchors`, optional absolute `revocation_file` |
 | `[peers.<name>]` | required `node_id` (64-hex), optional `endpoint` (Iroh ticket/address token), unique `expected_capabilities` (capability ids), `namespaces` (explicit cache namespace grants; empty = default deny; cache-only), `store_serve` (bool, default false; explicit core store-path serving grant), optional `max_concurrent_requests` (1..=256; store/cache peer cap), optional `max_bytes_per_sec` (>0; store/cache bandwidth cap) |
 | `[capabilities]` | `enabled` (unique capability ids; empty = none), optional `descriptors` (validated `CapabilityDescriptor`s, no duplicates) |
@@ -296,7 +296,7 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[integrations]` | optional `reconcile` (bool, default false): daemon integration reconciliation loop; `max_parallel` (default 2, range 1..=16): concurrent integration workers; old `providers.reconcile` is rejected |
 | `[providers]` | provider adapter plugin runners: optional `config_dir`, `enabled` entries `{name, command?, settings_file?, capabilities, capability_descriptors}` (unique names/capabilities/descriptors) |
 | `[gitops]` | optional coordinator/pull worker: `remote`/`branch` (`origin`/`main`), `flake_path` (absolute), `interval_secs` (>=15, default 60), `gate_interval_secs` (0 or >=5, default 15), `offline_backoff_secs` (>=1, default 60), `offline_backoff_max_secs` (>=backoff, default 1800), `gone_after_secs` (default 86400; 0 disables the gone status label; never a verification waiver, ADR-090), `jitter_percent` (0..=50, default 10), normalized scope `targets`/`all`/`tag`/`role` (`targets=["all"]` → `all=true`; `all`+`targets` and mixed `"all"` rejected; `tag`/`role` alone valid), `strategy` (`all`\|`canary`\|`batch`, default `batch`), `batch_size` (>=1, default 1), `concurrency` (>=1, default 4), `fail_fast` (false), `auto_rollback` (true), `canary_hold_secs` (0), `require_canary_healthy` (false), `allow_downgrade` (false), `require_signature` (false), `last_hosts`, `build` (`[gitops.build]`), `pull` (`[gitops.pull]`). A scope or enabled pull requires `desired.gitops` in `[capabilities].enabled`; pull requires `[authority]`, Iroh/identity, `store.pull` and local action capabilities (artifacts are not required); an empty `[gitops]` is invalid. Detailed validation below. |
-| `[coordinator]` | optional `enabled`, `node_id` (required when enabled), `addresses`, `trust_anchor` |
+| `[coordinator]` | optional `enabled`, `node_id` (required when enabled; must equal the node identity key when coordinator enrollment is enabled), `addresses`, `trust_anchor`; `[coordinator.enrollment]`: `enabled` (default false; requires `coordinator.enabled = true`), `pending_ttl_secs` (3600..=2592000, default 86400), `max_pending_devices` (1..=10000, default 1024), `max_tokens` (1..=65536, default 4096), `rate_limit_per_minute` (1..=600, default 10) |
 | `[authority]` | optional `kind` (`platform`\|`coordinator`\|`local_gitops`), `coordinator_node_id` (required for coordinator), `tenant` |
 | `[lease]` | optional `ttl_secs`, `renew_interval_secs` (>0, renew < ttl) |
 | `[exec.command]` | `enabled` (default false), optional `timeout_secs` (>0; executor default 60) |
@@ -538,6 +538,85 @@ configuration table above. Additional validation and behavior:
   `docs/reference/schemas/`, and `docs/reference/schemas/protocol/
   build_{lease,lease_ack,claim,progress,cancel,step_result,step_result_ack}.schema.json`.
 
+## Coordinator remote enrollment (ADR-092)
+
+Coordinator enrollment is enabled when `[coordinator] enabled = true` with
+`node_id` equal to the node identity key and `[coordinator.enrollment] enabled
+= true`. It requires non-empty `trust.tenant` and `trust.trust_domain` and
+writes the durable registry to `<state>/private/enrollment-registry.json`
+(schema version 1, mode 0600, `enrollment.lock` 0600, atomic temp+fsync+rename)
+with rotation/revocation/use records; the shared `coordinator-state.json`
+snapshot is unchanged. Cleanup runs at the start of registry reads/mutations
+(in-memory for reads) and every 60 seconds in the daemon, persisting expired
+pending device/use records and emitting audit/events once. The optional
+`remote-enrollment-v1` protocol feature admits active registry devices and
+trust anchors to full sessions, pending/rejected/expired/unknown keys carrying
+the feature to one-exchange enrollment-only sessions, and refuses revoked
+keys; no new trust anchor, policy grant, peer or deployment authority is ever
+installed by enrollment.
+
+Operator surface (`groups: Coordinator`, policy-authorized and audited with
+`AuditOperation::identity()`; read-only operations are pure):
+
+```text
+nod coordinator enrollment status [--state-dir PATH]
+nod coordinator enrollment token list [--state active|revoked|expired|all] [--state-dir PATH]
+nod coordinator enrollment token issue --kind single-device|batch [--host HOST]
+    [--replace-node-id ID] [--max-uses N] [--ttl-secs S] [--token-out PATH] [--state-dir PATH]
+nod coordinator enrollment token revoke TOKEN_ID [--reason TEXT] [--state-dir PATH]
+nod coordinator enrollment device list [--state pending|active|rejected|expired|revoked|all] [--state-dir PATH]
+nod coordinator enrollment device accept NODE_ID [--hostname NAME] [--profile REF] [--state-dir PATH]
+nod coordinator enrollment device reject NODE_ID [--reason TEXT] [--state-dir PATH]
+```
+
+Catalog ids are `enrollment_status`, `enrollment_tokens`, `enrollment_token_issue`,
+`enrollment_token_revoke`, `enrollment_devices`, `enrollment_device_accept` and
+`enrollment_device_reject` (default surface 67 operations / 65 MCP tools;
+69/67 with `[config_layer]` enabled). `enrollment_token_issue` is never
+MCP-exposed because it returns the credential once (`data.token`); with
+`--token-out` the result carries `data.token = null` and `data.token_out` and
+the file is created exclusively (0600, `O_NOFOLLOW`, fsynced). Credentials,
+signatures and token nonces never appear in logs, audit entries, events,
+metrics, errors, status or token/device lists; the token id is the only
+identifier recorded operationally. Stable `enrollment.*` errors use the
+machine-interface error contract and exit codes.
+
+Device mode (`[enrollment] remote = true`, requires the configured node
+identity, enabled outbound Iroh and a pinned coordinator id):
+
+- Validates the schema-v1 token file locally (regular file, no symlink, <=16
+  KiB, category-only `io`/`json`/`schema` errors) against the pinned
+  coordinator, tenant/trust-domain and time window, then runs the exchange in
+  a background daemon worker without blocking startup or the control socket.
+- Persists the frozen pending flow (display code/label/claimed hostname/labels
+  and coordinator pending times) in `<state>/private/enrollment-pending.json`
+  (schema v1, 0600); codes are generated at most once per 10 seconds and reused
+  across retries/restarts. Pending polling waits
+  `min(retry_interval_secs * 2^n, 30)` seconds; retryable errors (`busy`,
+  `rate_limited` with retry-after hint, `pending_limit`, `storage`,
+  `token_not_yet_valid`, transport/handshake failures) back off up to
+  `max_backoff_secs` with ±10% jitter.
+- Writes `nod-enroll: state=<state> code=<code|-> label="<label>"
+  node=<first-12-hex> expires=<rfc3339|->` to `/dev/console` (ttyS0+tty1), the
+  journal, the secret-free `<state>/enrollment-status.json` (schema v1, 0644)
+  and an `enrollment_local_state` event on every local state change. Terminal
+  errors clear the pending file, set `failed:<code>`, and idle until daemon
+  reload or token-file inode/mtime change. Active responses atomically record
+  the `EnrolledNode` and hostname key state in `private/identity-state.json`
+  without adding trust anchors, peers, policy grants or deployment authority
+  and without modifying `used_tokens`.
+
+**Backup and restore (coordinator):** back up
+`<state>/private/enrollment-registry.json` together with the coordinator node
+identity key (`<state>/private/node.key`), treating both as security-sensitive
+state (private permissions, encrypted/offline copies). Restore offline with
+the coordinator stopped using an atomic file replace of both files; never edit
+or merge registry JSON by hand. Restoring an older backup can make tokens
+consumed after that backup redeemable again until expiry/use/revocation state
+is restored; operators must understand that risk and revoke/replace all
+unexpired tokens (or wait for expiry) after a restore. No registry
+rollback-generation anti-replay is part of this slice.
+
 ## NixOS module (`modules/nixos/default.nix`)
 
 Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
@@ -567,11 +646,24 @@ public `trust` only) and `SHA256SUMS`. `NodConfig` carries a strict camelCase
 installer script reports
 `nod-install: result=<installed|already-installed|refused|failed> reason=<code> stage=<stage>`;
 installed-same never writes, busy refuses and non-empty disks require
-`overwrite = "allow"`. No private keys/tokens, Disko, ARM/SD, ISO or
-bit-for-bit reproducibility claim; enrollment remains M2.2. The full contract
+`overwrite = "allow"`. Optional installer seed delivery reads a schema-v1
+batch token at `/nod-seed/enrollment.token` on the installer medium ESP,
+validates schema/kind/pin/non-expiry (`seed-invalid` before writes; pin from
+the configured coordinator pin in `install.json`), and copies it after
+guard-path verification and before the installed marker rename to
+`<target>/var/lib/nod/private/enrollment.token` (0600, owner `nod`); the
+medium keeps its seed and qcow2 seed delivery is unsupported. No private
+keys/tokens are baked into the image; no Disko, ARM/SD, ISO or bit-for-bit
+reproducibility claim. The full contract
 is in
 [device-images-and-profiles.spec.md](../spec/device-images-and-profiles.spec.md)
 and [ADR-096](../adr/096-self-installing-device-image.md).
+`options.nod.node.enrollment` mirrors `[enrollment]` (`tokenFile`,
+`coordinatorNodeId`, `coordinatorAddresses`, `trustAnchor`, `remote`,
+`displayLabel`, `retryIntervalSecs`, `maxBackoffSecs`), and
+`options.nod.node.coordinator.enrollment` mirrors `[coordinator.enrollment]`
+(`enabled`, `pendingTtlSecs`, `maxPendingDevices`, `maxTokens`,
+`rateLimitPerMinute`) with the same bounds and remote-mode assertions.
 `options.nod.node.transport.iroh.standalonePortRange` (`{ start; end; }`,
 default `null`) mirrors
 `transport.iroh.standalone_port_range` and asserts `start <= end`, at most 16
@@ -698,9 +790,11 @@ namespace invariants. It installs:
   HTTPS, same node protocol, off by default, client certificate derived from
   node key, trust root CA file or compiled Mozilla roots; never SSH and opens
   no listener.
-- Out-of-band: runtime installation, enrollment-token delivery, initial
-  identity/trust material distribution and rescue of unreachable nodes are
-  external; `nod bootstrap`/`nixos-anywhere`/`disko` do not exist.
+- Out-of-band: runtime installation, initial enrollment-token delivery,
+  initial identity/trust material distribution and rescue of unreachable nodes
+  are external; remote enrollment (`[enrollment] remote = true`, schema-v1
+  token file, coordinator `[coordinator.enrollment]`) is optional. `nod
+  bootstrap`/`nixos-anywhere`/`disko` do not exist.
 
 ## State layout
 
@@ -709,8 +803,11 @@ Root `<state-dir>` (default `NOD_STATE_DIR` or `/var/lib/nod`) has mode
 `operation-journal.json`, `approvals.json` v3, `agents.json` v1,
 `audit.jsonl`/`audit.key`/`audit.head`/`audit.lock`, `authority-state.json`,
 `platform-policy.json`, `pull-permits.json` (schema version 2),
-`build/state.json` (schema version 2)), public
-`audit.pub` (`0644`), and
+`build/state.json` (schema version 2), coordinator
+`enrollment-registry.json` schema version 1 and `enrollment.lock`, device
+`enrollment-pending.json` schema version 1 and the installer/device token
+file), public `audit.pub` (`0644`) and device `<state>/enrollment-status.json`
+(schema version 1, `0644`), and
 `shared/` `2770` setgid with `0660` files (`state.json` schema version 3 with
 bounded `verified_history`, `gitops-rollout.json` schema version 3 with
 integration node states, `sync.lock` for GitOps writers, `runtime.lock` for
@@ -776,13 +873,14 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
 
 ## Operation surface
 
-- 60 catalog operations by default, documented and described by `nod
+- 67 catalog operations by default, documented and described by `nod
   capabilities --json` and `docs/reference/schemas/`; enabling `[config_layer]
   enabled = true` adds the two read-only CFG-2 operations `config_check` and
-  `config_explain` (62 catalog operations, 61 MCP tools, 32 read-only tools
-  under `--read-only`). With the gate off MCP exposes 59 tools (all except
-  `capabilities_list`), 30 read-only tools under `--read-only`; no shell/exec/
-  SSH/repl/dashboard tools, no MCP Tasks, no HTTP/SSE transport. GitOps
+  `config_explain` (69 catalog operations, 67 MCP tools, 35 read-only tools
+  under `--read-only`). With the gate off MCP exposes 65 tools (all except
+  `capabilities_list` and the credential-returning `enrollment_token_issue`),
+  33 read-only tools under `--read-only`; no shell/exec/SSH/repl/dashboard
+  tools, no MCP Tasks, no HTTP/SSE transport. GitOps
   operations include `sync_status`, `pull_status` (local target pull queue/
   latest result; CLI `nod sync pull-status`), `sync_plan`/`sync_apply`
   (return `plan_hash` + optional `gitops_plan`), `fleet_plan` (returns
