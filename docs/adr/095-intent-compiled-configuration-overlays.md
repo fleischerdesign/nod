@@ -126,12 +126,14 @@ so generated Nix is the duplicate.
 
 ### 3. One explicit anchor or overlay repository, never a side wrapper (D2)
 
-The base repository carries exactly one explicit anchor (module-list entry or
-repository-own extension point such as `extendModules`) that wires the loader
-into its outputs. For read-only, remote, generated or otherwise uneditable
-bases, an **overlay repository** pins the base as a locked flake input,
-re-exports the systems and is the only deploy root; nod refuses to deploy
-claimed systems from the base root.
+The base repository carries one explicit anchor per output/surface builder
+(module-list entry or repository-own extension point such as `extendModules`)
+that wires the loader into that output family; multiple builders (for example
+NixOS and standalone Home Manager) each get their own anchor site, but every
+deployable output of a claimed surface includes its loader. For read-only,
+remote, generated or otherwise uneditable bases, an **overlay repository**
+pins the base as a locked flake input, re-exports the systems and is the only
+deploy root; nod refuses to deploy claimed systems from the base root.
 
 Adapter contract (open surface ids per ADR-063):
 `discover_systems() → SystemRef{surface, name, closure_attr, mounts}`,

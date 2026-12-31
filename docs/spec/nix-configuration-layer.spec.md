@@ -533,10 +533,14 @@ Loader contract:
 
 ### 7.2 One anchor or overlay repository, never a side wrapper flake (D2)
 
-The base repository receives exactly **one explicit anchor** that wires the
-loader into every output, or—when the base is read-only, remote, generated or
-otherwise not editable—the systems are exposed through an **overlay
-repository** that pins the base as a flake input and re-exports the systems.
+The base repository receives **one explicit anchor per output/surface
+builder** that wires the loader into that output family, or—when the base is
+read-only, remote, generated or otherwise not editable—the systems are exposed
+through an **overlay repository** that pins the base as a flake input and
+re-exports the systems. A repository with NixOS plus standalone Home Manager
+builders has one anchor site in each builder (R1 observed this on
+`Mic92/dotfiles`); multiple anchor sites are not multiple truths as long as
+every deployable output of a claimed surface includes its loader.
 
 - The anchor is a module list entry or a repository-own extension point
   (`extendModules` where available). It is not a second flake in front of the
@@ -727,8 +731,13 @@ Every proposal yields typed per-system results:
   requires scope expansion. Never report "isolated" or "failed" without
   attribution. Spike R3 measures the shares.
 - **Determinism:** an `EvalEnvironment` descriptor goes into every cache key
-  and evidence. `--impure` repositories yield `unprovable(impure)` or evidence
-  marked non-deterministic; never a silent pass. IFD is off in the eval
+  and evidence. Evaluator selection is explicit per repository when required
+  (R1 found a repo needing CppNix `pipe-operators` that Lix 2.95.4 rejects);
+  nod records flavour/version/features and either uses a configured compatible
+  evaluator or yields `unprovable(evaluator_incompatible)`—never silently
+  evaluates with the wrong semantics. `--impure` repositories yield
+  `unprovable(impure)` or evidence marked non-deterministic; never a silent
+  pass. IFD is off in the eval
   sandbox unless policy enables it with a builder/cache; repositories whose
   evaluation requires IFD (R4 observed `nixfiles` hosts building
   `bun2nix`/`openchamber` during evaluation) either provision those
@@ -1109,7 +1118,7 @@ normative for specs, tests and UI copy.
 | Lock/source drift, dirty/filtered git | `SourceSnapshot` records dirty/filter; proposal recomputed on movement; dirty state visible |
 | Hidden systems via project expression | Project expression/adapter exposes; without it typed "no systems" error |
 | ARM/x86/macOS/HM/nested | Surface/mount adapters; unverified surfaces read-only until proven |
-| CppNix vs Lix differences | `EvalEnvironment` flavour/version; never parse error text; fixture matrix (AUG-8) |
+| CppNix vs Lix differences | `EvalEnvironment` flavour/version/features; evaluator selection explicit per repo (e.g. pipe-operators on CppNix, rejected by Lix 2.95.4); never parse error text; fixture matrix (AUG-8) |
 | Nix evolution/rename/deprecation | Surface adapter handles; `check` proposes migration; never auto-apply |
 | Eval sandbox / foreign code | Pure, locked fetches, IFD off, cgroup limits, no secrets, per-tenant ephemeral in service |
 | Source coupling (`self`/`./.`) | Report `changed: source_coupling`; attribute via closure diff; never claim isolation without attribution (F10) |
@@ -1451,6 +1460,47 @@ this repository; CFG-1 remains in progress).**
   after wiring `cfg1` into the closure, conflict also fails `drvPath`. Level 2
   must force the target path; level 4/drvPath alone is not a sufficient
   conflict detector for unused options.
+
+**2026-12-31 — R1/R3 on evidence repositories group A (4 of 8 remaining;
+scratch only; per-repo report).**
+
+Setup per repo: fresh clone in `/tmp/opencode/cfg-1-repos-a-<name>`, scratch
+branch `cfg-1-spike`, shared 68-line loader (builtins-only, schema/required/
+unknown-field validation, fail-closed, static per-system dispatch), anchor
+declaring `nod.intents.applied`, one `probe-noop` intent scoped to
+`__no_system__`; one anchor site per host builder in plumbing files only,
+decision files untouched. Logs: `/tmp/opencode/cfg-1-repos-a-<name>-*.log`,
+coupling evidence `/tmp/opencode/cfg-1-repos-a-attribution.txt`.
+
+| Repo | Rev | Systems | Anchor site (plumbing only) | Marker | R1 | R3 drvPath | Coupling evidence |
+|---|---|---|---|---|---|---|---|
+| Misterio77/nix-config | `199ee1ef` | 7 NixOS | `flake.nix` maps `extendModules` over `nixosConfigurations` | `[]` ×7 | **PASS** | 7/7 changed (100 %) | `self` embedded in `nix.registry` (`hosts/nixos/common/global/nix.nix:6,37`); etc/registry changed; diff attribution traced to source metadata |
+| Mic92/dotfiles | `ef5bfe0c` | 8 NixOS + 1 darwin (+ standalone HM profiles) | `machines/default.nix` adds anchor to `nixosMachine` and `darwinMachine` module lists | `[]` ×9 | **PASS** host systems; **PARTIAL** if standalone HM counted (separate builder in `home-manager/flake-module.nix`; would need its own anchor site) | 8/8 NixOS changed (100 %); darwin `evo` drvPath not evaluable on x86_64-linux (aarch64-darwin IFD, baseline & candidate fail identically) | `srvos.flake = self` (`nixosModules/default.nix:8`); telegraf config embeds `flake_input_last_modified` with self rev/outPath; diff attribution traced to source metadata |
+| mightyiam/infra | `af68cd83` | 6 NixOS | `modules/nixos.nix` wraps each `config.nixos.configurations.<name>` with `extendModules`; generated `flake.nix` untouched | `[]` ×6 | **PASS** with evaluator caveat | 0/6 changed (0 %) | No source coupling; repo uses `readFile`/`fromJSON`/external input paths instead of `self`. Lix 2.95.4 rejects `|>` pipe operator; evaluated with CppNix 2.35.6 + repo `nixConfig` (`pipe-operators`), recorded as `EvalEnvironment` finding |
+| hlissner/dotfiles | `010299ad` | 6 NixOS | `lib/nixos.nix` `mkHostModules` module list | `[]` ×6 | **PASS** | 6/6 changed (100 %) | `system.configurationRevision = self.rev` (`default.nix:75`) changes `nixos-version`/`system-path`/etc; store-context home links embed `self.configDir`; diff attribution traced to source metadata |
+
+- **R1 result group A:** 4/4 anchor works without decision-file edits; two
+  design clarifications recorded: (a) one anchor site **per output/surface
+  builder** (Mic92 needs a second site for standalone HM; still one deployable
+  truth per output), (b) evaluator environment must record and allow explicit
+  Nix flavour/features per repo (mightyiam requires CppNix `pipe-operators`;
+  Lix fails; otherwise `unprovable(evaluator_incompatible)`).
+- **R3 result group A:** source coupling exceeded the ~20 % threshold in 3/4
+  reps (Misterio77, Mic92, hlissner: 100 % of systems changed on a no-op
+  commit); mightyiam 0 %. In every changed case, recursive derivation diffs
+  traced the changed inputs to flake-source metadata/path changes, so
+  closure-diff attribution can separate source coupling from real change in
+  these probes. Conclusion: raw "all out-of-scope drvPaths equal" cannot be
+  the isolation proof; I3 MUST report closure-diff attribution
+  (`source_coupling` / `cross_system_reference` / `unintended_effect`) and
+  policy must decide whether residual coupling accepts or weakens I3, as
+  §7.7 requires.
+- **Caveats/open:** mightyiam evaluated under CppNix not default Lix (decide
+  evaluator policy); Mic92 standalone HM profiles not wired by the host
+  anchor; Mic92 darwin toplevel cannot be evaluated on Linux due aarch64-darwin
+  IFD (marker wiring works); malformed-JSON parse error context vs final
+  one-line message needs adapter handling. Group B (4 repos) still running;
+  R4–R9 remain.
 
 ## 12. Delivery phases and roadmap mapping
 
