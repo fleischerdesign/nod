@@ -182,6 +182,39 @@ pub struct TomlConfig {
     /// Open secrets backend descriptors.
     #[serde(default)]
     pub secrets: Option<TomlSecrets>,
+    /// Remote configuration-layer feature gate (CFG-2, off by default).
+    #[serde(default)]
+    pub config_layer: TomlConfigLayer,
+}
+
+/// `[config_layer]` — CFG-2 feature gate and intent directory prefix.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlConfigLayer {
+    /// Whether the read-only config check/explain surface is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional relative intents directory (default `nod/intents`).
+    #[serde(default)]
+    pub intents_dir: Option<PathBuf>,
+}
+
+/// Validated configuration-layer settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLayerSettings {
+    /// Feature enabled flag.
+    pub enabled: bool,
+    /// Normalized relative intents-directory prefix.
+    pub intents_dir: String,
+}
+
+impl Default for ConfigLayerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            intents_dir: "nod/intents".to_string(),
+        }
+    }
 }
 
 /// `[secrets]` — open secrets backend descriptors.
@@ -343,6 +376,21 @@ impl TomlConfigStore {
         self.toml.runtime.as_ref()
     }
 
+    /// The validated `[config_layer]` settings (default disabled).
+    pub fn config_layer(&self) -> ConfigLayerSettings {
+        let intents_dir = self
+            .toml
+            .config_layer
+            .intents_dir
+            .as_deref()
+            .and_then(|path| validate_intents_dir(path).ok())
+            .unwrap_or_else(|| "nod/intents".to_string());
+        ConfigLayerSettings {
+            enabled: self.toml.config_layer.enabled,
+            intents_dir,
+        }
+    }
+
     /// Returns the raw `[defaults].flake` value from the parsed config file.
     pub fn default_flake(&self) -> Option<&Path> {
         self.toml.defaults.as_ref().and_then(|d| d.flake.as_deref())
@@ -386,8 +434,45 @@ impl TomlConfigStore {
                 path.display()
             )));
         }
+        if let Some(intents_dir) = &parsed.config_layer.intents_dir {
+            validate_intents_dir(intents_dir).map_err(|detail| {
+                NodError::config(format!(
+                    "invalid {}: [config_layer].intents_dir: {detail}",
+                    path.display()
+                ))
+            })?;
+        }
         Ok(parsed)
     }
+}
+
+fn validate_intents_dir(path: &Path) -> Result<String, &'static str> {
+    if path.as_os_str().is_empty() {
+        return Err("must not be empty");
+    }
+    if path.is_absolute() {
+        return Err("must be a relative path");
+    }
+    use std::path::Component;
+    let mut segments = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(segment) => {
+                let text = segment.to_string_lossy();
+                if text.is_empty() || text == "." || text == ".." {
+                    return Err("must not contain empty or dot segments");
+                }
+                segments.push(text.to_string());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => return Err("must not contain `..`"),
+            Component::RootDir | Component::Prefix(_) => return Err("must be a relative path"),
+        }
+    }
+    if segments.is_empty() {
+        return Err("must name a directory below the repository root");
+    }
+    Ok(segments.join("/"))
 }
 
 /// Path of the nixos-rebuild system flake marker.
@@ -899,5 +984,59 @@ check_changed_units = false
         );
         let empty = tempdir().unwrap();
         assert_eq!(effective_policy(None, empty.path()).unwrap(), None);
+    }
+    #[test]
+    fn config_layer_defaults_off_and_parses_strict_section() {
+        let dir = tempdir().unwrap();
+        write_toml(dir.path(), "[fleet]\ndescription = \"fleet\"\n");
+        let store = TomlConfigStore::new(dir.path()).unwrap();
+        assert_eq!(
+            store.config_layer(),
+            ConfigLayerSettings {
+                enabled: false,
+                intents_dir: "nod/intents".to_string()
+            }
+        );
+
+        write_toml(
+            dir.path(),
+            "[config_layer]\nenabled = true\nintents_dir = \"custom/intents\"\n",
+        );
+        let store = TomlConfigStore::new(dir.path()).unwrap();
+        assert_eq!(
+            store.config_layer(),
+            ConfigLayerSettings {
+                enabled: true,
+                intents_dir: "custom/intents".to_string()
+            }
+        );
+
+        write_toml(dir.path(), "[config_layer]\nenabled = true\n");
+        assert_eq!(
+            TomlConfigStore::new(dir.path())
+                .unwrap()
+                .config_layer()
+                .intents_dir,
+            "nod/intents"
+        );
+    }
+
+    #[test]
+    fn config_layer_rejects_unknown_keys_and_invalid_intents_dir() {
+        let dir = tempdir().unwrap();
+        for raw in [
+            "[config_layer]\nenabled = true\nunknown = 1\n",
+            "[config_layer]\nintents_dir = \"/absolute\"\n",
+            "[config_layer]\nintents_dir = \"../escape\"\n",
+            "[config_layer]\nintents_dir = \"\"\n",
+            "[config_layer]\nintents_dir = \".\"\n",
+        ] {
+            write_toml(dir.path(), raw);
+            let error = match TomlConfigStore::new(dir.path()) {
+                Ok(_) => panic!("expected config error for {raw}"),
+                Err(error) => error,
+            };
+            assert!(matches!(error, NodError::Config { .. }), "{raw}: {error:?}");
+        }
     }
 }

@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{descriptors, CapabilityDescriptor, CapabilityId};
+use crate::catalog::{enabled_descriptors, CapabilityDescriptor, CapabilityId};
 use crate::contract::ApiError;
 use crate::operations::OperationsContext;
 use nod_domain::time::now;
@@ -27,7 +27,7 @@ pub async fn capabilities_list(
 ) -> Result<CapabilitiesListOutput, ApiError> {
     ctx.authorize(CapabilityId::CapabilitiesList.as_str(), &[], now())?;
     Ok(CapabilitiesListOutput {
-        operations: descriptors(),
+        operations: enabled_descriptors(&ctx.features()),
     })
 }
 
@@ -42,6 +42,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output.operations.len(), 60);
+        assert!(!output
+            .operations
+            .iter()
+            .any(|operation| operation.id == CapabilityId::ConfigCheck
+                || operation.id == CapabilityId::ConfigExplain));
+        let enabled = capabilities_list(
+            &OperationsContext::bare(".")
+                .with_features(crate::config_layer::FeatureSet::with_config_layer()),
+            CapabilitiesListInput {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(enabled.operations.len(), 62);
+        assert_eq!(enabled.operations[60].id, CapabilityId::ConfigCheck);
+        assert_eq!(enabled.operations[61].id, CapabilityId::ConfigExplain);
         assert_eq!(output.operations[0].id, CapabilityId::CapabilitiesList);
         assert_eq!(output.operations[8].id, CapabilityId::PullStatus);
         assert_eq!(output.operations[11].id, CapabilityId::SyncRollback);

@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `config_check`.",
+  "properties": {
+    "base": {
+      "default": null,
+      "description": "Base revision; defaults to `HEAD`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "paths": {
+      "default": [],
+      "description": "Option paths to check (each an array of segments); default all changed.",
+      "items": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "type": "array"
+    },
+    "raw": {
+      "default": false,
+      "description": "Include bounded redacted raw evaluator output.",
+      "type": "boolean"
+    },
+    "surface": {
+      "default": null,
+      "description": "Surface id; omitted selects the single registered adapter.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "system": {
+      "default": null,
+      "description": "Optional system name filter (`--on`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "ConfigCheckInput",
+  "type": "object"
+}

@@ -685,6 +685,31 @@ impl From<NodError> for ApiError {
                 };
                 Self::new(kind, code, detail, retryable)
             }
+            NodError::ConfigLayer { code, detail } => {
+                let (kind, retryable) = match code.as_str() {
+                    "config.feature_disabled"
+                    | "config.base_unavailable"
+                    | "config.base_equal"
+                    | "config.lock_unusable" => (ErrorKind::Config, false),
+                    "config.unsupported_surface"
+                    | "config.impure"
+                    | "config.secret_redaction_failed" => (ErrorKind::Refused, false),
+                    "config.invalid_path" | "config.ambiguous_option" => {
+                        (ErrorKind::InvalidInput, false)
+                    }
+                    "config.option_not_found" | "config.system_not_found" | "config.no_systems" => {
+                        (ErrorKind::NotFound, false)
+                    }
+                    "config.query_unsupported"
+                    | "config.ifd_unavailable"
+                    | "config.evaluator_incompatible" => (ErrorKind::Capability, false),
+                    "config.evaluation_timeout" => (ErrorKind::Timeout, true),
+                    "config.evaluation_failed" => (ErrorKind::Evaluation, false),
+                    "config.invalid_result" => (ErrorKind::Internal, false),
+                    _ => (ErrorKind::Config, false),
+                };
+                Self::new(kind, code, detail, retryable)
+            }
             NodError::CursorExpired {
                 detail,
                 earliest_cursor,
@@ -1521,6 +1546,46 @@ mod tests {
             assert_eq!(api.body.code, code);
             assert_eq!(api.body.kind, kind);
             assert_eq!(api.exit_code(), exit);
+        }
+    }
+    #[test]
+    fn config_layer_codes_map_to_documented_kinds_and_exits() {
+        let cases = [
+            ("config.feature_disabled", ErrorKind::Config, 2, false),
+            ("config.unsupported_surface", ErrorKind::Refused, 3, false),
+            ("config.invalid_path", ErrorKind::InvalidInput, 2, false),
+            ("config.option_not_found", ErrorKind::NotFound, 2, false),
+            ("config.ambiguous_option", ErrorKind::InvalidInput, 2, false),
+            ("config.system_not_found", ErrorKind::NotFound, 2, false),
+            ("config.no_systems", ErrorKind::NotFound, 2, false),
+            ("config.base_unavailable", ErrorKind::Config, 2, false),
+            ("config.base_equal", ErrorKind::Config, 2, false),
+            ("config.lock_unusable", ErrorKind::Config, 2, false),
+            ("config.query_unsupported", ErrorKind::Capability, 4, false),
+            ("config.impure", ErrorKind::Refused, 3, false),
+            ("config.ifd_unavailable", ErrorKind::Capability, 4, false),
+            (
+                "config.evaluator_incompatible",
+                ErrorKind::Capability,
+                4,
+                false,
+            ),
+            ("config.evaluation_timeout", ErrorKind::Timeout, 4, true),
+            ("config.evaluation_failed", ErrorKind::Evaluation, 1, false),
+            (
+                "config.secret_redaction_failed",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            ("config.invalid_result", ErrorKind::Internal, 1, false),
+        ];
+        for (code, kind, exit, retryable) in cases {
+            let api: ApiError = NodError::config_layer(code, "detail").into();
+            assert_eq!(api.body.code, code);
+            assert_eq!(api.body.kind, kind, "kind for {code}");
+            assert_eq!(api.exit_code(), exit, "exit for {code}");
+            assert_eq!(api.body.retryable, retryable, "retryable for {code}");
         }
     }
 }

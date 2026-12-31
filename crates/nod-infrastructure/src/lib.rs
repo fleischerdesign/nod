@@ -5,6 +5,7 @@ pub mod build;
 pub mod cache;
 pub mod capabilities;
 pub mod config;
+pub mod config_layer;
 pub mod control;
 pub mod crypto;
 pub mod deployment;

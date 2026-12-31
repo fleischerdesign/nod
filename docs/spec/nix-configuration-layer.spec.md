@@ -2,10 +2,10 @@
 
 > **Status:** Accepted — ADR-095 revision 2 accepted with conditions
 > (2026-12-31); CFG-1 spike complete with outcome **GO with conditions**
-> (§11.3/§11.4). **CFG-2 implementation contract drafted (§17); implementation
-> pending:** no production code, catalog operation, schema snapshot or
-> configuration key from §17 exists yet; the slice lands off by default after
-> the contract is accepted.
+> (§11.3/§11.4). **CFG-2 implemented (off by default) on `develop`
+> (2026-12-31):** §17 domain/application/infrastructure slice, `nod config
+> check|explain`, catalog operations/schemas, feature gate and tests landed;
+> see §17 status note for residuals and additive implementation details.
 > **Date:** 2026-12-31
 > **Revision:** CFG-0 deep-design revision 2 + CFG-1 spike results. This
 > document and [ADR-095](../adr/095-intent-compiled-configuration-overlays.md)
@@ -2221,15 +2221,21 @@ IDs are stable for the roadmap and later specs.
 
 ## 17. CFG-2 implementation contract — read-only check and explain
 
-> **Status:** contract only (2026-12-31). Nothing in this section is
-> implemented: no catalog operation, DTO, schema snapshot, CLI command,
-> configuration key or proof code exists yet. Every new type, port, file,
-> command, flag, key and code named in §17 is **proposed** (some are
-> individually marked "proposed" for emphasis); existing files and types are
-> cited as reuse anchors, not as changed code. Normative present tense
-> describes requirements, not current implementation. This section is
-> normative for the bounded CFG-2 slice (spec §12 phase 1) and is additive to
-> §1–§16.
+> **Status:** implemented (2026-12-31) on `develop` as the bounded CFG-2 slice
+> off by default behind `.nod.toml [config_layer]`. The section remains
+> normative; §17.11 decisions are implemented as recorded. Implementation
+> notes/deviations: `SurfaceAdapterPort` adds a defaulted `query_base_view`
+> method and coverage metadata helpers; `SourceFetchPort` adds a defaulted
+> `scan_intents` method for the minimal level-1 scan; `Observation` variants
+> and `SystemCheckReport` carry optional already-redacted `RawDetail` fields to
+> deliver `--raw`; the NixOS adapter reports `base_view: false` in CFG-2
+> (anchor base view is CFG-4), exposes no per-definition priority metadata
+> unless present, and maps opaque evaluator failures without parsing error
+> text; I3/level 4 remain deferred. Existing 60 operation schemas are unchanged
+> except the additive `config` group enum value and two operation ids in
+> `capabilities_list.output.json`. Full per-item details and residuals are
+> recorded in the implementation roadmap CFG-2 resolution and verification
+> matrix.
 
 ### 17.1 Scope, guarantees and non-goals
 

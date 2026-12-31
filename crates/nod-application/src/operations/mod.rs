@@ -32,6 +32,7 @@ pub mod audit;
 pub mod build;
 pub mod cache;
 pub mod capabilities;
+pub mod config;
 pub mod coordinator;
 pub mod daemon;
 pub mod dispatch;
@@ -63,6 +64,7 @@ pub struct OperationsContext {
     state_dir: PathBuf,
     system: Option<Arc<dyn SystemPort>>,
     store_path_cancellation: Option<StorePathCancellation>,
+    features: crate::config_layer::FeatureSet,
 }
 
 /// Default shared governance state directory (`/var/lib/nod`).
@@ -96,6 +98,7 @@ impl OperationsContext {
     pub fn new(app: Arc<AppContext>, flake_path: impl Into<PathBuf>) -> Self {
         let system = app.system();
         let state_dir = app.state_dir().unwrap_or_else(|| system.state_dir());
+        let features = app.features();
         Self {
             actor: app.actor(),
             principal: None,
@@ -113,6 +116,7 @@ impl OperationsContext {
             integration_state_dir: state_dir,
             system: Some(system),
             store_path_cancellation: None,
+            features,
         }
     }
 
@@ -136,6 +140,7 @@ impl OperationsContext {
             state_dir,
             system: None,
             store_path_cancellation: None,
+            features: crate::config_layer::FeatureSet::none(),
         }
     }
 
@@ -318,6 +323,25 @@ impl OperationsContext {
     /// The shared governance state directory.
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
+    }
+
+    /// Binds the enabled feature set.
+    pub fn with_features(mut self, features: crate::config_layer::FeatureSet) -> Self {
+        self.features = features;
+        self
+    }
+
+    /// The enabled feature set.
+    pub fn features(&self) -> crate::config_layer::FeatureSet {
+        self.features
+    }
+
+    /// Resolves the configuration-layer service from the bound app context.
+    pub fn config_layer(&self) -> Result<Arc<crate::config_layer::ConfigLayerService>, ApiError> {
+        self.app
+            .as_ref()
+            .and_then(|app| app.config_layer())
+            .ok_or_else(|| ApiError::from(NodError::missing_binding("ConfigLayerService")))
     }
 
     /// Binds the host system identity/defaults adapter.

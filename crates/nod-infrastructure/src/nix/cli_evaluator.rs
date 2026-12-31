@@ -64,6 +64,45 @@ impl NixCliEvaluator {
     pub fn new() -> Self {
         Self
     }
+
+    /// Resolves the current checkout snapshot with read-only lock flags.
+    pub async fn resolve_source_snapshot_read_only(
+        &self,
+        flake_path: &Path,
+        fallback_revision: &str,
+    ) -> Result<SourceSnapshot, NodError> {
+        let canonical = match Self::canonical_flake(flake_path) {
+            Ok(path) => path,
+            Err(_) => {
+                let fallback = Self::source_fallback_revision(None, fallback_revision, flake_path);
+                return Ok(SourceSnapshot::checkout(fallback, flake_path));
+            }
+        };
+        let reference = canonical.to_string_lossy().into_owned();
+        self.resolve_flake_reference_with_lock_mode(
+            &reference,
+            &canonical,
+            fallback_revision,
+            flake_path,
+            false,
+            true,
+        )
+        .await
+    }
+
+    /// Resolves a historical revision snapshot with read-only lock flags.
+    pub async fn resolve_source_snapshot_at_revision_read_only(
+        &self,
+        flake_path: &Path,
+        revision: &str,
+    ) -> Result<SourceSnapshot, NodError> {
+        let canonical = Self::canonical_flake(flake_path)?;
+        let reference = format!("git+file://{}?rev={revision}", canonical.display());
+        self.resolve_flake_reference_with_lock_mode(
+            &reference, &canonical, revision, flake_path, true, true,
+        )
+        .await
+    }
 }
 
 impl Default for NixCliEvaluator {
@@ -822,10 +861,40 @@ impl NixCliEvaluator {
         flake_path: &Path,
         fail_closed: bool,
     ) -> Result<SourceSnapshot, NodError> {
+        self.resolve_flake_reference_with_lock_mode(
+            reference,
+            canonical,
+            fallback_revision,
+            flake_path,
+            fail_closed,
+            false,
+        )
+        .await
+    }
+
+    async fn resolve_flake_reference_with_lock_mode(
+        &self,
+        reference: &str,
+        canonical: &Path,
+        fallback_revision: &str,
+        flake_path: &Path,
+        fail_closed: bool,
+        read_only_lock: bool,
+    ) -> Result<SourceSnapshot, NodError> {
         let fallback = Self::source_fallback_revision(None, fallback_revision, canonical);
         let checkout = || SourceSnapshot::checkout(fallback.clone(), flake_path);
+        let mut metadata_args = vec!["flake", "metadata", "--json"];
+        if read_only_lock {
+            metadata_args.extend_from_slice(&[
+                "--no-update-lock-file",
+                "--no-write-lock-file",
+                "--option",
+                "allow-import-from-derivation",
+                "false",
+            ]);
+        }
         let output = Command::new("nix")
-            .args(["flake", "metadata", "--json"])
+            .args(&metadata_args)
             .arg(reference)
             .output()
             .await;
@@ -869,8 +938,18 @@ impl NixCliEvaluator {
         }
         // Nix/CppNix reports the computed `/nix/store/...-source` path without
         // writing it to the store. Prefetch materializes that same source.
+        let mut prefetch_args = vec!["flake", "prefetch", "--json"];
+        if read_only_lock {
+            prefetch_args.extend_from_slice(&[
+                "--no-update-lock-file",
+                "--no-write-lock-file",
+                "--option",
+                "allow-import-from-derivation",
+                "false",
+            ]);
+        }
         let output = Command::new("nix")
-            .args(["flake", "prefetch", "--json"])
+            .args(&prefetch_args)
             .arg(reference)
             .output()
             .await;

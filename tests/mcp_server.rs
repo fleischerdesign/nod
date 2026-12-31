@@ -1118,3 +1118,81 @@ fn protocol_types_are_constructible_for_contract_tests() {
     let _ = nod::infrastructure::control::protocol::Frame::Eof;
     let _ = JsonObject::new();
 }
+
+#[tokio::test]
+async fn mcp_config_feature_gate_off_and_on_lists_without_exposing_disabled_tools() {
+    let dir = tempdir().unwrap();
+    let flake = dir.path().join("flake");
+    std::fs::create_dir_all(&flake).unwrap();
+    let client = spawn_client(&flake, false).await;
+    let tools = client.list_tools(None).await.unwrap();
+    assert_eq!(tools.tools.len(), 59);
+    assert!(!tools
+        .tools
+        .iter()
+        .any(|tool| tool.name == "config_check" || tool.name == "config_explain"));
+    let error = client
+        .call_tool(
+            CallToolRequestParams::new("config_explain")
+                .with_arguments(args_map(&[("option", json!(["a"]))])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(error.is_error, Some(true));
+    assert_eq!(
+        structured(&error)["error"]["code"],
+        "config.feature_disabled"
+    );
+    let capabilities = client
+        .read_resource(ReadResourceRequestParams::new("nod://capabilities"))
+        .await
+        .unwrap();
+    let ResourceContents::TextResourceContents { text, .. } = &capabilities.contents[0] else {
+        panic!("expected text resource");
+    };
+    let catalog: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(catalog.as_array().unwrap().len(), 60);
+    client.cancel().await.unwrap();
+
+    std::fs::write(flake.join(".nod.toml"), "[config_layer]\nenabled = true\n").unwrap();
+    let client = spawn_client_with_env(
+        &flake,
+        true,
+        &[
+            ("HOME", dir.path().to_str().unwrap()),
+            ("NOD_STATE_DIR", dir.path().join("state").to_str().unwrap()),
+        ],
+    )
+    .await;
+    let tools = client.list_tools(None).await.unwrap();
+    assert_eq!(tools.tools.len(), 32);
+    let check = tools
+        .tools
+        .iter()
+        .find(|tool| tool.name == "config_check")
+        .expect("config_check exposed when enabled");
+    let annotations = check.annotations.as_ref().unwrap();
+    assert_eq!(annotations.read_only_hint, Some(true));
+    assert_eq!(annotations.destructive_hint, Some(false));
+    assert_eq!(annotations.idempotent_hint, Some(true));
+    assert_eq!(annotations.open_world_hint, Some(true));
+    let explain = tools
+        .tools
+        .iter()
+        .find(|tool| tool.name == "config_explain")
+        .expect("config_explain exposed when enabled");
+    assert_eq!(
+        explain.annotations.as_ref().unwrap().read_only_hint,
+        Some(true)
+    );
+    let capabilities = client
+        .read_resource(ReadResourceRequestParams::new("nod://capabilities"))
+        .await
+        .unwrap();
+    let ResourceContents::TextResourceContents { text, .. } = &capabilities.contents[0] else {
+        panic!("expected text resource");
+    };
+    let catalog: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(catalog.as_array().unwrap().len(), 62);
+    client.cancel().await.unwrap();
+}

@@ -1192,6 +1192,7 @@ fn error_code(error: &NodError) -> &str {
         NodError::Artifact { code, .. } => code,
         NodError::Policy { code, .. } => code,
         NodError::GitOps { code, .. } => code,
+        NodError::ConfigLayer { code, .. } => code,
         NodError::Busy { .. } => "host.busy",
         _ => "internal",
     }

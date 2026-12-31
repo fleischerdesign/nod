@@ -22,7 +22,10 @@ UPDATE_SCHEMAS=1 cargo test --test schema_snapshots
 ```
 
 The schema snapshot test fails if a committed file differs from the generated
-schema.
+schema. CFG-2 adds committed snapshots for `config_check` and `config_explain`
+inputs/outputs; `capabilities_list.output.json` gains the additive `config`
+group and the two operation ids when the gate is enabled, while the other
+existing operation schemas stay unchanged.
 
 ## Project configuration (`.nod.toml`)
 
@@ -39,6 +42,7 @@ are not accepted.
 | `[integrations.<name>]` | required `command` (provider adapter executable); optional `settings`, `desired`, `apply`, `interval_secs`, `timeout_secs`, `order`, `env`, `env_files`, `policy`, `depends_on`, `failure_policy` (`abort` default or `continue`), `runs_on` (hostname placement); retired `[providers.<name>]` is rejected naming `integrations` |
 | `[secrets.backends.<id>]` | optional `detection_paths`, `secret_globs`, `check_command`, `rekey_command`, `env`, `settings` |
 | `[runtime]` | optional `flake`, `state_dir`, `log`, `json` |
+| `[config_layer]` | CFG-2 read-only configuration-layer gate: `enabled` (default `false`), optional `intents_dir` (relative path, default `nod/intents`; absolute paths, `..` and dot-only paths are rejected; unknown keys are config errors). This is the only CFG-2 gate; there is no NodeConfig or NixOS module option in CFG-2. |
 
 Granular `build`/`rollout`/`health_checks`/`hooks` keys mirror the NixOS
 `options.nod.*` surface (camelCase in flake `config.nod` metadata and
@@ -56,6 +60,99 @@ startup self-check discovery through one shared helper. Verification excuses
 absence only for `intermittent` hosts; always-on offline/missing/stale hosts
 and any observed defect block verification and rollback verification (ADR-090).
 `gone_after_secs` remains only a status label and probe-memory threshold.
+
+### Read-only configuration layer (`[config_layer]`, CFG-2)
+
+CFG-2 adds two read-only operations, `config_check` and `config_explain`, gated
+off by default behind the strict `.nod.toml` section:
+
+```toml
+[config_layer]
+enabled = true                  # default false
+intents_dir = "nod/intents"     # optional; relative, non-empty, no `..`
+```
+
+`intents_dir` is the ownership prefix used to classify definitions as nod-owned
+against hand-written Nix; no path is hardcoded in domain or application code.
+With the flag off, `nod config check`/`nod config explain` return
+`config.feature_disabled` (exit 2) before any evaluation, and the catalog/MCP
+surface omits the two operations (default surface stays 60 catalog operations,
+59 MCP tools, 30 read-only tools; enabled adds two operations/tools: 62
+catalog operations, 61 MCP tools, 32 read-only tools). `nod config` bare and
+`nod check` (the repository quality gate) are unchanged. There is no CLI flag,
+environment variable, JSON input field or NixOS module/NodeConfig key that
+enables CFG-2.
+
+CLI (under the existing `nod config` command):
+
+```text
+nod config check [--flake PATH] [--base REV] [--on SYSTEM] [--path OPTION]...
+                 [--surface ID] [--raw]
+nod config explain <OPTION> [--flake PATH] [--base REV] [--on SYSTEM]
+                  [--surface ID] [--raw]
+```
+
+`config_check` compares the base Git commit (default `HEAD`, resolved with
+`<rev>^{commit}`, no implicit merge-base, no fetch) with the candidate working
+tree (tracked/staged edits only; untracked files are counted but never
+included) on the NixOS flake surface. A clean tree at the same commit as
+`--base` returns `status: no_changes` without evaluating options. Base snapshots
+must be pinned/materializable through the read-only snapshot path; failures
+are `config.base_unavailable` (exit 2), never a fallback to evaluating the
+checkout as base. Every Nix invocation passes `--no-update-lock-file`,
+`--no-write-lock-file`, pure evaluation and `allow-import-from-derivation
+false`; `--impure` and `--accept-flake-config` are never passed, lock files
+are never written/repaired, no build/activation/daemon/state/cache/audit side
+effect occurs, and per-query/per-operation timeouts (120 s/600 s), concurrency
+2, and a 16,384-byte raw detail cap are recorded in the report limits.
+
+`config_explain` explains one exact option path (dot-separated CLI segments
+with optional JSON-quoted segments, or a JSON segment array) or a value path
+below a freeform/`attrsOf` leaf (longest declared prefix with
+`value_paths_allowed = true`), showing descriptor metadata, effective value,
+definitions/priorities/origins waterfall, reach across all discovered systems
+(`defined_on`, `effective_on`, `not_evaluated`), and optional paired states
+only when `--base` is supplied. Unknown exact paths return
+`config.option_not_found` (exit 2) with `{path, system?}` details; there are no
+fuzzy suggestions and `config.ambiguous_option` is reserved/never emitted.
+Unsupported surfaces (`home-manager`, `nix-darwin`, non-flake expressions,
+flake outputs/devshells, hidden systems) return `config.unsupported_surface`
+(exit 3) or are listed as coverage limitations; only the `nixos` flake adapter
+is registered in CFG-2. Every discovered system is reported, including systems
+that fail evaluation (`not_evaluated`), and missing origin metadata produces
+`origin_unavailable` instead of guessed files/priorities.
+
+Proof levels in CFG-2: level 0 schema/syntax + read-only lock preflight; level
+1 structural marker only when the surface supports it and the marker option is
+present (absent → `not_evaluated(no_anchor)`; unreadable minimal intent scan →
+`not_evaluated(intent_schema_deferred)`); level 2 paired base/candidate values
+and definition metadata (`effective_sole`, `effective_merged`,
+`effective_default`, `already_set`, `overrules_hand`, `shadowed`,
+`conflicting`, `invalid`, `unprovable`); I2 target-path isolation only with an
+explicit `--on` scope (`not_evaluated(no_explicit_scope)` otherwise);
+I3 closure proof and level 4 full systems are always `not_evaluated` with
+deferred reasons and excluded from the overall status. Base-view capability is
+part of the port contract; the NixOS adapter reports `base_view: false` in
+CFG-2 (anchor base-view authoring is CFG-4), so effective nod-owned candidate
+definitions are `unprovable(hand_under_override_unverified)` rather than
+proven. A paired base evaluation failure keeps candidate observations visible
+and marks paired states `unprovable(base_evaluation_failed)`. Raw detail is
+opt-in (`--raw`) and redacted before leaving infrastructure (configured
+`[secrets.backends.<id>].secret_globs` plus conservative credential/token/
+private-key/password/URL-userinfo patterns); redaction failure fails closed
+(`config.secret_redaction_failed`, exit 3 for explain) and never emits bytes.
+
+Policy v1 allow/deny applies by catalog capability (`config_check`,
+`config_explain`) with an empty host list (host-scoped rules never match);
+`require_approval` fails closed with `policy.approval_required` (exit 3) and
+consumes no approval. No audit entries, events, approval records or evidence
+are written. Exit codes: check 0 for `proven`/`no_changes`, 1 for report
+`failed`/`unprovable`/`not_evaluated` (the success envelope still prints),
+2 invalid/config/not found/feature disabled, 3 refused/unsupported policy or
+surface, 4 unavailable/timeout/incompatibility; explain 0 when a report is
+returned (including per-system `unprovable`), 2/3/4 as above, 1 when no report
+can be returned. `--json-stream` is rejected with `invalid_input` (exit 2)
+because neither operation declares streaming events.
 
 ### GitOps runtime, plan, build placement and distribution
 
@@ -651,8 +748,11 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
 
 ## Operation surface
 
-- 60 catalog operations, documented and described by `nod capabilities --json`
-  and `docs/reference/schemas/`. MCP exposes 59 tools (all except
+- 60 catalog operations by default, documented and described by `nod
+  capabilities --json` and `docs/reference/schemas/`; enabling `[config_layer]
+  enabled = true` adds the two read-only CFG-2 operations `config_check` and
+  `config_explain` (62 catalog operations, 61 MCP tools, 32 read-only tools
+  under `--read-only`). With the gate off MCP exposes 59 tools (all except
   `capabilities_list`), 30 read-only tools under `--read-only`; no shell/exec/
   SSH/repl/dashboard tools, no MCP Tasks, no HTTP/SSE transport. GitOps
   operations include `sync_status`, `pull_status` (local target pull queue/

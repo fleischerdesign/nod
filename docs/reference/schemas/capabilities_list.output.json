@@ -195,6 +195,11 @@
           "type": "string"
         },
         {
+          "const": "config",
+          "description": "Read-only configuration-layer operations (CFG-2).",
+          "type": "string"
+        },
+        {
           "const": "cli",
           "description": "CLI-only utility command or control-plane client operation.",
           "type": "string"
@@ -263,7 +268,9 @@
         "build_cancel",
         "build_builders",
         "build_queue",
-        "build_leases"
+        "build_leases",
+        "config_check",
+        "config_explain"
       ],
       "type": "string"
     },

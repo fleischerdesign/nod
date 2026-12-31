@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use nod_application::artifacts::ArtifactService;
 use nod_application::build::InMemoryBuildAdapterRegistry;
+use nod_application::config_layer::{ConfigLayerService, FeatureSet};
 use nod_application::context::AppContext;
 use nod_application::contract::ApiError;
 use nod_application::execution::ExecutionRouter;
@@ -18,6 +19,7 @@ use nod_application::operations::OperationsContext;
 use nod_application::remote_security::RemoteSecurityService;
 use nod_application::store_path::StoreDistributionService;
 use nod_domain::actor::Actor;
+use nod_domain::config_layer::{EvalLimits, RedactionRules};
 use nod_domain::control::ResolvedDaemonTarget;
 use nod_domain::errors::NodError;
 use nod_domain::governance::PolicySet;
@@ -26,6 +28,7 @@ use nod_domain::node_config::NodeConfig;
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
 use nod_domain::ports::build::{BuildAdapterRegistryPort, BuildContentTransferPort};
+use nod_domain::ports::config_layer::SurfaceAdapterPort;
 use nod_domain::ports::daemon_control::{DaemonControlError, DaemonControlPort};
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::identity::IdentityStateStorePort;
@@ -47,6 +50,9 @@ use nod_infrastructure::config::integration_declarations::FleetIntegrationDeclar
 use nod_infrastructure::config::policy::FilePolicyLoader;
 pub use nod_infrastructure::config::runtime::default_state_dir;
 use nod_infrastructure::config::toml_config::TomlConfigStore;
+use nod_infrastructure::config_layer::{
+    GitSourceFetch, InMemoryEvalCache, NixCliEvaluation, NixOsSurfaceAdapter,
+};
 use nod_infrastructure::control::{agent_token_from_env, local_daemon_socket, DaemonClient};
 use nod_infrastructure::crypto::generate_node_keypair;
 use nod_infrastructure::deployment::local_deployer::LocalDeployer;
@@ -91,6 +97,12 @@ pub fn load_node_config(explicit: Option<&Path>) -> Result<NodeConfig, NodError>
         return nod_infrastructure::config::node_config::load(default_path);
     }
     Ok(NodeConfig::default())
+}
+
+/// Loads the feature set from the repository `.nod.toml` (off by default).
+pub fn load_feature_set(flake_path: &Path) -> Result<FeatureSet, NodError> {
+    let store = TomlConfigStore::new(flake_path)?;
+    Ok(FeatureSet::from_config_layer(store.config_layer().enabled))
 }
 
 /// Artifact runtime started for one-shot CLI commands that build or
@@ -238,6 +250,16 @@ fn production_with_config(
     let local_deployer: Arc<dyn DeployerPort> = local.clone();
     let local_store: Arc<dyn StorePort> = local.clone();
     let config_store = Arc::new(TomlConfigStore::new(flake_path)?);
+    let config_layer_settings = config_store.config_layer();
+    let secret_globs = config_store
+        .secret_backends()
+        .map(|backends| {
+            backends
+                .into_iter()
+                .flat_map(|backend| backend.secret_globs)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let state_dir = governance
         .map(|governance| governance.state_dir.clone())
         .unwrap_or_else(default_state_dir);
@@ -452,6 +474,29 @@ fn production_with_config(
     }
     if let Some(governance) = governance {
         ctx = governance.apply(ctx);
+    }
+    let features = FeatureSet::from_config_layer(config_layer_settings.enabled);
+    ctx = ctx.with_features(features);
+    if config_layer_settings.enabled {
+        let limits = EvalLimits::default();
+        let evaluation = Arc::new(NixCliEvaluation::new(
+            limits.clone(),
+            Some(RedactionRules::new(secret_globs)),
+            config_layer_settings.intents_dir.clone(),
+        ));
+        let cache = Arc::new(InMemoryEvalCache::new());
+        let surface: Arc<dyn SurfaceAdapterPort> =
+            Arc::new(NixOsSurfaceAdapter::new(evaluation).with_cache(cache));
+        let source_fetch = Arc::new(GitSourceFetch::new(
+            config_layer_settings.intents_dir.clone(),
+        ));
+        let service = Arc::new(ConfigLayerService::new(
+            source_fetch,
+            vec![surface],
+            config_layer_settings.intents_dir.clone(),
+            limits,
+        ));
+        ctx = ctx.with_config_layer(service);
     }
     Ok(ctx)
 }

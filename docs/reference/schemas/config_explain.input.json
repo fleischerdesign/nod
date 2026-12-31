@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `config_explain`.",
+  "properties": {
+    "base": {
+      "default": null,
+      "description": "Optional base revision for paired states.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "option": {
+      "description": "Exact option path segments (required).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "raw": {
+      "default": false,
+      "description": "Include bounded redacted raw evaluator output.",
+      "type": "boolean"
+    },
+    "surface": {
+      "default": null,
+      "description": "Surface id; omitted selects the single registered adapter.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "system": {
+      "default": null,
+      "description": "Optional system name filter (`--on`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "option"
+  ],
+  "title": "ConfigExplainInput",
+  "type": "object"
+}

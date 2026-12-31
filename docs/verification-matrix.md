@@ -84,6 +84,8 @@ root in the Nix dev shell unless noted.
 | Documentation handoff (7.2.0 standalone serving port range/in-band tickets) | New ADR-093 plus amended ADR-065, updated `iroh-transport-and-network.spec.md`, `store-path-distribution.spec.md`, store distribution operations guide, configuration reference, embedded agent guide, README, architecture overview/roadmap, CHANGELOG 7.2.0 notes and this matrix | `docs/adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md`, `docs/adr/065-iroh-transport-relays-and-tls-fallback.md`, `docs/spec/{iroh-transport-and-network,store-path-distribution}.spec.md`, `docs/operations/store-distribution.md`, `docs/reference/configuration.md`, `docs/agent-guide.md`, `docs/architecture/`, `README.md`, `CHANGELOG.md`, `docs/verification-matrix.md` |
 | Documentation handoff (7.2.1 transport fixes, ADR-095 and implementation roadmap) | New ADR-095 Proposed (intent-compiled configuration overlays; supersedes ADR-094 in-place writing model, check/evidence retained), updated ADR-094/spec update note, living `implementation-roadmap.md`, product plan P4/P4a/spec cross-links, README configuration-layer entry and stray-backtick fix, architecture overview ADR-094/095 + roadmap links, parked document-hygiene disposition for Proposed ADRs 029/030/031, CHANGELOG 7.2.1 notes and this matrix | `docs/adr/095-intent-compiled-configuration-overlays.md`, `docs/adr/{094,029,030,031}-*.md`, `docs/architecture/{implementation-roadmap,roadmap,overview,product-plan}.md`, `docs/spec/nix-configuration-layer.spec.md`, `README.md`, `CHANGELOG.md`, `docs/verification-matrix.md` |
 
+| CFG-2 read-only config check/explain (off by default) | Off-by-default `[config_layer]` gate; paired base/candidate observations; states effective/default/already-set/overrules-hand/shadowed/conflicting/invalid/unprovable; I2 explicit-scope check; deferred I3/level 4; honest not_evaluated/unprovable; no writes/lock/build/daemon/audit; redaction; explain waterfall/reach/ValuePath; catalog/MCP/schema/CLI contract | `crates/nod-domain/src/config_layer.rs`, `crates/nod-domain/tests/config_layer_properties.rs`, `crates/nod-application/src/operations/config.rs`, `crates/nod-application/tests/config_layer_service.rs`, `crates/nod-infrastructure/src/config_layer/*`, `crates/nod-infrastructure/tests/config_layer_integration.rs`, `tests/{config_cli,cli_contract,mcp_server,schema_snapshots}.rs`, `docs/reference/schemas/config_{check,explain}.{input,output}.json` |
+
 ## Quality gate and recorded evidence
 
 Commands run from the repository root in `nix develop` (or the package
@@ -112,6 +114,40 @@ nix develop -c cargo test --release -p nod-infrastructure \
   The optional >8 GiB `vm-store-path-heavy` check is exposed under
   `legacyPackages.<system>.vm-store-path-heavy` and is not built by the
   default `nix flake check` gate.
+- **CFG-2 read-only config check/explain (2026-12-31, local `develop`, run on
+  `mob-nb-01`)**:
+  - `nix develop --command cargo fmt --all -- --check` passed.
+  - `nix develop --command cargo clippy --workspace --all-targets --offline -- -D warnings` passed.
+  - Full workspace tests isolated in a private user/mount namespace masking
+    `/etc/nod` and `/var/lib/nod` with newline `NIX_CONFIG`
+    (`build-users-group =` / `require-drop-supplementary-groups = false`):
+    `CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=4 cargo test --workspace --offline
+    --no-fail-fast -- --skip health_lock_treats_a_missing_unwritable_lock_file_as_unlocked`
+    exited 0 with **1914 passed, 0 failed, 15 ignored** across 80 test-result
+    sections, including the new domain unit/property tests (8 + 7),
+    application fake-adapter tests (12), infrastructure fake-Nix integration
+    tests (3) and ignored real-Nix test, CLI config contract tests (5),
+    feature-filtered MCP tests (11 including the enabled/disabled tool lists
+    and direct-call refusal), schema snapshot tests (main 1 + protocol 1, no
+    diff after generating the four new CFG-2 snapshots and the additive
+    `config` group/ids in `capabilities_list.output.json`), and existing
+    `cli_contract` 22/22. The skipped
+    `deployment::host_lock::tests::health_lock_treats_a_missing_unwritable_lock_file_as_unlocked`
+    passed separately outside the namespace.
+  - Bounded real-Nix fixture test
+    `cargo test -p nod-infrastructure --test config_layer_integration --offline
+    -- --ignored --nocapture` passed (1 passed, 0 failed; 2.41 s): synthetic
+    git repo hand-only flake, paired base/candidate dirty-tree check with
+    inventory (no `--path`) and explain with `--base`, no `flake.lock` created
+    and no nod state files written.
+  - `git diff --check` passed. No NodeConfig/NixOS module change; per spec
+    §17.10 no VM, module-eval or `nix build` was required for CFG-2.
+  - Residuals (recorded in spec §17 status note and roadmap CFG-2 resolution):
+    NixOS adapter `base_view: false` (effective nod definitions unprovable
+    `hand_under_override_unverified` until CFG-4), Nix option metadata has no
+    per-definition priority, level-1 minimal `id`/`scope.systems` scan only,
+    no-path inventory bounded by the operation budget, opaque evaluator
+    failures mapped without error-text parsing, I3/level 4 deferred.
 - **7.2.1 release gate and five-host rollout (2026-12-31, `mob-nb-01` / fleet)**:
   - Release commit `ef2a0d233ab1ca19f4ea06b434327abe009fedcf` (`v7.2.1`, tag and
     GitHub release verified). Standard gate at exact commit: fmt, clippy

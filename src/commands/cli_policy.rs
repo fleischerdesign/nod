@@ -16,8 +16,8 @@ use crate::application::contract::ApiError;
 use crate::application::governance::{evaluate_policy, PolicyFailure};
 use crate::commands::wiring::Governance;
 use crate::config::options::{
-    CacheCommands, Commands, DaemonCommands, IntegrationCommands, ProviderCommands, SecretCommands,
-    StoreCommands, SyncCommand,
+    CacheCommands, Commands, ConfigCommands, DaemonCommands, IntegrationCommands, ProviderCommands,
+    SecretCommands, StoreCommands, SyncCommand,
 };
 use crate::domain::audit::{AuditEntry, AuditOperation};
 use crate::domain::ports::approval_store::ApprovalTargetPolicy;
@@ -188,7 +188,15 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
                 },
             ),
         },
-        Commands::Config { .. } => cli_op(cli_ops::CONFIG, None),
+        Commands::Config {
+            command: Some(ConfigCommands::Check { .. }),
+            ..
+        } => already_catalog(CapabilityId::ConfigCheck),
+        Commands::Config {
+            command: Some(ConfigCommands::Explain { .. }),
+            ..
+        } => already_catalog(CapabilityId::ConfigExplain),
+        Commands::Config { command: None, .. } => cli_op(cli_ops::CONFIG, None),
         Commands::Store {
             command: StoreCommands::Optimize { .. },
         } => cli_op(cli_ops::STORE_OPTIMIZE, None),
@@ -636,6 +644,20 @@ mod tests {
             ),
             (&["integration", "check"], enforced("integration_check")),
             (&["config"], cli("cli_config", Effect::ReadOnly)),
+            (
+                &["config", "check"],
+                CliPolicyClass::AlreadyEnforced {
+                    capability: "config_check",
+                    mechanism: "catalog_operation",
+                },
+            ),
+            (
+                &["config", "explain", "services.nginx.enable"],
+                CliPolicyClass::AlreadyEnforced {
+                    capability: "config_explain",
+                    mechanism: "catalog_operation",
+                },
+            ),
             (
                 &["store", "optimize"],
                 cli("cli_store", Effect::StateChanging),

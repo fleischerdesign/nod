@@ -3,6 +3,7 @@
 
 pub mod adopt;
 pub mod audit_log;
+pub mod check_config;
 pub mod check_secrets;
 pub mod collect_garbage;
 pub mod copy_closure;
@@ -10,6 +11,7 @@ pub mod deploy_fleet;
 pub mod derive;
 pub mod detect_drift;
 pub mod eval_fleet;
+pub mod explain_config;
 pub mod export_inventory;
 pub mod generate_iso;
 pub mod generate_plan;

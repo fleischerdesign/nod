@@ -414,10 +414,121 @@ The v1 catalog contains **60 operations**: `capabilities_list`, `fleet_status`,
 `build_builders`, `build_queue` and `build_leases`. They are also the MCP tool
 names except `capabilities_list` (59 MCP tools; 30 read-only with
 `--read-only`; 18 declare `streaming_events: true` including `build_plan`).
+Enabling the off-by-default `[config_layer]` gate adds the two read-only CFG-2
+operations `config_check` and `config_explain` (62 catalog operations, 61 MCP
+tools, 32 read-only tools with `--read-only`); with the gate off those
+operations and tools are absent and the counts above are unchanged.
 `open_world` is true for operations that may interact with external entities —
 node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
 and false for purely local metadata, audit, approval-request or coordinator
 snapshot operations.
+
+## Read-only configuration layer (`nod config check` / `explain`, CFG-2)
+
+CFG-2 is an experimental read-only surface, **off by default**, enabled only
+by strict project configuration in `.nod.toml`:
+
+```toml
+[config_layer]
+enabled = true                  # default false
+intents_dir = "nod/intents"     # optional; relative, non-empty, no `..`
+```
+
+Unknown keys under `[config_layer]` are configuration errors (exit 2).
+There is no CLI flag, environment variable, JSON input field, NodeConfig field
+or NixOS module option that enables it; `.nod.toml` is the only gate. With the
+gate off, `nod config check` and `nod config explain` return
+`config.feature_disabled` (exit 2) before any evaluation, and the catalog/MCP
+surface omits `config_check` and `config_explain`. `nod config` bare and
+`nod check` (repository quality gate) are unaffected. The slice needs no
+daemon, node config, intent file or anchor.
+
+Commands and catalog operations:
+
+```text
+nod config check [--flake PATH] [--base REV] [--on SYSTEM] [--path OPTION]...
+                 [--surface ID] [--raw]
+nod config explain <OPTION> [--flake PATH] [--base REV] [--on SYSTEM]
+                  [--surface ID] [--raw]
+```
+
+- `config_check` (ReadOnly, no fleet host scope, pure/idempotent, open-world,
+  long-running, `streaming_events: false`) compares the base Git commit
+  (`--base`, default `HEAD`, resolved as `<rev>^{commit}`; no implicit
+  merge-base and no fetch) with the candidate working tree (tracked/staged
+  edits only; untracked files counted but never included) on discovered NixOS
+  flake systems. A clean tree at the same commit returns `status: no_changes`
+  without option evaluation; other base failures are `config.base_unavailable`
+  (exit 2), never a checkout fallback.
+- `config_explain` (same catalog metadata) explains one exact option path
+  (dot-separated CLI segments with optional JSON-quoted segments, or JSON
+  `option` segment arrays) or a `ValuePath` below the longest declared prefix
+  with `value_paths_allowed = true` (freeform/`attrsOf` leaf). It shows the
+  descriptor subset, effective value, definition waterfall (strongest first:
+  file/priority/owner/effective/value, with origin availability), reach across
+  all discovered systems (`defined_on`, `effective_on`, `not_evaluated`), and
+  paired states only when `--base` is supplied. Unknown paths return
+  `config.option_not_found` (exit 2) with `{path, system?}` details; there are
+  no fuzzy suggestions and `config.ambiguous_option` is reserved and never
+  emitted. `--on SYSTEM` filters detailed system reports to one discovered
+  system while reach/I2 still evaluates all discovered systems; unknown system
+  is `config.system_not_found` (exit 2). With `--base`, a base evaluation
+  failure keeps candidate observations visible and marks paired states
+  `unprovable(base_evaluation_failed)`.
+- Only the NixOS flake surface (`"nixos"`) is implemented in CFG-2. Requesting
+  another surface (`--surface home-manager`, etc.) returns
+  `config.unsupported_surface` (exit 3); Home Manager, nix-darwin, non-flake
+  project expressions, flake outputs/devshells and hidden systems are named as
+  coverage limitations (`hidden_systems: "not_discovered"`,
+  `hidden_systems_not_discovered`, etc.), never silently treated as covered.
+  No systems discovered is `config.no_systems` (exit 2). Every discovered
+  system is reported, including systems whose evaluation fails
+  (`not_evaluated` with a stable reason).
+- Derived states (pure domain from paired observations): `effective_sole`,
+  `effective_merged`, `effective_default`, `already_set`, `overrules_hand`
+  (`files`, `shadowed_hand`), `shadowed` (`files`, `priority`), `conflicting`,
+  `invalid`, `unprovable` (`hand_under_override_unverified`,
+  `origin_unavailable`, `base_evaluation_failed`, `option_not_declared`, …).
+  Missing origin metadata never guesses files or priorities. Missing base
+  view with effective nod-owned definitions is
+  `unprovable(hand_under_override_unverified)` rather than proven; the NixOS
+  adapter reports `base_view: false` in CFG-2 (anchor base view is CFG-4).
+- Proof levels: level 0 schema/syntax + read-only lock preflight; level 1
+  structural marker only when the surface reports `structural_marker` and the
+  marker option is present (`not_evaluated(no_anchor)` when absent; unreadable
+  minimal intent id/scope scan yields `not_evaluated(intent_schema_deferred)`,
+  never proven); level 2 paired values/definitions; I2 target-path isolation
+  only with explicit `--on` (`not_evaluated(no_explicit_scope)` otherwise);
+  I3 closure proof and level 4 full systems are always `not_evaluated` with
+  deferred reasons and excluded from the overall status.
+- No writes or effect authority: CFG-2 never writes/deletes repository files,
+  never updates `flake.lock`, moves Git refs/index/worktree, builds, activates,
+  writes nod state/cache/audit, or opens a daemon/socket. Every Nix invocation
+  passes `--no-update-lock-file`, `--no-write-lock-file`, pure evaluation and
+  `allow-import-from-derivation false`; `--impure` and `--accept-flake-config`
+  are never passed, and lock failure is reported (`config.lock_unusable` for
+  explain; check level-0 `failed`). Bounds: 120 s per query, 600 s total,
+  concurrency 2, raw detail cap 16,384 bytes (tail-truncated). Values and raw
+  output are redacted before leaving infrastructure (`[secrets.backends.<id>]`
+  `secret_globs` plus conservative credential/token/private-key/password/
+  URL-userinfo patterns); redaction failure fails closed
+  (`config.secret_redaction_failed`, exit 3 for explain; raw omitted with
+  `redaction_unavailable` for check). `--raw` is opt-in; raw text is never the
+  primary code/state. Option descriptions are untrusted display data.
+- Exit codes: `check` 0 for `proven`/`no_changes`, 1 for report
+  `failed`/`unprovable`/`not_evaluated` (the success envelope is still printed
+  with `ok: true` and `report.status` is the verdict), 2
+  invalid/config/not-found/feature-disabled, 3 refused/unsupported
+  policy/surface, 4 unavailable/timeout/incompatibility. `explain` exits 0
+  when a report is returned (including per-system `unprovable`), 2/3/4 as
+  above, 1 when no report can be returned. `--json` emits exactly one envelope
+  with `operation` `config_check` or `config_explain`; `--json-stream` is
+  rejected with `invalid_input` (exit 2).
+- Governance: policy v1 allow/deny applies by capability (`config_check`,
+  `config_explain`) with an empty host list (host-scoped rules never match);
+  `require_approval` fails closed with `policy.approval_required` (exit 3) and
+  consumes no approval. No audit/event/evidence record is written. Policy v2
+  option-path/surface rules, approvals and audit are CFG-5+.
 
 ## Output contract
 
@@ -1460,7 +1571,9 @@ global flags):
   the last three; `build_builders`/`build_queue`/`build_leases` are MCP-only
   read-only tools). `build_cancel` is destructive/open approval. Catalog is 60
   operations, 59 MCP tools, 30 read-only tools, 18 streaming operations
-  (`build_plan`, `sync_rollback`). `--node-config` binds the configured `state.root` for
+  (`build_plan`, `sync_rollback`) by default; enabling `[config_layer]` adds
+  the two read-only CFG-2 operations `config_check`/`config_explain` (62
+  operations, 61 MCP tools, 32 read-only). `--node-config` binds the configured `state.root` for
   build/store/artifact CLI paths rather than relying on the ambient default
   state.
 
@@ -1944,8 +2057,11 @@ the operation) and `NOD_AGENT_TOKEN` is resolved per call through the local
 daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 
 - **Tools**: all catalog operations except `capabilities_list` (59 tools; 30
-  remain with `--read-only`), in deterministic order, with the operation id as
-  the tool name. `capabilities_list` is not a tool: calling it returns an
+  remain with `--read-only`; with `[config_layer]` enabled the CFG-2 read-only
+  tools `config_check` and `config_explain` are added: 61 tools, 32 read-only),
+  in deterministic order, with the operation id as the tool name. Direct calls
+  to the CFG-2 tools while the gate is off return an error envelope with
+  `config.feature_disabled`. `capabilities_list` is not a tool: calling it returns an
   unknown-tool JSON-RPC invalid params error. Input and output schemas match
   the catalog; `outputSchema` is the envelope schema (root `type: object`).
   Annotations derive from the catalog: `readOnlyHint` for `read_only`,

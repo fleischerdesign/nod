@@ -24,6 +24,9 @@ use crate::operations::cache::{
     CacheScrubInput, CacheStatusInput, CacheUnpinInput, CacheVerifyInput,
 };
 use crate::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOutput};
+use crate::operations::config::{
+    ConfigCheckInput, ConfigCheckOutput, ConfigExplainInput, ConfigExplainOutput,
+};
 use crate::operations::coordinator::{
     CoordinatorLeasesInput, CoordinatorLeasesOutput, CoordinatorNodesInput, CoordinatorNodesOutput,
     CoordinatorQueueInput, CoordinatorQueueOutput, CoordinatorStatusInput, CoordinatorStatusOutput,
@@ -138,6 +141,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: false,
         required_node_capabilities: &["exec.status"],
+        feature: None,
         input_schema: || schema_of::<CapabilitiesListInput>(),
         output_schema: || envelope_schema::<CapabilitiesListOutput>(),
     }, handler: crate::operations::capabilities::capabilities_list, input: CapabilitiesListInput, output: CapabilitiesListOutput;
@@ -154,6 +158,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["exec.status", "exec.probe"],
+        feature: None,
         input_schema: || schema_of::<FleetStatusInput>(),
         output_schema: || envelope_schema::<FleetStatusOutput>(),
     }, handler: crate::operations::fleet::fleet_status, input: FleetStatusInput, output: FleetStatusOutput;
@@ -171,6 +176,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["exec.eval", "exec.build"],
+        feature: None,
         input_schema: || schema_of::<FleetPlanInput>(),
         output_schema: || envelope_schema::<FleetPlanOutput>(),
     }, handler: crate::operations::fleet::fleet_plan, input: FleetPlanInput, output: FleetPlanOutput;
@@ -187,6 +193,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["exec.eval", "exec.build", "exec.status"],
+        feature: None,
         input_schema: || schema_of::<FleetDiffInput>(),
         output_schema: || envelope_schema::<FleetDiffOutput>(),
     }, handler: crate::operations::fleet::fleet_diff, input: FleetDiffInput, output: FleetDiffOutput;
@@ -203,6 +210,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["exec.eval", "exec.build", "exec.status"],
+        feature: None,
         input_schema: || schema_of::<FleetDriftInput>(),
         output_schema: || envelope_schema::<FleetDriftOutput>(),
     }, handler: crate::operations::fleet::fleet_drift, input: FleetDriftInput, output: FleetDriftOutput;
@@ -219,6 +227,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["exec.eval", "exec.build", "exec.activate", "exec.health"],
+        feature: None,
         input_schema: || schema_of::<DeployApplyInput>(),
         output_schema: || envelope_schema::<DeploymentOutput>(),
     }, handler: crate::operations::fleet::deploy_apply, input: DeployApplyInput, output: DeploymentOutput;
@@ -235,6 +244,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["exec.rollback", "exec.health"],
+        feature: None,
         input_schema: || schema_of::<RollbackApplyInput>(),
         output_schema: || envelope_schema::<RollbackOutput>(),
     }, handler: crate::operations::fleet::rollback_apply, input: RollbackApplyInput, output: RollbackOutput;
@@ -251,6 +261,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["git.sync", "exec.status"],
+        feature: None,
         input_schema: || schema_of::<SyncStatusInput>(),
         output_schema: || envelope_schema::<SyncStatus>(),
     }, handler: crate::operations::sync::sync_status, input: SyncStatusInput, output: SyncStatus;
@@ -267,6 +278,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["exec.status"],
+        feature: None,
         input_schema: || schema_of::<PullStatusInput>(),
         output_schema: || envelope_schema::<PullPermitStatus>(),
     }, handler: crate::operations::sync::pull_status, input: PullStatusInput, output: PullPermitStatus;
@@ -283,6 +295,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["git.sync", "exec.eval", "exec.build", "exec.status"],
+        feature: None,
         input_schema: || schema_of::<SyncRunInput>(),
         output_schema: || envelope_schema::<SyncReport>(),
     }, handler: crate::operations::sync::sync_plan, input: SyncRunInput, output: SyncReport;
@@ -299,6 +312,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["git.sync", "exec.eval", "exec.build", "exec.activate", "exec.health"],
+        feature: None,
         input_schema: || schema_of::<SyncRunInput>(),
         output_schema: || envelope_schema::<SyncReport>(),
     }, handler: crate::operations::sync::sync_apply, input: SyncRunInput, output: SyncReport;
@@ -315,6 +329,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["git.sync", "exec.eval", "exec.build", "exec.activate", "exec.health"],
+        feature: None,
         input_schema: || schema_of::<SyncRunInput>(),
         output_schema: || envelope_schema::<SyncReport>(),
     }, handler: crate::operations::sync::sync_rollback, input: SyncRunInput, output: SyncReport;
@@ -331,6 +346,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["exec.status"],
+        feature: None,
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonStatusOutput>(),
     }, handler: crate::operations::daemon::daemon_status, input: DaemonTarget, output: DaemonStatusOutput;
@@ -347,6 +363,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["exec.status"],
+        feature: None,
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonMetricsOutput>(),
     }, handler: crate::operations::daemon::daemon_metrics, input: DaemonTarget, output: DaemonMetricsOutput;
@@ -364,6 +381,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["exec.status", "exec.probe"],
+        feature: None,
         input_schema: || schema_of::<DaemonFleetStatusInput>(),
         output_schema: || envelope_schema::<DaemonFleetStatusOutput>(),
     }, handler: crate::operations::daemon::daemon_fleet_status, input: DaemonFleetStatusInput, output: DaemonFleetStatusOutput;
@@ -380,6 +398,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["exec.status"],
+        feature: None,
         input_schema: || schema_of::<DaemonOwnershipInput>(),
         output_schema: || envelope_schema::<DaemonOwnershipOutput>(),
     }, handler: crate::operations::daemon::daemon_ownership, input: DaemonOwnershipInput, output: DaemonOwnershipOutput;
@@ -396,6 +415,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["exec.events"],
+        feature: None,
         input_schema: || schema_of::<DaemonEventsInput>(),
         output_schema: || envelope_schema::<EventsPage>(),
     }, handler: crate::operations::daemon::daemon_events, input: DaemonEventsInput, output: EventsPage;
@@ -412,6 +432,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["coordinate.sync"],
+        feature: None,
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonTriggerOutput>(),
     }, handler: crate::operations::daemon::daemon_trigger, input: DaemonTarget, output: DaemonTriggerOutput;
@@ -428,6 +449,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["coordinate.sync"],
+        feature: None,
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonPauseOutput>(),
     }, handler: crate::operations::daemon::daemon_pause, input: DaemonTarget, output: DaemonPauseOutput;
@@ -444,6 +466,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["coordinate.sync"],
+        feature: None,
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonResumeOutput>(),
     }, handler: crate::operations::daemon::daemon_resume, input: DaemonTarget, output: DaemonResumeOutput;
@@ -460,6 +483,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["coordinate.sync"],
+        feature: None,
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonReloadOutput>(),
     }, handler: crate::operations::daemon::daemon_reload, input: DaemonTarget, output: DaemonReloadOutput;
@@ -476,6 +500,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["coordinate.sync"],
+        feature: None,
         input_schema: || schema_of::<DaemonTarget>(),
         output_schema: || envelope_schema::<DaemonDrainOutput>(),
     }, handler: crate::operations::daemon::daemon_drain, input: DaemonTarget, output: DaemonDrainOutput;
@@ -492,6 +517,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["coordinate.plan"],
+        feature: None,
         input_schema: || schema_of::<CoordinatorStatusInput>(),
         output_schema: || envelope_schema::<CoordinatorStatusOutput>(),
     }, handler: crate::operations::coordinator::coordinator_status, input: CoordinatorStatusInput, output: CoordinatorStatusOutput;
@@ -508,6 +534,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["coordinate.plan"],
+        feature: None,
         input_schema: || schema_of::<CoordinatorNodesInput>(),
         output_schema: || envelope_schema::<CoordinatorNodesOutput>(),
     }, handler: crate::operations::coordinator::coordinator_nodes, input: CoordinatorNodesInput, output: CoordinatorNodesOutput;
@@ -524,6 +551,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["coordinate.plan"],
+        feature: None,
         input_schema: || schema_of::<CoordinatorQueueInput>(),
         output_schema: || envelope_schema::<CoordinatorQueueOutput>(),
     }, handler: crate::operations::coordinator::coordinator_queue, input: CoordinatorQueueInput, output: CoordinatorQueueOutput;
@@ -540,6 +568,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["coordinate.plan"],
+        feature: None,
         input_schema: || schema_of::<CoordinatorLeasesInput>(),
         output_schema: || envelope_schema::<CoordinatorLeasesOutput>(),
     }, handler: crate::operations::coordinator::coordinator_leases, input: CoordinatorLeasesInput, output: CoordinatorLeasesOutput;
@@ -556,6 +585,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["provider.run"],
+        feature: None,
         input_schema: || schema_of::<IntegrationStatusInput>(),
         output_schema: || envelope_schema::<IntegrationStatusOutput>(),
     }, handler: crate::operations::integration::integration_status, input: IntegrationStatusInput, output: IntegrationStatusOutput;
@@ -572,6 +602,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["provider.run"],
+        feature: None,
         input_schema: || schema_of::<IntegrationPlanInput>(),
         output_schema: || envelope_schema::<IntegrationReconcileOutput>(),
     }, handler: crate::operations::integration::integration_plan, input: IntegrationPlanInput, output: IntegrationReconcileOutput;
@@ -588,6 +619,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["provider.run"],
+        feature: None,
         input_schema: || schema_of::<IntegrationApplyInput>(),
         output_schema: || envelope_schema::<IntegrationReconcileOutput>(),
     }, handler: crate::operations::integration::integration_apply, input: IntegrationApplyInput, output: IntegrationReconcileOutput;
@@ -604,6 +636,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["provider.run"],
+        feature: None,
         input_schema: || schema_of::<IntegrationRollbackInput>(),
         output_schema: || envelope_schema::<IntegrationRollbackOutput>(),
     }, handler: crate::operations::integration::integration_rollback, input: IntegrationRollbackInput, output: IntegrationRollbackOutput;
@@ -620,6 +653,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["provider.run"],
+        feature: None,
         input_schema: || schema_of::<IntegrationCheckInput>(),
         output_schema: || envelope_schema::<IntegrationCheckOutput>(),
     }, handler: crate::operations::integration::integration_check, input: IntegrationCheckInput, output: IntegrationCheckOutput;
@@ -636,6 +670,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["sign.audit"],
+        feature: None,
         input_schema: || schema_of::<AuditListInput>(),
         output_schema: || envelope_schema::<AuditListOutput>(),
     }, handler: crate::operations::audit::audit_list, input: AuditListInput, output: AuditListOutput;
@@ -653,6 +688,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["approvals.mediate"],
+        feature: None,
         input_schema: || schema_of::<ApprovalRequestInput>(),
         output_schema: || envelope_schema::<ApprovalRequest>(),
     }, handler: crate::operations::approval::approval_request, input: ApprovalRequestInput, output: ApprovalRequest;
@@ -670,6 +706,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["store.pull"],
+        feature: None,
         input_schema: || schema_of::<StorePullInput>(),
         output_schema: || envelope_schema::<StorePullReport>(),
     }, handler: crate::operations::store::store_pull, input: StorePullInput, output: StorePullReport;
@@ -687,6 +724,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["store.serve"],
+        feature: None,
         input_schema: || schema_of::<StoreServeInput>(),
         output_schema: || envelope_schema::<StoreServeOutput>(),
     }, handler: crate::operations::store::store_serve, input: StoreServeInput, output: StoreServeOutput;
@@ -704,6 +742,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.serve"],
+        feature: None,
         input_schema: || schema_of::<CacheServeInput>(),
         output_schema: || envelope_schema::<CacheServeOutput>(),
     }, handler: crate::operations::store::cache_serve, input: CacheServeInput, output: CacheServeOutput;
@@ -721,6 +760,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.status"],
+        feature: None,
         input_schema: || schema_of::<CacheStatusInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::model::CacheStatus>(),
     }, handler: crate::operations::cache::cache_status, input: CacheStatusInput, output: nod_domain::cache::model::CacheStatus;
@@ -738,6 +778,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["cache.push"],
+        feature: None,
         input_schema: || schema_of::<CachePushInput>(),
         output_schema: || envelope_schema::<CachePushOutput>(),
     }, handler: crate::operations::cache::cache_push, input: CachePushInput, output: CachePushOutput;
@@ -755,6 +796,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["cache.verify"],
+        feature: None,
         input_schema: || schema_of::<CacheVerifyInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::model::CacheVerifyReport>(),
     }, handler: crate::operations::cache::cache_verify, input: CacheVerifyInput, output: nod_domain::cache::model::CacheVerifyReport;
@@ -772,6 +814,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["cache.gc"],
+        feature: None,
         input_schema: || schema_of::<CacheGcInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::model::CacheGcReport>(),
     }, handler: crate::operations::cache::cache_gc, input: CacheGcInput, output: nod_domain::cache::model::CacheGcReport;
@@ -788,6 +831,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.pin"],
+        feature: None,
         input_schema: || schema_of::<CachePinInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::model::CachePinReport>(),
     }, handler: crate::operations::cache::cache_pin, input: CachePinInput, output: nod_domain::cache::model::CachePinReport;
@@ -804,6 +848,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.unpin"],
+        feature: None,
         input_schema: || schema_of::<CacheUnpinInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::model::CachePinReport>(),
     }, handler: crate::operations::cache::cache_unpin, input: CacheUnpinInput, output: nod_domain::cache::model::CachePinReport;
@@ -820,6 +865,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.export"],
+        feature: None,
         input_schema: || schema_of::<CacheExportInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::model::CacheExportReport>(),
     }, handler: crate::operations::cache::cache_export, input: CacheExportInput, output: nod_domain::cache::model::CacheExportReport;
@@ -836,6 +882,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.delete"],
+        feature: None,
         input_schema: || schema_of::<CacheDeleteInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::model::CacheDeleteReport>(),
     }, handler: crate::operations::cache::cache_delete, input: CacheDeleteInput, output: nod_domain::cache::model::CacheDeleteReport;
@@ -852,6 +899,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.rebuild"],
+        feature: None,
         input_schema: || schema_of::<CacheRebuildInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::model::CacheRebuildReport>(),
     }, handler: crate::operations::cache::cache_rebuild_index, input: CacheRebuildInput, output: nod_domain::cache::model::CacheRebuildReport;
@@ -869,6 +917,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.peers"],
+        feature: None,
         input_schema: || schema_of::<CachePeersInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::peer::CachePeersReport>(),
     }, handler: crate::operations::cache::cache_peers, input: CachePeersInput, output: nod_domain::cache::peer::CachePeersReport;
@@ -886,6 +935,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["cache.fetch"],
+        feature: None,
         input_schema: || schema_of::<CacheFetchInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::peer::CacheFetchReport>(),
     }, handler: crate::operations::cache::cache_fetch, input: CacheFetchInput, output: nod_domain::cache::peer::CacheFetchReport;
@@ -903,6 +953,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["cache.prefetch"],
+        feature: None,
         input_schema: || schema_of::<CachePrefetchInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::peer::CachePrefetchReport>(),
     }, handler: crate::operations::cache::cache_prefetch, input: CachePrefetchInput, output: nod_domain::cache::peer::CachePrefetchReport;
@@ -920,6 +971,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.keys"],
+        feature: None,
         input_schema: || schema_of::<CacheKeysInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::keys::CacheKeysReport>(),
     }, handler: crate::operations::cache::cache_keys, input: CacheKeysInput, output: nod_domain::cache::keys::CacheKeysReport;
@@ -937,6 +989,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.keys"],
+        feature: None,
         input_schema: || schema_of::<CacheKeyRotateInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::keys::CacheKeysReport>(),
     }, handler: crate::operations::cache::cache_key_rotate, input: CacheKeyRotateInput, output: nod_domain::cache::keys::CacheKeysReport;
@@ -954,6 +1007,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.keys"],
+        feature: None,
         input_schema: || schema_of::<CacheKeyRetireInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::keys::CacheKeysReport>(),
     }, handler: crate::operations::cache::cache_key_retire, input: CacheKeyRetireInput, output: nod_domain::cache::keys::CacheKeysReport;
@@ -971,6 +1025,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.keys"],
+        feature: None,
         input_schema: || schema_of::<CacheKeyRevokeInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::keys::CacheKeysReport>(),
     }, handler: crate::operations::cache::cache_key_revoke, input: CacheKeyRevokeInput, output: nod_domain::cache::keys::CacheKeysReport;
@@ -988,6 +1043,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.scrub"],
+        feature: None,
         input_schema: || schema_of::<CacheScrubInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::scrub::CacheScrubReport>(),
     }, handler: crate::operations::cache::cache_scrub, input: CacheScrubInput, output: nod_domain::cache::scrub::CacheScrubReport;
@@ -1005,6 +1061,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["cache.repair"],
+        feature: None,
         input_schema: || schema_of::<CacheRepairInput>(),
         output_schema: || envelope_schema::<nod_domain::cache::scrub::CacheRepairReport>(),
     }, handler: crate::operations::cache::cache_repair, input: CacheRepairInput, output: nod_domain::cache::scrub::CacheRepairReport;
@@ -1022,6 +1079,7 @@ define_catalog! {
         streaming_events: true,
         mcp_exposed: true,
         required_node_capabilities: &["exec.eval", "exec.build"],
+        feature: None,
         input_schema: || schema_of::<BuildPlanPreviewInput>(),
         output_schema: || envelope_schema::<BuildPlanPreviewOutput>(),
     }, handler: crate::operations::build::build_plan, input: BuildPlanPreviewInput, output: BuildPlanPreviewOutput;
@@ -1038,6 +1096,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["exec.status"],
+        feature: None,
         input_schema: || schema_of::<BuildStatusInput>(),
         output_schema: || envelope_schema::<BuildStatusOutput>(),
     }, handler: crate::operations::build::build_status, input: BuildStatusInput, output: BuildStatusOutput;
@@ -1054,6 +1113,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["coordinate.plan"],
+        feature: None,
         input_schema: || schema_of::<BuildCancelInput>(),
         output_schema: || envelope_schema::<BuildCancelOutput>(),
     }, handler: crate::operations::build::build_cancel, input: BuildCancelInput, output: BuildCancelOutput;
@@ -1070,6 +1130,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["exec.status"],
+        feature: None,
         input_schema: || schema_of::<BuildBuildersInput>(),
         output_schema: || envelope_schema::<BuildBuildersOutput>(),
     }, handler: crate::operations::build::build_builders, input: BuildBuildersInput, output: BuildBuildersOutput;
@@ -1086,6 +1147,7 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["exec.status"],
+        feature: None,
         input_schema: || schema_of::<BuildQueueInput>(),
         output_schema: || envelope_schema::<BuildQueueOutput>(),
     }, handler: crate::operations::build::build_queue, input: BuildQueueInput, output: BuildQueueOutput;
@@ -1102,9 +1164,46 @@ define_catalog! {
         streaming_events: false,
         mcp_exposed: true,
         required_node_capabilities: &["exec.status"],
+        feature: None,
         input_schema: || schema_of::<BuildLeasesInput>(),
         output_schema: || envelope_schema::<BuildLeasesOutput>(),
     }, handler: crate::operations::build::build_leases, input: BuildLeasesInput, output: BuildLeasesOutput;
+    ConfigCheck => "config_check", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Check configuration change",
+        description:
+        "Compare a base revision with the candidate working tree using paired read-only configuration evaluation.",
+        group: CapabilityGroup::Config,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.eval"],
+        feature: Some(crate::config_layer::CONFIG_LAYER_FEATURE),
+        input_schema: || schema_of::<ConfigCheckInput>(),
+        output_schema: || envelope_schema::<ConfigCheckOutput>(),
+    }, handler: crate::operations::config::config_check, input: ConfigCheckInput, output: ConfigCheckOutput;
+    ConfigExplain => "config_explain", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Explain configuration option",
+        description:
+        "Explain one exact option or value path with definitions, origins, derived states and reach across discovered systems.",
+        group: CapabilityGroup::Config,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.eval"],
+        feature: Some(crate::config_layer::CONFIG_LAYER_FEATURE),
+        input_schema: || schema_of::<ConfigExplainInput>(),
+        output_schema: || envelope_schema::<ConfigExplainOutput>(),
+    }, handler: crate::operations::config::config_explain, input: ConfigExplainInput, output: ConfigExplainOutput;
 }
 
 fn parse_input<T: DeserializeOwned>(id: CapabilityId, args: Value) -> Result<T, ApiError> {
@@ -1173,6 +1272,8 @@ pub enum CapabilityGroup {
     Store,
     Cache,
     Build,
+    /// Read-only configuration-layer operations (CFG-2).
+    Config,
     /// CLI-only utility command or control-plane client operation.
     Cli,
 }
@@ -1217,6 +1318,8 @@ pub struct CapabilitySpec {
     pub mcp_exposed: bool,
     /// Node capabilities required to execute this operation.
     pub required_node_capabilities: &'static [&'static str],
+    /// Optional feature flag required for this operation to be advertised.
+    pub feature: Option<&'static str>,
     /// Approval/plan-binding metadata for this operation.
     pub approval: ApprovalTargetPolicy,
     /// Input JSON Schema generator.
@@ -1775,6 +1878,32 @@ pub fn descriptors() -> Vec<CapabilityDescriptor> {
     catalog().iter().map(CapabilitySpec::descriptor).collect()
 }
 
+/// Whether a capability is enabled by the supplied feature set.
+pub fn spec_enabled(spec: &CapabilitySpec, features: &crate::config_layer::FeatureSet) -> bool {
+    spec.feature
+        .map(|feature| features.enabled(feature))
+        .unwrap_or(true)
+}
+
+/// Specifications advertised for the supplied feature set (deterministic
+/// catalog order).
+pub fn enabled_specs(features: &crate::config_layer::FeatureSet) -> Vec<&'static CapabilitySpec> {
+    catalog()
+        .iter()
+        .filter(|spec| spec_enabled(spec, features))
+        .collect()
+}
+
+/// Descriptors advertised for the supplied feature set.
+pub fn enabled_descriptors(
+    features: &crate::config_layer::FeatureSet,
+) -> Vec<CapabilityDescriptor> {
+    enabled_specs(features)
+        .into_iter()
+        .map(CapabilitySpec::descriptor)
+        .collect()
+}
+
 /// Validates a target scope against a catalog scope requirement.
 pub fn validate_scope(requirement: ScopeRequirement, scope: &TargetScope) -> Result<(), ApiError> {
     match requirement {
@@ -1808,18 +1937,47 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 60);
+        assert_eq!(entries.len(), 62);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 60);
+        assert_eq!(unique.len(), 62);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
         assert_eq!(first, second);
+
+        let default_features = crate::config_layer::FeatureSet::none();
+        assert_eq!(enabled_specs(&default_features).len(), 60);
+        assert_eq!(enabled_descriptors(&default_features).len(), 60);
+        let enabled_features = crate::config_layer::FeatureSet::with_config_layer();
+        assert_eq!(enabled_specs(&enabled_features).len(), 62);
+        assert_eq!(enabled_descriptors(&enabled_features).len(), 62);
+        assert_eq!(
+            spec(CapabilityId::ConfigCheck).feature,
+            Some(crate::config_layer::CONFIG_LAYER_FEATURE)
+        );
+        assert_eq!(
+            CapabilityGroup::Config,
+            spec(CapabilityId::ConfigCheck).group
+        );
+        assert_eq!(Effect::ReadOnly, spec(CapabilityId::ConfigCheck).effect);
+        assert_eq!(Effect::ReadOnly, spec(CapabilityId::ConfigExplain).effect);
+        assert_eq!(
+            ScopeRequirement::None,
+            spec(CapabilityId::ConfigCheck).scope
+        );
+        assert_eq!(
+            Idempotency::Pure,
+            spec(CapabilityId::ConfigCheck).idempotency
+        );
+        assert!(spec(CapabilityId::ConfigCheck).open_world);
+        assert!(spec(CapabilityId::ConfigCheck).long_running);
+        assert!(!spec(CapabilityId::ConfigCheck).streaming_events);
+        assert!(spec(CapabilityId::ConfigCheck).mcp_exposed);
     }
 
     #[test]
@@ -1851,7 +2009,21 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
+            61
+        );
+        assert_eq!(
+            enabled_specs(&crate::config_layer::FeatureSet::none())
+                .into_iter()
+                .filter(|entry| entry.mcp_exposed)
+                .count(),
             59
+        );
+        assert_eq!(
+            enabled_specs(&crate::config_layer::FeatureSet::with_config_layer())
+                .into_iter()
+                .filter(|entry| entry.mcp_exposed)
+                .count(),
+            61
         );
     }
 

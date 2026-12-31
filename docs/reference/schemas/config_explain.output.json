@@ -1,0 +1,1333 @@
+{
+  "$defs": {
+    "CheckStatus": {
+      "description": "Overall check report status.",
+      "oneOf": [
+        {
+          "const": "no_changes",
+          "description": "Base equals the clean candidate; nothing was evaluated.",
+          "type": "string"
+        },
+        {
+          "const": "proven",
+          "description": "All applicable checks proved.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "At least one applicable check failed.",
+          "type": "string"
+        },
+        {
+          "const": "unprovable",
+          "description": "At least one applicable check was unprovable or not evaluated for\nevaluation reasons.",
+          "type": "string"
+        },
+        {
+          "const": "not_evaluated",
+          "description": "No applicable check ran.",
+          "type": "string"
+        }
+      ]
+    },
+    "ConfigExplainOutput": {
+      "description": "Output for `config_explain`.",
+      "properties": {
+        "report": {
+          "$ref": "#/$defs/ExplainReport",
+          "description": "The explain report."
+        }
+      },
+      "required": [
+        "report"
+      ],
+      "type": "object"
+    },
+    "ConfigPath": {
+      "description": "Serialized configuration path.",
+      "properties": {
+        "below": {
+          "default": [],
+          "description": "Value subpath; empty for an option path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/ConfigPathKind",
+          "description": "`option` or `value`."
+        },
+        "option": {
+          "description": "Declared option segments.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "option"
+      ],
+      "type": "object"
+    },
+    "ConfigPathKind": {
+      "description": "Kind of configuration path.",
+      "oneOf": [
+        {
+          "const": "option",
+          "description": "Exact declared option path.",
+          "type": "string"
+        },
+        {
+          "const": "value",
+          "description": "Value path below a freeform/`attrsOf` leaf.",
+          "type": "string"
+        }
+      ]
+    },
+    "CoverageSummary": {
+      "description": "Coverage and limitations for a check/explain report.",
+      "properties": {
+        "discovered_via": {
+          "description": "Mechanism through which systems were discovered.",
+          "type": "string"
+        },
+        "hidden_systems": {
+          "$ref": "#/$defs/HiddenSystems",
+          "description": "Hidden-system discovery state."
+        },
+        "limitations": {
+          "default": [],
+          "description": "Coverage limitations.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "surface_id": {
+          "description": "Surface id.",
+          "type": "string"
+        },
+        "unsupported_surfaces": {
+          "default": [],
+          "description": "Surfaces not evaluated in CFG-2.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "surface_id",
+        "discovered_via",
+        "hidden_systems"
+      ],
+      "type": "object"
+    },
+    "Definition": {
+      "description": "One definition contributing to an option.",
+      "properties": {
+        "effective": {
+          "description": "Whether this definition is effective in the winning set.",
+          "type": "boolean"
+        },
+        "file": {
+          "default": null,
+          "description": "Repository-relative or normalized origin file.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "module": {
+          "default": null,
+          "description": "Optional module name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner": {
+          "$ref": "#/$defs/DefinitionOwner",
+          "description": "Owner classification."
+        },
+        "priority": {
+          "default": null,
+          "description": "Nix priority (lower wins).",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "strength": {
+          "$ref": "#/$defs/Strength",
+          "description": "Priority strength."
+        },
+        "value": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ValueRepr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Definition value representation, when available."
+        }
+      },
+      "required": [
+        "strength",
+        "owner",
+        "effective"
+      ],
+      "type": "object"
+    },
+    "DefinitionOwner": {
+      "description": "Owner classification of one definition.",
+      "oneOf": [
+        {
+          "const": "nod",
+          "description": "Definition originates inside the configured intents directory.",
+          "type": "string"
+        },
+        {
+          "const": "hand",
+          "description": "Definition originates from hand-written Nix.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Origin metadata is unavailable.",
+          "type": "string"
+        }
+      ]
+    },
+    "DerivedState": {
+      "description": "Derived state of one path per system.",
+      "oneOf": [
+        {
+          "description": "`Candidate has exactly one effective definition.",
+          "properties": {
+            "kind": {
+              "const": "effective_sole",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Candidate has multiple effective definitions merged by a mergeable\nstrategy with an observable value.",
+          "properties": {
+            "kind": {
+              "const": "effective_merged",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Candidate has no effective definition at the declared option.",
+          "properties": {
+            "kind": {
+              "const": "effective_default",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Candidate's effective value equals the paired base value while the\ncandidate has a definition.",
+          "properties": {
+            "kind": {
+              "const": "already_set",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Candidate's winning definition is nod-owned and a paired base hand\ndefinition is no longer effective.",
+          "properties": {
+            "files": {
+              "description": "Hand origin files from the paired base/view.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "overrules_hand",
+              "type": "string"
+            },
+            "shadowed_hand": {
+              "description": "Whether the hidden hand definition is visible in the candidate base\nview.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "files",
+            "shadowed_hand"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Candidate contains a nod definition but a hand definition wins.",
+          "properties": {
+            "files": {
+              "description": "Winning hand origin files.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "shadowed",
+              "type": "string"
+            },
+            "priority": {
+              "default": null,
+              "description": "Winning effective priority, when known.",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "files"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Two or more competing definitions at the same winning priority on a\nnon-mergeable path (or the value probe failed with competing\ndefinitions).",
+          "properties": {
+            "files": {
+              "description": "Known origin files.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "conflicting",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "files"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A structured type/shape probe reported a mismatch.",
+          "properties": {
+            "kind": {
+              "const": "invalid",
+              "type": "string"
+            },
+            "type_name": {
+              "description": "Descriptor type token.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "type_name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Required evidence is absent.",
+          "properties": {
+            "kind": {
+              "const": "unprovable",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/ProofReason",
+              "description": "Reason."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "EvalEnvironment": {
+      "description": "Evaluator environment recorded in every report and cache key.",
+      "properties": {
+        "allowed_uris_digest": {
+          "default": null,
+          "description": "Digest of allowed URIs, when configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "features": {
+          "default": [],
+          "description": "Sorted unique feature tokens.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "flake_config_accepted": {
+          "description": "Whether flake config was accepted (always false in CFG-2).",
+          "type": "boolean"
+        },
+        "flavour": {
+          "description": "Evaluator flavour token (open, e.g. `lix`/`cppnix`).",
+          "type": "string"
+        },
+        "ifd_allowed": {
+          "description": "IFD allowed (false in CFG-2).",
+          "type": "boolean"
+        },
+        "impure": {
+          "description": "Impure evaluation enabled (false in CFG-2).",
+          "type": "boolean"
+        },
+        "loader_version": {
+          "default": null,
+          "description": "Loader version, when an anchor/loader is present.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pure": {
+          "description": "Pure evaluation enabled.",
+          "type": "boolean"
+        },
+        "query_protocol_version": {
+          "description": "Query protocol version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "description": "Environment schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "settings_digest": {
+          "description": "Digest of relevant evaluator settings.",
+          "type": "string"
+        },
+        "system": {
+          "description": "System type.",
+          "type": "string"
+        },
+        "version": {
+          "description": "Evaluator version string.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "flavour",
+        "version",
+        "system",
+        "pure",
+        "impure",
+        "ifd_allowed",
+        "settings_digest",
+        "query_protocol_version",
+        "flake_config_accepted"
+      ],
+      "type": "object"
+    },
+    "EvalLimits": {
+      "description": "Eval limits recorded in reports.",
+      "properties": {
+        "concurrency": {
+          "description": "Evaluator concurrency limit.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "query_timeout_secs": {
+          "description": "Per-subprocess timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "raw_max_bytes": {
+          "description": "Bounded raw detail cap in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_timeout_secs": {
+          "description": "Total operation timeout in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "query_timeout_secs",
+        "total_timeout_secs",
+        "concurrency",
+        "raw_max_bytes"
+      ],
+      "type": "object"
+    },
+    "ExplainReport": {
+      "description": "Complete `config_explain` report.",
+      "properties": {
+        "base": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceSummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Base source summary when `--base` was given."
+        },
+        "coverage": {
+          "$ref": "#/$defs/CoverageSummary",
+          "description": "Coverage summary."
+        },
+        "descriptor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OptionDescriptor"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Option descriptor when this is an exact option with metadata."
+        },
+        "environment": {
+          "$ref": "#/$defs/EvalEnvironment",
+          "description": "Evaluator environment."
+        },
+        "limits": {
+          "$ref": "#/$defs/EvalLimits",
+          "description": "Evaluation limits."
+        },
+        "path": {
+          "$ref": "#/$defs/ConfigPath",
+          "description": "Resolved path (exact option or value path)."
+        },
+        "reach": {
+          "$ref": "#/$defs/ReachReport",
+          "description": "Reach across all discovered systems."
+        },
+        "schema_version": {
+          "description": "Report schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source": {
+          "$ref": "#/$defs/SourceSummary",
+          "description": "Candidate source summary."
+        },
+        "systems": {
+          "description": "Per-system reports in deterministic order.",
+          "items": {
+            "$ref": "#/$defs/SystemExplainReport"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_version",
+        "path",
+        "source",
+        "environment",
+        "limits",
+        "coverage",
+        "reach",
+        "systems"
+      ],
+      "type": "object"
+    },
+    "HiddenSystems": {
+      "description": "Hidden-system discovery state in coverage.",
+      "oneOf": [
+        {
+          "const": "not_discovered",
+          "description": "Hidden systems were not discovered.",
+          "type": "string"
+        },
+        {
+          "const": "project_expression",
+          "description": "Hidden systems are discovered via a project expression.",
+          "type": "string"
+        }
+      ]
+    },
+    "ObservationSummary": {
+      "description": "Paired observation summary for one option or value path.",
+      "properties": {
+        "defined": {
+          "description": "Whether an effective definition exists (or, for value paths, the path\nexists).",
+          "type": "boolean"
+        },
+        "definitions": {
+          "default": [],
+          "description": "Definitions for the path.",
+          "items": {
+            "$ref": "#/$defs/Definition"
+          },
+          "type": "array"
+        },
+        "effective_priority": {
+          "default": null,
+          "description": "Effective priority when known.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "origin_status": {
+          "$ref": "#/$defs/OriginStatus",
+          "description": "Origin metadata availability."
+        },
+        "value": {
+          "$ref": "#/$defs/ValueRepr",
+          "description": "Value representation."
+        }
+      },
+      "required": [
+        "defined",
+        "value",
+        "origin_status"
+      ],
+      "type": "object"
+    },
+    "OptionDescriptor": {
+      "description": "Subset of option metadata needed by CFG-2.",
+      "properties": {
+        "description": {
+          "default": null,
+          "description": "Untrusted description text (presentation escapes it).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "destructive": {
+          "description": "Whether changing the option is destructive.",
+          "type": "boolean"
+        },
+        "merge_strategy": {
+          "description": "Adapter-provided open merge-strategy token.",
+          "type": "string"
+        },
+        "privileged": {
+          "description": "Whether the option is privileged.",
+          "type": "boolean"
+        },
+        "read_only": {
+          "description": "Whether the option is read-only.",
+          "type": "boolean"
+        },
+        "structured": {
+          "description": "Whether structured type metadata is available.",
+          "type": "boolean"
+        },
+        "type_name": {
+          "description": "Adapter-provided open type token (never interpreted by core).",
+          "type": "string"
+        },
+        "value_paths_allowed": {
+          "description": "Whether value paths below the option are allowed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type_name",
+        "structured",
+        "read_only",
+        "merge_strategy",
+        "destructive",
+        "privileged",
+        "value_paths_allowed"
+      ],
+      "type": "object"
+    },
+    "OriginStatus": {
+      "description": "Origin metadata availability for an observation.",
+      "properties": {
+        "available": {
+          "description": "Whether origin metadata is available.",
+          "type": "boolean"
+        },
+        "per_instance": {
+          "description": "Whether origins are per-instance.",
+          "type": "boolean"
+        },
+        "reason": {
+          "default": null,
+          "description": "Optional structured reason.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "available",
+        "per_instance"
+      ],
+      "type": "object"
+    },
+    "ProofReason": {
+      "description": "Stable proof reason.",
+      "properties": {
+        "code": {
+          "description": "Stable reason code slug.",
+          "type": "string"
+        },
+        "detail": {
+          "default": null,
+          "description": "Optional bounded detail (never raw Nix error text as the primary\ncode).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
+    "RawDetail": {
+      "description": "Raw detail (already redacted and capped).",
+      "properties": {
+        "omitted_reason": {
+          "default": null,
+          "description": "Set when raw output was omitted rather than returned.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "redacted": {
+          "description": "Whether redaction was applied.",
+          "type": "boolean"
+        },
+        "text": {
+          "description": "Redacted raw text.",
+          "type": "string"
+        },
+        "truncated": {
+          "description": "Whether the text was truncated to the limit.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text",
+        "redacted",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "ReachNotEvaluated": {
+      "description": "Reach entry for one system that could not be evaluated.",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/ProofReason",
+          "description": "Reason."
+        },
+        "system": {
+          "description": "System name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "ReachReport": {
+      "description": "Explain reach across discovered systems.",
+      "properties": {
+        "defined_on": {
+          "default": [],
+          "description": "Systems with an explicit definition.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "effective_on": {
+          "default": [],
+          "description": "Systems with an effective value.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "not_evaluated": {
+          "default": [],
+          "description": "Systems where reach evaluation did not complete.",
+          "items": {
+            "$ref": "#/$defs/ReachNotEvaluated"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "SourceSummary": {
+      "description": "Wire summary of one source side.",
+      "properties": {
+        "digest": {
+          "default": null,
+          "description": "Optional digest (narHash or tree/dirty digest).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dirty": {
+          "description": "Whether tracked changes are present.",
+          "type": "boolean"
+        },
+        "pinned": {
+          "description": "Whether the source path is pinned/immutable.",
+          "type": "boolean"
+        },
+        "revision": {
+          "description": "Resolved revision.",
+          "type": "string"
+        },
+        "source_path": {
+          "description": "Source path used for evaluation.",
+          "type": "string"
+        },
+        "tree": {
+          "default": null,
+          "description": "Git tree hash for a clean source.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "untracked": {
+          "$ref": "#/$defs/UntrackedSummary",
+          "description": "Untracked file summary."
+        }
+      },
+      "required": [
+        "revision",
+        "source_path",
+        "pinned",
+        "dirty",
+        "untracked"
+      ],
+      "type": "object"
+    },
+    "Strength": {
+      "description": "Definition priority strength.",
+      "oneOf": [
+        {
+          "const": "force",
+          "description": "Priority below 100 (force).",
+          "type": "string"
+        },
+        {
+          "const": "normal",
+          "description": "Priority exactly 100 (normal).",
+          "type": "string"
+        },
+        {
+          "const": "default",
+          "description": "Priority above 100 (default).",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Priority absent/unknown.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ConfigExplainOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    },
+    "SystemExplainReport": {
+      "description": "One system's explain report.",
+      "properties": {
+        "base_observation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObservationSummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Paired base observation summary."
+        },
+        "observation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ObservationSummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Candidate observation summary."
+        },
+        "raw": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawDetail"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional redacted raw detail when requested."
+        },
+        "state": {
+          "$ref": "#/$defs/DerivedState",
+          "description": "Derived state."
+        },
+        "status": {
+          "$ref": "#/$defs/CheckStatus",
+          "description": "Per-system status."
+        },
+        "system": {
+          "$ref": "#/$defs/SystemRef",
+          "description": "System reference."
+        }
+      },
+      "required": [
+        "system",
+        "status",
+        "state"
+      ],
+      "type": "object"
+    },
+    "SystemRef": {
+      "description": "Reference to one discovered system.",
+      "properties": {
+        "closure_attr": {
+          "description": "Closure attribute.",
+          "type": "string"
+        },
+        "name": {
+          "description": "System name.",
+          "type": "string"
+        },
+        "surface_id": {
+          "description": "Open surface id (`nixos` in CFG-2).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "surface_id",
+        "name",
+        "closure_attr"
+      ],
+      "type": "object"
+    },
+    "UntrackedSummary": {
+      "description": "Untracked file summary.",
+      "properties": {
+        "count": {
+          "description": "Untracked file count.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "included": {
+          "description": "Untracked files included in evaluation (always false).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "count",
+        "included"
+      ],
+      "type": "object"
+    },
+    "ValueRepr": {
+      "description": "Non-secret or redacted value representation.",
+      "oneOf": [
+        {
+          "description": "JSON-serializable value.",
+          "properties": {
+            "kind": {
+              "const": "json",
+              "type": "string"
+            },
+            "value": {
+              "description": "The JSON value."
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Value cannot be represented as JSON.",
+          "properties": {
+            "kind": {
+              "const": "unserializable",
+              "type": "string"
+            },
+            "reason": {
+              "default": null,
+              "description": "Optional reason.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Value is a function.",
+          "properties": {
+            "kind": {
+              "const": "function",
+              "type": "string"
+            },
+            "reason": {
+              "default": null,
+              "description": "Optional reason.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Value is a derivation without a name.",
+          "properties": {
+            "kind": {
+              "const": "derivation_without_name",
+              "type": "string"
+            },
+            "reason": {
+              "default": null,
+              "description": "Optional reason.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Value is unavailable or the value probe failed.",
+          "properties": {
+            "kind": {
+              "const": "unavailable",
+              "type": "string"
+            },
+            "reason": {
+              "default": null,
+              "description": "Optional structured reason token.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Value was redacted before leaving infrastructure.",
+          "properties": {
+            "kind": {
+              "const": "redacted",
+              "type": "string"
+            },
+            "reason": {
+              "default": null,
+              "description": "Optional redaction reason.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

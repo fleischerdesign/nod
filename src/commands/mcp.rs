@@ -17,8 +17,9 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 
 use crate::application::catalog::{
-    catalog, descriptors, spec, CapabilityId, CapabilitySpec, Effect,
+    enabled_descriptors, enabled_specs, spec, CapabilityId, CapabilitySpec, Effect,
 };
+use crate::application::config_layer::{FeatureSet, CONFIG_LAYER_FEATURE};
 use crate::application::contract::{ApiError, Envelope};
 use crate::application::operations::dispatch::execute_capability;
 use crate::application::operations::OperationsContext;
@@ -27,6 +28,7 @@ use crate::commands::wiring::default_state_dir;
 use crate::commands::wiring::{CliArtifactRuntime, CliStorePathRuntime};
 use crate::domain::actor::Actor;
 use crate::domain::control::ResolvedDaemonTarget;
+use crate::domain::errors::NodError;
 use crate::domain::event::Event;
 use crate::domain::ports::daemon_control::DaemonControlPort;
 use crate::domain::ports::events::EventSink;
@@ -49,6 +51,7 @@ pub struct NodMcpServer {
     flake_path: PathBuf,
     read_only: bool,
     governance: Option<wiring::Governance>,
+    features: FeatureSet,
 }
 
 enum McpRuntime {
@@ -72,7 +75,14 @@ impl NodMcpServer {
             flake_path: flake_path.into(),
             read_only,
             governance: None,
+            features: FeatureSet::none(),
         }
+    }
+
+    /// Binds the enabled feature set used to filter tools and calls.
+    pub fn with_features(mut self, features: FeatureSet) -> Self {
+        self.features = features;
+        self
     }
 
     /// Binds process governance (actor, policy, approvals, state dir).
@@ -193,7 +203,17 @@ impl NodMcpServer {
         args: Value,
         event_sink: Option<Arc<dyn EventSink>>,
     ) -> CallToolResult {
-        let envelope: Envelope<Value> = if self.read_only && spec(id).effect != Effect::ReadOnly {
+        let envelope: Envelope<Value> = if spec(id).feature.is_some_and(|feature| {
+            feature == CONFIG_LAYER_FEATURE && !self.features.enabled(feature)
+        }) {
+            Envelope::error(
+                id.as_str(),
+                ApiError::from(NodError::config_layer(
+                    "config.feature_disabled",
+                    "the configuration layer is disabled; set [config_layer] enabled = true in .nod.toml",
+                )),
+            )
+        } else if self.read_only && spec(id).effect != Effect::ReadOnly {
             Envelope::error(
                 id.as_str(),
                 ApiError::read_only(format!(
@@ -392,8 +412,8 @@ impl ServerHandler for NodMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools = catalog()
-            .iter()
+        let tools = enabled_specs(&self.features)
+            .into_iter()
             .filter(|entry| entry.mcp_exposed)
             .filter(|entry| !self.read_only || entry.effect == Effect::ReadOnly)
             .map(tool_for)
@@ -454,12 +474,13 @@ impl ServerHandler for NodMcpServer {
         let (text, mime) = match request.uri.as_str() {
             "nod://guide" => (AGENT_GUIDE.to_string(), "text/markdown"),
             "nod://capabilities" => {
-                let text = serde_json::to_string_pretty(&descriptors()).map_err(|error| {
-                    McpError::internal_error(
-                        format!("cannot serialize capability catalog: {error}"),
-                        None,
-                    )
-                })?;
+                let text = serde_json::to_string_pretty(&enabled_descriptors(&self.features))
+                    .map_err(|error| {
+                        McpError::internal_error(
+                            format!("cannot serialize capability catalog: {error}"),
+                            None,
+                        )
+                    })?;
                 (text, "application/json")
             }
             other => {
@@ -485,7 +506,8 @@ pub async fn execute_with_governance(
     read_only: bool,
     governance: Option<wiring::Governance>,
 ) -> Result<(), ApiError> {
-    let mut server = NodMcpServer::new(flake_path, read_only);
+    let features = wiring::load_feature_set(flake_path).map_err(ApiError::from)?;
+    let mut server = NodMcpServer::new(flake_path, read_only).with_features(features);
     if let Some(governance) = governance {
         server = server.with_governance(governance);
     }
@@ -518,26 +540,44 @@ mod tests {
     #[test]
     fn tool_list_is_deterministic_and_read_only_filters() {
         let server = NodMcpServer::new("/tmp/flake", false);
-        let tools: Vec<Tool> = catalog()
-            .iter()
+        let tools: Vec<Tool> = enabled_specs(&server.features)
+            .into_iter()
             .filter(|entry| entry.mcp_exposed)
             .map(tool_for)
             .collect();
         assert_eq!(tools.len(), 59);
         assert!(!tools.iter().any(|tool| tool.name == "capabilities_list"));
         let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
-        let expected: Vec<String> = crate::application::catalog::catalog()
-            .iter()
-            .map(|entry| entry.id)
-            .filter(|id| spec(*id).mcp_exposed)
-            .map(|id| id.as_str().to_string())
+        let expected: Vec<String> = enabled_specs(&server.features)
+            .into_iter()
+            .filter(|entry| entry.mcp_exposed)
+            .map(|entry| entry.id.as_str().to_string())
             .collect();
         assert_eq!(names, expected);
         assert_eq!(names, names.clone());
 
-        let read_only = NodMcpServer::new("/tmp/flake", true);
-        let read_only_tools: Vec<Tool> = catalog()
+        let enabled_server = NodMcpServer::new("/tmp/flake", false)
+            .with_features(crate::application::config_layer::FeatureSet::with_config_layer());
+        let enabled_tools: Vec<Tool> = enabled_specs(&enabled_server.features)
+            .into_iter()
+            .filter(|entry| entry.mcp_exposed)
+            .map(tool_for)
+            .collect();
+        assert_eq!(enabled_tools.len(), 61);
+        assert!(enabled_tools.iter().any(|tool| tool.name == "config_check"));
+        assert!(enabled_tools
             .iter()
+            .any(|tool| tool.name == "config_explain"));
+        let enabled_read_only: Vec<Tool> = enabled_specs(&enabled_server.features)
+            .into_iter()
+            .filter(|entry| entry.mcp_exposed && entry.effect == Effect::ReadOnly)
+            .map(tool_for)
+            .collect();
+        assert_eq!(enabled_read_only.len(), 32);
+
+        let read_only = NodMcpServer::new("/tmp/flake", true);
+        let read_only_tools: Vec<Tool> = enabled_specs(&read_only.features)
+            .into_iter()
             .filter(|entry| entry.mcp_exposed && entry.effect == Effect::ReadOnly)
             .map(tool_for)
             .collect();

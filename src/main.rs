@@ -4,12 +4,12 @@ use std::sync::Arc;
 use clap::Parser;
 use nod::application::catalog::{spec as catalog_spec, CapabilityId};
 use nod::application::contract::ApiError;
-use nod::application::operations::TargetScope;
+use nod::application::operations::{OperationsContext, TargetScope};
 use nod::commands::output::{resolve_color, OutputOptions};
 use nod::commands::wiring::Governance;
 use nod::config::options::{
-    Cli, Commands, DaemonCommands, IntegrationCommands, LogFormat, ProviderCommands,
-    SecretCommands, StoreCommands, SyncArgs, SyncCommand, TargetArgs,
+    Cli, Commands, ConfigCommands, DaemonCommands, IntegrationCommands, LogFormat,
+    ProviderCommands, SecretCommands, StoreCommands, SyncArgs, SyncCommand, TargetArgs,
 };
 use nod::domain::node_config::NodeConfig;
 use nod::domain::watch::SyncOptions;
@@ -112,8 +112,8 @@ async fn main() -> std::process::ExitCode {
     let audit_result =
         nod::commands::cli_policy::audit_cli_command(&governance, cli_policy, outcome).await;
     match (result, audit_result) {
-        (Ok(()), Ok(())) => std::process::ExitCode::SUCCESS,
-        (Ok(()), Err(error)) => {
+        (Ok(code), Ok(())) => std::process::ExitCode::from(code),
+        (Ok(_), Err(error)) => {
             let _ = output.emit_error(operation, &error);
             std::process::ExitCode::from(error.exit_code())
         }
@@ -195,12 +195,15 @@ async fn run(
     output: &OutputOptions,
     governance: &Governance,
     mcp_flake: Option<PathBuf>,
-) -> Result<(), ApiError> {
+) -> Result<u8, ApiError> {
     let verbose = output.verbose;
     let quiet = output.quiet;
     match cli.command {
         Commands::Capabilities => {
-            let ctx = governance.operations(Path::new("."));
+            let features = nod::commands::wiring::load_feature_set(Path::new("."))?;
+            let ctx = governance
+                .operations(Path::new("."))
+                .with_features(features);
             nod::commands::capabilities::execute(ctx, output).await?;
         }
         Commands::Mcp { flake, read_only } => {
@@ -977,6 +980,62 @@ async fn run(
             }
         },
         Commands::Config {
+            command:
+                Some(ConfigCommands::Check {
+                    flake,
+                    base,
+                    system,
+                    paths,
+                    surface,
+                    raw,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let mut parsed = Vec::with_capacity(paths.len());
+            for path in &paths {
+                parsed.push(nod::commands::config_path::parse_option_path(path)?);
+            }
+            let input = nod::application::operations::config::ConfigCheckInput {
+                base: Some(base),
+                surface,
+                system,
+                paths: parsed.iter().map(|path| path.segments().to_vec()).collect(),
+                raw,
+            };
+            let code = nod::commands::config_check::execute(ctx, input, output).await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
+                Some(ConfigCommands::Explain {
+                    option,
+                    flake,
+                    base,
+                    system,
+                    surface,
+                    raw,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let parsed = nod::commands::config_path::parse_option_path(&option)?;
+            let input = nod::application::operations::config::ConfigExplainInput {
+                option: parsed.segments().to_vec(),
+                surface,
+                system,
+                base,
+                raw,
+            };
+            nod::commands::config_explain::execute(ctx, input, output).await?;
+            return Ok(0);
+        }
+        Commands::Config {
+            command: None,
             flake,
             config,
             state_dir,
@@ -1635,7 +1694,7 @@ async fn run(
         },
     }
 
-    Ok(())
+    Ok(0)
 }
 
 /// Builds the reconciler options by overlaying CLI overrides on node-config

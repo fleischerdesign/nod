@@ -104,6 +104,8 @@ pub struct AppContext {
     build_coordinator: Option<Arc<crate::build_campaign::BuildCampaignCoordinator>>,
     node_keypair: Option<Arc<nod_domain::identity::NodeKeypair>>,
     shutdown: Option<Arc<dyn ShutdownPort>>,
+    features: crate::config_layer::FeatureSet,
+    config_layer: Option<Arc<crate::config_layer::ConfigLayerService>>,
 }
 
 impl AppContext {
@@ -164,6 +166,8 @@ impl AppContext {
             build_coordinator: None,
             node_keypair: None,
             shutdown: None,
+            features: crate::config_layer::FeatureSet::none(),
+            config_layer: None,
         }
     }
 
@@ -965,6 +969,31 @@ impl AppContext {
         if let Some(port) = &self.shutdown {
             port.shutdown().await;
         }
+    }
+
+    /// Binds the enabled feature set loaded from `.nod.toml`.
+    pub fn with_features(mut self, features: crate::config_layer::FeatureSet) -> Self {
+        self.features = features;
+        self
+    }
+
+    /// The enabled feature set (defaults to none).
+    pub fn features(&self) -> crate::config_layer::FeatureSet {
+        self.features
+    }
+
+    /// Binds the configuration-layer service (CFG-2).
+    pub fn with_config_layer(
+        mut self,
+        service: Arc<crate::config_layer::ConfigLayerService>,
+    ) -> Self {
+        self.config_layer = Some(service);
+        self
+    }
+
+    /// Resolves the configuration-layer service when bound.
+    pub fn config_layer(&self) -> Option<Arc<crate::config_layer::ConfigLayerService>> {
+        self.config_layer.clone()
     }
 
     /// Binds the shared governance/state directory.

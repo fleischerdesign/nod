@@ -13,6 +13,7 @@ pub mod cache;
 pub mod cache_peer;
 pub mod capability_executor;
 pub mod closure_diff;
+pub mod config_layer;
 pub mod config_store;
 pub mod coordinator;
 pub mod daemon_control;

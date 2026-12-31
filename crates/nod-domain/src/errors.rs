@@ -152,6 +152,14 @@ pub enum NodError {
     /// Strongly typed distributed build failure with stable `build.*` code.
     #[error("build error: {0}")]
     Build(crate::build::error::BuildError),
+    /// Configuration-layer failure with a stable `config.*` code (CFG-2).
+    #[error("config layer error: {detail}")]
+    ConfigLayer {
+        /// Stable machine code (`config.*`).
+        code: String,
+        /// Human-readable detail (never raw Nix error text).
+        detail: String,
+    },
 }
 
 impl NodError {
@@ -248,6 +256,14 @@ impl NodError {
     /// Raises a typed build error with a stable `build.*` code.
     pub fn build(error: crate::build::error::BuildError) -> Self {
         NodError::Build(error)
+    }
+
+    /// Raises a configuration-layer error with a stable `config.*` code.
+    pub fn config_layer(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        NodError::ConfigLayer {
+            code: code.into(),
+            detail: detail.into(),
+        }
     }
 
     /// Raises a governance refusal with a stable code.

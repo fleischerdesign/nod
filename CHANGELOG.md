@@ -11,6 +11,36 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **CFG-2 read-only configuration check/explain (off by default)**: adds the
+  experimental `nod config check` and `nod config explain` subcommands and
+  read-only catalog/MCP operations `config_check`/`config_explain` (group
+  `config`, feature `config_layer`), gated strictly by `.nod.toml
+  [config_layer] enabled = true` (default false; optional relative
+  `intents_dir`, default `nod/intents`; unknown keys rejected). Paired
+  base-revision/candidate working-tree evaluation on the NixOS flake surface
+  (`--flake`, `--base`, `--on`, `--path`, `--surface`, `--raw`) with pure
+  read-only evaluation (`--no-update-lock-file`, `--no-write-lock-file`, no
+  IFD/impure, no lock writes/build/activation/daemon/state/audit), bounded
+  timeouts/concurrency/raw detail, fail-closed redaction, exact option and
+  `ValuePath` explanation with definitions/origins/priorities/reach, derived
+  states (`effective_sole`/`effective_merged`/`effective_default`/
+  `already_set`/`overrules_hand`/`shadowed`/`conflicting`/`invalid`/
+  `unprovable`), proof levels 0/1/2 with explicit-scope I2 only and deferred
+  I3/level 4, policy v1 allow/deny (`require_approval` fails closed, no
+  approval/audit writes), feature-filtered catalog/MCP exposure (default
+  counts remain 60 catalog operations/59 MCP tools/30 read-only; enabled adds
+  two ops/tools: 62/61/32) and four committed schema snapshots
+  (`config_check`/`config_explain` inputs/outputs; additive `config` group and
+  operation ids in `capabilities_list.output.json`). `nod config` bare,
+  `nod check`, existing 60-operation schemas, `NodeConfig`, the NixOS module
+  and `EvaluatorPort::eval_expr` are unchanged. Residuals: NixOS adapter
+  `base_view: false` (effective nod definitions unprovable
+  `hand_under_override_unverified` until CFG-4), no per-definition priority
+  metadata from Nix options, minimal level-1 `id`/`scope.systems` scan,
+  no-path inventory bounded by the operation budget, and opaque evaluator
+  errors mapped without text parsing. Documented in the spec §17 status note,
+  roadmap CFG-2 resolution and verification matrix.
+
 - **`nod iso --format` image building**: `LocalIsoBuilder` now honours the
   requested format instead of always building `isoImage`: strict lowercase
   `iso` builds `config.system.build.isoImage`, `raw-efi` builds

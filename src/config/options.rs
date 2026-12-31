@@ -160,6 +160,52 @@ pub struct SyncArgs {
     pub notify: Vec<String>,
 }
 
+/// Subcommands under the existing `nod config` operational configuration command.
+#[derive(Subcommand, Debug)]
+pub enum ConfigCommands {
+    /// Check configuration changes between a base revision and the candidate working tree (experimental, off by default)
+    Check {
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Base Git revision (no implicit merge-base; default HEAD)
+        #[arg(long, default_value = "HEAD")]
+        base: String,
+        /// Restrict the explicit target system by name
+        #[arg(long = "on", value_name = "SYSTEM")]
+        system: Option<String>,
+        /// Option path to check (repeatable; dotted with optional quoted segments)
+        #[arg(long = "path", value_name = "OPTION")]
+        paths: Vec<String>,
+        /// Surface id (omitted selects the registered surface)
+        #[arg(long)]
+        surface: Option<String>,
+        /// Include bounded redacted raw evaluator output
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Explain one exact option or value path on discovered systems (experimental, off by default)
+    Explain {
+        /// Option path (dotted with optional quoted segments)
+        option: String,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Optional base Git revision for paired states
+        #[arg(long)]
+        base: Option<String>,
+        /// Restrict the detailed system report by name
+        #[arg(long = "on", value_name = "SYSTEM")]
+        system: Option<String>,
+        /// Surface id (omitted selects the registered surface)
+        #[arg(long)]
+        surface: Option<String>,
+        /// Include bounded redacted raw evaluator output
+        #[arg(long)]
+        raw: bool,
+    },
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "nod",
@@ -766,6 +812,9 @@ pub enum Commands {
 
     /// Show the effective operational configuration and where it comes from
     Config {
+        #[command(subcommand)]
+        command: Option<ConfigCommands>,
+
         /// Flake root
         #[arg(long)]
         flake: Option<String>,

@@ -15,6 +15,7 @@ pub mod cache;
 pub mod cache_peer;
 pub mod catalog;
 pub mod concurrency;
+pub mod config_layer;
 pub mod context;
 pub mod contract;
 pub mod coordinator;

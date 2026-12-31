@@ -16,6 +16,7 @@ pub mod canonical;
 pub mod capability;
 pub mod closure;
 pub mod config;
+pub mod config_layer;
 pub mod control;
 pub mod coordinator;
 pub mod daemon_ownership;
