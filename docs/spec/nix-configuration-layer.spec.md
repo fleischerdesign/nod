@@ -1553,6 +1553,52 @@ plumbing edits only, decision files untouched; logs under
   fixtures pending), R9 repo-own PostgreSQL preference/`brings`; no production
   code.
 
+**2026-12-31 — R4/R6/R9 partial measurements and R5/R7/R8 status.**
+
+- **R4 warm interactive measurement (`nixfiles`, scratch candidate with
+  marker loader, base clone):** sequential per-host `nix eval --offline` of
+  the target option (`my.features.services.postgresql.enable`), warm:
+  scope 1 paired = 1.45–1.65 s; scope 5 paired = 7.26–7.28 s; per-process peak
+  RSS ≤ 239 MB; marker queries 0.71–0.73 s. **Within the proposed interactive
+  budget (p95 ≤ 10 s warm for ≤5 systems, ≤2 GB RSS) for levels 1–3(I2) on
+  this repo/host.** Full toplevel `drvPath` (level 4/I3) remains 12–29 s per
+  host warm (`nixfiles`), with the cold/IFD bootstrap case noted above; `nod
+  plan` comparison and other-repo p95 are not yet measured, so R4 is **partial**.
+- **R6 metadata measurement (`nixfiles`, `cld-ops-01`, pinned nixpkgs):**
+  options tree walk counted **17,670 option leaves** in 1 s warm. Type
+  distribution includes bool 4,777; str 2,525; package 1,485; listOf 1,409;
+  submodule 1,044; attrsOf 829; nullOr 2,061; enum 317; int 235; either 147;
+  strMatching ~13; freeform/opaque types are small: `attrs` 77, `anything` 1,
+  `raw` 1, `functionTo` 17, `lazyAttrsOf` 5. Structured/intent-editable
+  coverage is therefore high on this host; per-repo share, `valueMeta`
+  availability across nixpkgs versions and full-tree RSS remain to measure.
+- **R9 partial evidence:** on `nixfiles` `cld-ops-01`, the repository feature
+  `my.features.services.postgresql.enable` false→true yields
+  `services.postgresql.enable` true and `services.postgresqlBackup.enable`
+  true (both false in base), while the intent and hand ground truth share the
+  same `drvPath`; evaluation diff derives the "brings" PostgreSQL + backup.
+  Resolution/ranking implementation and fallback comparison to upstream-only
+  option are still pending.
+- **R7 partial:** darwin anchors/markers worked on `Mic92` (`evo`), `mitchellh`
+  (3 darwin systems evaluated), `NixOS/infra` (15 darwin), `ryan4yin` (2
+  darwin), `jakehamilton` (`halite`); hidden systems via project expression
+  worked on `jakehamilton`. Cross-arch toplevel evaluation depends on a
+  platform builder/IFD availability. HM nested mount, standalone HM anchor
+  wiring, flake inputs surface, non-flake configs, devshell blocks, and
+  flake outputs remain unverified.
+- **R8 partial:** synthetic F3 probe confirms paired evaluation exposes a
+  base definition hidden from candidate metadata; broader constructed
+  shadowing suite (agents/hand edits under overrides) still to run.
+- **R5 not yet run:** loader-vs-generated-Nix comparison for five cases
+  (review readability, `_file` attribution, byte stability, injection surface)
+  remains open.
+- **Kill-gate snapshot:** R1 **passed 9/9 with caveats**; R2 **passed ~21
+  cases with zero false "proven"**; R3 **passed only with mandatory
+  closure-diff attribution** (source coupling in 4/9, all attributed); R4
+  **partial** (interactive budget met on nixfiles; full I3/level4/plan
+  comparison open). No production code; ADR-095 remains Proposed pending full
+  R4 and R5–R9 outcomes.
+
 ## 12. Delivery phases and roadmap mapping
 
 The CFG track is separate from product milestones M1–M5 and must not block the
