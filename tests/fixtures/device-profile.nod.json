@@ -57,6 +57,17 @@
       "restart": "on-failure",
       "resources": {
         "memoryMiB": 64
+      },
+      "health": {
+        "enable": true,
+        "http": {
+          "path": "/health",
+          "port": null,
+          "expectedStatus": 200
+        },
+        "tcpPort": 8080,
+        "startupSecs": 20,
+        "startTimeoutSecs": 240
       }
     }
   },

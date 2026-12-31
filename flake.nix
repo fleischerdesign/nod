@@ -156,6 +156,55 @@
           network = "bridge";
           restart = "on-failure";
           resources.memoryMiB = 64;
+          health = {
+            http = {
+              path = "/health";
+            };
+            tcpPort = 8080;
+            startupSecs = 20;
+            startTimeoutSecs = 240;
+          };
+        };
+      };
+      moduleDeviceProfilePull = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+        };
+        nod.node = {
+          identity.nodeId = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+          transport.iroh.enabled = true;
+          capabilities.enabled = [ "store.pull" "exec.activate" "exec.health" "exec.status" ];
+          authority.kind = "local_gitops";
+          gitops.pull = {
+            enabled = true;
+            actions = [ "switch" ];
+          };
+        };
+        nod.deviceProfile = lib.recursiveUpdate deviceProfileBase {
+          containers.app = {
+            ports = [ { container = 8080; } ];
+            health = {
+              http.path = "/health";
+              tcpPort = 8080;
+              startupSecs = 20;
+              startTimeoutSecs = 240;
+            };
+          };
+        };
+      });
+      moduleDeviceProfileHealthDisabled = mkDeviceProfile {
+        containers.app = {
+          ports = [ { container = 8080; } ];
+          health = {
+            enable = false;
+            http = {
+              path = "/health";
+              port = 8080;
+            };
+            tcpPort = 9999;
+            startupSecs = 45;
+          };
         };
       };
       moduleDeviceProfileArchive = mkDeviceProfile {
@@ -350,6 +399,51 @@
               second = {
                 path = "/data";
               };
+            };
+          };
+        }
+        {
+          message = "nod.deviceProfile.containers.app.health.http requires a published TCP port or network = \"host\" (set nod.deviceProfile.containers.app.health.http.port or publish a TCP host port)";
+          system = mkDeviceProfile {
+            containers.app.health.http = {
+              path = "/";
+              port = 8080;
+            };
+          };
+        }
+        {
+          message = "nod.deviceProfile.containers.app.health.http is not allowed when nod.deviceProfile.containers.app.network = \"none\"";
+          system = mkDeviceProfile {
+            containers.app = {
+              network = "none";
+              health.http = {
+                path = "/";
+                port = 8080;
+              };
+            };
+          };
+        }
+        {
+          message = "nod.deviceProfile.containers.app.health.tcpPort requires a published TCP port or network = \"host\"";
+          system = mkDeviceProfile {
+            containers.app.health.tcpPort = 8080;
+          };
+        }
+        {
+          message = "nod.deviceProfile.containers.app.health.tcpPort is not allowed when nod.deviceProfile.containers.app.network = \"none\"";
+          system = mkDeviceProfile {
+            containers.app = {
+              network = "none";
+              health.tcpPort = 8080;
+            };
+          };
+        }
+        {
+          message = "nod.deviceProfile.containers.app.health.http.port is required when nod.deviceProfile.containers.app.network = \"host\"";
+          system = mkDeviceProfile {
+            containers.app = {
+              network = "host";
+              health.http.path = "/";
             };
           };
         }
@@ -1431,6 +1525,31 @@
         assert !(moduleDeviceProfileRestartNever.config.systemd.services."podman-app".serviceConfig ? RestartSec);
         assert !(moduleDeviceProfileRestartNever.config.systemd.services."podman-app".serviceConfig ? RestartSteps);
         assert !(moduleDeviceProfileRestartNever.config.systemd.services."podman-app".serviceConfig ? RestartMaxDelaySec);
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleDeviceProfilePull.config.assertions) == 0;
+        assert moduleDeviceProfileFixture.config.nod.healthChecks.settleSecs == 20;
+        assert moduleDeviceProfileFixture.config.nod.healthChecks.systemd.requiredUnits == [ "podman-app.service" ];
+        assert moduleDeviceProfileFixture.config.nod.healthChecks.httpProbes == [
+          {
+            url = "http://127.0.0.1:8080/health";
+            expectedStatus = 200;
+            timeoutSecs = 10;
+          }
+        ];
+        assert moduleDeviceProfileFixture.config.nod.healthChecks.tcpPorts == [ 8080 ];
+        assert moduleDeviceProfileFixture.config.nod.healthChecks.origins == {
+          "podman-app.service" = "nod.deviceProfile.containers.app";
+          "http http://127.0.0.1:8080/health" = "nod.deviceProfile.containers.app.health.http";
+          "tcp port 8080" = "nod.deviceProfile.containers.app.health.tcpPort";
+        };
+        assert moduleDeviceProfileFixture.config.systemd.services."podman-app".serviceConfig.TimeoutStartSec == "240";
+        assert moduleDeviceProfileHealthDisabled.config.nod.healthChecks.settleSecs == 0;
+        assert moduleDeviceProfileHealthDisabled.config.nod.healthChecks.httpProbes == [ ];
+        assert moduleDeviceProfileHealthDisabled.config.nod.healthChecks.tcpPorts == [ ];
+        assert moduleDeviceProfileHealthDisabled.config.nod.healthChecks.systemd.requiredUnits == [ "podman-app.service" ];
+        assert !(moduleDeviceProfileDisabled.config.environment.etc ? "nod/health.json");
+        assert moduleDeviceProfilePull.config.environment.etc ? "nod/health.json";
+        assert moduleDeviceProfilePull.config.environment.etc."nod/health.json".mode == "0644";
+        assert moduleDeviceProfilePull.config.nod.node.gitops.pull.localRollback == null;
         assert builtins.all (
           case: builtins.any (a: !a.assertion && a.message == case.message) case.system.config.assertions
         ) deviceProfileNegativeFixtures;
@@ -1467,6 +1586,8 @@
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); g=d["gitops"]; assert g["remote"] == "upstream"; assert g["branch"] == "prod"; assert g["flake_path"] == "/srv/nod"; assert g["interval_secs"] == 30; assert g["gate_interval_secs"] == 10; assert g["offline_backoff_secs"] == 20; assert g["offline_backoff_max_secs"] == 600; assert g["gone_after_secs"] == 3600; assert g["jitter_percent"] == 5; assert g["targets"] == ["target"]; assert g["all"] is False; assert g["tag"] == "prod"; assert g["role"] == "server"; assert g["strategy"] == "canary"; assert g["batch_size"] == 2; assert g["concurrency"] == 3; assert g["fail_fast"] is True; assert g["auto_rollback"] is False; assert g["canary_hold_secs"] == 45; assert g["require_canary_healthy"] is True; assert g["allow_downgrade"] is True; assert g["require_signature"] is True; assert g["last_hosts"] == ["target"]; assert g["build"] == {"pool":["tag:builder","role:gpu-builder","local","target"],"allow_self_build":False,"allow_local_fallback":False,"max_parallel":2,"distributed":"off","verification":"trusted-builder"}; assert g["pull"] == {"enabled":False,"actions":["switch"]}; assert d["integrations"]["reconcile"] is True and d["integrations"]["max_parallel"] == 2; assert "desired.gitops" in d["capabilities"]["enabled"]' ${moduleEnabled.config.environment.etc."nod/node.toml".source}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert "gitops" not in d; assert "desired.gitops" not in d["capabilities"]["enabled"]; assert "reconcile" not in d["providers"]; assert d["integrations"]["reconcile"] is False and d["integrations"]["max_parallel"] == 2' ${moduleRuntimeOnly.config.environment.etc."nod/node.toml".source}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["gitops"]["pull"] == {"enabled":True,"actions":["switch","rollback"]}; assert d["authority"]["kind"] == "local_gitops"; assert "desired.gitops" in d["capabilities"]["enabled"]' ${modulePull.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["gitops"]["pull"] == {"enabled":True,"actions":["switch"],"local_rollback":True}' ${moduleDeviceProfilePull.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["schema"]=="nod-health/v1"; hc=d["healthChecks"]; assert hc["settleSecs"]==20; assert hc["systemd"]["requiredUnits"]==["podman-app.service"]; assert hc["tcpPorts"]==[8080]; assert hc["httpProbes"]==[{"url":"http://127.0.0.1:8080/health","expectedStatus":200,"timeoutSecs":10}]; assert "origins" not in hc; assert d["origins"]=={"podman-app.service":"nod.deviceProfile.containers.app","http http://127.0.0.1:8080/health":"nod.deviceProfile.containers.app.health.http","tcp port 8080":"nod.deviceProfile.containers.app.health.tcpPort"}' ${moduleDeviceProfilePull.config.environment.etc."nod/health.json".source}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["integrations"]["reconcile"] is True' ${moduleProviderLoop.config.environment.etc."nod/node.toml".source}
           ! grep -qF -- '--flake' ${pkgs.writeText "nod-runtime-only-execstart" moduleRuntimeOnly.config.systemd.services.nod-daemon.serviceConfig.ExecStart}
           grep -qF -- '--node-config /etc/nod/node.toml' ${pkgs.writeText "nod-module-node-execstart" moduleNode.config.systemd.services.nod-daemon.serviceConfig.ExecStart}

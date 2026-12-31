@@ -156,6 +156,11 @@ let
           }
           .${container.restart}
         );
+        # A hanging image pull must fail the unit instead of hanging the
+        # system switch forever (ADR-098).
+        TimeoutStartSec = lib.mkOverride 90 (
+          toString container.health.startTimeoutSecs
+        );
       }
       // lib.optionalAttrs (container.restart != "never") {
         RestartSec = "2s";
@@ -166,6 +171,157 @@ let
     // lib.optionalAttrs (container.restart != "never") {
       startLimitIntervalSec = 0;
     };
+
+  publishedTcpPorts = container: lib.filter (port: port.protocol == "tcp") container.ports;
+  publishedTcpHostPorts = container: map portHost (publishedTcpPorts container);
+  firstPublishedTcpPort =
+    container:
+    let
+      ports = publishedTcpPorts container;
+    in
+    if ports == [ ] then null else portHost (builtins.head ports);
+
+  httpEffectivePort =
+    container:
+    if container.health.http == null then
+      null
+    else if container.health.http.port != null then
+      container.health.http.port
+    else
+      firstPublishedTcpPort container;
+
+  httpAddress =
+    container:
+    let
+      port = httpEffectivePort container;
+      matching = lib.findFirst (
+        entry: port != null && portHost entry == port
+      ) null (publishedTcpPorts container);
+      address = if matching == null then "127.0.0.1" else matching.address;
+    in
+    if address == "0.0.0.0" || lib.hasPrefix "127." address then "127.0.0.1" else address;
+
+  httpUrl =
+    container:
+    let
+      port = httpEffectivePort container;
+    in
+    "http://${httpAddress container}:${toString (if port == null then 0 else port)}${container.health.http.path}";
+
+  healthAssertions =
+    name: container:
+    let
+      h = container.health;
+      base = "nod.deviceProfile.containers.${name}.health";
+      httpBase = "${base}.http";
+      tcpBase = "${base}.tcpPort";
+      httpPort = httpEffectivePort container;
+    in
+    lib.optionals (h.enable && h.http != null) (
+      (
+        if container.network == "none" then
+          [
+            {
+              assertion = false;
+              message = "${httpBase} is not allowed when nod.deviceProfile.containers.${name}.network = \"none\"";
+            }
+          ]
+        else
+          [ ]
+      )
+      ++ (
+        if container.network == "host" then
+          [
+            {
+              assertion = h.http.port != null;
+              message = "${httpBase}.port is required when nod.deviceProfile.containers.${name}.network = \"host\"";
+            }
+          ]
+        else
+          [
+            {
+              assertion = httpPort != null && builtins.elem httpPort (publishedTcpHostPorts container);
+              message = "${httpBase} requires a published TCP port or network = \"host\" (set ${httpBase}.port or publish a TCP host port)";
+            }
+          ]
+      )
+    )
+    ++ lib.optionals (h.enable && h.tcpPort != null) (
+      (
+        if container.network == "none" then
+          [
+            {
+              assertion = false;
+              message = "${tcpBase} is not allowed when nod.deviceProfile.containers.${name}.network = \"none\"";
+            }
+          ]
+        else
+          [ ]
+      )
+      ++ (
+        if container.network == "host" then
+          [ ]
+        else
+          [
+            {
+              assertion = builtins.elem h.tcpPort (publishedTcpHostPorts container);
+              message = "${tcpBase} requires a published TCP port or network = \"host\"";
+            }
+          ]
+      )
+    );
+
+  healthHttpProbes = lib.concatLists (
+    lib.mapAttrsToList (
+      name: container:
+      lib.optionals (container.health.enable && container.health.http != null) [
+        {
+          url = httpUrl container;
+          expectedStatus = container.health.http.expectedStatus;
+        }
+      ]
+    ) cfg.containers
+  );
+
+  healthTcpPorts = lib.concatLists (
+    lib.mapAttrsToList (
+      name: container:
+      lib.optionals (container.health.enable && container.health.tcpPort != null) [
+        container.health.tcpPort
+      ]
+    ) cfg.containers
+  );
+
+  healthOrigins = lib.foldl' (acc: item: acc // item) { } (
+    lib.concatLists (
+      lib.mapAttrsToList (
+        name: container:
+        let
+          base = "nod.deviceProfile.containers.${name}";
+          h = container.health;
+        in
+        [
+          { "podman-${name}.service" = base; }
+        ]
+        ++ lib.optional (h.enable && h.http != null) {
+          "http ${httpUrl container}" = "${base}.health.http";
+        }
+        ++ lib.optional (h.enable && h.tcpPort != null) {
+          "tcp port ${toString h.tcpPort}" = "${base}.health.tcpPort";
+        }
+      ) cfg.containers
+    )
+  );
+
+  maxStartupSecs = lib.foldl' (
+    acc: name:
+    let
+      h = cfg.containers.${name}.health;
+    in
+    if h.enable then lib.max acc h.startupSecs else acc
+  ) 0 (builtins.attrNames cfg.containers);
+
+  podmanUnits = map (name: "podman-${name}.service") (builtins.attrNames cfg.containers);
 
   volumeOwner = container: {
     uid = if container.user == null then 0 else container.user.uid;
@@ -225,6 +381,7 @@ let
         assertion = validVolumeName volumeName;
         message = "nod.deviceProfile.containers.${name}.volumes.\"${volumeName}\" is not a valid volume name (must match ^[a-z][a-z0-9_-]{0,62}$)";
       }) container.volumes
+      ++ healthAssertions name container
     ) cfg.containers
   );
 in
@@ -552,6 +709,97 @@ in
                 Resource limits.
               '';
             };
+
+            health = mkOption {
+              type = types.submodule {
+                options = {
+                  enable = mkOption {
+                    type = types.bool;
+                    default = true;
+                    description = ''
+                      Map container health to the host health checks (ADR-098).
+                      Liveness (`podman-<name>.service` in required units) and
+                      the finite start timeout always apply; disabling health
+                      removes the HTTP/TCP readiness checks and settle
+                      contribution.
+                    '';
+                  };
+
+                  http = mkOption {
+                    type = types.nullOr (
+                      types.submodule {
+                        options = {
+                          path = mkOption {
+                            type = types.strMatching "^/[^[:space:]]*$";
+                            default = "/";
+                            description = ''
+                              HTTP path to probe on the published host port.
+                            '';
+                          };
+
+                          port = mkOption {
+                            type = types.nullOr types.port;
+                            default = null;
+                            description = ''
+                              Host port to probe. Null uses the container's
+                              first published TCP host port.
+                            '';
+                          };
+
+                          expectedStatus = mkOption {
+                            type = types.ints.between 100 599;
+                            default = 200;
+                            description = ''
+                              Expected HTTP status code.
+                            '';
+                          };
+                        };
+                      }
+                    );
+                    default = null;
+                    description = ''
+                      Optional readiness HTTP probe mapped to
+                      `nod.healthChecks.httpProbes`.
+                    '';
+                  };
+
+                  tcpPort = mkOption {
+                    type = types.nullOr types.port;
+                    default = null;
+                    description = ''
+                      Optional host TCP port that must listen, mapped to
+                      `nod.healthChecks.tcpPorts`.
+                    '';
+                  };
+
+                  startupSecs = mkOption {
+                    type = types.ints.between 0 3600;
+                    default = 30;
+                    description = ''
+                      Startup settle allowance for this container. The profile
+                      sets `nod.healthChecks.settleSecs` (mkDefault) to the
+                      maximum across containers.
+                    '';
+                  };
+
+                  startTimeoutSecs = mkOption {
+                    type = types.ints.between 1 3600;
+                    default = 300;
+                    description = ''
+                      Finite systemd `TimeoutStartSec` for
+                      `podman-<name>.service` at `mkOverride 90`, so a hanging
+                      image pull fails instead of blocking the switch.
+                    '';
+                  };
+                };
+              };
+              default = { };
+              description = ''
+                Container health mapping (ADR-098): liveness unit, optional
+                HTTP/TCP readiness probe, startup settle allowance and finite
+                start timeout.
+              '';
+            };
           };
         }
       );
@@ -649,6 +897,12 @@ in
         "d ${cfg.stateDir} 0755 root root -"
       ]
       ++ lib.concatLists (lib.mapAttrsToList tmpfilesForContainer cfg.containers);
+
+      nod.healthChecks.settleSecs = lib.mkDefault maxStartupSecs;
+      nod.healthChecks.systemd.requiredUnits = lib.mkAfter podmanUnits;
+      nod.healthChecks.httpProbes = lib.mkAfter healthHttpProbes;
+      nod.healthChecks.tcpPorts = lib.mkAfter healthTcpPorts;
+      nod.healthChecks.origins = healthOrigins;
     })
   ];
 }

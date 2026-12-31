@@ -439,6 +439,78 @@ pub struct DeviceProfileResourcesConfig {
     pub memory_mib: Option<u32>,
 }
 
+/// Optional HTTP readiness probe for a profile container
+/// (1:1 with `options.nod.deviceProfile.containers.<name>.health.http`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceProfileHealthHttpConfig {
+    #[serde(default = "default_device_profile_health_http_path")]
+    pub path: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default = "default_device_profile_health_expected_status")]
+    pub expected_status: u16,
+}
+
+fn default_device_profile_health_http_path() -> String {
+    "/".to_string()
+}
+
+fn default_device_profile_health_expected_status() -> u16 {
+    200
+}
+
+impl Default for DeviceProfileHealthHttpConfig {
+    fn default() -> Self {
+        Self {
+            path: default_device_profile_health_http_path(),
+            port: None,
+            expected_status: default_device_profile_health_expected_status(),
+        }
+    }
+}
+
+/// Container health mapping (1:1 with
+/// `options.nod.deviceProfile.containers.<name>.health`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceProfileHealthConfig {
+    #[serde(default = "default_device_profile_health_enable")]
+    pub enable: bool,
+    #[serde(default)]
+    pub http: Option<DeviceProfileHealthHttpConfig>,
+    #[serde(default)]
+    pub tcp_port: Option<u16>,
+    #[serde(default = "default_device_profile_health_startup_secs")]
+    pub startup_secs: u32,
+    #[serde(default = "default_device_profile_health_start_timeout_secs")]
+    pub start_timeout_secs: u32,
+}
+
+fn default_device_profile_health_enable() -> bool {
+    true
+}
+
+fn default_device_profile_health_startup_secs() -> u32 {
+    30
+}
+
+fn default_device_profile_health_start_timeout_secs() -> u32 {
+    300
+}
+
+impl Default for DeviceProfileHealthConfig {
+    fn default() -> Self {
+        Self {
+            enable: default_device_profile_health_enable(),
+            http: None,
+            tcp_port: None,
+            startup_secs: default_device_profile_health_startup_secs(),
+            start_timeout_secs: default_device_profile_health_start_timeout_secs(),
+        }
+    }
+}
+
 /// One profile container
 /// (1:1 with `options.nod.deviceProfile.containers.<name>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,6 +532,8 @@ pub struct DeviceProfileContainerConfig {
     pub restart: DeviceProfileRestart,
     #[serde(default)]
     pub resources: DeviceProfileResourcesConfig,
+    #[serde(default)]
+    pub health: DeviceProfileHealthConfig,
 }
 
 /// Device profile options (1:1 with `options.nod.deviceProfile`).
@@ -1021,6 +1095,14 @@ mod tests {
             Some((1000, 1000))
         );
         assert_eq!(app.resources.memory_mib, Some(64));
+        assert!(app.health.enable);
+        let http = app.health.http.as_ref().expect("health.http");
+        assert_eq!(http.path, "/health");
+        assert_eq!(http.port, None);
+        assert_eq!(http.expected_status, 200);
+        assert_eq!(app.health.tcp_port, Some(8080));
+        assert_eq!(app.health.startup_secs, 20);
+        assert_eq!(app.health.start_timeout_secs, 240);
         assert_eq!(app.ports.len(), 2);
         assert_eq!(app.ports[0].container, 8080);
         assert_eq!(app.ports[0].host, None);
@@ -1098,6 +1180,12 @@ mod tests {
         assert_eq!(app.network, DeviceProfileNetwork::Bridge);
         assert_eq!(app.restart, DeviceProfileRestart::Always);
         assert_eq!(app.resources.memory_mib, None);
+        assert_eq!(app.health, DeviceProfileHealthConfig::default());
+        assert!(app.health.enable);
+        assert!(app.health.http.is_none());
+        assert_eq!(app.health.tcp_port, None);
+        assert_eq!(app.health.startup_secs, 30);
+        assert_eq!(app.health.start_timeout_secs, 300);
         assert!(app.volumes.is_empty());
         let port = &app.ports[0];
         assert_eq!(port.container, 8080);
@@ -1127,6 +1215,8 @@ mod tests {
             r#"{"containers":{"app":{"volumes":{"data":{"path":"/data","rw":false}}}}}"#,
             r#"{"containers":{"app":{"user":{"uid":1,"gid":1,"name":"x"}}}}"#,
             r#"{"containers":{"app":{"resources":{"memoryMiB":64,"cpu":1}}}}"#,
+            r#"{"containers":{"app":{"health":{"bogus":true}}}}"#,
+            r#"{"containers":{"app":{"health":{"http":{"path":"/health","method":"GET"}}}}}"#,
             r#"{"containers":{"app":{"network":"overlay"}}}"#,
             r#"{"containers":{"app":{"restart":"unless-stopped"}}}"#,
             r#"{"containers":{"app":{"ports":[{"container":8080,"protocol":"sctp"}]}}}"#,
