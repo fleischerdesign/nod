@@ -1288,6 +1288,51 @@ for both hand ground truth and intent compilation.
 | 19 | Snapshot override of base list element | requires `freeze` acknowledgment; later base additions flagged shadowed | lists cannot filter in same fixpoint |
 | 20 | Export/freeze | standalone Nix builds; drvPaths equal or only source-coupling attributed; plain build works | exit proof |
 
+### 11.2 Agnosticism and dynamics test matrix
+
+The design and its tests must not encode `nixfiles` or any single repository
+layout. The nine external repositories are spike measurements; the shipped
+test suite uses synthetic fixture repositories for each class below. A new
+structure that fails must extend an adapter/surface or change the design—not
+be excluded and not be special-cased in core.
+
+| Fixture class | What must not be assumed | Required behavior / surface | Verified by |
+|---|---|---|---|
+| Repo-own feature options | Upstream option equals the repository feature | Repo option preferred; `brings` derived by eval diff | R9; synthetic fixture |
+| Features activated by importing files | There is a toggle option to set | Block/module import intent or anchor-provided import; never fake an option | R1/R5; fixture |
+| Host table + host-specific imports + macOS hosts | Every host has a module file; all systems are NixOS | Adapter discovery; macOS/darwin surface or check-only; scope resolution explicit | R1/R7; fixture |
+| Named module groups / generated `flake.nix` | Option path equals path in source; flake is editable | Evaluation-derived paths; anchor placement by adapter or overlay repo | R1; fixture |
+| Custom host format translated by a library | Host definitions are NixOS modules | Adapter/project expression exposes systems; check/explain works; write via anchor/overlay only if wired | R1/R7; fixture |
+| Function-called user file / per-host list elements | Origins are statically available; list elements unconditional | Honest origin unavailable; definition/value proof; per-instance origins only with capability | R6; fixture |
+| Multiple convention areas in one repo | One uniform layout | Adapter discovers all systems; per-system proof; no layout heuristic | R1; fixture |
+| Inline host switches / scanned directories | Host module file exists; files only from imports | Evaluation decides; anchor/loader placed outside scan markers (F9); selector by names | R1/R2; fixture |
+| Own framework exposing only macOS or hidden systems | Standard `nixosConfigurations` output exists | Project expression/overlay repo/adapter; hidden systems explicit; `not_evaluated` if unprovable | R1/R7; fixture |
+| Home Manager standalone and nested mount | HM is always top-level or always inside NixOS | `extendModules` standalone (F8); mount contract for nested/shared; form paths per mount | R1/R7; fixture |
+| nix-darwin host | `extendModules` exists | Committed surface; extension via `extendModules`/anchor/overlay; no deploy claim before R7 | R7; fixture |
+| Flake inputs: path/flake/follows/submodules and lock | Anchor can add an input | Separate input surface (literal edit+lock or sub-flake); lock pin and rollback; no fake anchor path | R7; fixture |
+| Non-flake / legacy config | A flake output always exists | Adapter/project expression discovers/evaluates; anchor via imports or overlay repo; honest refusal only if unevaluable | R7; fixture |
+| Dynamic conditions/values | Source text predicts the effective value | Effect comes from evaluation; `mkIf`, computed values, assertions, warnings; static per-system dispatch (F6) | R2; fixture |
+| `specialArgs`, `_module.args`, module functions | Option metadata covers all semantics | Check/explain evaluate normally; typed intent only where descriptors exist; code via block/patch | R2/R7; fixture |
+| Generated/read-only/remote base | Base repository may be edited | Overlay repository only deploy root; nod refuses base-root deploy of claimed systems | R1; fixture |
+| Plain `mkShell`/devshells and non-option outputs | Every output is an option system | Blocks with option interface; hand Nix/patch; check covers output changes | R7; fixture |
+| Nix settings, registry, `nixConfig`, unfree | These are ordinary service options only | System option surface or dedicated adapter; trust warning/policy; read from repo config | R6/R7; fixture |
+
+Acceptance rules:
+
+- No option names, framework names, repository names, file paths or layout
+  assumptions in `domain/` or `application/` code or in production schemas.
+  `nixfiles` names may appear only in examples, spike fixtures and tests tied
+  to that fixture.
+- Contract tests exercise every fixture class through the adapter contract
+  (discovery, typed query, render, proof) with synthetic repositories; the
+  external nine-repo and nixfiles runs are spike evidence, not the only test
+  coverage.
+- If a fixture class cannot be handled by the existing adapter contract, the
+  outcome is a design/contract change or an explicit maintainer decision—never
+  a silent "unsupported" or a repo-specific branch.
+- All thresholds and fixture expectations are proposals until CFG-1 records
+  per-repository results.
+
 ## 12. Delivery phases and roadmap mapping
 
 The CFG track is separate from product milestones M1–M5 and must not block the
@@ -1425,3 +1470,273 @@ This revision is recorded in:
   instead of committed generated Nix overlays.
 - Nine-repository evidence remains the planning input; it is not a measure of
   this model until the spike runs.
+
+## 16. Feature ideas and extensions (post-CFG-0 candidates)
+
+These are **candidate ideas, not committed work**. They are recorded so the
+model and contracts stay receptive to them; none starts before ADR-095/spec
+acceptance, CFG-1 kill gates R1–R4 and the trigger rule. Each idea must reuse
+the existing domain types, ports, proof levels, evidence attachments, policy
+and rollout—no second truth, no second deployment path, no agent-only path.
+IDs are stable for the roadmap and later specs.
+
+### IDEA-01 — Proof-review CI/PR bot
+
+- **Outcome:** Every commit or pull request—hand-written Nix, intents, blocks,
+  agent patch or update—receives an automatic review comment with semantic
+  diff, affected systems, conflicts/shadowing, `brings`, policy decision and
+  proof levels. Read-only, zero migration, works without intents.
+- **How:** A CI command runs `nod check --base <rev>` / `config_prove` for the
+  change range, renders the semantic diff and evidence as Markdown/JSON/SARIF
+  (raw Nix diff available), and posts through a forge adapter outside core.
+  Result is an `Evidence` attachment bound to the base/head digests; approvals
+  remain separate.
+- **Reuses:** paired evaluation, proof levels 0–4, `EvalEnvironment`,
+  `Evidence`, policy v2, existing plan/diff. Forge adapters and comment
+  formatting stay outside deterministic core.
+- **Acceptance:** Same change produces the same semantic summary and proof
+  digests locally and in CI; shadowed hand edits flagged 100 % (R8); no secret
+  values in comments; works in read-only mode with no intent files; failure
+  never posts "proven".
+- **Limits:** Read-only comment is not an approval or deployment authority;
+  full-system/closure proof runs in background or is labelled not yet run.
+
+### IDEA-02 — Try-in-VM / pre-rollout simulation
+
+- **Outcome:** From any proposal, build a disposable NixOS VM from the
+  candidate systems, boot it, run health/smoke/conformance tests and attach
+  logs/screenshots as evidence before any live host changes.
+- **How:** Verification scenario definitions (AUG-11) select systems, test
+  commands/ports/health checks and block conformance tests; ephemeral VM is
+  provisioned from the candidate closure; results are attachments keyed by
+  `ProposalDigest` and plan hash. No live host is touched.
+- **Reuses:** `resolve_closures`/VM test pipeline (ADR-071, nixos-vm
+  verification), block conformance tests, evidence attachments, existing
+  rollout gates.
+- **Acceptance:** Candidate that boots and passes health marks verification
+  `proven` with logs; a failing candidate fails before apply with readable
+  reason; VM environment/digests recorded; live hosts unchanged; budget/time
+  limits enforced; secret material absent from evaluation.
+- **Limits:** Simulation cannot prove hardware-specific or external-service
+  behavior; evidence states environment and limits; policy decides whether
+  verification gates apply.
+
+### IDEA-03 — Fleet service blueprints (multi-host recipes)
+
+- **Outcome:** A blueprint composes blocks across roles/hosts—for example web
+  app on an app role, database on a db role, reverse proxy on edge, backup and
+  monitoring across them, firewall only between roles. User supplies roles,
+  placement and parameters; nod generates scoped intents and proves the whole
+  topology.
+- **How:** Blueprint descriptor declares parameters, role slots, block refs,
+  required links/ports/data paths and expected cross-host reach. Instantiation
+  resolves roles to explicit systems, creates one or more intents (scope per
+  system/role) plus service declarations where needed. Proof covers each
+  system, cross-system isolation and declared links; data map lists data paths
+  and backup targets.
+- **Reuses:** blocks, scope resolution, joins with existing integrations
+  (ADR-088/089), service graph (AUG-12/13), policy/approvals, proof levels.
+- **Acceptance:** Blueprint renders a reviewable intent set and Nix preview;
+  cross-host proofs show expected ports/links only on declared roles;
+  per-system overrides and version pins compose; removal preview states data
+  retention; no hardcoded package/service/option names in core.
+- **Limits:** Depends on block contracts and service-graph accuracy; external
+  DNS/TLS/integration effects are declared and proven where possible, not
+  guessed.
+
+### IDEA-04 — `nod doctor`, `explain` waterfall, `blame` and host/system diff
+
+- **Outcome:** Diagnose configuration quality and provenance:
+  - `nod doctor` runs read-only checks over evaluated systems—deprecated or
+    unused options, shadowed/overridden values, privileged/root services, open
+    ports, missing/partial backups, lockout risks, storage risks, secret-like
+    plaintext, drift/selector issues—and offers each finding as a typed,
+    proven fix proposal.
+  - `nod explain` shows the definition waterfall (every definition with
+    priority/strength/source, why the winner won), reach, side effects and
+    rule hints.
+  - `nod blame <path>` traces the effective value to Git commit/PR, intent,
+    block version, approval and rollout/evidence.
+  - `nod diff <systemA> <systemB>` explains why two hosts/roles differ,
+    grouped by option/service/origin.
+- **How:** All read-only evaluation queries and existing provenance/audit
+  links; optional IDE/forge line annotations consume the same API. Diagnosis
+  checks are open rule packs (AUG-12) with explainable findings, never
+  silent edits.
+- **Acceptance:** Each finding names path, systems, rule and severity;
+  proposed fix links to a proposal; `explain`/`blame` never claim origin or
+  commit when unknown; raw Nix/detail available; works on hand-written repos
+  without intents; no secrets displayed.
+- **Limits:** Rules are advisory and can have false positives; doctor never
+  auto-fixes; attribution needs Git/audit/rollout history.
+
+### IDEA-05 — Update and impact planner with staged promotion
+
+- **Outcome:** Before updating a flake input, nixpkgs, block or template,
+  show the semantic fleet impact: changed options/renames, affected systems
+  and services, restart/reboot need, closure/build-size delta, advisory hits
+  and migration proposals. Promote a verified configuration from staging to
+  production with diff/proof/canary/checkpoint and rollback.
+- **How:** Update proposals reuse typed intent/patch paths (AUG-18), evaluate
+  base vs candidate per system, derive rename/deprecation/advisory findings
+  (AUG-6/8/12), record impact/evidence attachments. Promotion is a separate
+  capability comparing two pinned revisions; apply stays with rollout
+  approvals and customer-held signing.
+- **Reuses:** `ProposalDigest`, paired evaluation, proof levels, existing
+  plan/canary/windows/rollout, checkpoints (AUG-5), store-path distribution.
+- **Acceptance:** Impact report distinguishes measured values (closure size,
+  changed systems) from estimates; renames never auto-applied; staging
+  promotion shows exact diff and proof; rollback pin/checkpoint tested;
+  never auto-deploys.
+- **Limits:** Advisory/impact data can be incomplete; estimates labelled;
+  service-aware impact depends on service graph.
+
+### IDEA-06 — Coverage heatmap and adoption wizard
+
+- **Outcome:** Per repository/system/option show what is intent-managed,
+  hand-written, block-able, derived/read-only or unprovable, with a path to
+  improve: batch `adopt` claims, block creation, release patch, migration for
+  renamed options. Makes gradual adoption measurable.
+- **How:** Read-only evaluation classifies declarations by origin and
+  descriptor metadata; wizard proposes typed next steps with proof previews;
+  no bulk write without per-change proposal and policy.
+- **Reuses:** ownership derivation, `explain`, `adopt`/release/detach,
+  blocks, codemod (IDEA-10).
+- **Acceptance:** Classification never guesses missing origin; adopted values
+  prove equal effective result; wizard shows before/after coverage; each
+  change reviewed; no forced migration; hand Nix untouched unless release
+  patch explicitly approved.
+- **Limits:** Percentages are descriptive, not quality scores; unprovable
+  systems counted honestly.
+
+### IDEA-07 — Living configuration documentation and service/data map
+
+- **Outcome:** Auto-generated documentation and diagrams per host/fleet:
+  services, ports, URLs, data paths (dataset persistence on removal),
+  secret references, backup/health dependencies, block/template provenance
+  and ownership; exportable Markdown/JSON and as evidence attachment.
+- **How:** Derive from evaluated options, descriptors/block manifests, service
+  graph and evidence; render read-only views (UI/docs site/diagram). No new
+  source of truth; docs are generated artifacts from a pinned evaluation.
+- **Reuses:** `explain`, service graph (AUG-12/13), evidence attachments,
+  SBOM/impact hooks.
+- **Acceptance:** Data paths/ports/secrets references shown only if derived or
+  declared; unknown marked unknown; generated docs link to exact commit/
+  evaluation; no secret values; stale docs visibly stale relative to digest.
+- **Limits:** Service/data dependencies depend on descriptor/manifest
+  coverage; generated docs are not hand-edited source.
+
+### IDEA-08 — Secrets and certificate impact map
+
+- **Outcome:** "If I rotate secret X or renew certificate Y, which services
+  reload/restart, what breaks, and which evidence/policy applies?" plus expiry/
+  renewal checks—without ever handling secret values in the config layer.
+- **How:** Map symbolic secret/cert references from intents/options/descriptors
+  to services and units; rotation simulation is a proposal/plan with policy;
+  release uses existing ADR-018 secret backend and AUG-4 workload identity
+  contracts.
+- **Reuses:** secret reference kind, policy/approval, integrations, static
+  analysis, rollout/health.
+- **Acceptance:** No secret value in evaluation/logs/evidence; dependency map
+  marks unknown references; expiry checks typed attachments; rotation plan
+  needs policy/approval; missing backend honest error.
+- **Limits:** Service reload behavior must be declared/derived; secrets
+  backend integration remains separate.
+
+### IDEA-09 — Drift detection and repair proposals
+
+- **Outcome:** Continuously compare deployed generation/effective config with
+  the intended Git/intent state; explain drift (hand change, failed rollout,
+  late catch-up, integration/manual edit) and propose a proven repair when
+  policy allows—never silent self-heal.
+- **How:** Reuse existing drift/plan/availability engines (ADR-071/076/090)
+  and evidence; repair is a normal `config_propose`+apply flow with approval.
+  Report what cannot be attributed.
+- **Reuses:** sync/rollout state, intent history, evidence/audit, paired
+  evaluation.
+- **Acceptance:** Drift categories distinct (not deployed vs unreachable vs
+  config changed vs manual divergence); repair proposal proven; no auto-apply
+  without policy; offline host not mislabelled; audit entry recorded.
+- **Limits:** Depends on accurate device state and Git/base sync; unprovable
+  drift reported, not guessed.
+
+### IDEA-10 — Codemod and migration assistant (and reverse detach)
+
+- **Outcome:** Convert repetitive hand-written patterns into blocks/intents
+  or rename/migrate deprecated options with a proven patch; reverse direction
+  detaches intents/export/freeze to hand Nix. Useful for onboarding and Nix
+  evolution.
+- **How:** Patch proposals generated from evaluation/diffs go through the same
+  proof/policy/approval/patch path as agents; never direct edits. Migration
+  rules are open adapters (AUG-8/18), preview shows before/after.
+- **Reuses:** patch path, blocks, `adopt`/release/detach, proof, evidence.
+- **Acceptance:** Patch is minimal/reviewable; effective result proven equal
+  or intended; idempotent; no broad rewrite without explicit scope; reverse
+  detach preserves values; raw Nix diff available.
+- **Limits:** Cannot mechanically cover all Nix code; refuses/escapes to
+  explanation or manual patch honestly.
+
+### IDEA-11 — Community gallery, remix and policy packs
+
+- **Outcome:** Browse/fork/remix templates, blueprints and blocks with
+  provenance/signature/compatibility badges; curated policy packs (for
+  example hardened server, retention rules) distributed like blocks. Private
+  org registries and trust domains use the same contracts.
+- **How:** Built on section 7.10.1 distribution: standard Git/flake pins,
+  optional federated registries, descriptor metadata, conformance results,
+  signatures/provenance; gallery is an index/UI, not a new artifact format.
+- **Reuses:** block/template/layer descriptors, `BlockRegistryPort`,
+  `SourceFetchPort`, policy v2, trust domains (AUG-19), offline bundles.
+- **Acceptance:** Remix carries provenance chain and pinned inputs; updates
+  are proposals; unsigned/unknown only per policy; yanked versions remain
+  buildable; export includes pins; no walled garden.
+- **Limits:** Moderation/ownership/security advisories are ecosystem/service
+  concerns; no central registry required.
+
+### IDEA-12 — Resource and cost estimator in preview
+
+- **Outcome:** In the preview show expected closure/build size, build time,
+  storage and transfer per host/network, and warnings for slow/offline/edge
+  devices—labelled estimates and measured values separately.
+- **How:** Use closure resolution/plan data, store-path sizes, cache/build
+  metadata and SBOM/impact hooks; no new truth; estimates attached to
+  proposal/evidence.
+- **Reuses:** `resolve_closures`, store-path distribution, cache positioning,
+  SBOM/impact, billing/quotas in service only.
+- **Acceptance:** Measured vs estimated clearly marked with method/time;
+  offline/edge warnings shown; no cost logic in core; missing data says
+  unknown.
+- **Limits:** Estimates drift; billing belongs to hosted service.
+
+### IDEA-13 — What-if and blast-radius analysis
+
+- **Outcome:** Read-only "what happens if…" questions: remove/rename a role,
+  disable a feature, change a port, remove a host, update a block—show
+  affected systems, services, firewall links, data, policy and likely rollout
+  waves before proposing anything.
+- **How:** Compose evaluation diff with service graph (AUG-12/13), static
+  analysis, rollout topology and data/port maps; optionally produce the
+  resulting proposal. No live mutation.
+- **Reuses:** surface/scope resolution, service graph, evidence attachments,
+  rollout plan.
+- **Acceptance:** Answers separate proven impact from heuristics; missing
+  graph edges marked unknown; no false claim of no impact; result links to a
+  proposal; read-only.
+- **Limits:** External systems/network effects only declared/known.
+
+### IDEA-14 — Policy sandbox / self-service portal
+
+- **Outcome:** Teams can self-serve changes inside pre-approved blocks,
+  options, scopes and windows; anything outside gets a typed refusal plus an
+  approval/request path with full impact/evidence. Turns the config layer into
+  an internal self-service platform without weakening governance.
+- **How:** Policy v2 allowlists/rules over resolved paths/scopes/surfaces,
+  block/template catalogs, approvals/plan hashes, customer-held signing;
+  service/UI only exposes allowed operations; agents also bound.
+- **Reuses:** policy v2, approvals/audit, catalog operations, role/tenant
+  boundaries, block/template sharing.
+- **Acceptance:** Out-of-policy request returns typed reason and request path;
+  no privilege escalation via forms/agents/blocks; audit records decision;
+  approvals bound to digest; service UI never grants undelegated authority.
+- **Limits:** Policy rule authoring needs validation/preview; organizational
+  process remains outside core.

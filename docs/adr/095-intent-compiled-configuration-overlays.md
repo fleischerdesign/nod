@@ -319,6 +319,34 @@ use; nod never edits base files on its own. `detach`/`export --freeze` renders
 plain Nix, removes the intent (and for freeze loader/anchor) and proves
 `drvPath` equality or attributed source-coupling differences only.
 
+### 9. Future feature ideas and agnosticism
+
+The model is intentionally layout- and framework-agnostic; the design and its
+tests must not encode `nixfiles` or any single repository. A synthetic
+fixture matrix (repo-own feature options, import-activated features, host
+tables, named groups, generated flakes, custom host formats, scanned modules,
+hidden/system frameworks, standalone/nested Home Manager, nix-darwin, inputs,
+non-flake configs, dynamic values, devshells/outputs, settings/registry)
+defines the required behavior per class; external repositories are spike
+evidence. Core/application code and production schemas carry no option,
+framework, repository or file-layout names. If a structure fails, an
+adapter/surface or the design changes—not a special case
+([spec §11.2](../spec/nix-configuration-layer.spec.md#112-agnosticism-and-dynamics-test-matrix)).
+
+Post-CFG-0 candidate ideas are recorded, detailed and not committed in
+[spec §16](../spec/nix-configuration-layer.spec.md#16-feature-ideas-and-extensions-post-cfg-0-candidates):
+IDEA-01 proof-review CI/PR bot; IDEA-02 try-in-VM/pre-rollout simulation;
+IDEA-03 fleet service blueprints; IDEA-04 `nod doctor`/explain waterfall/
+`blame`/host diff; IDEA-05 update and impact planner with staged promotion;
+IDEA-06 coverage heatmap and adoption wizard; IDEA-07 living configuration
+docs and service/data map; IDEA-08 secrets/certificate impact map; IDEA-09
+drift detection and repair proposals; IDEA-10 codemod/migration assistant;
+IDEA-11 community gallery/remix/policy packs; IDEA-12 resource/cost estimator;
+IDEA-13 what-if/blast-radius analysis; IDEA-14 policy sandbox/self-service
+portal. None starts before CFG-1 gates and the trigger rule, and each must
+reuse the existing types, proof, evidence, policy and rollout paths with no
+second truth or agent-only path.
+
 ## Delivery phases and go/no-go
 
 The [specification](../spec/nix-configuration-layer.spec.md) carries the full

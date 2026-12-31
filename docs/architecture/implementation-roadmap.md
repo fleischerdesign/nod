@@ -480,6 +480,33 @@ and no implementation until R1–R4 are killed and the ADR outcome is known;
 thresholds are proposals for maintainers to fix before the spike starts; the
 first experiment is R1+R3 on a `nixfiles` scratch copy.
 
+### Post-spike feature ideas (candidates, not committed; `IDEA-*`)
+
+Detail, contracts, acceptance and limits live in
+[spec §16](../spec/nix-configuration-layer.spec.md#16-feature-ideas-and-extensions-post-cfg-0-candidates);
+the agnostic/dynamic fixture matrix is
+[spec §11.2](../spec/nix-configuration-layer.spec.md#112-agnosticism-and-dynamics-test-matrix).
+None is active work; each starts only after CFG-1 kill gates, ADR/spec
+acceptance and the trigger rule, and must reuse existing types, proof,
+evidence, policy and rollout paths (no second truth, no agent-only path).
+
+| ID | Candidate | One-line outcome |
+|---|---|---|
+| `IDEA-01` | Proof-review CI/PR bot | Read-only `nod check --base` comment with semantic diff, conflicts/shadowing, `brings`, policy and proof; works without intents |
+| `IDEA-02` | Try-in-VM / pre-rollout simulation | Disposable VM from candidate with boot/health/conformance tests as evidence (AUG-11) |
+| `IDEA-03` | Fleet service blueprints | Multi-host recipes compose blocks/roles with scoped intents, cross-host proof and data map |
+| `IDEA-04` | `nod doctor` + explain waterfall/`blame`/diff | Read-only config lint with proven fix proposals; provenance waterfall, Git/PR/rollout blame, host-to-host diff |
+| `IDEA-05` | Update and impact planner + staged promotion | Fleet semantic impact before updates; staged promotion with diff/proof/canary/checkpoint/rollback |
+| `IDEA-06` | Coverage heatmap and adoption wizard | Classify intent/hand/block/unprovable coverage and propose gradual adopt/block/migration steps |
+| `IDEA-07` | Living configuration docs and service/data map | Generated docs/diagrams of services, ports, data, secret refs, backups, provenance; attachable evidence |
+| `IDEA-08` | Secrets and certificate impact map | Rotation/renewal impact and expiry checks using references only, never values |
+| `IDEA-09` | Drift detection and repair proposals | Explain deployed vs intended divergence and propose proven, approval-gated repair |
+| `IDEA-10` | Codemod/migration assistant | Proven patch migration/renames and hand-to-block conversion; reverse detach/export |
+| `IDEA-11` | Community gallery, remix and policy packs | Provenance-carrying templates/blocks/policy packs on federated registries; no walled garden |
+| `IDEA-12` | Resource and cost estimator | Measured vs estimated closure/build/storage/transfer impact in preview; service owns billing |
+| `IDEA-13` | What-if and blast-radius analysis | Read-only role/host/port/block-change impact before proposing anything |
+| `IDEA-14` | Policy sandbox / self-service portal | Self-service inside policy-approved blocks/options/scopes; typed refusal + approval request otherwise |
+
 ## 9. Parked / on-trigger — Nix-augmentation directions (planning only, not committed)
 
 These nineteen [Nix augmentation](nix-augmentation.md) directions are
