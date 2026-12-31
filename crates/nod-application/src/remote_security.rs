@@ -25,6 +25,7 @@ use nod_domain::ports::approval_store::{
 };
 use nod_domain::ports::authority::AuthorityStateStorePort;
 use nod_domain::ports::build::BuildProtocolHandlerPort;
+use nod_domain::ports::enrollment::{EnrollmentGatePort, EnrollmentProtocolHandlerPort, GateState};
 use nod_domain::ports::events::EventSink;
 use nod_domain::ports::identity::IdentityStateStorePort;
 use nod_domain::ports::policy_loader::PlatformPolicyStorePort;
@@ -36,6 +37,7 @@ use nod_domain::trust::{
 use nod_protocol::messages::{
     AuditAck, AuditForward, DesiredStateUpdate, LeaseRenew, LeaseRevoke, TrustUpdate,
 };
+use nod_protocol::REMOTE_ENROLLMENT_FEATURE;
 use sha2::{Digest, Sha256};
 
 use crate::audit::AuditService;
@@ -56,6 +58,19 @@ pub struct NodeProtocolSecurity {
     pub event_sink: Option<Arc<dyn EventSink>>,
     /// Optional distributed build protocol handler (builder worker/coordinator).
     pub build_handler: Option<Arc<dyn BuildProtocolHandlerPort>>,
+    /// Optional remote enrollment protocol handler.
+    pub enrollment_handler: Option<Arc<dyn EnrollmentProtocolHandlerPort>>,
+}
+
+/// Peer admission decision computed at handshake verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerAdmission {
+    /// Normal full session (trust anchor or active registry device).
+    Full,
+    /// One-exchange enrollment-only session.
+    Limited,
+    /// Refused handshake with a typed error.
+    Refused(NodError),
 }
 
 impl std::fmt::Debug for NodeProtocolSecurity {
@@ -80,6 +95,7 @@ pub struct RemoteSecurityService {
     node_roles: Vec<String>,
     authority: Option<AuthorityConfig>,
     pull_permits: Option<Arc<PullPermitRuntime>>,
+    enrollment_gate: RwLock<Option<Arc<dyn EnrollmentGatePort>>>,
     replay: Mutex<ReplayGuard>,
     grants: Mutex<ConsumedGrantSet>,
 }
@@ -120,9 +136,23 @@ impl RemoteSecurityService {
             node_roles: node_config.roles.clone(),
             authority: node_config.authority.clone(),
             pull_permits: None,
+            enrollment_gate: RwLock::new(None),
             replay: Mutex::new(ReplayGuard::new(DEFAULT_REPLAY_CAPACITY)),
             grants: Mutex::new(ConsumedGrantSet::new(DEFAULT_REPLAY_CAPACITY)),
         })
+    }
+
+    /// Binds the read-only enrollment registry gate.
+    pub fn set_enrollment_gate(&self, gate: Arc<dyn EnrollmentGatePort>) {
+        if let Ok(mut slot) = self.enrollment_gate.write() {
+            *slot = Some(gate);
+        }
+    }
+
+    /// Builder form of [`Self::set_enrollment_gate`].
+    pub fn with_enrollment_gate(self, gate: Arc<dyn EnrollmentGatePort>) -> Self {
+        self.set_enrollment_gate(gate);
+        self
     }
 
     /// Binds the target pull-permit runtime used to verify and queue permits.
@@ -174,6 +204,29 @@ impl RemoteSecurityService {
         event_sink: Option<Arc<dyn EventSink>>,
         build_handler: Option<Arc<dyn BuildProtocolHandlerPort>>,
     ) -> Arc<NodeProtocolSecurity> {
+        Self::protocol_context_with_handlers(
+            service,
+            policy_slot,
+            audit,
+            audit_forwarder,
+            event_sink,
+            build_handler,
+            None,
+        )
+    }
+
+    /// Builds the protocol security context including optional distributed
+    /// build and remote enrollment protocol handlers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn protocol_context_with_handlers(
+        service: Arc<Self>,
+        policy_slot: Arc<RwLock<Option<Arc<PolicySet>>>>,
+        audit: Option<Arc<AuditService>>,
+        audit_forwarder: Option<Arc<AuditForwardService>>,
+        event_sink: Option<Arc<dyn EventSink>>,
+        build_handler: Option<Arc<dyn BuildProtocolHandlerPort>>,
+        enrollment_handler: Option<Arc<dyn EnrollmentProtocolHandlerPort>>,
+    ) -> Arc<NodeProtocolSecurity> {
         Arc::new(NodeProtocolSecurity {
             service,
             policy_slot,
@@ -181,6 +234,7 @@ impl RemoteSecurityService {
             audit_forwarder,
             event_sink,
             build_handler,
+            enrollment_handler,
         })
     }
 
@@ -243,6 +297,15 @@ impl RemoteSecurityService {
         Ok(())
     }
 
+    fn gate_state(&self, node_id: &NodeId) -> Option<GateState> {
+        let gate = self
+            .enrollment_gate
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone());
+        gate.map(|gate| gate.admission(node_id))
+    }
+
     fn check_signer_lifecycle(
         &self,
         state: &IdentityState,
@@ -257,12 +320,72 @@ impl RemoteSecurityService {
                 return Err(NodError::auth("signer enrollment is not active"));
             }
         }
+        match self.gate_state(&node_id) {
+            Some(GateState::Active) => return Ok(()),
+            Some(GateState::Revoked) => {
+                return Err(NodError::enrollment(
+                    nod_domain::enrollment::EnrollmentError::KeyRevoked,
+                ))
+            }
+            _ => {}
+        }
         if !state.trust.accepts_node(&node_id, now) {
             return Err(NodError::auth(
                 "signer is not a configured trust anchor or accepted node",
             ));
         }
         Ok(())
+    }
+
+    /// Verifies the handshake peer and returns its session admission decision.
+    pub fn verify_peer_handshake_admission(
+        &self,
+        node_id: NodeId,
+        tenant: Option<&str>,
+        trust_domain: Option<&str>,
+        features: &[String],
+        now: Timestamp,
+    ) -> Result<PeerAdmission, NodError> {
+        let state = self.identity_store.load()?;
+        self.check_binding(&state, tenant, trust_domain)?;
+        if state.trust.is_revoked(&node_id, now) {
+            return Err(NodError::auth("signer key is revoked"));
+        }
+        if let Some(record) = state.enrollment.node(&node_id) {
+            if record.status != nod_domain::identity::EnrollmentStatus::Active {
+                return Err(NodError::auth("signer enrollment is not active"));
+            }
+        }
+        let feature = features
+            .iter()
+            .any(|value| value == REMOTE_ENROLLMENT_FEATURE);
+        let gate_state = self.gate_state(&node_id);
+        match gate_state {
+            Some(GateState::Active) => return Ok(PeerAdmission::Full),
+            Some(GateState::Revoked) => {
+                return Ok(PeerAdmission::Refused(NodError::enrollment(
+                    nod_domain::enrollment::EnrollmentError::KeyRevoked,
+                )))
+            }
+            Some(GateState::Pending) | Some(GateState::Rejected) | Some(GateState::Expired) => {
+                if feature {
+                    return Ok(PeerAdmission::Limited);
+                }
+                return Ok(PeerAdmission::Refused(NodError::auth(
+                    "signer enrollment is not active",
+                )));
+            }
+            Some(GateState::Unknown) | None => {}
+        }
+        if state.trust.accepts_node(&node_id, now) {
+            return Ok(PeerAdmission::Full);
+        }
+        if gate_state == Some(GateState::Unknown) && feature {
+            return Ok(PeerAdmission::Limited);
+        }
+        Ok(PeerAdmission::Refused(NodError::auth(
+            "signer is not a configured trust anchor or accepted node",
+        )))
     }
 
     /// Verifies the handshake peer against the node trust/enrollment state.

@@ -25,6 +25,7 @@ use nod_domain::coordinator::{
 use nod_domain::errors::NodError;
 use nod_domain::host::{HostEntity, NodePeer};
 use nod_domain::identity::{NodeId, NodeKeypair};
+use nod_domain::node_config::CoordinatorEnrollmentConfig;
 use nod_domain::ports::artifact::ArtifactCachePort;
 use nod_domain::ports::cache_peer::CacheAvailabilityHintPort;
 use nod_domain::ports::capability_executor::{
@@ -65,6 +66,8 @@ pub struct CoordinatorWorkerConfig {
     pub max_attempts: u32,
     /// Default authority epoch.
     pub default_authority_epoch: u64,
+    /// Coordinator remote-enrollment settings (disabled when unset).
+    pub enrollment: Option<CoordinatorEnrollmentConfig>,
 }
 
 impl std::fmt::Debug for CoordinatorWorkerConfig {
@@ -96,7 +99,17 @@ impl CoordinatorWorkerConfig {
             retry_backoff_secs: 5,
             max_attempts: 8,
             default_authority_epoch: 1,
+            enrollment: None,
         }
+    }
+
+    /// Sets the coordinator enrollment settings.
+    pub fn with_enrollment_config(
+        mut self,
+        enrollment: Option<CoordinatorEnrollmentConfig>,
+    ) -> Self {
+        self.enrollment = enrollment;
+        self
     }
 
     /// Sets the actor chain attached to fleet requests.
@@ -232,6 +245,7 @@ pub struct CoordinatorWorker {
     snapshot_store: Option<Arc<dyn CoordinatorSnapshotStorePort>>,
     ports: CoordinatorPorts,
     audit_collector: Arc<AuditForwardService>,
+    enrollment_service: Option<Arc<nod_application::enrollment::EnrollmentService>>,
 }
 
 impl std::fmt::Debug for CoordinatorWorker {
@@ -263,7 +277,25 @@ impl CoordinatorWorker {
             snapshot_store: None,
             ports: CoordinatorPorts::default(),
             audit_collector,
+            enrollment_service: None,
         }
+    }
+
+    /// Binds the coordinator enrollment service exposed to embeddings and the
+    /// test harness.
+    pub fn with_enrollment(
+        mut self,
+        service: Option<Arc<nod_application::enrollment::EnrollmentService>>,
+    ) -> Self {
+        self.enrollment_service = service;
+        self
+    }
+
+    /// The bound coordinator enrollment service, when configured.
+    pub fn enrollment_service(
+        &self,
+    ) -> Option<Arc<nod_application::enrollment::EnrollmentService>> {
+        self.enrollment_service.clone()
     }
 
     /// Binds a coordinator snapshot store for status persistence.

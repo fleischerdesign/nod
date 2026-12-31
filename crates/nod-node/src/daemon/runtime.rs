@@ -7,7 +7,7 @@
 //! without waiting for the loop.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{mpsc, oneshot, watch};
@@ -53,6 +53,7 @@ use nod_domain::control::{
     SNAPSHOT_SCHEMA_VERSION,
 };
 use nod_domain::desired::Desired;
+use nod_domain::enrollment::EnrollmentRuntimeMetrics;
 use nod_domain::errors::NodError;
 use nod_domain::event::{new_instance_id, CycleId, Event, EventCursor, EventsPage};
 use nod_domain::governance::PolicySet;
@@ -73,6 +74,7 @@ use nod_domain::ports::capability_executor::{
     NodeEventQueryPort,
 };
 use nod_domain::ports::daemon_control::DaemonControlError;
+use nod_domain::ports::enrollment::EnrollmentProtocolHandlerPort;
 use nod_domain::ports::events::{EventBroadcastPort, EventLogPort, EventSink};
 use nod_domain::ports::policy_loader::PolicyLoaderPort;
 use nod_domain::ports::store_path::{StorePathDistributionPort, StorePathServePort};
@@ -90,6 +92,7 @@ use nod_infrastructure::build::{
 use nod_infrastructure::cache::RuntimeCache;
 use nod_infrastructure::execution::LocalCapabilityHandler;
 use nod_infrastructure::node_protocol::{IrohRemoteNodePort, NodeProtocolServer};
+use nod_infrastructure::state::FileEnrollmentRegistryStore;
 use nod_infrastructure::store_path::runtime::RuntimeStorePath;
 use nod_infrastructure::store_path::server::StorePathServeRouter;
 use nod_protocol::{NODE_PROTOCOL_NAME, NODE_PROTOCOL_VERSION};
@@ -430,6 +433,7 @@ pub struct RuntimeHandle {
     audit_service: Option<Arc<AuditService>>,
     capability_executor: Arc<RwLock<Option<Arc<dyn CapabilityExecutorPort>>>>,
     live_transports: Arc<RwLock<Option<Arc<RuntimeTransports>>>>,
+    enrollment_metrics: Arc<RwLock<Option<Arc<Mutex<EnrollmentRuntimeMetrics>>>>>,
     node_config: NodeConfig,
 }
 
@@ -499,6 +503,13 @@ impl RuntimeHandle {
     fn set_live_transports(&self, transports: Arc<RuntimeTransports>) {
         if let Ok(mut slot) = self.live_transports.write() {
             *slot = Some(transports);
+        }
+    }
+
+    /// Publishes the coordinator enrollment request-path metrics handle.
+    fn set_enrollment_metrics(&self, metrics: Arc<Mutex<EnrollmentRuntimeMetrics>>) {
+        if let Ok(mut slot) = self.enrollment_metrics.write() {
+            *slot = Some(metrics);
         }
     }
 
@@ -723,6 +734,17 @@ impl RuntimeHandle {
         }
         let elapsed = now().signed_duration_since(snapshot.started_at);
         snapshot.metrics.uptime_secs = u64::try_from(elapsed.num_seconds()).unwrap_or(0);
+        if let Some(metrics) = self
+            .enrollment_metrics
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+        {
+            snapshot.metrics.enrollment = metrics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+        }
         snapshot
     }
 
@@ -986,6 +1008,7 @@ impl DaemonRuntime {
             audit_service,
             capability_executor: capability_executor.clone(),
             live_transports,
+            enrollment_metrics: Arc::new(RwLock::new(None)),
             node_config: config.node_config.clone(),
         };
         let _ = node_descriptor_for_runtime;
@@ -1044,6 +1067,13 @@ impl DaemonRuntime {
         let mut options = config.options.clone();
         options.normalize_scope()?;
         let config = DaemonConfig { options, ..config };
+        let enrollment_service = build_daemon_enrollment_service(&config, &ctx, event_bus.clone())?;
+        if let Some(service) = &enrollment_service {
+            handle.set_enrollment_metrics(service.runtime_metrics_handle());
+            if let Some(remote_security) = &config.remote_security {
+                remote_security.set_enrollment_gate(service.clone());
+            }
+        }
 
         let (activity_tx, mut activity_rx) = mpsc::unbounded_channel::<ActivityResult>();
         let (integration_tx, mut integration_rx) = mpsc::unbounded_channel::<IntegrationEvent>();
@@ -1346,6 +1376,9 @@ impl DaemonRuntime {
             None
         };
         let mut runtime_ctx = ctx.as_ref().clone();
+        if let Some(service) = &enrollment_service {
+            runtime_ctx = runtime_ctx.with_enrollment_service(Some(service.clone()));
+        }
         if let Some(artifacts) = &artifacts {
             runtime_ctx = runtime_ctx.with_artifact_service(artifacts.service());
         }
@@ -1591,13 +1624,18 @@ impl DaemonRuntime {
                         "remote security service is required when Iroh node protocol is enabled",
                     ));
                 };
-                let security = RemoteSecurityService::protocol_context_with_build_handler(
+                let enrollment_handler: Option<Arc<dyn EnrollmentProtocolHandlerPort>> =
+                    enrollment_service
+                        .clone()
+                        .map(|service| service as Arc<dyn EnrollmentProtocolHandlerPort>);
+                let security = RemoteSecurityService::protocol_context_with_handlers(
                     remote_security,
                     policy_slot.clone(),
                     config.audit_service.clone(),
                     config.audit_forwarder.clone(),
                     Some(event_bus.clone() as Arc<dyn EventSink>),
                     build_handler.clone(),
+                    enrollment_handler,
                 );
                 let cache_peer = cache_runtime.as_ref().map(|cache| {
                     cache.peer_service()
@@ -1895,6 +1933,28 @@ impl DaemonRuntime {
         } else {
             None
         };
+        let mut enrollment_cleanup_task = enrollment_service.clone().map(|service| {
+            let (shutdown, mut shutdown_rx) = watch::channel(false);
+            let join = tokio::spawn(async move {
+                loop {
+                    if let Err(error) = service.cleanup_tick(now()).await {
+                        tracing::warn!(%error, "enrollment cleanup tick failed");
+                    }
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
+                }
+            });
+            EnrollmentCleanupTask { shutdown, join }
+        });
         let mut audit_forward_task = match config.node_config.audit.forward.peer.as_deref() {
             Some(peer_name) => {
                 let peer = configured_audit_peer(&config.node_config, peer_name)?;
@@ -1962,6 +2022,9 @@ impl DaemonRuntime {
                         task.shutdown().await;
                     }
                     if let Some(task) = audit_forward_task.take() {
+                        task.shutdown().await;
+                    }
+                    if let Some(task) = enrollment_cleanup_task.take() {
                         task.shutdown().await;
                     }
                     if let Some(server) = protocol_server {
@@ -2599,6 +2662,9 @@ impl DaemonRuntime {
         if let Some(task) = audit_forward_task.take() {
             task.shutdown().await;
         }
+        if let Some(task) = enrollment_cleanup_task.take() {
+            task.shutdown().await;
+        }
         if let Some(handle) = supervisor.snapshot_handle.take() {
             handle.abort();
             let _ = handle.await;
@@ -2840,6 +2906,83 @@ impl PullWorkerTask {
         let _ = self.shutdown.send(true);
         let _ = self.join.await;
     }
+}
+
+struct EnrollmentCleanupTask {
+    shutdown: watch::Sender<bool>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl EnrollmentCleanupTask {
+    async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.join.await;
+    }
+}
+
+fn build_daemon_enrollment_service(
+    config: &DaemonConfig,
+    ctx: &AppContext,
+    event_bus: Arc<EventBus>,
+) -> Result<Option<Arc<nod_application::enrollment::EnrollmentService>>, NodError> {
+    let Some(coordinator) = config
+        .node_config
+        .coordinator
+        .as_ref()
+        .filter(|coordinator| coordinator.enrollment.enabled)
+    else {
+        return Ok(None);
+    };
+    if !coordinator.enabled {
+        return Err(NodError::config(
+            "coordinator.enrollment.enabled requires coordinator.enabled = true",
+        ));
+    }
+    let coordinator_id = coordinator.parsed_node_id()?.ok_or_else(|| {
+        NodError::config("coordinator.enrollment.enabled requires coordinator.node_id")
+    })?;
+    let keypair = config.node_keypair.clone().ok_or_else(|| {
+        NodError::config("coordinator enrollment requires a node identity keypair")
+    })?;
+    if coordinator_id != keypair.node_id() {
+        return Err(NodError::config(
+            "coordinator.node_id must equal the coordinator node identity key",
+        ));
+    }
+    let tenant = config
+        .node_config
+        .trust
+        .tenant
+        .clone()
+        .ok_or_else(|| NodError::config("coordinator enrollment requires trust.tenant"))?;
+    let trust_domain = config
+        .node_config
+        .trust
+        .trust_domain
+        .clone()
+        .ok_or_else(|| NodError::config("coordinator enrollment requires trust.trust_domain"))?;
+    coordinator.enrollment.validate()?;
+    let store = FileEnrollmentRegistryStore::new(
+        &config.options.state_dir,
+        coordinator_id,
+        tenant.clone(),
+        trust_domain.clone(),
+    );
+    let audit: Option<Arc<dyn AuditStorePort>> = config
+        .audit_service
+        .clone()
+        .map(|service| service as Arc<dyn AuditStorePort>)
+        .or_else(|| ctx.audit_store().ok());
+    let service = nod_application::enrollment::EnrollmentService::new(
+        keypair,
+        coordinator.enrollment.clone(),
+        tenant,
+        trust_domain,
+        Arc::new(store),
+        audit,
+        Some(event_bus),
+    )?;
+    Ok(Some(Arc::new(service)))
 }
 
 #[derive(Clone, Default)]

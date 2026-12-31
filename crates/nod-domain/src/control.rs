@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::capability::NodeDescriptor;
 use crate::deployment::DeploymentState;
+use crate::enrollment::EnrollmentRuntimeMetrics;
 use crate::event::{CycleId, EventRecord};
 use crate::provider::IntegrationOrder;
 use crate::sync::SyncReport;
@@ -479,6 +480,9 @@ pub struct RuntimeMetrics {
     /// Core store-path distribution counters and gauges.
     #[serde(default)]
     pub store_distribution: StoreDistributionMetrics,
+    /// Coordinator enrollment request-path counters.
+    #[serde(default)]
+    pub enrollment: EnrollmentRuntimeMetrics,
     /// Daemon uptime in seconds, computed when the snapshot is read.
     #[serde(default)]
     pub uptime_secs: u64,

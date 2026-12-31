@@ -993,6 +993,47 @@
       ],
       "type": "object"
     },
+    "EnrollmentRuntimeMetrics": {
+      "description": "Request-path counters tracked in the daemon runtime snapshot.",
+      "properties": {
+        "idempotent_retries_total": {
+          "default": 0,
+          "description": "Idempotent retry responses returned for an existing use.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rate_limited_total": {
+          "default": 0,
+          "description": "Requests rejected by the per-node-id rate limiter.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "registry_lock_timeouts_total": {
+          "default": 0,
+          "description": "Registry transactions that timed out waiting for the file lock.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requests_rejected_total": {
+          "default": 0,
+          "description": "Enrollment requests rejected (validation, auth, terminal or not).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requests_total": {
+          "default": 0,
+          "description": "Enrollment requests that passed request-field bounds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "ErrorBody": {
       "description": "Machine-readable error body carried by error envelopes.",
       "properties": {
@@ -3232,6 +3273,17 @@
           "minimum": 0,
           "type": "integer"
         },
+        "enrollment": {
+          "$ref": "#/$defs/EnrollmentRuntimeMetrics",
+          "default": {
+            "idempotent_retries_total": 0,
+            "rate_limited_total": 0,
+            "registry_lock_timeouts_total": 0,
+            "requests_rejected_total": 0,
+            "requests_total": 0
+          },
+          "description": "Coordinator enrollment request-path counters."
+        },
         "events_emitted": {
           "default": 0,
           "description": "Events emitted by this daemon instance.",
@@ -3493,6 +3545,13 @@
             "cycles_failed": 0,
             "cycles_finished": 0,
             "cycles_started": 0,
+            "enrollment": {
+              "idempotent_retries_total": 0,
+              "rate_limited_total": 0,
+              "registry_lock_timeouts_total": 0,
+              "requests_rejected_total": 0,
+              "requests_total": 0
+            },
             "events_emitted": 0,
             "gate_checks": 0,
             "gate_failures": 0,

@@ -3,9 +3,8 @@
 use schemars::schema_for;
 use serde_json::Value;
 
-use nod_domain::identity::{
-    EnrollmentRequest, EnrollmentResponse, RevocationList, RotationStatement,
-};
+use nod_domain::enrollment::{EnrollmentRequestV1, EnrollmentResponseV1, EnrollmentTokenV1};
+use nod_domain::identity::{RevocationList, RotationStatement};
 use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck, StoreClosureSource};
 use nod_domain::trust::{ApprovalAssertion, DelegationGrant, Principal};
 
@@ -47,8 +46,9 @@ pub fn protocol_schemas() -> Vec<(&'static str, Value)> {
         ("config_update", schema::<ConfigUpdate>()),
         ("policy_update", schema::<PolicyUpdate>()),
         ("trust_update", schema::<TrustUpdate>()),
-        ("enrollment_request", schema::<EnrollmentRequest>()),
-        ("enrollment_response", schema::<EnrollmentResponse>()),
+        ("enrollment_token", schema::<EnrollmentTokenV1>()),
+        ("enrollment_request", schema::<EnrollmentRequestV1>()),
+        ("enrollment_response", schema::<EnrollmentResponseV1>()),
         ("key_rotation", schema::<RotationStatement>()),
         ("key_revocation", schema::<RevocationList>()),
         ("operation_request", schema::<OperationRequest>()),

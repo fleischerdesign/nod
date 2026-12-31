@@ -15,10 +15,11 @@ use base64::Engine as _;
 use nod_application::contract::ApiError;
 use nod_application::coordinator::CoordinatorControlPort;
 use nod_application::protocol_error::protocol_error_from_api;
-use nod_application::remote_security::{AuditForwardSender, NodeProtocolSecurity};
+use nod_application::remote_security::{AuditForwardSender, NodeProtocolSecurity, PeerAdmission};
 use nod_domain::capability::{
     CapabilityDescriptor, EffectiveCapability, NodeCapabilitySet, NodeDescriptor, NodeLimits,
 };
+use nod_domain::enrollment::{EnrollmentError, EnrollmentRequestV1, EnrollmentResponseV1};
 use nod_domain::errors::NodError;
 use nod_domain::event::Event;
 use nod_domain::governance::SignedPolicyLayer;
@@ -30,6 +31,7 @@ use nod_domain::ports::capability_executor::{
     CapabilityExecutorPort, CapabilityProgressCallback, CapabilityRequest, CapabilityResult,
     RemoteNodePort,
 };
+use nod_domain::ports::enrollment::EnrollmentProtocolError;
 use nod_domain::ports::shutdown::ShutdownPort;
 use nod_domain::ports::store_path::StorePathServePort;
 use nod_domain::ports::transport::{StreamPort, TransportEndpoint, TransportPort};
@@ -49,7 +51,9 @@ use nod_protocol::messages::{
     StorePathChunkData as ProtocolStorePathChunkData,
     StorePathChunkEnd as ProtocolStorePathChunkEnd,
 };
-use nod_protocol::{BUILD_GRAPH_FEATURE, GIT_OPS_PERMIT_FEATURE, STORE_PATH_FEATURE};
+use nod_protocol::{
+    BUILD_GRAPH_FEATURE, GIT_OPS_PERMIT_FEATURE, REMOTE_ENROLLMENT_FEATURE, STORE_PATH_FEATURE,
+};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -66,6 +70,7 @@ const NODE_OPTIONAL_FEATURES: &[&str] = &[
     GIT_OPS_PERMIT_FEATURE,
     BUILD_GRAPH_FEATURE,
     STORE_PATH_FEATURE,
+    REMOTE_ENROLLMENT_FEATURE,
 ];
 const HANDSHAKE_TIMEOUT_SECS: u64 = 60;
 const HANDSHAKE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -119,6 +124,21 @@ fn require_build_graph_feature(features: &[String], peer_host: &str) -> Result<(
     Err(NodError::capability(
         "capability.version_mismatch",
         format!("peer `{peer_host}` did not negotiate protocol feature `{BUILD_GRAPH_FEATURE}`"),
+    ))
+}
+
+fn require_remote_enrollment_feature(features: &[String], peer_host: &str) -> Result<(), NodError> {
+    if features
+        .iter()
+        .any(|feature| feature == REMOTE_ENROLLMENT_FEATURE)
+    {
+        return Ok(());
+    }
+    Err(NodError::capability(
+        "capability.version_mismatch",
+        format!(
+            "peer `{peer_host}` did not negotiate protocol feature `{REMOTE_ENROLLMENT_FEATURE}`"
+        ),
     ))
 }
 
@@ -271,6 +291,9 @@ fn negotiate_offered(offered: &[String], available: &[String]) -> Vec<String> {
 
 pub(crate) fn protocol_error_to_nod(body: &ProtocolErrorBody) -> NodError {
     let message = body.message.clone();
+    if let Some(error) = EnrollmentError::from_code(&body.code) {
+        return NodError::Enrollment(error);
+    }
     match body.kind {
         ProtocolErrorKind::Auth => NodError::unauthorized(message),
         ProtocolErrorKind::Policy | ProtocolErrorKind::Plan | ProtocolErrorKind::Approval => {
@@ -535,26 +558,6 @@ async fn handle_server_stream(
         let _ = stream.close().await;
         return Ok(());
     }
-    if let Err(error) = security.service.verify_peer_handshake(
-        hello.node_id,
-        hello.tenant.as_deref(),
-        hello.trust_domain.as_deref(),
-        now_ts,
-    ) {
-        let api = ApiError::from(error);
-        let body = protocol_error_from_api(&api);
-        let _ = send_message(
-            &mut stream,
-            Message::OperationError(OperationError {
-                operation_id: "handshake".to_string(),
-                error: body,
-            }),
-            None,
-        )
-        .await;
-        let _ = stream.close().await;
-        return Ok(());
-    }
     let features = negotiate_offered(&hello.features, &node_features());
     if expectation
         .required_features
@@ -579,6 +582,31 @@ async fn handle_server_stream(
         let _ = stream.close().await;
         return Ok(());
     }
+    let admission = match security.service.verify_peer_handshake_admission(
+        hello.node_id,
+        hello.tenant.as_deref(),
+        hello.trust_domain.as_deref(),
+        &features,
+        now_ts,
+    ) {
+        Ok(PeerAdmission::Full) => PeerAdmission::Full,
+        Ok(PeerAdmission::Limited) => PeerAdmission::Limited,
+        Ok(PeerAdmission::Refused(error)) | Err(error) => {
+            let api = ApiError::from(error);
+            let body = protocol_error_from_api(&api);
+            let _ = send_message(
+                &mut stream,
+                Message::OperationError(OperationError {
+                    operation_id: "handshake".to_string(),
+                    error: body,
+                }),
+                None,
+            )
+            .await;
+            let _ = stream.close().await;
+            return Ok(());
+        }
+    };
     let ack = match create_ack(
         &keypair,
         &hello,
@@ -650,11 +678,124 @@ async fn handle_server_stream(
         ack_digest: finish.ack_digest.clone(),
     };
 
+    if admission == PeerAdmission::Limited {
+        let message = recv_message(&mut stream).await?;
+        match message {
+            Some(Message::EnrollmentRequest(request)) => {
+                if !session
+                    .features
+                    .iter()
+                    .any(|feature| feature == REMOTE_ENROLLMENT_FEATURE)
+                {
+                    send_enrollment_error(
+                        &mut stream,
+                        EnrollmentProtocolError::new(EnrollmentError::CapabilityVersionMismatch),
+                    )
+                    .await;
+                } else {
+                    match security.enrollment_handler.clone() {
+                        Some(handler) => match handler
+                            .handle_enrollment(*request, session.peer_node_id, now())
+                            .await
+                        {
+                            Ok(response) => {
+                                let _ = send_message(
+                                    &mut stream,
+                                    Message::EnrollmentResponse(Box::new(response)),
+                                    None,
+                                )
+                                .await;
+                            }
+                            Err(failure) => {
+                                send_enrollment_error(&mut stream, failure).await;
+                            }
+                        },
+                        None => {
+                            send_enrollment_error(
+                                &mut stream,
+                                EnrollmentProtocolError::new(EnrollmentError::Disabled),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            Some(_) => {
+                let body = ProtocolErrorBody::new(
+                    ProtocolErrorKind::Auth,
+                    "enrollment.session_limited",
+                    "enrollment session permits only one enrollment request",
+                    false,
+                );
+                let _ = send_message(
+                    &mut stream,
+                    Message::OperationError(OperationError {
+                        operation_id: "enrollment".to_string(),
+                        error: body,
+                    }),
+                    None,
+                )
+                .await;
+            }
+            None => {}
+        }
+        let _ = stream.close().await;
+        return Ok(());
+    }
+
     loop {
         let Some(message) = recv_message(&mut stream).await? else {
             break;
         };
         match message {
+            Message::EnrollmentRequest(request) => {
+                if !session
+                    .features
+                    .iter()
+                    .any(|feature| feature == REMOTE_ENROLLMENT_FEATURE)
+                {
+                    send_operation_error(
+                        &mut stream,
+                        "enrollment",
+                        NodError::capability(
+                            "capability.version_mismatch",
+                            format!(
+                                "protocol feature `{REMOTE_ENROLLMENT_FEATURE}` was not negotiated"
+                            ),
+                        ),
+                    )
+                    .await;
+                    let _ = stream.close().await;
+                    break;
+                }
+                let Some(handler) = security.enrollment_handler.clone() else {
+                    send_enrollment_error(
+                        &mut stream,
+                        EnrollmentProtocolError::new(EnrollmentError::Disabled),
+                    )
+                    .await;
+                    let _ = stream.close().await;
+                    break;
+                };
+                match handler
+                    .handle_enrollment_retry(*request, session.peer_node_id, now())
+                    .await
+                {
+                    Ok(response) => {
+                        let _ = send_message(
+                            &mut stream,
+                            Message::EnrollmentResponse(Box::new(response)),
+                            None,
+                        )
+                        .await;
+                    }
+                    Err(failure) => {
+                        send_enrollment_error(&mut stream, failure).await;
+                    }
+                }
+                let _ = stream.close().await;
+                break;
+            }
             Message::OperationRequest(request) => {
                 let now_ts = now();
                 if let Err(error) = request.verify_signature(now_ts) {
@@ -1488,6 +1629,25 @@ async fn send_operation_error(
     .await;
 }
 
+async fn send_enrollment_error(stream: &mut Box<dyn StreamPort>, failure: EnrollmentProtocolError) {
+    let api = ApiError::from(NodError::Enrollment(failure.error));
+    let mut body = protocol_error_from_api(&api);
+    if let Some(retry_after_secs) = failure.retry_after_secs {
+        body = body.with_details(serde_json::json!({
+            "retry_after_secs": retry_after_secs
+        }));
+    }
+    let _ = send_message(
+        stream,
+        Message::OperationError(OperationError {
+            operation_id: "enrollment".to_string(),
+            error: body,
+        }),
+        Some("enrollment".to_string()),
+    )
+    .await;
+}
+
 async fn handle_server_operation(
     stream: &mut Box<dyn StreamPort>,
     request: OperationRequest,
@@ -1909,6 +2069,41 @@ impl IrohRemoteNodePort {
 }
 
 impl IrohRemoteNodePort {
+    /// Performs one remote-enrollment exchange: handshake, feature check, one
+    /// request and exactly one response or typed error, then closes the stream.
+    pub async fn exchange_enrollment(
+        &self,
+        peer: &NodePeer,
+        request: EnrollmentRequestV1,
+    ) -> Result<EnrollmentResponseV1, NodError> {
+        let (mut stream, ack) = self.open_session(peer).await?;
+        if let Err(error) = require_remote_enrollment_feature(&ack.features, &peer.host) {
+            let _ = stream.close().await;
+            return Err(error);
+        }
+        send_message(
+            &mut stream,
+            Message::EnrollmentRequest(Box::new(request)),
+            Some("enrollment".to_string()),
+        )
+        .await?;
+        let reply = recv_message(&mut stream).await?;
+        let result = match reply {
+            Some(Message::EnrollmentResponse(response)) => Ok(*response),
+            Some(Message::OperationError(error)) => Err(protocol_error_to_nod(&error.error)),
+            Some(_) => Err(NodError::transport(
+                "transport.protocol",
+                "unexpected message during enrollment exchange",
+            )),
+            None => Err(NodError::transport(
+                "transport.unavailable",
+                "peer closed the enrollment stream before responding",
+            )),
+        };
+        let _ = stream.close().await;
+        result
+    }
+
     /// Sends one audit forwarding batch and waits for the peer acknowledgement.
     pub async fn send_audit_forward(
         &self,
@@ -2410,14 +2605,24 @@ pub fn node_error_from_protocol(body: &ProtocolErrorBody) -> NodError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nod_application::enrollment::{EnrollmentOperator, EnrollmentService, TokenIssueParams};
+    use nod_application::remote_security::RemoteSecurityService;
+    use nod_domain::actor::Actor;
     use nod_domain::capability::{
         builtin, CapabilityEnvironment, NodeCapabilityId, NodeCapabilitySet,
     };
+    use nod_domain::enrollment::{
+        DisplayCode, DisplayLabel, EnrollmentResponseStatus, EnrollmentTokenV1, TokenKind,
+    };
+    use nod_domain::identity::{Nonce, Signature};
     use nod_domain::node_config::{
-        CapabilitiesConfig, IrohTransportConfig, NodeConfig, TransportConfig,
+        CapabilitiesConfig, CoordinatorConfig, CoordinatorEnrollmentConfig, IrohTransportConfig,
+        NodeConfig, TransportConfig,
     };
     use nod_domain::ports::capability_executor::CapabilityResult;
+    use nod_domain::ports::enrollment::{EnrollmentGatePort, EnrollmentProtocolHandlerPort};
     use nod_domain::ports::transport::TransportError;
+    use nod_protocol::messages::Heartbeat;
     use serde_json::json;
 
     struct EchoExecutor {
@@ -4382,5 +4587,591 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, NodError::Timeout { .. }));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    fn test_enrollment_operator() -> EnrollmentOperator {
+        EnrollmentOperator::actor(Actor {
+            uid: 1000,
+            user: "alice".into(),
+            groups: Vec::new(),
+            agent: None,
+        })
+    }
+
+    fn enrollment_request(
+        node_key: &NodeKeypair,
+        token: &EnrollmentTokenV1,
+        hostname: &str,
+        nonce_byte: u8,
+    ) -> EnrollmentRequestV1 {
+        let issued_at = now();
+        let mut request = EnrollmentRequestV1 {
+            schema_version: 1,
+            token: token.clone(),
+            node_id: node_key.node_id(),
+            hostname: hostname.into(),
+            labels: BTreeMap::from([("region".into(), "eu".into())]),
+            display_code: DisplayCode::parse("ABCDEF").unwrap(),
+            display_label: DisplayLabel::parse("Device One").unwrap(),
+            tenant: "acme".into(),
+            trust_domain: "default".into(),
+            nonce: Nonce::from_bytes([nonce_byte; 32]),
+            issued_at,
+            expires_at: issued_at + chrono::Duration::seconds(300),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        request.sign(node_key).unwrap();
+        request
+    }
+
+    struct EnrollmentTestFixture {
+        _service_state: tempfile::TempDir,
+        _server_state: tempfile::TempDir,
+        server: NodeProtocolServer,
+        service: Arc<EnrollmentService>,
+        coordinator_id: NodeId,
+        coordinator_transport: Arc<IrohTransport>,
+        client_key: Arc<NodeKeypair>,
+        client_config: NodeConfig,
+        client_transport: Arc<IrohTransport>,
+        peer: NodePeer,
+        registry_path: std::path::PathBuf,
+    }
+
+    impl EnrollmentTestFixture {
+        fn client(&self) -> IrohRemoteNodePort {
+            IrohRemoteNodePort::new_with_transport(
+                self.client_config.clone(),
+                self.client_key.clone(),
+                self.client_transport.clone(),
+            )
+        }
+
+        async fn issue_token(
+            &self,
+            kind: TokenKind,
+            host_binding: Option<&str>,
+            replaces_node_id: Option<NodeId>,
+            max_uses: Option<u32>,
+        ) -> EnrollmentTokenV1 {
+            self.service
+                .issue_token(
+                    TokenIssueParams {
+                        kind,
+                        host_binding: host_binding.map(str::to_string),
+                        replaces_node_id,
+                        max_uses,
+                        ttl_secs: Some(600),
+                        issued_by: "user:alice".into(),
+                    },
+                    &test_enrollment_operator(),
+                    now(),
+                )
+                .await
+                .unwrap()
+                .token
+        }
+
+        fn registry_bytes(&self) -> Vec<u8> {
+            std::fs::read(&self.registry_path).unwrap_or_default()
+        }
+    }
+
+    async fn enrollment_fixture(enabled: bool) -> EnrollmentTestFixture {
+        let service_state = tempfile::tempdir().unwrap();
+        let server_state = tempfile::tempdir().unwrap();
+        let coordinator_key = Arc::new(NodeKeypair::from_secret_bytes([151; 32]));
+        let coordinator_id = coordinator_key.node_id();
+        let mut coordinator_config = iroh_config();
+        coordinator_config.identity.node_id = Some(coordinator_id.to_hex());
+        coordinator_config.coordinator = Some(CoordinatorConfig {
+            enabled: true,
+            node_id: Some(coordinator_id.to_hex()),
+            enrollment: CoordinatorEnrollmentConfig {
+                enabled,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let coordinator_descriptor = descriptor(&coordinator_config, &coordinator_key);
+        let coordinator_transport =
+            IrohTransport::bind(&coordinator_config.transport.iroh, &coordinator_key)
+                .await
+                .unwrap();
+        let server_ticket = coordinator_transport.ticket().unwrap().encode().unwrap();
+        let store = crate::state::FileEnrollmentRegistryStore::new(
+            service_state.path(),
+            coordinator_id,
+            "acme",
+            "default",
+        );
+        let registry_path = service_state
+            .path()
+            .join("private")
+            .join("enrollment-registry.json");
+        let enrollment_config = CoordinatorEnrollmentConfig {
+            enabled,
+            ..Default::default()
+        };
+        let service = Arc::new(
+            EnrollmentService::new(
+                coordinator_key.clone(),
+                enrollment_config,
+                "acme",
+                "default",
+                Arc::new(store),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        use nod_domain::ports::identity::IdentityStateStorePort;
+        let identity_store = Arc::new(crate::identity_store::FileIdentityStateStore::for_state(
+            server_state.path(),
+        ));
+        let identity_state = nod_domain::identity::IdentityState {
+            trust: nod_domain::identity::TrustState::new(
+                Some("acme".into()),
+                Some("default".into()),
+                &TrustAnchors::new([]),
+            ),
+            ..Default::default()
+        };
+        identity_store.save(&identity_state).unwrap();
+        let assertions = Arc::new(crate::state::PrivateApprovalStore::new(server_state.path()));
+        let authority = Arc::new(crate::state::PrivateAuthorityStore::new(
+            server_state.path(),
+        ));
+        let platform = Arc::new(crate::state::PrivatePlatformPolicyStore::new(
+            server_state.path(),
+        ));
+        let remote = RemoteSecurityService::new(
+            identity_store,
+            authority,
+            assertions,
+            platform,
+            None,
+            &coordinator_config,
+        )
+        .unwrap();
+        if enabled {
+            remote.set_enrollment_gate(service.clone() as Arc<dyn EnrollmentGatePort>);
+        }
+        let enrollment_handler: Option<Arc<dyn EnrollmentProtocolHandlerPort>> =
+            enabled.then(|| service.clone() as Arc<dyn EnrollmentProtocolHandlerPort>);
+        let security = RemoteSecurityService::protocol_context_with_handlers(
+            Arc::new(remote),
+            Arc::new(std::sync::RwLock::new(None)),
+            None,
+            None,
+            None,
+            None,
+            enrollment_handler,
+        );
+        let executor = Arc::new(EchoExecutor {
+            descriptor: coordinator_descriptor.clone(),
+            calls: Mutex::new(Vec::new()),
+        });
+        let server = NodeProtocolServer::start_with_store_path(
+            coordinator_transport.clone(),
+            coordinator_config,
+            coordinator_key,
+            coordinator_descriptor,
+            executor,
+            security,
+            None,
+        )
+        .await
+        .unwrap();
+        let client_key = Arc::new(NodeKeypair::from_secret_bytes([152; 32]));
+        let mut client_config = iroh_config();
+        client_config.trust.trust_anchors = vec![coordinator_id.to_hex()];
+        let client_transport = IrohTransport::bind(&client_config.transport.iroh, &client_key)
+            .await
+            .unwrap();
+        let peer = NodePeer {
+            host: "coordinator".into(),
+            node_id: Some(coordinator_id),
+            endpoint: Some(server_ticket),
+            expected_capabilities: Vec::new(),
+        };
+        EnrollmentTestFixture {
+            _service_state: service_state,
+            _server_state: server_state,
+            server,
+            service,
+            coordinator_id,
+            coordinator_transport,
+            client_key,
+            client_config,
+            client_transport,
+            peer,
+            registry_path,
+        }
+    }
+
+    #[test]
+    fn remote_enrollment_feature_is_optional_and_client_requires_it() {
+        let old_peer = vec!["capabilities-v1".to_string()];
+        let error = require_remote_enrollment_feature(&old_peer, "coordinator").unwrap_err();
+        assert!(
+            matches!(error, NodError::Capability { ref code, .. } if code == "capability.version_mismatch"),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains(REMOTE_ENROLLMENT_FEATURE));
+        let new_peer = vec![
+            "capabilities-v1".to_string(),
+            REMOTE_ENROLLMENT_FEATURE.to_string(),
+        ];
+        require_remote_enrollment_feature(&new_peer, "coordinator").unwrap();
+        assert!(node_features()
+            .iter()
+            .any(|feature| feature == REMOTE_ENROLLMENT_FEATURE));
+        assert!(!required_node_features()
+            .iter()
+            .any(|feature| feature == REMOTE_ENROLLMENT_FEATURE));
+    }
+
+    #[tokio::test]
+    async fn protocol_enrollment_single_device_retry_and_exhaustion() {
+        let fixture = enrollment_fixture(true).await;
+        let token = fixture
+            .issue_token(TokenKind::SingleDevice, None, None, None)
+            .await;
+        let client = fixture.client();
+        let request = enrollment_request(&fixture.client_key, &token, "device-1", 1);
+        let response = client
+            .exchange_enrollment(&fixture.peer, request.clone())
+            .await
+            .unwrap();
+        response.verify(&fixture.coordinator_id, now()).unwrap();
+        assert_eq!(response.status, EnrollmentResponseStatus::Active);
+        assert_eq!(response.node_id, fixture.client_key.node_id());
+        assert_eq!(response.token_id, token.token_id);
+        assert_eq!(response.hostname, "device-1");
+        assert_eq!(response.nonce, request.nonce);
+        let response_json = serde_json::to_string(&response).unwrap();
+        assert!(!response_json.contains(&token.signature.to_hex()));
+        assert!(!response_json.contains(&token.nonce.to_hex()));
+
+        // An active registry device is admitted to a full session and may send
+        // an idempotent retry for its existing use.
+        let retry = enrollment_request(&fixture.client_key, &token, "device-1", 2);
+        let retried = client
+            .exchange_enrollment(&fixture.peer, retry)
+            .await
+            .unwrap();
+        retried.verify(&fixture.coordinator_id, now()).unwrap();
+        assert_eq!(retried.status, EnrollmentResponseStatus::Active);
+        assert_eq!(retried.first_seen_at, response.first_seen_at);
+        assert_eq!(retried.enrolled_at, response.enrolled_at);
+
+        // A different token/request from an already-active key is rejected as
+        // duplicate_node without consuming a use.
+        let second_token = fixture
+            .issue_token(TokenKind::SingleDevice, None, None, None)
+            .await;
+        let second_request =
+            enrollment_request(&fixture.client_key, &second_token, "device-1-other", 3);
+        let error = client
+            .exchange_enrollment(&fixture.peer, second_request)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Enrollment(EnrollmentError::DuplicateNode)),
+            "{error:?}"
+        );
+
+        // Another unknown key presenting the consumed single-device token is
+        // refused token_exhausted at the limited exchange.
+        let other_key = Arc::new(NodeKeypair::from_secret_bytes([153; 32]));
+        let other_client = IrohRemoteNodePort::new_with_transport(
+            fixture.client_config.clone(),
+            other_key.clone(),
+            fixture.client_transport.clone(),
+        );
+        let other_request = enrollment_request(&other_key, &token, "device-2", 4);
+        let error = other_client
+            .exchange_enrollment(&fixture.peer, other_request)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, NodError::Enrollment(EnrollmentError::TokenExhausted)),
+            "{error:?}"
+        );
+
+        fixture.server.shutdown().await;
+        let _ = fixture.coordinator_transport.close().await;
+        let _ = fixture.client_transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn limited_session_refuses_non_enrollment_messages_and_leaves_registry_unchanged() {
+        let fixture = enrollment_fixture(true).await;
+        let client = fixture.client();
+        let before = fixture.registry_bytes();
+
+        // Heartbeat as the first message in a limited session.
+        {
+            let (mut stream, ack) = client.open_session(&fixture.peer).await.unwrap();
+            assert!(ack
+                .features
+                .iter()
+                .any(|feature| feature == REMOTE_ENROLLMENT_FEATURE));
+            send_message(
+                &mut stream,
+                Message::Heartbeat(Heartbeat {
+                    node_id: fixture.client_key.node_id(),
+                    sequence: 1,
+                    sent_at: now(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+            let error = match recv_message(&mut stream).await.unwrap().unwrap() {
+                Message::OperationError(error) => error,
+                other => panic!("expected session_limited, got {other:?}"),
+            };
+            assert_eq!(error.operation_id, "enrollment");
+            assert_eq!(error.error.code, "enrollment.session_limited");
+            assert!(recv_message(&mut stream).await.unwrap().is_none());
+        }
+
+        // OperationRequest as the first message in a limited session.
+        {
+            let (mut stream, _) = client.open_session(&fixture.peer).await.unwrap();
+            let request = signed_operation(
+                &fixture.client_key,
+                builtin::EXEC_PROBE,
+                vec![Principal::node(
+                    fixture.client_key.node_id(),
+                    Some("acme".into()),
+                )],
+                9,
+                None,
+                None,
+            );
+            send_message(
+                &mut stream,
+                Message::OperationRequest(Box::new(request)),
+                None,
+            )
+            .await
+            .unwrap();
+            let error = match recv_message(&mut stream).await.unwrap().unwrap() {
+                Message::OperationError(error) => error,
+                other => panic!("expected session_limited, got {other:?}"),
+            };
+            assert_eq!(error.error.code, "enrollment.session_limited");
+            assert!(recv_message(&mut stream).await.unwrap().is_none());
+        }
+        assert_eq!(fixture.registry_bytes(), before);
+        assert_eq!(
+            fixture
+                .service
+                .status(now())
+                .await
+                .unwrap()
+                .metrics
+                .requests_total,
+            0
+        );
+
+        fixture.server.shutdown().await;
+        let _ = fixture.coordinator_transport.close().await;
+        let _ = fixture.client_transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn pending_batch_device_is_limited_until_accepted_then_gets_active_retry() {
+        let fixture = enrollment_fixture(true).await;
+        let token = fixture
+            .issue_token(TokenKind::Batch, None, None, Some(2))
+            .await;
+        let client = fixture.client();
+        let request = enrollment_request(&fixture.client_key, &token, "claimed-name", 1);
+        let pending = client
+            .exchange_enrollment(&fixture.peer, request)
+            .await
+            .unwrap();
+        pending.verify(&fixture.coordinator_id, now()).unwrap();
+        assert_eq!(pending.status, EnrollmentResponseStatus::Pending);
+        let derived = format!("node-{}", &fixture.client_key.node_id().to_hex()[..12]);
+        assert_eq!(pending.hostname, derived);
+        assert!(pending.pending_expires_at.is_some());
+        assert!(pending.enrolled_at.is_none());
+
+        // A pending registry key is limited: a non-enrollment message is
+        // refused and closes the session.
+        {
+            let (mut stream, _) = client.open_session(&fixture.peer).await.unwrap();
+            send_message(
+                &mut stream,
+                Message::Heartbeat(Heartbeat {
+                    node_id: fixture.client_key.node_id(),
+                    sequence: 1,
+                    sent_at: now(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+            let error = match recv_message(&mut stream).await.unwrap().unwrap() {
+                Message::OperationError(error) => error,
+                other => panic!("expected session_limited, got {other:?}"),
+            };
+            assert_eq!(error.error.code, "enrollment.session_limited");
+            assert!(recv_message(&mut stream).await.unwrap().is_none());
+        }
+
+        let accepted = fixture
+            .service
+            .accept_device(
+                fixture.client_key.node_id(),
+                Some("accepted-name".into()),
+                Some("profile-ref".into()),
+                &test_enrollment_operator(),
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(accepted.hostname, "accepted-name");
+
+        // After acceptance the device gets a full session; its retry is
+        // idempotent and returns the active response with the stable first
+        // seen time.
+        let retry = enrollment_request(&fixture.client_key, &token, "claimed-name", 2);
+        let active = client
+            .exchange_enrollment(&fixture.peer, retry)
+            .await
+            .unwrap();
+        active.verify(&fixture.coordinator_id, now()).unwrap();
+        assert_eq!(active.status, EnrollmentResponseStatus::Active);
+        assert_eq!(active.hostname, "accepted-name");
+        assert_eq!(active.first_seen_at, pending.first_seen_at);
+        assert!(active.enrolled_at.is_some());
+        assert!(active.pending_expires_at.is_none());
+        let status = fixture.service.status(now()).await.unwrap();
+        assert_eq!(status.counts.devices_active, 1);
+        assert_eq!(status.counts.devices_pending, 0);
+
+        fixture.server.shutdown().await;
+        let _ = fixture.coordinator_transport.close().await;
+        let _ = fixture.client_transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn revoked_key_handshake_is_refused_and_unknown_peer_without_feature_is_refused() {
+        let fixture = enrollment_fixture(true).await;
+        let client = fixture.client();
+        let token = fixture
+            .issue_token(TokenKind::SingleDevice, Some("device-1"), None, None)
+            .await;
+        let request = enrollment_request(&fixture.client_key, &token, "device-1", 1);
+        client
+            .exchange_enrollment(&fixture.peer, request)
+            .await
+            .unwrap();
+
+        let new_key = Arc::new(NodeKeypair::from_secret_bytes([154; 32]));
+        let reenroll_token = fixture
+            .issue_token(
+                TokenKind::SingleDevice,
+                Some("device-1"),
+                Some(fixture.client_key.node_id()),
+                None,
+            )
+            .await;
+        let new_client = IrohRemoteNodePort::new_with_transport(
+            fixture.client_config.clone(),
+            new_key.clone(),
+            fixture.client_transport.clone(),
+        );
+        let reenroll_request = enrollment_request(&new_key, &reenroll_token, "device-1", 2);
+        let pending = new_client
+            .exchange_enrollment(&fixture.peer, reenroll_request)
+            .await
+            .unwrap();
+        assert_eq!(pending.status, EnrollmentResponseStatus::Pending);
+        assert_eq!(pending.replaces_node_id, Some(fixture.client_key.node_id()));
+        fixture
+            .service
+            .accept_device(
+                new_key.node_id(),
+                Some("device-1".into()),
+                None,
+                &test_enrollment_operator(),
+                now(),
+            )
+            .await
+            .unwrap();
+
+        // The replaced key is refused at handshake with enrollment.key_revoked.
+        let error = match client.open_session(&fixture.peer).await {
+            Ok(_) => panic!("revoked key handshake unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, NodError::Enrollment(EnrollmentError::KeyRevoked)),
+            "{error:?}"
+        );
+
+        // An unknown peer without the optional feature is refused at
+        // handshake even while enrollment is enabled.
+        let raw_key = Arc::new(NodeKeypair::from_secret_bytes([155; 32]));
+        let mut raw_config = iroh_config();
+        raw_config.trust.trust_anchors = vec![fixture.coordinator_id.to_hex()];
+        let raw_transport = IrohTransport::bind(&raw_config.transport.iroh, &raw_key)
+            .await
+            .unwrap();
+        let ticket = fixture.peer.endpoint.as_deref().unwrap();
+        let connection = raw_transport
+            .connect(&TransportEndpoint::new(ticket.to_string()))
+            .await
+            .unwrap();
+        let mut stream = connection.open_stream().await.unwrap();
+        let hello = create_hello(
+            &raw_key,
+            vec![NODE_PROTOCOL_VERSION],
+            Some("acme".into()),
+            Some("default".into()),
+            BTreeMap::new(),
+            Vec::new(),
+            vec!["capabilities-v1".into()],
+            Default::default(),
+            Nonce::from_bytes([77; 32]),
+            now() + chrono::Duration::seconds(60),
+        )
+        .unwrap();
+        send_message(&mut stream, Message::Hello(hello), None)
+            .await
+            .unwrap();
+        let error = match recv_message(&mut stream).await.unwrap().unwrap() {
+            Message::OperationError(error) => error,
+            other => panic!("expected handshake refusal, got {other:?}"),
+        };
+        assert_eq!(error.operation_id, "handshake");
+        assert_eq!(error.error.kind, ProtocolErrorKind::Auth);
+        assert_ne!(error.error.code, "enrollment.session_limited");
+
+        fixture.server.shutdown().await;
+        let _ = fixture.coordinator_transport.close().await;
+        let _ = fixture.client_transport.close().await;
+        let _ = raw_transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn unknown_peer_is_refused_when_enrollment_is_disabled() {
+        let fixture = enrollment_fixture(false).await;
+        let client = fixture.client();
+        let error = match client.open_session(&fixture.peer).await {
+            Ok(_) => panic!("unknown peer unexpectedly admitted with enrollment disabled"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, NodError::Unauthorized { .. }), "{error:?}");
+        fixture.server.shutdown().await;
+        let _ = fixture.coordinator_transport.close().await;
+        let _ = fixture.client_transport.close().await;
     }
 }

@@ -19,5 +19,7 @@ pub const GIT_OPS_PERMIT_FEATURE: &str = "gitops-permit-v2";
 pub const STORE_PATH_FEATURE: &str = "store-path-v1";
 /// Optional protocol feature advertising distributed build-graph messages.
 pub const BUILD_GRAPH_FEATURE: &str = "build-graph-v2";
+/// Optional protocol feature advertising remote enrollment v1 messages.
+pub const REMOTE_ENROLLMENT_FEATURE: &str = "remote-enrollment-v1";
 pub use error::{ProtocolErrorBody, ProtocolErrorKind, ProtocolFailure};
 pub use messages::{decode_envelope, encode_envelope, Envelope, Message};

@@ -18,10 +18,10 @@ pub use nod_domain::build::message::{
 pub use nod_domain::build::model::BuildStepResult as BuildStepResultMessage;
 use nod_domain::canonical::{canonical_json_without_fields, canonicalize_value};
 use nod_domain::capability::{CapabilityDescriptor, NodeCapabilityId};
+use nod_domain::enrollment::{EnrollmentRequestV1, EnrollmentResponseV1};
 use nod_domain::governance::PolicyDocument;
 use nod_domain::identity::{
-    EnrollmentRequest, EnrollmentResponse, NodeId, NodeKeypair, Nonce, RevocationList,
-    RotationStatement, Signature,
+    NodeId, NodeKeypair, Nonce, RevocationList, RotationStatement, Signature,
 };
 use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck};
 use nod_domain::store_path::validate_nix_store_path;
@@ -97,10 +97,10 @@ pub enum Message {
     PolicyUpdate(PolicyUpdate),
     /// Signed trust-anchor/revocation update.
     TrustUpdate(TrustUpdate),
-    /// Enrollment request.
-    EnrollmentRequest(EnrollmentRequest),
-    /// Enrollment response.
-    EnrollmentResponse(EnrollmentResponse),
+    /// Enrollment request (remote enrollment v1 payload).
+    EnrollmentRequest(Box<EnrollmentRequestV1>),
+    /// Enrollment response (remote enrollment v1 payload).
+    EnrollmentResponse(Box<EnrollmentResponseV1>),
     /// Signed key rotation statement.
     KeyRotation(RotationStatement),
     /// Signed revocation list.
@@ -211,7 +211,9 @@ impl Message {
             Message::EnrollmentRequest(value) => value
                 .validate_fields()
                 .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
-            Message::EnrollmentResponse(_) => Ok(()),
+            Message::EnrollmentResponse(value) => value
+                .validate_fields()
+                .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),
             Message::KeyRotation(value) => value
                 .validate_fields()
                 .map_err(|error| ProtocolFailure::InvalidMessage(error.to_string())),

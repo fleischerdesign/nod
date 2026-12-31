@@ -2495,17 +2495,28 @@
       ],
       "type": "object"
     },
-    "EnrollmentRequest": {
+    "EnrollmentRequestV1": {
       "additionalProperties": false,
-      "description": "Node-generated enrollment request signed by the node key.",
+      "description": "Version-1 enrollment request signed by the requesting node key.",
       "properties": {
+        "display_code": {
+          "description": "Six-character human recognition code.",
+          "pattern": "^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$",
+          "type": "string"
+        },
+        "display_label": {
+          "description": "Printable human label.",
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        },
         "expires_at": {
-          "description": "Request expiry.",
+          "description": "Request expiry (window at most 3600s).",
           "format": "date-time",
           "type": "string"
         },
         "hostname": {
-          "description": "Hostname claimed by the node.",
+          "description": "Claimed or bound hostname.",
           "type": "string"
         },
         "issued_at": {
@@ -2518,21 +2529,27 @@
             "type": "string"
           },
           "default": {},
-          "description": "Labels registered for the node.",
+          "description": "Node labels.",
           "type": "object"
         },
         "node_id": {
-          "description": "Node public key / NodeId.",
+          "description": "Requesting node id (must equal session peer key).",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "nonce": {
-          "description": "Fresh request nonce.",
+          "description": "Fresh per-attempt request nonce.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
+        "schema_version": {
+          "description": "Schema version (must be 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "signature": {
-          "description": "Node signature over the request fields.",
+          "description": "Node signature over the request domain bytes.",
           "pattern": "^[0-9a-f]{128}$",
           "type": "string"
         },
@@ -2540,19 +2557,22 @@
           "description": "Tenant binding.",
           "type": "string"
         },
-        "token_id": {
-          "description": "Token id being redeemed.",
-          "type": "string"
+        "token": {
+          "$ref": "#/$defs/EnrollmentTokenV1",
+          "description": "Complete signed token document."
         },
         "trust_domain": {
-          "description": "Trust domain binding.",
+          "description": "Trust-domain binding.",
           "type": "string"
         }
       },
       "required": [
-        "token_id",
+        "schema_version",
+        "token",
         "node_id",
         "hostname",
+        "display_code",
+        "display_label",
         "tenant",
         "trust_domain",
         "nonce",
@@ -2562,22 +2582,55 @@
       ],
       "type": "object"
     },
-    "EnrollmentResponse": {
+    "EnrollmentResponseStatus": {
+      "description": "Enrollment response status.",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "Device is active immediately (single-device token).",
+          "type": "string"
+        },
+        {
+          "const": "pending",
+          "description": "Device is pending operator acceptance (batch or re-enrollment).",
+          "type": "string"
+        }
+      ]
+    },
+    "EnrollmentResponseV1": {
       "additionalProperties": false,
-      "description": "Coordinator-signed enrollment response.",
+      "description": "Version-1 coordinator-signed enrollment response.",
       "properties": {
         "coordinator_node_id": {
-          "description": "Coordinator node id that accepted the enrollment.",
+          "description": "Signing coordinator node id.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
         "enrolled_at": {
-          "description": "Enrollment time.",
+          "default": null,
+          "description": "Present when status is active.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires_at": {
+          "description": "Response validity expiry (`issued_at + 3600`).",
           "format": "date-time",
           "type": "string"
         },
-        "expires_at": {
-          "description": "Response expiry.",
+        "first_seen_at": {
+          "description": "First request time, stable across retries.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "hostname": {
+          "description": "Effective/assigned hostname.",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Response issue time.",
           "format": "date-time",
           "type": "string"
         },
@@ -2587,12 +2640,136 @@
           "type": "string"
         },
         "nonce": {
-          "description": "Request nonce echoed for transcript binding.",
+          "description": "Request nonce echo.",
           "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         },
+        "pending_expires_at": {
+          "default": null,
+          "description": "Present when status is pending.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "replaces_node_id": {
+          "default": null,
+          "description": "Echo for re-enrollment tokens.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schema_version": {
+          "description": "Schema version (must be 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "signature": {
-          "description": "Coordinator signature over the response fields.",
+          "description": "Coordinator signature over the response domain bytes.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/EnrollmentResponseStatus",
+          "description": "Enrollment status."
+        },
+        "tenant": {
+          "description": "Tenant binding.",
+          "type": "string"
+        },
+        "token_id": {
+          "description": "Redeemed token id.",
+          "type": "string"
+        },
+        "trust_domain": {
+          "description": "Trust-domain binding.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "token_id",
+        "node_id",
+        "coordinator_node_id",
+        "tenant",
+        "trust_domain",
+        "status",
+        "hostname",
+        "first_seen_at",
+        "issued_at",
+        "expires_at",
+        "nonce",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "EnrollmentTokenV1": {
+      "additionalProperties": false,
+      "description": "Version-1 signed remote enrollment token.",
+      "properties": {
+        "coordinator_node_id": {
+          "description": "Pinned coordinator node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "expires_at": {
+          "description": "Expiry time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "host_binding": {
+          "default": null,
+          "description": "Optional hostname binding (single-device only).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_by": {
+          "description": "Operator principal display id.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/TokenKind",
+          "description": "Token kind."
+        },
+        "max_uses": {
+          "description": "Maximum uses (1 for single-device, 1..=1000 for batch).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "nonce": {
+          "description": "Fresh token nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "replaces_node_id": {
+          "default": null,
+          "description": "Optional active old device replaced by this token.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schema_version": {
+          "description": "Schema version (must be 1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signature": {
+          "description": "Coordinator signature over the domain-separated token fields.",
           "pattern": "^[0-9a-f]{128}$",
           "type": "string"
         },
@@ -2600,18 +2777,26 @@
           "description": "Tenant binding.",
           "type": "string"
         },
+        "token_id": {
+          "description": "Unique token id.",
+          "type": "string"
+        },
         "trust_domain": {
-          "description": "Trust domain binding.",
+          "description": "Trust-domain binding.",
           "type": "string"
         }
       },
       "required": [
-        "node_id",
-        "coordinator_node_id",
+        "schema_version",
+        "token_id",
+        "kind",
         "tenant",
         "trust_domain",
-        "enrolled_at",
+        "coordinator_node_id",
+        "issued_by",
+        "issued_at",
         "expires_at",
+        "max_uses",
         "nonce",
         "signature"
       ],
@@ -5326,6 +5511,21 @@
       ],
       "type": "object"
     },
+    "TokenKind": {
+      "description": "Token kind.",
+      "oneOf": [
+        {
+          "const": "single_device",
+          "description": "Single-use device token; may be host-bound and/or a re-enrollment token.",
+          "type": "string"
+        },
+        {
+          "const": "batch",
+          "description": "Multi-use token whose devices remain pending until accepted.",
+          "type": "string"
+        }
+      ]
+    },
     "TrustUpdate": {
       "additionalProperties": false,
       "description": "Signed trust-anchor/revocation update.",
@@ -5683,10 +5883,10 @@
       "type": "object"
     },
     {
-      "description": "Enrollment request.",
+      "description": "Enrollment request (remote enrollment v1 payload).",
       "properties": {
         "data": {
-          "$ref": "#/$defs/EnrollmentRequest"
+          "$ref": "#/$defs/EnrollmentRequestV1"
         },
         "type": {
           "const": "enrollment_request",
@@ -5700,10 +5900,10 @@
       "type": "object"
     },
     {
-      "description": "Enrollment response.",
+      "description": "Enrollment response (remote enrollment v1 payload).",
       "properties": {
         "data": {
-          "$ref": "#/$defs/EnrollmentResponse"
+          "$ref": "#/$defs/EnrollmentResponseV1"
         },
         "type": {
           "const": "enrollment_response",

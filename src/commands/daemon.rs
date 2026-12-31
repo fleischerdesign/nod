@@ -1045,6 +1045,31 @@ fn metrics_prometheus(metrics: &RuntimeMetrics) -> String {
             "Bytes transferred out of build steps.",
             metrics.build_bytes_out,
         ),
+        (
+            "nod_enrollment_requests_total",
+            "Coordinator enrollment requests that passed request-field bounds.",
+            metrics.enrollment.requests_total,
+        ),
+        (
+            "nod_enrollment_requests_rejected_total",
+            "Coordinator enrollment requests rejected.",
+            metrics.enrollment.requests_rejected_total,
+        ),
+        (
+            "nod_enrollment_idempotent_retries_total",
+            "Coordinator enrollment idempotent retry responses.",
+            metrics.enrollment.idempotent_retries_total,
+        ),
+        (
+            "nod_enrollment_rate_limited_total",
+            "Coordinator enrollment requests rejected by rate limiting.",
+            metrics.enrollment.rate_limited_total,
+        ),
+        (
+            "nod_enrollment_registry_lock_timeouts_total",
+            "Coordinator enrollment registry lock timeouts.",
+            metrics.enrollment.registry_lock_timeouts_total,
+        ),
     ];
     for (name, help, value) in counters {
         out.push_str(&format!("# HELP {name} {help}\n"));

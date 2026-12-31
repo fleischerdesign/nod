@@ -1,0 +1,114 @@
+{
+  "$defs": {
+    "TokenKind": {
+      "description": "Token kind.",
+      "oneOf": [
+        {
+          "const": "single_device",
+          "description": "Single-use device token; may be host-bound and/or a re-enrollment token.",
+          "type": "string"
+        },
+        {
+          "const": "batch",
+          "description": "Multi-use token whose devices remain pending until accepted.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Version-1 signed remote enrollment token.",
+  "properties": {
+    "coordinator_node_id": {
+      "description": "Pinned coordinator node id.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "expires_at": {
+      "description": "Expiry time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "host_binding": {
+      "default": null,
+      "description": "Optional hostname binding (single-device only).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "issued_by": {
+      "description": "Operator principal display id.",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/TokenKind",
+      "description": "Token kind."
+    },
+    "max_uses": {
+      "description": "Maximum uses (1 for single-device, 1..=1000 for batch).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "nonce": {
+      "description": "Fresh token nonce.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "replaces_node_id": {
+      "default": null,
+      "description": "Optional active old device replaced by this token.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema_version": {
+      "description": "Schema version (must be 1).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "signature": {
+      "description": "Coordinator signature over the domain-separated token fields.",
+      "pattern": "^[0-9a-f]{128}$",
+      "type": "string"
+    },
+    "tenant": {
+      "description": "Tenant binding.",
+      "type": "string"
+    },
+    "token_id": {
+      "description": "Unique token id.",
+      "type": "string"
+    },
+    "trust_domain": {
+      "description": "Trust-domain binding.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "token_id",
+    "kind",
+    "tenant",
+    "trust_domain",
+    "coordinator_node_id",
+    "issued_by",
+    "issued_at",
+    "expires_at",
+    "max_uses",
+    "nonce",
+    "signature"
+  ],
+  "title": "EnrollmentTokenV1",
+  "type": "object"
+}

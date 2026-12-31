@@ -1,20 +1,55 @@
 {
+  "$defs": {
+    "EnrollmentResponseStatus": {
+      "description": "Enrollment response status.",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "Device is active immediately (single-device token).",
+          "type": "string"
+        },
+        {
+          "const": "pending",
+          "description": "Device is pending operator acceptance (batch or re-enrollment).",
+          "type": "string"
+        }
+      ]
+    }
+  },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Coordinator-signed enrollment response.",
+  "description": "Version-1 coordinator-signed enrollment response.",
   "properties": {
     "coordinator_node_id": {
-      "description": "Coordinator node id that accepted the enrollment.",
+      "description": "Signing coordinator node id.",
       "pattern": "^[0-9a-f]{64}$",
       "type": "string"
     },
     "enrolled_at": {
-      "description": "Enrollment time.",
+      "default": null,
+      "description": "Present when status is active.",
+      "format": "date-time",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "expires_at": {
+      "description": "Response validity expiry (`issued_at + 3600`).",
       "format": "date-time",
       "type": "string"
     },
-    "expires_at": {
-      "description": "Response expiry.",
+    "first_seen_at": {
+      "description": "First request time, stable across retries.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "hostname": {
+      "description": "Effective/assigned hostname.",
+      "type": "string"
+    },
+    "issued_at": {
+      "description": "Response issue time.",
       "format": "date-time",
       "type": "string"
     },
@@ -24,34 +59,71 @@
       "type": "string"
     },
     "nonce": {
-      "description": "Request nonce echoed for transcript binding.",
+      "description": "Request nonce echo.",
       "pattern": "^[0-9a-f]{64}$",
       "type": "string"
     },
+    "pending_expires_at": {
+      "default": null,
+      "description": "Present when status is pending.",
+      "format": "date-time",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "replaces_node_id": {
+      "default": null,
+      "description": "Echo for re-enrollment tokens.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "schema_version": {
+      "description": "Schema version (must be 1).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
     "signature": {
-      "description": "Coordinator signature over the response fields.",
+      "description": "Coordinator signature over the response domain bytes.",
       "pattern": "^[0-9a-f]{128}$",
       "type": "string"
+    },
+    "status": {
+      "$ref": "#/$defs/EnrollmentResponseStatus",
+      "description": "Enrollment status."
     },
     "tenant": {
       "description": "Tenant binding.",
       "type": "string"
     },
+    "token_id": {
+      "description": "Redeemed token id.",
+      "type": "string"
+    },
     "trust_domain": {
-      "description": "Trust domain binding.",
+      "description": "Trust-domain binding.",
       "type": "string"
     }
   },
   "required": [
+    "schema_version",
+    "token_id",
     "node_id",
     "coordinator_node_id",
     "tenant",
     "trust_domain",
-    "enrolled_at",
+    "status",
+    "hostname",
+    "first_seen_at",
+    "issued_at",
     "expires_at",
     "nonce",
     "signature"
   ],
-  "title": "EnrollmentResponse",
+  "title": "EnrollmentResponseV1",
   "type": "object"
 }
