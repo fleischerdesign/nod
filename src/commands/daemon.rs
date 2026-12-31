@@ -135,7 +135,14 @@ pub async fn execute(
         &anchors,
     )?;
     let mut enrolled_node = None;
-    if let Some(token_file) = &node_config.enrollment.token_file {
+    if node_config.enrollment.remote {
+        if let Some(token_file) = &node_config.enrollment.token_file {
+            // Fail fast on a missing, legacy or malformed token file schema;
+            // signature/pin/time validation and the exchange run in the
+            // background worker without blocking startup.
+            crate::infrastructure::identity_store::load_remote_enrollment_token(token_file)?;
+        }
+    } else if let Some(token_file) = &node_config.enrollment.token_file {
         let state = identity_state_store.load()?;
         let hostname = hostname::get()
             .map(|name| name.to_string_lossy().to_string())

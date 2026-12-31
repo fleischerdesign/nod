@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+use crate::daemon::enrollment_client::{EnrollmentClient, EnrollmentExchange};
 use crate::daemon::event_bus::EventBus;
 use crate::daemon::transports::RuntimeTransports;
 use crate::daemon::EventSubscription;
@@ -91,6 +92,7 @@ use nod_infrastructure::build::{
 };
 use nod_infrastructure::cache::RuntimeCache;
 use nod_infrastructure::execution::LocalCapabilityHandler;
+use nod_infrastructure::identity_store::FileIdentityStateStore;
 use nod_infrastructure::node_protocol::{IrohRemoteNodePort, NodeProtocolServer};
 use nod_infrastructure::state::FileEnrollmentRegistryStore;
 use nod_infrastructure::store_path::runtime::RuntimeStorePath;
@@ -1282,6 +1284,56 @@ impl DaemonRuntime {
                 iroh.clone(),
             )));
         }
+        let mut enrollment_reload_handle: Option<Arc<tokio::sync::Notify>> = None;
+        let mut enrollment_worker_task = if config.node_config.enrollment.remote {
+            match (config.node_keypair.clone(), transports.iroh().cloned()) {
+                (Some(keypair), Some(iroh)) => {
+                    let exchange: Arc<dyn EnrollmentExchange> =
+                        Arc::new(IrohRemoteNodePort::new_with_transport(
+                            config.node_config.clone(),
+                            keypair.clone(),
+                            iroh,
+                        ));
+                    let identity_store =
+                        Arc::new(FileIdentityStateStore::for_state(&config.options.state_dir));
+                    let client = EnrollmentClient::new(
+                        config.options.state_dir.clone(),
+                        config.node_config.clone(),
+                        keypair,
+                        identity_store,
+                        exchange,
+                    )
+                    .with_event_sink(event_bus.clone() as Arc<dyn EventSink>)
+                    .with_audit_service(config.audit_service.clone());
+                    enrollment_reload_handle = Some(client.reload_handle());
+                    let (shutdown, shutdown_rx) = watch::channel(false);
+                    let join = tokio::spawn(client.run(shutdown_rx));
+                    Some(EnrollmentWorkerTask { shutdown, join })
+                }
+                (None, _) => {
+                    event_bus.emit(Event::DaemonStopped {});
+                    let _ = event_bus.flush();
+                    transports.shutdown().await;
+                    event_bus.shutdown();
+                    drain_event_notifications(&event_bus).await;
+                    return Err(NodError::config(
+                        "enrollment.remote requires a configured node identity keypair",
+                    ));
+                }
+                (_, None) => {
+                    event_bus.emit(Event::DaemonStopped {});
+                    let _ = event_bus.flush();
+                    transports.shutdown().await;
+                    event_bus.shutdown();
+                    drain_event_notifications(&event_bus).await;
+                    return Err(NodError::config(
+                        "enrollment.remote requires transport.iroh to be enabled",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let artifacts = if config.node_config.artifacts.enabled {
             match RuntimeArtifacts::start(
                 &config.node_config,
@@ -2027,6 +2079,9 @@ impl DaemonRuntime {
                     if let Some(task) = enrollment_cleanup_task.take() {
                         task.shutdown().await;
                     }
+                    if let Some(task) = enrollment_worker_task.take() {
+                        task.shutdown().await;
+                    }
                     if let Some(server) = protocol_server {
                         server.shutdown().await;
                     }
@@ -2084,6 +2139,9 @@ impl DaemonRuntime {
             if active.is_none() && lifecycle == Lifecycle::Running && !draining {
                 if reload_pending {
                     reload_pending = false;
+                    if let Some(reload) = &enrollment_reload_handle {
+                        reload.notify_one();
+                    }
                     active = Some(spawn_reload(
                         &ctx,
                         &config,
@@ -2389,6 +2447,7 @@ impl DaemonRuntime {
                         &mut next_sweep_trigger,
                         &policy_slot,
                         &mut shutdown_deadline,
+                        enrollment_reload_handle.as_ref(),
                     );
                     continue;
                 }
@@ -2665,6 +2724,9 @@ impl DaemonRuntime {
         if let Some(task) = enrollment_cleanup_task.take() {
             task.shutdown().await;
         }
+        if let Some(task) = enrollment_worker_task.take() {
+            task.shutdown().await;
+        }
         if let Some(handle) = supervisor.snapshot_handle.take() {
             handle.abort();
             let _ = handle.await;
@@ -2914,6 +2976,18 @@ struct EnrollmentCleanupTask {
 }
 
 impl EnrollmentCleanupTask {
+    async fn shutdown(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.join.await;
+    }
+}
+
+struct EnrollmentWorkerTask {
+    shutdown: watch::Sender<bool>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl EnrollmentWorkerTask {
     async fn shutdown(self) {
         let _ = self.shutdown.send(true);
         let _ = self.join.await;
@@ -3646,6 +3720,7 @@ fn handle_control(
     next_sweep_trigger: &mut TriggerKind,
     policy_slot: &Arc<RwLock<Option<Arc<PolicySet>>>>,
     shutdown_deadline: &mut Option<Instant>,
+    enrollment_reload: Option<&Arc<tokio::sync::Notify>>,
 ) {
     match command {
         ControlCommand::Trigger { respond } => {
@@ -3783,6 +3858,9 @@ fn handle_control(
                     current.label().to_string(),
                 )));
             } else {
+                if let Some(reload) = enrollment_reload {
+                    reload.notify_one();
+                }
                 *active = Some(spawn_reload(
                     ctx,
                     config,
@@ -3801,6 +3879,9 @@ fn handle_control(
                 *reload_pending = true;
             } else {
                 *reload_pending = false;
+                if let Some(reload) = enrollment_reload {
+                    reload.notify_one();
+                }
                 *active = Some(spawn_reload(
                     ctx,
                     config,

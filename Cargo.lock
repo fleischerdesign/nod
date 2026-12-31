@@ -2977,6 +2977,7 @@ dependencies = [
  "nod-application",
  "nod-domain",
  "nod-infrastructure",
+ "nod-node",
  "nod-protocol",
  "pem",
  "rcgen",

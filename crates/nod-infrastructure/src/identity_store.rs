@@ -4,9 +4,11 @@
 //! state helpers. Key material is never logged or included in errors.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Read;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use nod_domain::enrollment::{EnrollmentError, EnrollmentTokenV1};
 use nod_domain::errors::NodError;
 use nod_domain::idempotency::OperationJournal;
 use nod_domain::identity::{EnrollmentToken, IdentityState, NodeId, NodeKeypair, RevocationList};
@@ -247,20 +249,76 @@ impl OperationJournalPort for FileOperationJournalStore {
     }
 }
 
-/// Loads an out-of-band enrollment token file.
+/// Maximum enrollment token file size (16 KiB).
+pub const MAX_ENROLLMENT_TOKEN_FILE_BYTES: usize = 16 * 1024;
+
+fn token_load_error(category: &str) -> NodError {
+    NodError::config(format!("enrollment token load error: {category}"))
+}
+
+fn read_token_file_bytes(path: &Path) -> Result<Vec<u8>, NodError> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| token_load_error("io"))?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(token_load_error("schema"));
+    }
+    if metadata.len() > MAX_ENROLLMENT_TOKEN_FILE_BYTES as u64 {
+        return Err(token_load_error("schema"));
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| token_load_error("io"))?;
+    let opened = file.metadata().map_err(|_| token_load_error("io"))?;
+    if !opened.file_type().is_file() {
+        return Err(token_load_error("schema"));
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_ENROLLMENT_TOKEN_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| token_load_error("io"))?;
+    if bytes.len() > MAX_ENROLLMENT_TOKEN_FILE_BYTES {
+        return Err(token_load_error("schema"));
+    }
+    Ok(bytes)
+}
+
+fn parse_token_json(bytes: &[u8]) -> Result<serde_json::Value, NodError> {
+    serde_json::from_slice(bytes).map_err(|_| token_load_error("json"))
+}
+
+/// Loads an out-of-band legacy enrollment token file (local enrollment path).
 pub fn load_enrollment_token(path: &Path) -> Result<EnrollmentToken, NodError> {
-    let raw = fs::read_to_string(path).map_err(|error| {
-        NodError::config(format!(
-            "cannot read enrollment token {}: {error}",
-            path.display()
-        ))
-    })?;
-    serde_json::from_str(&raw).map_err(|error| {
-        NodError::config(format!(
-            "invalid enrollment token {}: {error}",
-            path.display()
-        ))
-    })
+    let bytes = read_token_file_bytes(path)?;
+    let value = parse_token_json(&bytes)?;
+    if value.get("schema_version").is_some() {
+        return Err(NodError::config(
+            "enrollment token uses schema version 1; set enrollment.remote = true for remote enrollment",
+        ));
+    }
+    let token: EnrollmentToken =
+        serde_json::from_value(value).map_err(|_| token_load_error("schema"))?;
+    token
+        .validate_fields()
+        .map_err(|_| token_load_error("schema"))?;
+    Ok(token)
+}
+
+/// Loads a schema-version-1 remote enrollment token file (remote path).
+pub fn load_remote_enrollment_token(path: &Path) -> Result<EnrollmentTokenV1, NodError> {
+    let bytes = read_token_file_bytes(path)?;
+    let value = parse_token_json(&bytes)?;
+    match value.get("schema_version") {
+        None => return Err(NodError::enrollment(EnrollmentError::InvalidToken)),
+        Some(version) if version.as_u64() == Some(1) => {}
+        Some(_) => return Err(token_load_error("schema")),
+    }
+    let token: EnrollmentTokenV1 =
+        serde_json::from_value(value).map_err(|_| token_load_error("schema"))?;
+    token
+        .validate_fields()
+        .map_err(|_| NodError::enrollment(EnrollmentError::InvalidToken))?;
+    Ok(token)
 }
 
 /// Loads a signed revocation list document from `path`.
@@ -470,6 +528,72 @@ mod tests {
         let path = dir.path().join("token.json");
         fs::write(&path, b"not-json").unwrap();
         assert!(load_enrollment_token(&path).is_err());
+    }
+
+    fn remote_token_json(token_id: &str) -> String {
+        format!(
+            r#"{{"schema_version":1,"token_id":"{token_id}","kind":"single_device","tenant":"acme","trust_domain":"default","coordinator_node_id":"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394","issued_by":"user:alice","issued_at":"2023-11-14T22:13:20Z","expires_at":"2023-11-15T22:13:20Z","max_uses":1,"nonce":"{}","signature":"{}"}}"#,
+            "11".repeat(32),
+            "22".repeat(64)
+        )
+    }
+
+    fn legacy_token_json(token_id: &str) -> String {
+        format!(
+            r#"{{"token_id":"{token_id}","tenant":"acme","trust_domain":"default","coordinator_node_id":"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394","issued_at":"2023-11-14T22:13:20Z","expires_at":"2023-11-15T22:13:20Z","nonce":"{}","signature":"{}"}}"#,
+            "11".repeat(32),
+            "22".repeat(64)
+        )
+    }
+
+    #[test]
+    fn token_loaders_enforce_schema_regular_file_limit_and_category_only_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote_path = dir.path().join("remote.json");
+        fs::write(&remote_path, remote_token_json("a")).unwrap();
+        let token = load_remote_enrollment_token(&remote_path).unwrap();
+        assert_eq!(token.token_id, "a");
+        // Legacy local loader refuses schema-version-1 tokens with a config error
+        // directing the operator to enable remote enrollment.
+        let error = load_enrollment_token(&remote_path).unwrap_err();
+        assert!(
+            error.to_string().contains("enrollment.remote = true"),
+            "{error}"
+        );
+
+        let legacy_path = dir.path().join("legacy.json");
+        fs::write(&legacy_path, legacy_token_json("b")).unwrap();
+        assert_eq!(load_enrollment_token(&legacy_path).unwrap().token_id, "b");
+        let error = load_remote_enrollment_token(&legacy_path).unwrap_err();
+        assert_eq!(error, NodError::Enrollment(EnrollmentError::InvalidToken));
+
+        // Bad JSON reports only the category, never serde text or contents.
+        let bad_json = dir.path().join("bad.json");
+        fs::write(
+            &bad_json,
+            format!("{{\"token_id\":\"{}\"", "secret-token-material"),
+        )
+        .unwrap();
+        let error = load_remote_enrollment_token(&bad_json)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("json"), "{error}");
+        assert!(!error.contains("secret-token-material"), "{error}");
+        assert!(!error.contains("expected"), "{error}");
+
+        // Symlinks are refused without opening the target.
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&remote_path, &link).unwrap();
+        assert!(load_remote_enrollment_token(&link).is_err());
+        assert!(load_enrollment_token(&link).is_err());
+
+        // Oversized files are refused.
+        let oversized = dir.path().join("oversized.json");
+        fs::write(&oversized, vec![b' '; MAX_ENROLLMENT_TOKEN_FILE_BYTES + 1]).unwrap();
+        let error = load_remote_enrollment_token(&oversized)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("schema"), "{error}");
     }
     #[test]
     fn revocation_list_file_loader_reads_signed_document_and_rejects_bad_json() {
