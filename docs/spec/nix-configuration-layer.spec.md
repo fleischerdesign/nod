@@ -1586,18 +1586,35 @@ plumbing edits only, decision files untouched; logs under
   platform builder/IFD availability. HM nested mount, standalone HM anchor
   wiring, flake inputs surface, non-flake configs, devshell blocks, and
   flake outputs remain unverified.
-- **R8 partial:** synthetic F3 probe confirms paired evaluation exposes a
-  base definition hidden from candidate metadata; broader constructed
-  shadowing suite (agents/hand edits under overrides) still to run.
-- **R5 not yet run:** loader-vs-generated-Nix comparison for five cases
-  (review readability, `_file` attribution, byte stability, injection surface)
-  remains open.
+- **R8 (constructed hand-under-override case):** base view (no intents) with
+  hand module `cfg1.number = 2` shows value 2 and `files=[".../hand.nix"]`;
+  candidate with the same hand module plus intent `override=5` shows value 5
+  and `files=["nod/intents/case.json"]` — the hand definition is hidden from
+  candidate metadata and recovered only by paired base evaluation.
+- **R9 fallback comparison:** on `nixfiles` `cld-ops-01`, setting the upstream
+  option `services.postgresql.enable=true` gives `services.postgresql.enable`
+  true but `services.postgresqlBackup.enable=false` and repository feature
+  false; setting the repository feature gives PostgreSQL + backup true. The
+  evaluation diff thus distinguishes the repository abstraction's `brings`
+  and supports preferring it over upstream fallback.
+- **R5 comparison:** the 15 R2 hand-equivalent Nix modules served as the
+  generated/hand-Nix side; loader expressiveness matched for all tested
+  operations (`set`/`add`/`override`/`exclude-module`/`retract`). Loader
+  attribution is `_file = "nod/intents/<id>.json"`; generated/hand Nix is more
+  readable to Nix users; intent JSON has no code-injection surface
+  (`fromJSON`); JSON file order is sorted (deterministic), and generated Nix
+  byte stability would depend on a renderer not yet built. D1 (data + loader)
+  retained; a committed generated-Nix alternative would still need a
+  regeneration check and remains rejected.
+- **R7 still open:** inputs surface, non-flake adapter, devshell blocks,
+  nested HM mount anchor, flake outputs; darwin/hidden system evidence above
+  is partial only.
 - **Kill-gate snapshot:** R1 **passed 9/9 with caveats**; R2 **passed ~21
   cases with zero false "proven"**; R3 **passed only with mandatory
   closure-diff attribution** (source coupling in 4/9, all attributed); R4
   **partial** (interactive budget met on nixfiles; full I3/level4/plan
   comparison open). No production code; ADR-095 remains Proposed pending full
-  R4 and R5–R9 outcomes.
+  R4/R7 and remaining spike items.
 
 ## 12. Delivery phases and roadmap mapping
 
