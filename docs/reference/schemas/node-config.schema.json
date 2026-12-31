@@ -1856,6 +1856,17 @@
           "description": "Whether the coordinator role is enabled.",
           "type": "boolean"
         },
+        "enrollment": {
+          "$ref": "#/$defs/CoordinatorEnrollmentConfig",
+          "default": {
+            "enabled": false,
+            "max_pending_devices": 1024,
+            "max_tokens": 4096,
+            "pending_ttl_secs": 86400,
+            "rate_limit_per_minute": 10
+          },
+          "description": "Coordinator enrollment registry settings."
+        },
         "node_id": {
           "default": null,
           "description": "Coordinator node id.",
@@ -1871,6 +1882,46 @@
             "string",
             "null"
           ]
+        }
+      },
+      "type": "object"
+    },
+    "CoordinatorEnrollmentConfig": {
+      "additionalProperties": false,
+      "description": "Coordinator enrollment registry configuration (`[coordinator.enrollment]`).",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Enable the coordinator enrollment registry and protocol handler.",
+          "type": "boolean"
+        },
+        "max_pending_devices": {
+          "default": 1024,
+          "description": "Maximum pending devices (1..=10000, default 1024).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_tokens": {
+          "default": 4096,
+          "description": "Maximum retained token records (1..=65536, default 4096).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pending_ttl_secs": {
+          "default": 86400,
+          "description": "Pending device retention in seconds (3600..=2592000, default 86400).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rate_limit_per_minute": {
+          "default": 10,
+          "description": "Per-node-id enrollment request limit per minute (1..=600, default 10).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "type": "object"
@@ -1914,6 +1965,33 @@
             "string",
             "null"
           ]
+        },
+        "display_label": {
+          "default": null,
+          "description": "Optional human display label (defaults to the OS hostname).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_backoff_secs": {
+          "default": 300,
+          "description": "Maximum retry backoff in seconds (>= retry_interval_secs, <= 3600, default 300).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "remote": {
+          "default": false,
+          "description": "Enable remote coordinator enrollment instead of the local token path.",
+          "type": "boolean"
+        },
+        "retry_interval_secs": {
+          "default": 5,
+          "description": "Base retry/poll interval in seconds (1..=300, default 5).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "token_file": {
           "default": null,
@@ -3551,6 +3629,10 @@
       "default": {
         "coordinator_addresses": [],
         "coordinator_node_id": null,
+        "display_label": null,
+        "max_backoff_secs": 300,
+        "remote": false,
+        "retry_interval_secs": 5,
         "token_file": null,
         "trust_anchor": null
       },

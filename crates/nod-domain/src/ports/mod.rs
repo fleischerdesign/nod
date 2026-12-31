@@ -18,6 +18,7 @@ pub mod config_store;
 pub mod coordinator;
 pub mod daemon_control;
 pub mod deployer;
+pub mod enrollment;
 pub mod evaluator;
 pub mod events;
 pub mod flake;

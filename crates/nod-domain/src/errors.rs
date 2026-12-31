@@ -152,6 +152,9 @@ pub enum NodError {
     /// Strongly typed distributed build failure with stable `build.*` code.
     #[error("build error: {0}")]
     Build(crate::build::error::BuildError),
+    /// Strongly typed remote enrollment failure with stable `enrollment.*` code.
+    #[error("enrollment error: {0}")]
+    Enrollment(crate::enrollment::EnrollmentError),
     /// Configuration-layer failure with a stable `config.*` code (CFG-2).
     #[error("config layer error: {detail}")]
     ConfigLayer {
@@ -256,6 +259,11 @@ impl NodError {
     /// Raises a typed build error with a stable `build.*` code.
     pub fn build(error: crate::build::error::BuildError) -> Self {
         NodError::Build(error)
+    }
+
+    /// Raises a typed enrollment error with a stable `enrollment.*` code.
+    pub fn enrollment(error: crate::enrollment::EnrollmentError) -> Self {
+        NodError::Enrollment(error)
     }
 
     /// Raises a configuration-layer error with a stable `config.*` code.

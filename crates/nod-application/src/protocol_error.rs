@@ -27,6 +27,25 @@ pub fn protocol_error_from_api(api: &ApiError) -> ProtocolErrorBody {
 
 fn protocol_kind(api: &ApiError) -> ProtocolErrorKind {
     let code = api.body.code.as_str();
+    if code.starts_with("enrollment.") {
+        if let Some(error) = nod_domain::enrollment::EnrollmentError::from_code(code) {
+            return match error.protocol_kind() {
+                nod_domain::enrollment::EnrollmentProtocolKind::Auth => ProtocolErrorKind::Auth,
+                nod_domain::enrollment::EnrollmentProtocolKind::Capability => {
+                    ProtocolErrorKind::Capability
+                }
+                nod_domain::enrollment::EnrollmentProtocolKind::Conflict => {
+                    ProtocolErrorKind::Conflict
+                }
+                nod_domain::enrollment::EnrollmentProtocolKind::Unavailable => {
+                    ProtocolErrorKind::Unavailable
+                }
+                nod_domain::enrollment::EnrollmentProtocolKind::Internal => {
+                    ProtocolErrorKind::Internal
+                }
+            };
+        }
+    }
     if code.starts_with("approval.") || code.starts_with("policy.approval") {
         ProtocolErrorKind::Approval
     } else if code.starts_with("plan.") {
@@ -66,6 +85,32 @@ fn protocol_kind(api: &ApiError) -> ProtocolErrorKind {
 
 /// Converts a wire protocol error body into a catalog `ApiError`.
 pub fn api_error_from_protocol(body: &ProtocolErrorBody) -> ApiError {
+    if let Some(error) = nod_domain::enrollment::EnrollmentError::from_code(&body.code) {
+        let kind = match error.api_kind() {
+            nod_domain::enrollment::EnrollmentApiKind::InvalidInput => ErrorKind::InvalidInput,
+            nod_domain::enrollment::EnrollmentApiKind::Auth => ErrorKind::Auth,
+            nod_domain::enrollment::EnrollmentApiKind::Unavailable => ErrorKind::Unavailable,
+            nod_domain::enrollment::EnrollmentApiKind::RateLimited => ErrorKind::RateLimited,
+            nod_domain::enrollment::EnrollmentApiKind::Busy => ErrorKind::Busy,
+            nod_domain::enrollment::EnrollmentApiKind::Refused => ErrorKind::Refused,
+            nod_domain::enrollment::EnrollmentApiKind::Conflict => ErrorKind::Conflict,
+            nod_domain::enrollment::EnrollmentApiKind::Internal => ErrorKind::Internal,
+            nod_domain::enrollment::EnrollmentApiKind::Config => ErrorKind::Config,
+            nod_domain::enrollment::EnrollmentApiKind::Capability => ErrorKind::Capability,
+            nod_domain::enrollment::EnrollmentApiKind::NotFound => ErrorKind::NotFound,
+        };
+        let sanitized = body.sanitized();
+        return ApiError {
+            body: ErrorBody {
+                kind,
+                code: sanitized.code,
+                message: sanitized.message,
+                retryable: sanitized.retryable,
+                hint: sanitized.hint,
+                details: sanitized.details,
+            },
+        };
+    }
     let kind = match body.kind {
         ProtocolErrorKind::Auth => ErrorKind::Auth,
         ProtocolErrorKind::Policy | ProtocolErrorKind::Plan | ProtocolErrorKind::Approval => {

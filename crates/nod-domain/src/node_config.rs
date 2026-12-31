@@ -143,6 +143,46 @@ impl NodeConfig {
         }
         if let Some(coordinator) = &self.coordinator {
             coordinator.validate()?;
+            if coordinator.enrollment.enabled {
+                let coordinator_id = coordinator.parsed_node_id()?.ok_or_else(|| {
+                    NodError::config("coordinator.enrollment.enabled requires coordinator.node_id")
+                })?;
+                if let Some(pinned) = self.pinned_node_id()? {
+                    if pinned != coordinator_id {
+                        return Err(NodError::config(
+                            "coordinator.node_id must equal identity.node_id when coordinator.enrollment.enabled = true",
+                        ));
+                    }
+                }
+                let tenant = self.trust.tenant.as_deref().ok_or_else(|| {
+                    NodError::config("coordinator.enrollment.enabled requires trust.tenant")
+                })?;
+                validate_token("trust.tenant", tenant)?;
+                let trust_domain = self.trust.trust_domain.as_deref().ok_or_else(|| {
+                    NodError::config("coordinator.enrollment.enabled requires trust.trust_domain")
+                })?;
+                validate_token("trust.trust_domain", trust_domain)?;
+            }
+        }
+        if self.enrollment.remote {
+            if !self.identity_enabled() {
+                return Err(NodError::config(
+                    "enrollment.remote = true requires node identity configuration ([identity])",
+                ));
+            }
+            if !self.transport.iroh.enabled {
+                return Err(NodError::config(
+                    "enrollment.remote = true requires [transport.iroh] enabled = true",
+                ));
+            }
+            let tenant = self.trust.tenant.as_deref().ok_or_else(|| {
+                NodError::config("enrollment.remote = true requires trust.tenant")
+            })?;
+            validate_token("trust.tenant", tenant)?;
+            let trust_domain = self.trust.trust_domain.as_deref().ok_or_else(|| {
+                NodError::config("enrollment.remote = true requires trust.trust_domain")
+            })?;
+            validate_token("trust.trust_domain", trust_domain)?;
         }
         if let Some(authority) = &self.authority {
             authority.validate()?;
@@ -518,7 +558,7 @@ impl IdentityConfig {
 }
 
 /// Coordinator enrollment settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollmentConfig {
     /// File containing a one-time enrollment token (never inline).
@@ -533,9 +573,73 @@ pub struct EnrollmentConfig {
     /// Pinned coordinator trust anchor.
     #[serde(default)]
     pub trust_anchor: Option<String>,
+    /// Enable remote coordinator enrollment instead of the local token path.
+    #[serde(default)]
+    pub remote: bool,
+    /// Optional human display label (defaults to the OS hostname).
+    #[serde(default)]
+    pub display_label: Option<String>,
+    /// Base retry/poll interval in seconds (1..=300, default 5).
+    #[serde(default = "default_enrollment_retry_interval_secs")]
+    pub retry_interval_secs: u64,
+    /// Maximum retry backoff in seconds (>= retry_interval_secs, <= 3600, default 300).
+    #[serde(default = "default_enrollment_max_backoff_secs")]
+    pub max_backoff_secs: u64,
+}
+
+pub(crate) fn default_enrollment_retry_interval_secs() -> u64 {
+    5
+}
+
+pub(crate) fn default_enrollment_max_backoff_secs() -> u64 {
+    300
+}
+
+impl Default for EnrollmentConfig {
+    fn default() -> Self {
+        Self {
+            token_file: None,
+            coordinator_node_id: None,
+            coordinator_addresses: Vec::new(),
+            trust_anchor: None,
+            remote: false,
+            display_label: None,
+            retry_interval_secs: default_enrollment_retry_interval_secs(),
+            max_backoff_secs: default_enrollment_max_backoff_secs(),
+        }
+    }
 }
 
 impl EnrollmentConfig {
+    /// The single pinned coordinator id (coordinator_node_id or trust_anchor);
+    /// fails when both are set and differ.
+    pub fn pinned_coordinator_id(&self) -> Result<Option<NodeId>, NodError> {
+        let from_node_id = self
+            .coordinator_node_id
+            .as_deref()
+            .map(|value| {
+                NodeId::parse_hex(value).map_err(|error| {
+                    NodError::config(format!("enrollment.coordinator_node_id: {error}"))
+                })
+            })
+            .transpose()?;
+        let from_anchor = self
+            .trust_anchor
+            .as_deref()
+            .map(|value| {
+                NodeId::parse_hex(value)
+                    .map_err(|error| NodError::config(format!("enrollment.trust_anchor: {error}")))
+            })
+            .transpose()?;
+        match (from_node_id, from_anchor) {
+            (Some(left), Some(right)) if left != right => Err(NodError::config(
+                "enrollment.coordinator_node_id and enrollment.trust_anchor must match when both are set",
+            )),
+            (Some(node_id), _) | (_, Some(node_id)) => Ok(Some(node_id)),
+            (None, None) => Ok(None),
+        }
+    }
+
     fn validate(&self) -> Result<(), NodError> {
         if let Some(path) = &self.token_file {
             validate_path("enrollment.token_file", path)?;
@@ -549,6 +653,46 @@ impl EnrollmentConfig {
         )?;
         if let Some(anchor) = &self.trust_anchor {
             validate_node_id("enrollment.trust_anchor", anchor)?;
+        }
+        if !(1..=300).contains(&self.retry_interval_secs) {
+            return Err(NodError::config(
+                "enrollment.retry_interval_secs must be 1..=300",
+            ));
+        }
+        if self.max_backoff_secs < self.retry_interval_secs || self.max_backoff_secs > 3600 {
+            return Err(NodError::config(
+                "enrollment.max_backoff_secs must be >= enrollment.retry_interval_secs and <= 3600",
+            ));
+        }
+        if let Some(label) = &self.display_label {
+            let count = label.chars().count();
+            if count == 0
+                || count > 64
+                || label.trim().is_empty()
+                || label.chars().any(char::is_control)
+            {
+                return Err(NodError::config(
+                    "enrollment.display_label must be 1..=64 printable characters without control characters",
+                ));
+            }
+        }
+        let pin = self.pinned_coordinator_id()?;
+        if self.remote {
+            if self.token_file.is_none() {
+                return Err(NodError::config(
+                    "enrollment.remote = true requires enrollment.token_file",
+                ));
+            }
+            if pin.is_none() {
+                return Err(NodError::config(
+                    "enrollment.remote = true requires enrollment.coordinator_node_id or enrollment.trust_anchor",
+                ));
+            }
+            if self.coordinator_addresses.is_empty() {
+                return Err(NodError::config(
+                    "enrollment.remote = true requires at least one enrollment.coordinator_addresses entry",
+                ));
+            }
         }
         Ok(())
     }
@@ -1966,6 +2110,82 @@ impl GitOpsPullConfig {
     }
 }
 
+/// Coordinator enrollment registry configuration (`[coordinator.enrollment]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinatorEnrollmentConfig {
+    /// Enable the coordinator enrollment registry and protocol handler.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Pending device retention in seconds (3600..=2592000, default 86400).
+    #[serde(default = "default_coordinator_enrollment_pending_ttl_secs")]
+    pub pending_ttl_secs: u64,
+    /// Maximum pending devices (1..=10000, default 1024).
+    #[serde(default = "default_coordinator_enrollment_max_pending_devices")]
+    pub max_pending_devices: u32,
+    /// Maximum retained token records (1..=65536, default 4096).
+    #[serde(default = "default_coordinator_enrollment_max_tokens")]
+    pub max_tokens: u32,
+    /// Per-node-id enrollment request limit per minute (1..=600, default 10).
+    #[serde(default = "default_coordinator_enrollment_rate_limit_per_minute")]
+    pub rate_limit_per_minute: u32,
+}
+
+fn default_coordinator_enrollment_pending_ttl_secs() -> u64 {
+    crate::enrollment::registry::DEFAULT_PENDING_TTL_SECS
+}
+
+fn default_coordinator_enrollment_max_pending_devices() -> u32 {
+    crate::enrollment::registry::DEFAULT_MAX_PENDING_DEVICES
+}
+
+fn default_coordinator_enrollment_max_tokens() -> u32 {
+    crate::enrollment::registry::DEFAULT_MAX_TOKENS
+}
+
+fn default_coordinator_enrollment_rate_limit_per_minute() -> u32 {
+    crate::enrollment::registry::DEFAULT_RATE_LIMIT_PER_MINUTE
+}
+
+impl Default for CoordinatorEnrollmentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pending_ttl_secs: default_coordinator_enrollment_pending_ttl_secs(),
+            max_pending_devices: default_coordinator_enrollment_max_pending_devices(),
+            max_tokens: default_coordinator_enrollment_max_tokens(),
+            rate_limit_per_minute: default_coordinator_enrollment_rate_limit_per_minute(),
+        }
+    }
+}
+
+impl CoordinatorEnrollmentConfig {
+    /// Validates value bounds.
+    pub fn validate(&self) -> Result<(), NodError> {
+        if !(3_600..=2_592_000).contains(&self.pending_ttl_secs) {
+            return Err(NodError::config(
+                "coordinator.enrollment.pending_ttl_secs must be 3600..=2592000",
+            ));
+        }
+        if !(1..=10_000).contains(&self.max_pending_devices) {
+            return Err(NodError::config(
+                "coordinator.enrollment.max_pending_devices must be 1..=10000",
+            ));
+        }
+        if !(1..=65_536).contains(&self.max_tokens) {
+            return Err(NodError::config(
+                "coordinator.enrollment.max_tokens must be 1..=65536",
+            ));
+        }
+        if !(1..=600).contains(&self.rate_limit_per_minute) {
+            return Err(NodError::config(
+                "coordinator.enrollment.rate_limit_per_minute must be 1..=600",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Coordinator peer configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1982,9 +2202,23 @@ pub struct CoordinatorConfig {
     /// Pinned coordinator trust anchor.
     #[serde(default)]
     pub trust_anchor: Option<String>,
+    /// Coordinator enrollment registry settings.
+    #[serde(default)]
+    pub enrollment: CoordinatorEnrollmentConfig,
 }
 
 impl CoordinatorConfig {
+    /// Parsed coordinator node id.
+    pub fn parsed_node_id(&self) -> Result<Option<NodeId>, NodError> {
+        self.node_id
+            .as_deref()
+            .map(|value| {
+                NodeId::parse_hex(value)
+                    .map_err(|error| NodError::config(format!("coordinator.node_id: {error}")))
+            })
+            .transpose()
+    }
+
     fn validate(&self) -> Result<(), NodError> {
         if self.enabled {
             let node_id = self.node_id.as_deref().ok_or_else(|| {
@@ -1997,6 +2231,12 @@ impl CoordinatorConfig {
         validate_non_empty_list("coordinator.addresses", &self.addresses)?;
         if let Some(anchor) = &self.trust_anchor {
             validate_node_id("coordinator.trust_anchor", anchor)?;
+        }
+        self.enrollment.validate()?;
+        if self.enrollment.enabled && !self.enabled {
+            return Err(NodError::config(
+                "coordinator.enrollment.enabled requires coordinator.enabled = true",
+            ));
         }
         Ok(())
     }
@@ -2575,11 +2815,11 @@ expected_capabilities = ["exec.build", "exec.activate"]
             r#"
 [enrollment]
 coordinator_node_id = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
-trust_anchor = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c"
+trust_anchor = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
 "#,
         )
         .unwrap();
-        assert_eq!(pinned.peer_trust_anchors().unwrap().len(), 2);
+        assert_eq!(pinned.peer_trust_anchors().unwrap().len(), 1);
         assert!(NodeConfig::parse("[peers.control]\nnode_id = \"not-a-node-id\"\n").is_err());
         assert!(NodeConfig::parse(
             "[peers.control]\nnode_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\nexpected_capabilities = [\"exec.build\", \"exec.build\"]\n"
@@ -2643,6 +2883,112 @@ trust_anchor = "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c
             &env(),
         );
         assert!(descriptor.has_capability(&NodeCapabilityId::parse("transport.iroh").unwrap()));
+    }
+
+    #[test]
+    fn enrollment_options_defaults_bounds_and_remote_requirements() {
+        let default = NodeConfig::default();
+        assert!(!default.enrollment.remote);
+        assert!(default.enrollment.display_label.is_none());
+        assert_eq!(default.enrollment.retry_interval_secs, 5);
+        assert_eq!(default.enrollment.max_backoff_secs, 300);
+        assert!(default.coordinator.is_none());
+
+        let coord = CoordinatorConfig::default();
+        assert!(!coord.enrollment.enabled);
+        assert_eq!(coord.enrollment.pending_ttl_secs, 86_400);
+        assert_eq!(coord.enrollment.max_pending_devices, 1024);
+        assert_eq!(coord.enrollment.max_tokens, 4096);
+        assert_eq!(coord.enrollment.rate_limit_per_minute, 10);
+
+        let base = r#"
+[identity]
+key_path = "/var/lib/nod/private/node.key"
+[trust]
+tenant = "acme"
+trust_domain = "default"
+[transport.iroh]
+enabled = true
+bind_addr = "127.0.0.1"
+"#;
+        // Valid remote config with matching pins.
+        let valid = NodeConfig::parse(&format!(
+            "{base}\n[enrollment]\nremote = true\ntoken_file = \"/run/secret/token\"\ncoordinator_node_id = \"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\"\ntrust_anchor = \"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\"\ncoordinator_addresses = [\"nod-iroh:v1:ticket\"]\ndisplay_label = \"Device One\"\nretry_interval_secs = 2\nmax_backoff_secs = 10\n"
+        ))
+        .unwrap();
+        assert!(valid.enrollment.remote);
+        assert_eq!(
+            valid
+                .enrollment
+                .pinned_coordinator_id()
+                .unwrap()
+                .unwrap()
+                .to_hex(),
+            "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
+        );
+
+        for invalid in [
+            // differing pins
+            format!("{base}\n[enrollment]\ncoordinator_node_id = \"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\"\ntrust_anchor = \"ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c\"\n"),
+            // bounds
+            format!("{base}\n[enrollment]\nretry_interval_secs = 0\n"),
+            format!("{base}\n[enrollment]\nretry_interval_secs = 301\n"),
+            format!("{base}\n[enrollment]\nretry_interval_secs = 10\nmax_backoff_secs = 5\n"),
+            format!("{base}\n[enrollment]\nmax_backoff_secs = 3601\n"),
+            // bad label
+            format!("{base}\n[enrollment]\ndisplay_label = \"bad\\nlabel\"\n"),
+            format!("{base}\n[enrollment]\ndisplay_label = \"{}\"\n", "x".repeat(65)),
+            // remote missing token_file
+            format!("{base}\n[enrollment]\nremote = true\ncoordinator_node_id = \"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\"\ncoordinator_addresses = [\"ticket\"]\n"),
+            // remote missing pin
+            format!("{base}\n[enrollment]\nremote = true\ntoken_file = \"/t\"\ncoordinator_addresses = [\"ticket\"]\n"),
+            // remote missing address
+            format!("{base}\n[enrollment]\nremote = true\ntoken_file = \"/t\"\ncoordinator_node_id = \"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\"\n"),
+            // remote missing identity
+            "[trust]\ntenant = \"acme\"\ntrust_domain = \"default\"\n[transport.iroh]\nenabled = true\n[enrollment]\nremote = true\ntoken_file = \"/t\"\ncoordinator_node_id = \"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\"\ncoordinator_addresses = [\"ticket\"]\n".to_string(),
+            // remote missing transport
+            "[identity]\nkey_path = \"/var/lib/nod/private/node.key\"\n[trust]\ntenant = \"acme\"\ntrust_domain = \"default\"\n[enrollment]\nremote = true\ntoken_file = \"/t\"\ncoordinator_node_id = \"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\"\ncoordinator_addresses = [\"ticket\"]\n".to_string(),
+            // remote missing tenant/trust domain
+            "[identity]\nkey_path = \"/var/lib/nod/private/node.key\"\n[transport.iroh]\nenabled = true\n[enrollment]\nremote = true\ntoken_file = \"/t\"\ncoordinator_node_id = \"8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394\"\ncoordinator_addresses = [\"ticket\"]\n".to_string(),
+        ] {
+            assert!(NodeConfig::parse(&invalid).is_err(), "accepted: {invalid}");
+        }
+    }
+
+    #[test]
+    fn coordinator_enrollment_config_bounds_roles_and_identity_equality() {
+        let base = r#"
+[identity]
+key_path = "/var/lib/nod/private/node.key"
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+[trust]
+tenant = "acme"
+trust_domain = "default"
+[coordinator]
+enabled = true
+node_id = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+[coordinator.enrollment]
+enabled = true
+"#;
+        let config = NodeConfig::parse(base).unwrap();
+        let coordinator = config.coordinator.as_ref().unwrap();
+        assert!(coordinator.enrollment.enabled);
+        assert_eq!(coordinator.enrollment.pending_ttl_secs, 86_400);
+
+        for invalid in [
+            base.replace("[coordinator]\nenabled = true", "[coordinator]\nenabled = false"),
+            base.replace(
+                "node_id = \"8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c\"\n[coordinator.enrollment]",
+                "node_id = \"ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c\"\n[coordinator.enrollment]",
+            ),
+            base.replace("tenant = \"acme\"\n", ""),
+            base.replace("[coordinator.enrollment]\nenabled = true\n", "[coordinator.enrollment]\nenabled = true\npending_ttl_secs = 3599\n"),
+            base.replace("[coordinator.enrollment]\nenabled = true\n", "[coordinator.enrollment]\nenabled = true\nmax_pending_devices = 0\n"),
+            base.replace("[coordinator.enrollment]\nenabled = true\n", "[coordinator.enrollment]\nenabled = true\nmax_tokens = 65537\n"),
+            base.replace("[coordinator.enrollment]\nenabled = true\n", "[coordinator.enrollment]\nenabled = true\nrate_limit_per_minute = 601\n"),
+        ] {
+            assert!(NodeConfig::parse(&invalid).is_err(), "accepted: {invalid}");
+        }
     }
 
     #[test]

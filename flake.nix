@@ -484,6 +484,67 @@
           build.verification = "content-addressed";
         };
       });
+      moduleCoordinatorEnrollment = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+        };
+        nod.node = {
+          identity = {
+            keyPath = "/var/lib/nod/private/node.key";
+            nodeId = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+          };
+          trust = {
+            tenant = "acme";
+            trustDomain = "default";
+          };
+          coordinator = {
+            enabled = true;
+            nodeId = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+            addresses = [ "https://coord.example.org" ];
+            enrollment = {
+              enabled = true;
+              pendingTtlSecs = 7200;
+              maxPendingDevices = 8;
+              maxTokens = 16;
+              rateLimitPerMinute = 5;
+            };
+          };
+        };
+      });
+      moduleEnrollmentRemoteInvalid = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+        };
+        nod.node.enrollment = {
+          remote = true;
+          displayLabel = "bad\tlabel";
+          retryIntervalSecs = 0;
+          maxBackoffSecs = 4000;
+        };
+      });
+      moduleCoordinatorEnrollmentInvalid = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+        };
+        nod.node = {
+          identity.nodeId = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+          trust.tenant = "acme";
+          coordinator = {
+            enabled = false;
+            nodeId = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+            enrollment = {
+              enabled = true;
+              pendingTtlSecs = 10;
+              maxPendingDevices = 0;
+              maxTokens = 70000;
+              rateLimitPerMinute = 0;
+            };
+          };
+        };
+      });
       moduleNode = mkModuleConfig ({ ... }: {
         nod.daemon = {
           enable = true;
@@ -517,6 +578,10 @@
             coordinatorNodeId = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
             coordinatorAddresses = [ "https://coord.example.org" ];
             trustAnchor = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+            remote = true;
+            displayLabel = "Fixture Device";
+            retryIntervalSecs = 2;
+            maxBackoffSecs = 10;
           };
           trust = {
             tenant = "acme";
@@ -879,6 +944,32 @@
           "exec.rollback"
           "exec.health"
         ];
+        assert moduleNode.config.nod.node.enrollment.remote;
+        assert moduleNode.config.nod.node.enrollment.displayLabel == "Fixture Device";
+        assert moduleNode.config.nod.node.enrollment.retryIntervalSecs == 2;
+        assert moduleNode.config.nod.node.enrollment.maxBackoffSecs == 10;
+        assert moduleDefault.config.nod.node.enrollment.remote == false;
+        assert moduleDefault.config.nod.node.enrollment.displayLabel == null;
+        assert moduleDefault.config.nod.node.enrollment.retryIntervalSecs == 5;
+        assert moduleDefault.config.nod.node.enrollment.maxBackoffSecs == 300;
+        assert moduleCoordinatorEnrollment.config.nod.node.coordinator.enrollment.enabled;
+        assert moduleCoordinatorEnrollment.config.nod.node.coordinator.enrollment.pendingTtlSecs == 7200;
+        assert moduleCoordinatorEnrollment.config.nod.node.coordinator.enrollment.maxPendingDevices == 8;
+        assert moduleCoordinatorEnrollment.config.nod.node.coordinator.enrollment.maxTokens == 16;
+        assert moduleCoordinatorEnrollment.config.nod.node.coordinator.enrollment.rateLimitPerMinute == 5;
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleCoordinatorEnrollment.config.assertions) == 0;
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleNode.config.assertions) == 0;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.enrollment.retryIntervalSecs must be 1..=300") moduleEnrollmentRemoteInvalid.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.enrollment.maxBackoffSecs must be >= retryIntervalSecs and <= 3600") moduleEnrollmentRemoteInvalid.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.enrollment.displayLabel must be 1..=64 printable characters without control characters") moduleEnrollmentRemoteInvalid.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.enrollment.remote = true requires tokenFile, coordinator pin, coordinatorAddresses, node identity, transport.iroh.enabled and trust tenant/trustDomain") moduleEnrollmentRemoteInvalid.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.coordinator.enrollment.enabled requires options.nod.node.coordinator.enabled = true") moduleCoordinatorEnrollmentInvalid.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.coordinator.nodeId must equal options.nod.node.identity.nodeId when coordinator.enrollment.enabled = true") moduleCoordinatorEnrollmentInvalid.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.coordinator.enrollment.pendingTtlSecs must be 3600..=2592000") moduleCoordinatorEnrollmentInvalid.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.coordinator.enrollment.maxPendingDevices must be 1..=10000") moduleCoordinatorEnrollmentInvalid.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.coordinator.enrollment.maxTokens must be 1..=65536") moduleCoordinatorEnrollmentInvalid.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.coordinator.enrollment.rateLimitPerMinute must be 1..=600") moduleCoordinatorEnrollmentInvalid.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.coordinator.enrollment.enabled requires trust.tenant and trust.trustDomain") moduleCoordinatorEnrollmentInvalid.config.assertions;
         assert moduleNode.config.nod.roles == [ "gpu-builder" "cache" ];
         assert moduleNode.config.nod.availability == "intermittent";
         assert moduleDefault.config.nod.availability == "always-on";

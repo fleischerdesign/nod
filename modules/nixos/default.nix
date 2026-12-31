@@ -66,6 +66,17 @@ let
     in
     withBuild;
   nodeIdentityConfigured = node.identity.keyPath != null || node.identity.nodeId != null;
+  coordinatorEnrollmentEnabled = node.coordinator != null && node.coordinator.enrollment.enabled;
+  enrollmentPinConfigured = node.enrollment.coordinatorNodeId != null || node.enrollment.trustAnchor != null;
+  enrollmentRemoteConfigured =
+    node.enrollment.remote
+    && node.enrollment.tokenFile != null
+    && enrollmentPinConfigured
+    && node.enrollment.coordinatorAddresses != [ ]
+    && nodeIdentityConfigured
+    && node.transport.iroh.enabled
+    && node.trust.tenant != null && node.trust.tenant != ""
+    && node.trust.trustDomain != null && node.trust.trustDomain != "";
   storePullCapabilityEnabled = builtins.elem "store.pull" nodeCapabilitiesEnabled;
   builderRoleEnabled = node.build != null || builtins.elem "build.execute" nodeCapabilitiesEnabled;
   capabilityIdType = lib.types.strMatching "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$";
@@ -100,6 +111,10 @@ let
       coordinator_node_id = node.enrollment.coordinatorNodeId;
       coordinator_addresses = node.enrollment.coordinatorAddresses;
       trust_anchor = node.enrollment.trustAnchor;
+      remote = node.enrollment.remote;
+      display_label = node.enrollment.displayLabel;
+      retry_interval_secs = node.enrollment.retryIntervalSecs;
+      max_backoff_secs = node.enrollment.maxBackoffSecs;
     };
     trust = {
       tenant = node.trust.tenant;
@@ -470,6 +485,13 @@ let
       node_id = node.coordinator.nodeId;
       addresses = node.coordinator.addresses;
       trust_anchor = node.coordinator.trustAnchor;
+      enrollment = {
+        enabled = node.coordinator.enrollment.enabled;
+        pending_ttl_secs = node.coordinator.enrollment.pendingTtlSecs;
+        max_pending_devices = node.coordinator.enrollment.maxPendingDevices;
+        max_tokens = node.coordinator.enrollment.maxTokens;
+        rate_limit_per_minute = node.coordinator.enrollment.rateLimitPerMinute;
+      };
     };
   } // lib.optionalAttrs (node.authority != null) {
     authority = {
@@ -1181,12 +1203,43 @@ in
                     Pinned coordinator trust anchor (64 lowercase hex).
                   '';
                 };
+                remote = lib.mkOption {
+                  type = lib.types.bool;
+                  default = false;
+                  description = ''
+                    Enable remote coordinator enrollment instead of the legacy
+                    local token-file path.
+                  '';
+                };
+                displayLabel = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = ''
+                    Optional human display label (1..=64 printable characters;
+                    defaults to the OS hostname).
+                  '';
+                };
+                retryIntervalSecs = lib.mkOption {
+                  type = lib.types.int;
+                  default = 5;
+                  description = ''
+                    Base enrollment retry/poll interval in seconds (1..=300).
+                  '';
+                };
+                maxBackoffSecs = lib.mkOption {
+                  type = lib.types.int;
+                  default = 300;
+                  description = ''
+                    Maximum enrollment retry backoff in seconds
+                    (>= retryIntervalSecs, <= 3600).
+                  '';
+                };
               };
             };
             default = { };
             description = ''
-              Enrollment token file, coordinator node id/addresses and trust
-              anchor.
+              Enrollment token file, coordinator node id/addresses, trust
+              anchor and remote enrollment settings.
             '';
           };
           trust = lib.mkOption {
@@ -3285,6 +3338,54 @@ in
                       Pinned coordinator trust anchor (64 lowercase hex).
                     '';
                   };
+                  enrollment = lib.mkOption {
+                    type = lib.types.submodule {
+                      options = {
+                        enabled = lib.mkOption {
+                          type = lib.types.bool;
+                          default = false;
+                          description = ''
+                            Enable the coordinator enrollment registry and
+                            remote enrollment protocol handler.
+                          '';
+                        };
+                        pendingTtlSecs = lib.mkOption {
+                          type = lib.types.int;
+                          default = 86400;
+                          description = ''
+                            Pending device retention in seconds
+                            (3600..=2592000).
+                          '';
+                        };
+                        maxPendingDevices = lib.mkOption {
+                          type = lib.types.int;
+                          default = 1024;
+                          description = ''
+                            Maximum pending devices (1..=10000).
+                          '';
+                        };
+                        maxTokens = lib.mkOption {
+                          type = lib.types.int;
+                          default = 4096;
+                          description = ''
+                            Maximum retained token records (1..=65536).
+                          '';
+                        };
+                        rateLimitPerMinute = lib.mkOption {
+                          type = lib.types.int;
+                          default = 10;
+                          description = ''
+                            Per-node-id enrollment requests per minute
+                            (1..=600).
+                          '';
+                        };
+                      };
+                    };
+                    default = { };
+                    description = ''
+                      Coordinator enrollment registry settings.
+                    '';
+                  };
                 };
               }
             );
@@ -3582,6 +3683,65 @@ in
       {
         assertion = node.gitops == null || node.gitops.build.distributed != "required" || node.build != null;
         message = "options.nod.node.gitops.build.distributed = required requires a configured build adapter";
+      }
+      {
+        assertion = node.enrollment.retryIntervalSecs >= 1 && node.enrollment.retryIntervalSecs <= 300;
+        message = "options.nod.node.enrollment.retryIntervalSecs must be 1..=300";
+      }
+      {
+        assertion = node.enrollment.maxBackoffSecs >= node.enrollment.retryIntervalSecs && node.enrollment.maxBackoffSecs <= 3600;
+        message = "options.nod.node.enrollment.maxBackoffSecs must be >= retryIntervalSecs and <= 3600";
+      }
+      {
+        assertion = node.enrollment.coordinatorNodeId == null || node.enrollment.trustAnchor == null || node.enrollment.coordinatorNodeId == node.enrollment.trustAnchor;
+        message = "options.nod.node.enrollment.coordinatorNodeId and enrollment.trustAnchor must match when both are set";
+      }
+      {
+        assertion = node.enrollment.displayLabel == null
+          || (builtins.stringLength node.enrollment.displayLabel >= 1
+              && builtins.stringLength node.enrollment.displayLabel <= 64
+              && builtins.match ".*[[:cntrl:]].*" node.enrollment.displayLabel == null);
+        message = "options.nod.node.enrollment.displayLabel must be 1..=64 printable characters without control characters";
+      }
+      {
+        assertion = !node.enrollment.remote || enrollmentRemoteConfigured;
+        message = "options.nod.node.enrollment.remote = true requires tokenFile, coordinator pin, coordinatorAddresses, node identity, transport.iroh.enabled and trust tenant/trustDomain";
+      }
+      {
+        assertion = !coordinatorEnrollmentEnabled || node.coordinator.enabled;
+        message = "options.nod.node.coordinator.enrollment.enabled requires options.nod.node.coordinator.enabled = true";
+      }
+      {
+        assertion = node.coordinator == null || !node.coordinator.enrollment.enabled || node.coordinator.nodeId != null;
+        message = "options.nod.node.coordinator.enrollment.enabled requires options.nod.node.coordinator.nodeId";
+      }
+      {
+        assertion = !coordinatorEnrollmentEnabled || node.identity.nodeId == null || node.coordinator.nodeId == node.identity.nodeId;
+        message = "options.nod.node.coordinator.nodeId must equal options.nod.node.identity.nodeId when coordinator.enrollment.enabled = true";
+      }
+      {
+        assertion = !coordinatorEnrollmentEnabled || (node.trust.tenant != null && node.trust.tenant != "" && node.trust.trustDomain != null && node.trust.trustDomain != "");
+        message = "options.nod.node.coordinator.enrollment.enabled requires trust.tenant and trust.trustDomain";
+      }
+      {
+        assertion = node.coordinator == null
+          || (node.coordinator.enrollment.pendingTtlSecs >= 3600 && node.coordinator.enrollment.pendingTtlSecs <= 2592000);
+        message = "options.nod.node.coordinator.enrollment.pendingTtlSecs must be 3600..=2592000";
+      }
+      {
+        assertion = node.coordinator == null
+          || (node.coordinator.enrollment.maxPendingDevices >= 1 && node.coordinator.enrollment.maxPendingDevices <= 10000);
+        message = "options.nod.node.coordinator.enrollment.maxPendingDevices must be 1..=10000";
+      }
+      {
+        assertion = node.coordinator == null
+          || (node.coordinator.enrollment.maxTokens >= 1 && node.coordinator.enrollment.maxTokens <= 65536);
+        message = "options.nod.node.coordinator.enrollment.maxTokens must be 1..=65536";
+      }
+      {
+        assertion = node.coordinator == null
+          || (node.coordinator.enrollment.rateLimitPerMinute >= 1 && node.coordinator.enrollment.rateLimitPerMinute <= 600);
+        message = "options.nod.node.coordinator.enrollment.rateLimitPerMinute must be 1..=600";
       }
     ];
 

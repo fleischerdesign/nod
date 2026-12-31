@@ -685,6 +685,28 @@ impl From<NodError> for ApiError {
                 };
                 Self::new(kind, code, detail, retryable)
             }
+            NodError::Enrollment(error) => {
+                let kind = match error.api_kind() {
+                    nod_domain::enrollment::EnrollmentApiKind::InvalidInput => {
+                        ErrorKind::InvalidInput
+                    }
+                    nod_domain::enrollment::EnrollmentApiKind::Auth => ErrorKind::Auth,
+                    nod_domain::enrollment::EnrollmentApiKind::Unavailable => {
+                        ErrorKind::Unavailable
+                    }
+                    nod_domain::enrollment::EnrollmentApiKind::RateLimited => {
+                        ErrorKind::RateLimited
+                    }
+                    nod_domain::enrollment::EnrollmentApiKind::Busy => ErrorKind::Busy,
+                    nod_domain::enrollment::EnrollmentApiKind::Refused => ErrorKind::Refused,
+                    nod_domain::enrollment::EnrollmentApiKind::Conflict => ErrorKind::Conflict,
+                    nod_domain::enrollment::EnrollmentApiKind::Internal => ErrorKind::Internal,
+                    nod_domain::enrollment::EnrollmentApiKind::Config => ErrorKind::Config,
+                    nod_domain::enrollment::EnrollmentApiKind::Capability => ErrorKind::Capability,
+                    nod_domain::enrollment::EnrollmentApiKind::NotFound => ErrorKind::NotFound,
+                };
+                Self::new(kind, error.code(), error.to_string(), error.retryable())
+            }
             NodError::ConfigLayer { code, detail } => {
                 let (kind, retryable) = match code.as_str() {
                     "config.feature_disabled"
