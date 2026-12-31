@@ -572,14 +572,19 @@ one product from individuals to enterprises, the first end-to-end demo, its gaps
 against 7.1.1 and the split between this repository and the hosted service:
 
 - [Remote enrollment](../spec/remote-enrollment.spec.md)
-  ([ADR-092](../adr/092-remote-device-enrollment.md), proposed)
+  ([ADR-092](../adr/092-remote-device-enrollment.md), **accepted 2026-12-31,
+  normative spec complete; implementation not started**)
 - [Customer-held deployment authority](../spec/customer-held-deployment-authority.spec.md)
-  ([ADR-091](../adr/091-customer-held-deployment-authorization.md), proposed)
+  ([ADR-091](../adr/091-customer-held-deployment-authorization.md), **accepted
+  2026-12-31, normative spec complete; implementation not started**)
 - [Device images and profiles](../spec/device-images-and-profiles.spec.md)
+  (proposed; format fix M1.1 done, self-installing image M2.1 next)
 - [Nix configuration layer](../spec/nix-configuration-layer.spec.md)
-  ([ADR-095](../adr/095-intent-compiled-configuration-overlays.md), proposed
-  revision 2 — CFG-0: typed intent data + vendored loader/anchor, paired
-  evaluation proof, hand-written Nix first-class; in-place writing model from
+  ([ADR-095](../adr/095-intent-compiled-configuration-overlays.md), **accepted
+  revision 2 with CFG-1 conditions 2026-12-31; CFG-1 spike complete, CFG-2
+  implementation contract complete, implementation pending** — typed intent
+  data + vendored loader/anchor, paired evaluation proof, hand-written Nix
+  first-class; in-place writing model from
   [ADR-094](../adr/094-intent-based-configuration-layer.md) superseded,
   check/evidence direction retained)
 

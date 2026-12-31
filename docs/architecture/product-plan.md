@@ -170,25 +170,32 @@ augmentation direction the flow does not need.
 | Health and rollback | systemd unit checks and automatic rollback, triggered by the coordinator | Container-level health mapped to those checks; rollback on the device when the coordinator is unreachable; messages readable without Nix knowledge |
 | Overview | TUI dashboard, status, events, metrics, signed audit | Web UI and an API behind it |
 
-## Proposed direction specifications (document index)
+## Direction specifications (document index)
 
-All are **Proposed — planning only; no implementation claimed** (2026-12-30):
+Status is tracked per item (2026-12-31); acceptance of an ADR/spec does not
+claim implementation:
 
 1. [Remote enrollment](../spec/remote-enrollment.spec.md) — a device registers
-   itself with its coordinator.
+   itself with its coordinator. **ADR-092 Accepted 2026-12-31, normative spec
+   complete (M1.3); implementation not started.**
 2. [Customer-held deployment authority](../spec/customer-held-deployment-authority.spec.md)
    — a hosted service cannot deploy what the customer has not signed. This does
    not hold in 7.1.1 and is a precondition for hosting customer fleets.
+   **ADR-091 Accepted 2026-12-31, normative spec complete (M1.2);
+   implementation not started.**
 3. [Device images and profiles](../spec/device-images-and-profiles.spec.md) —
-   self-installing images and container-based device systems.
+   self-installing images and container-based device systems. **Proposed —
+   planning only; format fix M1.1 done; self-installing image M2.1 next.**
 4. [Nix configuration layer](../spec/nix-configuration-layer.spec.md) — change
-   any typed part of a Nix configuration without writing code.
+   any typed part of a Nix configuration without writing code. **ADR-095
+   revision 2 Accepted with CFG-1 conditions; CFG-1 spike complete; CFG-2
+   implementation contract complete, implementation pending.**
 
-Design decisions for the first two are drafted in
+Design decisions for the first two are accepted in
 [ADR-091](../adr/091-customer-held-deployment-authorization.md) and
-[ADR-092](../adr/092-remote-device-enrollment.md), both **Proposed**. ADR-091
-implies that customers sign releases with software they run themselves, so the
-hosted product cannot be browser-only.
+[ADR-092](../adr/092-remote-device-enrollment.md). ADR-091 implies that
+customers sign releases with software they run themselves, so the hosted
+product cannot be browser-only.
 
 The web UI and other hosted parts are specified in the service repository.
 

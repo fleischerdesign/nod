@@ -1,9 +1,10 @@
 # ADR-091: Customer-Held Deployment Authorization
 
-- **Status:** Proposed — not implemented; requires maintainer acceptance
-- **Date:** 2026-12-30
+- **Status:** Accepted — implementation not started
+- **Date:** 2026-12-31 (proposed 2026-12-30)
+- **Accepted:** 2026-12-31 by maintainer direction; implementation not started
 - **Deciders:** maintainers
-- **Would refine:** ADR-068 (remote trust and authority), ADR-079 (signed pull permits)
+- **Refines:** ADR-068 (remote trust and authority), ADR-079 (signed pull permits)
 - **Related:** ADR-064 (identity), ADR-069 (self-hosted boundary), ADR-078 (rollout authority), ADR-084 (store-path distribution), [ADR-092](092-remote-device-enrollment.md), [customer-held-deployment-authority.spec.md](../spec/customer-held-deployment-authority.spec.md)
 
 ## Context
@@ -32,25 +33,38 @@ Keep the coordinator-signed permit unchanged in purpose: it schedules *when* a
 target acts. Add a customer-signed release authorization that decides *what* may
 run. A target in this mode needs both.
 
-`ReleaseAuthorization` (illustrative fields):
+`ReleaseAuthorization` (normative fields, canonical JSON and error codes are in
+the [specification](../spec/customer-held-deployment-authority.spec.md)):
 
 | Field | Purpose |
 |---|---|
+| `schema_version` | document version (`1`) |
 | `authorization_id`, `nonce` | identity of the document |
 | `release` | customer-controlled counter, strictly increasing per release |
 | `revision` | source revision, informational |
-| `entries[]` | `target_host`, `closure`, `closure_digest`; bounded |
-| `actions` | permitted subset of `switch`, `test`, `boot` |
+| `entries[]` | unique `target_host`, `closure`, `closure_digest`; bounded |
+| `actions` | permitted non-empty subset of `switch`, `test`, `boot` |
 | `tenant`, `trust_domain` | existing bindings |
-| `issued_at`, `expires_at` | validity in days, not seconds |
-| `signer`, `signature` | customer authorization key over canonical JSON |
+| `issued_at`, `expires_at` | validity timestamp pair; signer selects days |
+| `signatures[]` | signer/algorithm/signature entries over domain-separated canonical JSON |
 
 One document covers a whole release, so a customer signs once per release rather
-than once per device.
+than once per device. The canonical format carries explicit algorithm ids and a
+list of signer entries. Version 1 accepts Ed25519 only and exactly one
+authorized signature entry; unknown algorithms, unknown fields and additional
+version-1 signature entries fail closed. P-256/phone hardware keys and
+multi-signature or threshold policies are additive later without changing the
+version-1 wire shape.
 
-The authorization travels with the permit under a new optional protocol feature.
-Permits reject unknown fields today, so this is a wire change and old peers must
-be refused before side effects.
+The authorization travels with the permit under a new optional protocol feature
+(proposed `release-authorization-v1`). Permits reject unknown fields today, so
+this is a wire change and old peers must be refused before side effects.
+
+Validity is expressed to the customer in days: default 30 days, selected by the
+signing application and bounded by local policy (`max_validity_days`, default
+30). It must cover the expected offline window. Expiry is enforced at acceptance
+and again before activation; a policy may cap it lower, and a signer may always
+choose a shorter validity.
 
 ### 2. Target verification
 
@@ -58,26 +72,37 @@ With authorization required, a target accepts a permit only if all existing
 ADR-079 checks pass and additionally:
 
 1. an authorization is present, unexpired and correctly signed;
-2. its signer is in the locally configured authorization key set;
+2. its algorithm is accepted version 1 (`ed25519`) and it has exactly one
+   signature entry whose signer is in the locally configured authorization key
+   set;
 3. tenant and trust domain match;
 4. an entry matches the local host, closure and digest, and permits the action;
 5. `release` is not lower than the highest release this target has accepted.
 
-Equal release numbers are allowed so retries and late catch-up work. A deliberate
-downgrade is a new release number that points to an older closure. The highest
-accepted release is persisted before activation.
+Equal release numbers are allowed for retries and late catch-up only when they
+name the same target binding (host, closure, digest, actions); a different
+release at the same number is a conflict. A deliberate downgrade is a new
+release number that points to an older closure. The highest accepted release is
+persisted before activation.
 
 The worker repeats these checks before activation, as it already does for the
 permit.
 
 ### 3. Rollback becomes a local decision
 
-When activation in this mode ends in a failing health verdict, the target itself
-returns to the closure that ran before the activation. No permit or signature is
-needed, because that closure was already installed or authorized.
+In customer-held mode, when activation ends in a failing health verdict
+(`Degraded`) the target itself returns to the closure that ran before the
+activation. Local rollback is enabled by default, requires no new signature or
+coordinator, and works offline. It is a local target decision; remote rollback
+permits are refused in this mode so a compromised coordinator cannot force
+devices back to an older, vulnerable version.
 
-Remote rollback permits are refused in this mode. Otherwise a compromised
-coordinator could force devices back to an older, vulnerable version.
+Other (non-customer-held) modes keep the existing coordinator-signed rollback
+behaviour unchanged in this milestone; changing their default is deferred.
+
+Losing contact with the coordinator after activation is not an unhealthy verdict
+by default. Offline devices keep running, and optional local service/health
+checks remain separate from coordinator reachability.
 
 ### 4. Close every other remote path
 
@@ -95,36 +120,58 @@ coordinator could force devices back to an older, vulnerable version.
 
 The list is closed and enforced before policy evaluation. Policy can narrow it
 but not widen it. Capabilities invoked locally by the pull worker are unaffected.
+All other existing and future message paths are refused fail-closed, and the
+pinned coordinator is accepted only as a restricted delivery/scheduling peer,
+not as a trust anchor. The normative enumeration and tests are in the
+specification.
 
 ### 5. Configuration
 
-- Authorization is an explicit, off-by-default setting next to `[authority]`
-  with a non-empty key set. Existing setups keep their behaviour.
-- Authorization keys are separate from node identity keys.
-- Validation fails if the coordinator's node id is an authorization key or a
-  trust anchor on that device.
+- Customer-held mode is an explicit, off-by-default value of the existing
+  `[authority]` configuration: `authority.kind = "customer_held"` (proposed new
+  `AuthorityKind` variant; existing `platform`, `coordinator` and `local_gitops`
+  behave as before). It requires at least two distinct authorization keys
+  (primary plus offline backup at setup; bounded in the specification) and a
+  coordinator node id used as scheduler/delivery peer.
+- Authorization keys are separate from node identity keys and from trust
+  anchors. Validation fails if the coordinator's node id is an authorization key
+  or a trust anchor on that device, and rejects overlap between authorization
+  keys and configured node identities/anchors.
 - Today a peer is accepted only if it is a trust anchor or a registered node.
-  This mode needs a way to accept the pinned coordinator as a delivery peer
-  without making it a trust anchor.
+  This mode accepts the pinned coordinator as a delivery peer without making it
+  a trust anchor, with its paths limited by section 4.
 - Validation fails if the device also runs a local GitOps coordinator or
-  integration reconciliation, since those act on a repository outside this check.
+  integration reconciliation, enables build/builder or other remote paths
+  outside the closed list, or has an invalid/overlapping key set.
 - The key set is part of the deployed system. Changing it, or turning the mode
   off, requires a release authorized by a current key, or local root access.
+- Strict configuration and matching NixOS module options are specified in the
+  specification; unknown fields fail validation.
 
 ### 6. Keys and signing
 
 - Signing happens in software the customer runs, not in a page served by the
-  hosted service. Such a page could change what is signed.
-- At least two keys are recommended, one of them kept offline. If all keys are
-  lost, devices must be re-provisioned physically. The service has no recovery
-  path, because that would be a backdoor.
-- The signer must obtain digests from a builder the customer trusts. Signing a
-  digest that only the hosted service built and reported gives no protection.
-- What the signer sees must come from a statement signed by that builder, not
-  from the hosted service.
+  hosted service. Such a page could change what is signed. The first signing
+  surface is a local CLI/reference signer plus a small desktop-oriented local
+  signing application; a phone wallet is deferred.
+- Two customer keys are created at setup: a primary key and an offline backup
+  key. Backup storage and guidance are documented. Rotation and recovery use a
+  normal authorization signed by a current primary or backup key; there is no
+  automatic hosted signing. If all keys are lost, devices must be re-provisioned
+  physically. The service has no recovery path, because that would be a
+  backdoor.
+- The signer must obtain digests from a builder the customer trusts. That
+  builder signs a release statement containing the summary, targets and
+  digests. The signing application verifies that statement, displays only its
+  content, and signs exactly those digests. The hosted service cannot substitute
+  the statement. Who operates the trusted builder for customers without their
+  own builder remains open in DEC-3.
 - The first installation is the root of trust. The customer's own tool must
   verify the image or insert the authorization keys locally, because a
   manipulated image could contain foreign keys.
+- A managed mode in which the service holds deployment authority may be offered
+  later only as an explicit opt-in with permanent UI disclosure; it is not part
+  of the customer-held default in this milestone.
 
 ## Consequences
 
@@ -134,11 +181,18 @@ but not widen it. Capabilities invoked locally by the pull worker are unaffected
   when an authorized release runs. Alerting must not depend on it alone.
 - Offline devices can catch up as long as the authorization is still valid.
   Validity must exceed the expected offline time.
-- Rollback on a failing health check no longer needs a reachable coordinator.
+- Rollback on a failing health check no longer needs a reachable coordinator in
+  customer-held mode.
 - A purely browser-based product is not possible with this guarantee. Users
-  without a CLI need a small local signing application.
+  without a CLI need the small local signing application.
 - A release document reveals the names of all targets it lists to each of them.
 - Emergency remote commands through the hosted service are not available.
+- Existing self-hosted and other non-customer-held deployments are unchanged by
+  default; customer-held mode requires explicit configuration and key
+  provisioning.
+- Implementation has not started. The normative contracts, schemas, state
+  versions, error codes, operations, migration notes and proof plan live in the
+  [specification](../spec/customer-held-deployment-authority.spec.md).
 
 ## Rejected alternatives
 
@@ -152,27 +206,43 @@ but not widen it. Capabilities invoked locally by the pull worker are unaffected
   authorized closure from a malicious one.
 - **Verify signed Git commits on the device.** The device would need to evaluate
   the flake, which conflicts with small and offline targets.
-- **Threshold signatures.** Useful later, unnecessary for the first slice.
+- **Threshold signatures for the first slice.** The wire format carries a list
+  and explicit algorithms so threshold verification can be added later without
+  breaking it; version 1 still requires exactly one signature entry.
+- **Hosted signing or hosted key recovery.** Both let the service authorize or
+  recover deployment authority, defeating the guarantee.
 
 ## Proof required before acceptance as implemented
 
-- Negative tests for every row in section 4, including unknown messages.
-- Tests for replay, downgrade, expiry, wrong target, wrong digest and crash
-  between accepting and activating a release.
+- Normative negative tests for every row in section 4, including unknown
+  messages and capabilities.
+- Tests for replay, downgrade, equal-release conflict, expiry, wrong target,
+  wrong digest, wrong action/binding, unknown fields/algorithms, unauthorized
+  signer, crash between accepting and activating a release, and state
+  corruption/backup handling.
+- Signing workflow tests: builder statement tamper/unknown builder, hosted
+  service substitution refused, private keys never exposed, backup-key rotation
+  and recovery, lost-key re-provisioning guidance.
 - An adversarial VM test in which the coordinator key is fully compromised.
-- A VM test in which a failing release rolls back while the coordinator is
-  unreachable.
+- A VM test in which a failing release rolls back locally while the coordinator
+  is unreachable.
 
 ## Open questions
 
-1. Should local rollback become the default for all pull targets? This ADR
-   limits it to the new mode to avoid changing existing behaviour.
-2. Should losing contact with the coordinator after activation count as
-   unhealthy? Local unit checks do not notice a release that breaks networking.
-3. What default validity suits devices that are offline for weeks?
-4. Which signature algorithms are allowed? nod uses Ed25519, while the secure
-   hardware of common phones may support only other algorithms such as P-256.
-   This must be checked before the format is fixed, because it decides whether a
-   phone key can be hardware-bound.
-5. Can an enterprise require several signatures without a later format break? The
-   first version could carry a list of signatures and accept exactly one.
+The original protocol questions are resolved by the decisions above:
+local rollback defaults on in customer-held mode; coordinator contact loss is
+not unhealthy by default; validity defaults to 30 days with policy caps; v1 is
+Ed25519-only with explicit algorithm ids; and multiple signatures fit the wire
+format while v1 accepts exactly one. These are detailed in the specification.
+
+Remaining open items:
+
+1. **DEC-3:** who operates the trusted builder for customers without their own
+   builder. The trusted-builder statement contract is fixed; its operator
+   location and operated-builder isolation/quotas remain open.
+2. Future multi-signature/threshold policy, P-256/phone hardware keys, HSM/key
+   services and a phone signing application (additive after validation).
+3. Managed mode (service holds deployment authority): later explicit opt-in with
+   permanent UI disclosure; not implemented or specified here.
+4. Revisiting local rollback as a default for non-customer-held pull targets
+   after the first customer-held implementation.

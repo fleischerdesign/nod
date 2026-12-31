@@ -22,9 +22,11 @@
 > port ranges with in-band ticket addressing (ADR-093, released in 7.2.0),
 > graceful closure of the lazy one-shot CLI Iroh endpoint, the 7.2.1
 > connection-cache/direct-only relay-safe auxiliary endpoint fix, and the
-> proposed configuration layer (ADR-094 superseded writing model; ADR-095
-> revision 2: typed intent data + vendored loader/anchor, paired evaluation
-> proof, hand-written Nix first-class; planning only — the living
+> configuration layer (ADR-094 superseded writing model; ADR-095 revision 2
+> accepted with CFG-1 conditions 2026-12-31: typed intent data + vendored
+> loader/anchor, paired evaluation proof, hand-written Nix first-class; CFG-1
+> spike complete, CFG-2 read-only `check`/`explain` contract complete,
+> implementation pending — the living
 > [implementation roadmap](implementation-roadmap.md) tracks open work).
 
 ## Purpose
@@ -395,4 +397,4 @@ infrastructure. No vendor or SaaS product logic lives in `domain/` or
 - [Cache comparison and limits](cache-positioning.md)
 - [Verification matrix](../verification-matrix.md)
 - [Store-path benchmark](../performance/store-path-benchmark.md), [Iroh performance baseline](../performance/iroh-baseline.md), [cache benchmark baseline](../performance/cache-benchmark.md) and [distributed build D0 spike](../performance/distributed-build-d0-spike.md)/[D4 benchmark](../performance/distributed-build-benchmark.md)
-- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084, restart-safe activation/stale rollout recovery ADR-085, failed `store.pull` journal retry ADR-086, bounded shutdown/persistent activation/resumed rollout ADR-087, integrations/provider protocol v2 ADR-088, integration rollout workers/revision-convergent rollback ADR-089, availability-aware verification/late host convergence ADR-090, customer-held deployment authorization ADR-091, remote device enrollment ADR-092, standalone serving endpoint port range/in-band ticket addressing ADR-093 and proposed configuration-layer ADRs 094–095) and [specifications](../spec/)
+- [ADRs](../adr/) (including cache ADRs 072–074, GitOps 2.0 ADRs 075–079, distributed build ADRs 080–083, store-path distribution ADR-084, restart-safe activation/stale rollout recovery ADR-085, failed `store.pull` journal retry ADR-086, bounded shutdown/persistent activation/resumed rollout ADR-087, integrations/provider protocol v2 ADR-088, integration rollout workers/revision-convergent rollback ADR-089, availability-aware verification/late host convergence ADR-090, customer-held deployment authorization ADR-091, remote device enrollment ADR-092, standalone serving endpoint port range/in-band ticket addressing ADR-093, customer-held deployment authority ADR-091 and remote enrollment ADR-092 accepted 2026-12-31, configuration-layer ADR-094 writing model superseded by accepted ADR-095 revision 2 with CFG-1 conditions) and [specifications](../spec/)

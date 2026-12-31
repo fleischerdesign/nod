@@ -1,10 +1,11 @@
-# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete)
+# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 contract drafted)
 
 > **Status:** Accepted — ADR-095 revision 2 accepted with conditions
 > (2026-12-31); CFG-1 spike complete with outcome **GO with conditions**
-> (§11.3/§11.4). **No implementation has started yet:** CFG-2 (read-only
-> `check`/`explain`) requires the implementation contract and its slice tests
-> next; no production code exists for this layer.
+> (§11.3/§11.4). **CFG-2 implementation contract drafted (§17); implementation
+> pending:** no production code, catalog operation, schema snapshot or
+> configuration key from §17 exists yet; the slice lands off by default after
+> the contract is accepted.
 > **Date:** 2026-12-31
 > **Revision:** CFG-0 deep-design revision 2 + CFG-1 spike results. This
 > document and [ADR-095](../adr/095-intent-compiled-configuration-overlays.md)
@@ -2217,3 +2218,1013 @@ IDs are stable for the roadmap and later specs.
   approvals bound to digest; service UI never grants undelegated authority.
 - **Limits:** Policy rule authoring needs validation/preview; organizational
   process remains outside core.
+
+## 17. CFG-2 implementation contract — read-only check and explain
+
+> **Status:** contract only (2026-12-31). Nothing in this section is
+> implemented: no catalog operation, DTO, schema snapshot, CLI command,
+> configuration key or proof code exists yet. Every new type, port, file,
+> command, flag, key and code named in §17 is **proposed** (some are
+> individually marked "proposed" for emphasis); existing files and types are
+> cited as reuse anchors, not as changed code. Normative present tense
+> describes requirements, not current implementation. This section is
+> normative for the bounded CFG-2 slice (spec §12 phase 1) and is additive to
+> §1–§16.
+
+### 17.1 Scope, guarantees and non-goals
+
+The CFG-2 slice specifies two adjacent, read-only operations:
+
+- **`config_check`** (proposed operation id) — compare the repository at a
+  base revision with the candidate working tree, evaluate both sides per
+  system, and report typed changes, states, definitions and proof results.
+  It works for any source change (hand-written Nix, an agent patch, an input
+  update, intent data or anchor/loader edits) and **does not require an
+  intent file, loader or anchor**. The only supported surface in this slice
+  is NixOS flakes (17.5).
+- **`config_explain`** (proposed operation id) — explain one exact option (or
+  value path below a freeform/`attrsOf` leaf) on discovered systems: effective
+  value, definition waterfall with origins/priorities/owners when available,
+  reach across discovered systems, derived states and optional base-paired
+  comparison, and opt-in redacted raw Nix detail. It works with no base and no
+  intent file.
+
+Guarantees (normative):
+
+1. **No writes and no effect authority.** CFG-2 never writes or deletes files
+   in the repository, never updates `flake.lock`, never stages/commits/merges
+   or moves Git refs/index/worktree, never edits intents/loader/anchor, never
+   creates a proposal/plan/approval/evidence/audit record, never writes nod
+   state or a persistent cache, never builds/realises a derivation, never
+   activates or rolls out a host, and never opens a daemon/socket/listener.
+   Evaluation is read-only over the repository, Git object database, Nix store
+   and caches; Nix may itself add evaluated source paths to its store or
+   evaluation cache, but nod adds no side effect of its own. No daemon is
+   required for local CLI use.
+2. **Structure independence.** No repository layout, framework, option, package
+   or service names live in `domain/` or `application/`; all Nix syntax and
+   snippet construction lives in `infrastructure/` (17.2). A repository with
+   no nod-specific artifacts is a first-class input.
+3. **Paired evidence, honest results.** Base and candidate observations are
+   paired per §7.5/§7.7. Every proof level returns one of `proven`, `failed`,
+   `unprovable(reason)` or `not_evaluated(reason)` (17.4). A missing anchor,
+   missing base view, unavailable origin, impure/IFD-dependent evaluation,
+   unserializable value or failed evaluation yields an honest
+   `not_evaluated`/`unprovable`, never a fabricated `proven`. There is no
+   fallback that silently evaluates the wrong source tree.
+4. **No secret values.** Values and raw Nix output are redacted before leaving
+   infrastructure (17.3); secret values never appear in JSON, human output,
+   errors, raw detail, logs or any cache. A required value that cannot be
+   safely redacted is omitted/refused, never printed.
+5. **Explicit scope and coverage.** Only discovered systems on the supported
+   surface are in scope; every discovered system is reported (including
+   systems that fail evaluation). Hidden systems and unsupported surfaces are
+   named as coverage limits, never silently dropped (§5.2 completeness
+   contract: a surface that is not implemented is marked unsupported rather
+   than pretended).
+6. **Off by default.** The whole surface is gated behind an off-by-default
+   configuration flag (17.8). With the flag off, no catalog descriptor, MCP
+   tool or CLI operation result appears.
+
+Non-goals for CFG-2 (deferred explicitly in 17.11): intent schema/loader/
+anchor authoring and writes, `config_propose`/commit/apply, `add`/`set`/
+`override`/`retract`/`adopt`/`detach`, closure I3 and level 4 full-system
+proof, closure diff attribution, `resolve_closures`, background jobs, forms,
+policy v2 path/surface rules, UI/API service route, tenant isolation,
+non-NixOS surfaces (Home Manager, nix-darwin, non-flake project expressions,
+devshells/outputs), hidden-system project expressions, and `nod check`
+replacement.
+
+### 17.2 Domain types, ports and boundaries
+
+Proposed layout (new files; no existing trait is renamed or removed):
+
+- `crates/nod-domain/src/config_layer.rs` — pure types, state derivation and
+  report value objects, exported from `crates/nod-domain/src/lib.rs`.
+- `crates/nod-domain/src/ports/config_layer.rs` — proposed ports
+  `SurfaceAdapterPort`, `EvaluationPort`, `EvalCachePort` and `SourceFetchPort`
+  subset (17.2.2), exported from `crates/nod-domain/src/ports/mod.rs`.
+- `crates/nod-application/src/config_layer.rs` — orchestration use cases
+  (`check`/`explain`) and feature-set filtering; `crates/nod-application/src/
+  use_cases/check_config.rs` and `explain_config.rs` (proposed) may hold the
+  use cases; `crates/nod-application/src/operations/config.rs` (proposed)
+  holds DTOs and handlers and is registered in `operations/mod.rs`.
+- `crates/nod-infrastructure/src/config_layer/` (proposed) — Nix CLI
+  `EvaluationPort` implementation, NixOS `SurfaceAdapterPort`, typed query
+  snippets, source-snapshot adapter, redaction and process/timeout bounds.
+  No Nix expression string is constructed outside `infrastructure/`.
+- `src/commands/config_check.rs` and `config_explain.rs` (proposed) — thin CLI
+  presentation; `src/config/options.rs`, `src/commands/cli_policy.rs`,
+  `src/main.rs` and `crates/nod-engine/src/wiring.rs` gain wiring (17.6/17.7).
+- `crates/nod-infrastructure/src/config/toml_config.rs` — adds the feature
+  gate (17.8). `modules/nixos/default.nix` needs no change in CFG-2.
+
+#### 17.2.1 Domain types (proposed names; pure data, no I/O)
+
+- **`OptionPath(Vec<String>)`** — non-empty declared option path in segments;
+  segment validation rejects empty/whitespace-only segments. Dotted CLI
+  strings are parsed in presentation, never in domain. **`ValuePath { option:
+  OptionPath, below: Vec<String> }`** — non-empty subpath below a declared
+  freeform/`attrsOf` leaf; proof claims about types do not extend to
+  `ValuePath`.
+- **`OptionDescriptor`** — subset of §6.1 needed by CFG-2:
+  `type_name: String` (open adapter-provided token, e.g. scalar/list/attrset/
+  submodule/freeform; never interpreted by core), `structured: bool`,
+  `read_only: bool`, `merge_strategy: String` (open), `destructive: bool`,
+  `privileged: bool`, `value_paths_allowed: bool`, `description: Option<String>`
+  (untrusted text; presentation escapes it; never used as an instruction).
+- **`ValueRepr`** — `Json(serde_json::Value)` or a non-value reason
+  `Unserializable`, `Function`, `DerivationWithoutName`, `Unavailable` or
+  `Redacted { reason: Option<String> }`. Redaction happens before this type
+  is constructed by the adapter.
+- **`DefinitionOwner`** — `Nod`, `Hand`, `Unknown`, classified by the adapter/
+  application from the configured intents directory (17.8), never by a
+  hardcoded path in domain. **`Definition`** — `file: Option<String>`,
+  `module: Option<String>`, `priority: Option<i64>` (Nix priority, lower wins),
+  `strength: Strength` (`Force` < 100, `Normal` = 100, `Default` > 100,
+  `Unknown` when absent), `owner: DefinitionOwner`, `effective: bool`, `value:
+  Option<ValueRepr>`.
+- **`OriginStatus`** — `available: bool`, `reason: Option<String>`,
+  `per_instance: bool`; distinguishes "no definitions" from "origin metadata
+  unavailable".
+- **`ObservedValue`** — `defined: bool`, `value: ValueRepr`, `definitions:
+  Vec<Definition>`, `effective_priority: Option<i64>`, `origin_status:
+  OriginStatus`.
+- **`DerivedState`** — tagged enum: `EffectiveSole`, `EffectiveMerged`,
+  `EffectiveDefault` (proposed refinement for an option with no effective
+  definition: default/absent value; covers explain and removal observations),
+  `AlreadySet`, `OverrulesHand { files: Vec<String>, shadowed_hand: bool }`,
+  `Shadowed { files: Vec<String>, priority: Option<i64> }`, `Conflicting {
+  files: Vec<String> }`, `Invalid { type_name: String }`, `Unprovable {
+  reason: ProofReason }`. `files` lists repository-relative or normalized
+  origin paths; empty only when origin metadata is unavailable (reported via
+  `OriginStatus`, never invented).
+- **`ProofLevels` / `ProofResult`** — per §6.3 and 17.7: `Proven`, `Failed {
+  failures: Vec<ProofFailure> }`, `Unprovable { reason: ProofReason }`,
+  `NotEvaluated { reason: ProofReason }`. `ProofReason { code: String, detail:
+  Option<String> }`; `ProofFailure { code: String, detail: String, system:
+  Option<String>, path: Option<ConfigPath> }`. Reason/failure codes are the
+  stable slugs in 17.9, not Nix text.
+- **`ConfigPath`** — `Option(OptionPath)` or `Value(ValuePath)`; serialized as
+  `{kind, option, below}` (17.7).
+- **`SystemRef`** — `surface_id: String` (open id; `"nixos"` in CFG-2),
+  `name: String`, `closure_attr: String`. Mounts are omitted until a mounted
+  surface adapter exists (CFG-4 HM work); adding `mounts` later is additive.
+- **`SourceState`** — wraps existing `nod_domain::gitops::SourceSnapshot`
+  (`crates/nod-domain/src/gitops.rs:17`) with `dirty: bool`, `untracked_count:
+  u32`, `untracked_included: bool` (always `false` in CFG-2) and optional
+  `tree: Option<String>` (Git tree hash for a clean source). `SourceSnapshot`
+  is reused unchanged.
+- **`EvalEnvironment`** — `schema_version: u32` (1), `flavour: String`
+  (open, e.g. `lix`/`cppnix`), `version: String`, `system: String`, `features:
+  Vec<String>` (sorted, unique), `pure: bool`, `impure: bool`, `ifd_allowed:
+  bool`, `allowed_uris_digest: Option<String>`, `settings_digest: String`,
+  `loader_version: Option<String>`, `query_protocol_version: u32` (1),
+  `flake_config_accepted: bool` (false).
+- **`SurfaceCapabilities`** — `base_view: bool`, `structural_marker: bool`,
+  `per_instance_origin: bool`, `structured_types: bool`, `hidden_systems:
+  bool` (false in CFG-2).
+- **`SurfaceQuery` / `Observation`** — typed queries: `Marker`, `Option {
+  path: OptionPath, include_descriptor: bool, include_definitions: bool }`,
+  `OptionInventory { under: Option<OptionPath>, include_values: bool }`,
+  `Value { path: ValuePath, include_definitions: bool }`. Observations:
+  `Marker(MarkerObservation { present: bool, ids: Vec<String> })`, `Option
+  { descriptor: Option<OptionDescriptor>, observation: ObservedValue }`,
+  `Inventory { paths: Vec<OptionPath>, descriptors: Vec<OptionDescriptor> }`,
+  `Value { observation: ObservedValue }`. The query enum is true data; only
+  the infrastructure adapter maps it to Nix.
+- **Reports** — `CheckReport`, `ExplainReport`, `SystemCheckReport`,
+  `PathChange`, `ReachReport`, `SystemExplainReport` and shared `SourceSummary`,
+  `CoverageSummary`, `EvalLimits`, `RawDetail`. The wire DTOs in 17.7 mirror
+  these names/fields; domain types derive `Serialize`, `Deserialize`,
+  `JsonSchema` only where they are used in catalog outputs (as existing domain
+  types do), and contain no runtime paths beyond `SourceSnapshot.source_path`
+  as returned by the source port.
+
+#### 17.2.2 Ports (proposed, all in `nod-domain`; adapters in `nod-infrastructure`)
+
+- **`SurfaceAdapterPort`** — one adapter per open `surface_id`:
+  - `fn surface_id(&self) -> &str`
+  - `fn capabilities(&self) -> SurfaceCapabilities`
+  - `async fn eval_environment(&self, source: &SourceState) -> Result<
+    EvalEnvironment, NodError>` (cheap environment probe, no full evaluation)
+  - `async fn discover_systems(&self, source: &SourceState, env: &EvalEnvironment)
+    -> Result<Vec<SystemRef>, NodError>`
+  - `async fn query(&self, source: &SourceState, system: &SystemRef, query:
+    &SurfaceQuery, env: &EvalEnvironment, raw: bool) -> Result<Observation,
+    NodError>`
+  - `render(intent_set)` from §6.4 is **not** declared in CFG-2 because no
+    intent model exists yet; CFG-3/4 adds it without introducing a placeholder
+    intent type in core.
+- **`EvaluationPort`** — typed evaluation engine used by adapters (successor
+  to string `eval_expr` for this layer only; existing
+  `EvaluatorPort::eval_expr` at `crates/nod-domain/src/ports/evaluator.rs:160`
+  and `crates/nod-infrastructure/src/nix/cli_evaluator.rs:1239` remain
+  unchanged for `nod eval`):
+  - `async fn probe_environment(&self, request: &EvalRequest) -> Result<
+    EvalEnvironment, NodError>`; `async fn execute(&self, request: EvalRequest)
+    -> Result<Observation, NodError>` where `EvalRequest { source, surface_id,
+    system: Option<SystemRef>, query, env, raw }`. The port accepts only typed
+    `SurfaceQuery`; it never accepts an expression string from application/
+    domain. The infrastructure implementation owns snippets, flags, process
+    invocation, timeout and output parsing.
+- **`EvalCachePort`** — `get(&EvalCacheKey) -> Result<Option<Observation>>` and
+  `put(EvalCacheKey, Observation)`; `EvalCacheKey` is the canonical hash of
+  `(schema_version, source_digest, lock_digest, environment_digest, surface_id,
+  system, query_digest)` (17.3). CFG-2 instantiates only a process-local
+  memoization adapter; no persistent/shared/cross-tenant adapter exists in
+  this slice. `EvalCachePort` is not wired across commands or tenants.
+- **`SourceFetchPort` subset** (from §6.4) — read-only base/candidate source
+  resolution: `resolve_revision(repo, rev)`, `source_at_revision(repo, rev)`
+  and `working_tree_source(repo)` returning `SourceState`/`SourceSnapshot` and
+  dirty/untracked counts. Implemented in infrastructure over existing Git
+  commands and the existing evaluator snapshot helpers
+  (`resolve_source_snapshot_at_revision` at
+  `crates/nod-infrastructure/src/nix/cli_evaluator.rs:1118` and
+  `resolve_source_snapshot` at line 1101). No write/commit method is added;
+  `GitPort` (`crates/nod-domain/src/ports/git.rs:18`) stays read-only and
+  unchanged.
+- **Boundary rules:** application calls `SurfaceAdapterPort`/
+  `SourceFetchPort` only through `AppContext`/`OperationsContext` wiring;
+  domain computes states/proofs from `Observation` data and never knows Nix
+  syntax, option names, framework names, `nixosConfigurations`, `flake.lock`
+  handling or file layout. `EvaluatorPort::resolve_closures`
+  (`crates/nod-domain/src/ports/evaluator.rs:83`) and `ClosureDiffPort` are
+  **not used** in CFG-2 (I3 deferred); no second closure pipeline is built.
+  `nod-engine/src/wiring.rs` registers the NixOS adapter and injects the
+  feature set; `AppContext` gains additive optional bindings (proposed
+  `with_config_layer(...)`) resolved by `OperationsContext`.
+
+### 17.3 Evaluation contract (source pairing, environment, bounds, redaction)
+
+#### 17.3.1 Base and candidate sources
+
+- **Base option (`--base`, JSON `base`).** Default `HEAD`. The value is
+  resolved as a Git commit (`<rev>^{commit}`) using the local repository; an
+  invalid/missing revision, a non-Git repository or an unmaterializable base
+  snapshot is the typed error `config.base_unavailable` (exit 2). There is
+  **no implicit merge-base**: `--base` is evaluated exactly as resolved;
+  callers wanting a merge-base pass `git merge-base HEAD <ref>`. No fetch is
+  performed to resolve `--base`.
+- **Base snapshot mechanism.** The base commit is materialized to an immutable
+  `SourceSnapshot` through the existing `resolve_source_snapshot_at_revision`
+  path (`git+file://<repo>?rev=<commit>` plus pinned prefetch materialization;
+  `crates/nod-infrastructure/src/nix/cli_evaluator.rs:1118`). Base evaluation
+  requires `pinned == true` and an existing snapshot path; **there is no
+  fallback to evaluating the current checkout as base** — failure is
+  `config.base_unavailable`. This guarantees the base/current tree cannot be
+  confused.
+- **Candidate source.** The candidate is the current working tree: tracked
+  modifications (staged and unstaged) are evaluated; untracked files are
+  **not included** in a flake source (matching Git flake source semantics and
+  `GitPort::is_dirty` at `crates/nod-infrastructure/src/git/cli_git.rs:62`).
+  Use the existing candidate snapshot resolution (`resolve_source_snapshot`,
+  line 1101) when it yields a pinned source; otherwise evaluate the checkout
+  path with `--no-update-lock-file`. Record `dirty` (tracked/staged changes),
+  `untracked_count` (count only, via `git ls-files --others --exclude-standard`;
+  no content), `untracked_included: false`, and the resolved snapshot
+  revision/digest/pinned state. A dirty tree is visible in the report and is
+  never described as a clean commit.
+- **Base-equal / no change.** If `--base` resolves to `HEAD` and there are no
+  tracked/staged changes (`git status --porcelain --untracked-files=no` empty),
+  candidate and base source are identical (untracked files are outside the
+  flake source). `config_check` returns a success report with `status:
+  no_changes`, `systems: []`, all levels `not_evaluated(base_equal)`, and the
+  untracked count; it does not evaluate. `config.base_equal` (17.9) is
+  reserved for future operations that require a change; CFG-2 does not emit
+  it. A dirty working tree is evaluated even when `--base HEAD`.
+- **Paired evaluation model.**
+  1. **Base revision observation** — base snapshot evaluated normally (with
+     whatever anchor/loader the base commit itself contains).
+  2. **Candidate observation** — candidate snapshot evaluated normally.
+  3. **Candidate base view (optional)** — if `SurfaceCapabilities.base_view` is
+     true (the anchor exposes a loader-disabled view, §7.5/§7.7), evaluate the
+     **candidate tree with the loader disabled**. This is the paired base for
+     ownership/override proof: it shows hand definitions hidden in the
+     candidate by nod `override`/priority (F3, R8). If the capability is false:
+     ownership/shadow proof is still computed from base-revision vs candidate
+     observations for hand-only paths, but any candidate path with effective
+     nod-owned definitions is `unprovable(hand_under_override_unverified)` —
+     never `proven` — because a hidden hand definition cannot be observed.
+  - If base revision evaluation fails (existing repo error, missing private
+    input etc.), the affected systems get `not_evaluated(base_evaluation_failed)`
+    with redacted raw detail; candidate-only explain still shows candidate
+    observations with paired state `unprovable(base_evaluation_failed)`.
+  - The base view is not used to replace the base revision; both are reported
+    in diagnostics when they differ.
+
+#### 17.3.2 Evaluator environment, flags and no side effects
+
+- **Selection.** CFG-2 uses the `nix` executable on `PATH`; no automatic
+  flavour switching and no `--impure`. Repository-required evaluator
+  features/flavours are recorded, and a mismatch that can be established from
+  structured environment data is `unprovable(evaluator_incompatible)`; an
+  opaque evaluator failure is `not_evaluated(evaluation_failed)` with raw
+  detail. `nixConfig` in a flake is **not accepted** (no
+  `--accept-flake-config`); `flake_config_accepted` records `false`.
+- **Purity / IFD.** Pure evaluation only (`pure: true`, `impure: false`,
+  `--impure` never passed). IFD is disabled (`ifd_allowed: false`,
+  `allow-import-from-derivation = false`); CFG-2 performs no build. A
+  repository that needs IFD fails evaluation and is reported honestly (no
+  host build, no silent pass). `unprovable(impure)` is used when an evaluator
+  explicitly reports an impure-mode requirement; error text is never parsed
+  to infer it.
+- **Lock and fetch rules.** Every Nix invocation passes
+  `--no-update-lock-file` (and `--no-write-lock-file` as defence); never bare
+  `--no-write-lock-file` alone and never `nix flake update`. A stale/missing
+  lock fails read-only (`config.lock_unusable`/level 0 `failed` where
+  applicable) and is never repaired; `flake.lock` bytes are unchanged after
+  every `check`/`explain` invocation, including failures. Only inputs pinned
+  by the repository's lock may be fetched; no new locks are computed.
+- **Typed query protocol.** `query_protocol_version = 1`; each
+  `SurfaceQuery` kind has an explicit infrastructure snippet per supported
+  evaluator family. Unknown query kinds/versions return
+  `config.query_unsupported` (or `unprovable(query_unsupported)`), never a
+  fallback expression string. `EvalEnvironment` is recorded in every report
+  and is part of every cache key.
+- **No error-message parsing.** Infrastructure captures exit status,
+  stdout/stderr and structured probe flags. Status derivation uses typed
+  probe results and definition metadata, never substring matching on Nix/Lix
+  error text. Raw text is retained only as redacted detail. `tryEval` is
+  never the sole validation: option lookup uses explicit attribute traversal
+  and shape validation; `tryEval` may wrap only final value forcing, and
+  missing-attribute/validation failures are handled explicitly (R7 finding).
+- **Bounds.** Proposed constants: per evaluator subprocess timeout 120 s,
+  total operation timeout 600 s, evaluator concurrency 2, raw detail cap
+  16,384 bytes (tail truncated, `truncated: true`). Timeout kills the child
+  and yields `not_evaluated(evaluation_timeout)`/`config.evaluation_timeout`
+  (retryable, exit 4). Local CFG-2 does not impose a cgroup memory cap;
+  hosted/service evaluation must enforce the §7.9/§10.6 sandbox and memory
+  quotas. CFG-2 records the limits in `EvalLimits`.
+- **No evaluation side effects.** Only read-only `nix eval`/metadata probes
+  run; no `nix build`, `nix develop`, activation, daemon call or nod state
+  write. No persistent eval cache is populated (17.2.2); in-memory memoization
+  is per invocation and keyed as in 17.3.3.
+- **Secret redaction.** Infrastructure redacts before constructing
+  `ValueRepr`/`RawDetail`: values/strings matching configured
+  `[secrets.backends.<id>].secret_globs` and conservative secret patterns
+  (credentials, tokens, keys, password assignments, URL userinfo) become
+  `ValueRepr::Redacted`; raw output is redacted and byte-capped; error
+  `detail` never carries unredacted text. If the redactor is unavailable or a
+  required value cannot be safely redacted, raw output is omitted with
+  `raw.omitted_reason = "redaction_unavailable"`, and an `explain` request
+  that cannot safely return the requested value returns
+  `config.secret_redaction_failed` (3) rather than emitting bytes. Nothing
+  secret is written to any cache.
+
+#### 17.3.3 Cache key
+
+`EvalCacheKey` (canonical SHA-256 over canonical JSON, proposed version 1) =
+`{ schema_version: 1, surface_id, system, source_digest (pinned narHash or Git
+tree hash plus dirty marker), lock_digest (SHA-256 of flake.lock bytes),
+environment_digest (canonical hash of EvalEnvironment), query_digest (canonical
+SurfaceQuery), query_protocol_version }`. Any commit/tree change changes the
+source digest; base and candidate never share an entry; no cross-tenant or
+cross-repository reuse. CFG-2 uses only per-invocation in-memory entries (and
+may disable them entirely); persistence/distributed cache is deferred (AUG-9).
+
+### 17.4 Proof levels, states and applicability
+
+#### 17.4.1 Levels in CFG-2
+
+| Level / id | CFG-2 behavior | Result basis |
+|---|---|---|
+| `0_schema_syntax` (`schema_syntax`) | Implemented: base/candidate source resolution, read-only lock preflight, flake/discovery/syntax evaluation; loader parse is covered when evaluation parses it; full intent schema validation is deferred. If candidate contains intent files, a minimal read-only `id`/`scope.systems` scan supports level 1 only; unparseable intent data yields `not_evaluated(intent_schema_deferred)`, not `proven`. | `proven` when both sources are loadable and lock is usable; `failed` on syntax/lock failure; `not_evaluated` where source unavailable. |
+| `1_structural` (`structural`) | Implemented **only when** the surface reports `structural_marker` and the anchor marker option (`nod.intents.applied` per §7.1) is present. Checks marker presence and list-of-strings shape on every discovered system, and compares ids to the minimal intent-id/scope scan when readable (out-of-scope systems must report `[]`). Full intent/loader schema is CFG-4. | `not_evaluated(no_anchor)` when absent; `proven` when marker+expected ids match; `failed(marker_mismatch|marker_invalid|intent_parse_failed)`; `not_evaluated(intent_schema_deferred)` when expected ids cannot be read. |
+| `2_value_paired` (`value_paired`) | Implemented: paired base-revision/candidate (and candidate base view when owned definitions need it) observations for changed option paths, or `--path` filtered paths; effective values, definitions/origins/priorities/owners, states in §17.4.2; non-serializable values proved at definition level when definitions exist; force the target path. | `proven` when all selected changed paths have complete classified states and no unprovable/conflict; `failed(conflicting|invalid|... )`; `unprovable(reason)`. |
+| `3_i2_target_path` (`isolation_target_path`) | Implemented only when `--on <system>` gives an explicit target scope: checks the selected target path(s) are unchanged on every other discovered system. Without `--on` (no explicit scope) the level is `not_evaluated(no_explicit_scope)`. This is a report, not a policy gate in CFG-2. | `proven` if unchanged out-of-scope; `failed` listing changed out-of-scope systems/paths; `unprovable` if out-of-scope systems could not be evaluated; `not_evaluated` otherwise. |
+| `3_i3_closure` (`isolation_closure`) | **Deferred:** always `not_evaluated(deferred_cfg4_closure_proof)`. Requires `resolve_closures`/`closure_diff` and mandatory source/cross-system attribution (§7.7, §11.4); not part of the read-only interactive slice. | `not_evaluated` in CFG-2. |
+| `4_full_systems` (`full_systems`) | **Deferred:** always `not_evaluated(level4_deferred)`. Full toplevel/drvPath evaluation, assertions/warnings, background execution and plan reuse are deferred because R4 shows 12–29 s/host warm and IFD bootstraps; CFG-2 reports the limitation rather than claiming completeness. | `not_evaluated` in CFG-2. |
+
+Overall `CheckReport.status` is computed only from levels applicable to the
+invocation: level 0, level 2, I2 when `--on` is set, and level 1 when a marker
+is present; deferred levels do not make a report `unprovable`. `failed` if
+any applicable level is `failed` (including a system with a conflict/invalid
+or syntax failure); `unprovable` if some applicable check is `unprovable` or
+a discovered system is `not_evaluated` for evaluation/impurity/IFD/origin
+reasons; `not_evaluated` if no applicable check ran; `proven` if all
+applicable checks were `proven` and there is at least one discovered system;
+`no_changes` per 17.3.1. No report is `proven` if any selected system failed,
+was skipped, or lacks required origin/base-view evidence.
+
+#### 17.4.2 State derivation (pure domain from paired observations)
+
+Inputs per system/path: base-revision observation, candidate observation,
+optional candidate base-view observation (loader disabled), descriptor,
+owner classification (`Nod` when the definition's origin is inside the
+configured intents directory; `Hand` otherwise; `Unknown` if origin is
+unavailable). Value equality is JSON equality for serializable values; for
+non-serializable values definition equality (owner/file/priority/effective
+set) is used and the proof is definition-level.
+
+| State | Rule |
+|---|---|
+| `effective_sole` | Candidate has exactly one effective definition (or one winning definition for the path); value is defined; no paired overrule/shadow/conflict applies. |
+| `effective_merged` | Candidate has multiple effective definitions merged by a mergeable strategy and evaluation yields a value; no conflict. |
+| `effective_default` | Candidate has no effective definition at the declared option (default/absent value observable); used for explain of defaults and for removals. |
+| `already_set` | Base exists and candidate effective value equals base effective value; candidate has a definition; `change` is `unchanged` when definitions/value match or `modified` when a definition was added/changed without altering the effective value. |
+| `overrules_hand{files, shadowed_hand}` | Candidate's winning effective definition is `Nod`; a `Hand` definition that was effective in the paired base (base revision and/or candidate base view) is not effective in candidate; `files` lists those hand origins. `shadowed_hand = true` when the hand definition is visible in the candidate base view (a hand edit under a nod override, §7.6/§11.1 case 15); this flag is required so that case is never silent. |
+| `shadowed{files, priority}` | Candidate contains at least one `Nod` definition for the path, but the effective/highest-priority definition is `Hand`; `files` lists the winning hand origins and `priority` its effective priority (for example a hand `mkForce` at 50 against a nod `set` at 100). The nod request is not effective. |
+| `conflicting{files}` | Structured definition metadata shows two or more definitions at the same winning priority on a non-mergeable path, or the value probe fails while equal-priority competing definitions are present; `files` are known origins (empty only if `OriginStatus.available = false`, never guessed). |
+| `invalid{type_name}` | A structured type/shape probe (adapter/descriptor) reports a type mismatch; `type_name` comes from the descriptor. An opaque evaluator failure that cannot be structurally attributed is **not** labeled `invalid`: it is `not_evaluated(evaluation_failed)`/`unprovable`. |
+| `unprovable{reason}` | Required evidence is absent: `hand_under_override_unverified` (no base view with effective nod definitions), `origin_unavailable` (needed definitions/files missing and value unserializable), `base_evaluation_failed`, `candidate_evaluation_failed`, `impure`, `ifd_unavailable`, `evaluator_incompatible`, `timeout`, `option_not_declared`. |
+
+Change kind is derived separately: `added`, `modified`, `removed`, `unchanged`
+or `unknown` (when an observation is unavailable). A removed hand definition
+is a real change (`change: removed`, candidate `defined: false`, state
+`effective_default` or candidate default observation); it is not dropped.
+For paths with no candidate and no base definition, no change is emitted.
+
+Conflict detection forces the target path; conflicts in unreferenced options
+are caught by the per-path probe in level 2 (R2 minor finding), not by relying
+on system toplevel evaluation. `tryEval` results never distinguish conflict
+from type/other errors by themselves; only structured metadata/type probes
+assign `conflicting`/`invalid`.
+
+### 17.5 Surfaces, discovery and explain behavior
+
+- **Surface model.** `surface_id` is an open string (ADR-063); the CFG-2
+  slice includes one adapter, `"nixos"`, in infrastructure. It discovers
+  `nixosConfigurations.<name>` systems (same host set as `EvaluatorPort::
+  discover_hosts`, but through typed `SurfaceAdapterPort`). When
+  `--surface`/JSON `surface` is omitted, the application selects the single
+  registered adapter from the registry (the NixOS adapter in CFG-2) without
+  naming it in core; requesting any other id returns
+  `config.unsupported_surface` (3). No surface id, attribute name or option
+  name is hardcoded in domain/application.
+- **Unsupported surfaces and hidden systems.** Home Manager (standalone or
+  nested), nix-darwin, non-flake/project-expression adapters, flake
+  outputs/devshells/tests/images and generated frameworks are not evaluated
+  in CFG-2; they are named in `CoverageSummary.unsupported_surfaces`/
+  `limitations`, never silently treated as absent. The NixOS adapter may
+  inspect flake output attribute names for other surface-shaped outputs and
+  list them as unsupported without evaluating them; absence of a listed name
+  is not a completeness claim. Hidden systems only
+  reachable through a project expression are not discovered; coverage records
+  `hidden_systems: "not_discovered"` and limitation
+  `hidden_systems_not_discovered`. Hidden/non-discoverable systems are never
+  claimed covered; per-system non-evaluable systems (`nixosConfigurations`
+  entries that fail evaluation) are kept and reported `not_evaluated`.
+  No systems discovered → `config.no_systems` (2).
+- **`--on <system>`.** Optional system-name filter on both operations.
+  Unknown system → `config.system_not_found` (2) with the name in details.
+  With `--on`, other discovered systems are still evaluated for reach/I2
+  where required; they are not silently removed from coverage.
+- **Explain lookup and ambiguity.** Exact `OptionPath` lookup only; no
+  natural-language resolution and no fuzzy suggestions in CFG-2. CLI paths
+  are dot-separated with optional double-quoted segments (JSON string
+  escapes; split only on unquoted dots; empty segments rejected as
+  `config.invalid_path`). JSON inputs use segment arrays. If no exact option
+  exists, the longest declared prefix with `value_paths_allowed = true`
+  (freeform/`attrsOf`) resolves to a `ValuePath`; otherwise
+  `config.option_not_found` (2) with `{path, system}` details.
+  `config.ambiguous_option` is reserved for a future resolver and is never
+  emitted by CFG-2. When `--on` selects a system without the option, return
+  `config.option_not_found`; without `--on`, systems lacking it are listed
+  individually as `not_evaluated(option_not_declared)`.
+- **Explain value, origins and waterfall.** Per selected system report
+  `observed` value (or `ValueRepr` reason/redaction), `defined`, descriptor
+  subset, effective priority, origin status, and definitions sorted strongest
+  first (priority ascending, then file/module) with `effective` marking the
+  winning definition(s). Files are normalized to repository-relative paths
+  when derivable from the snapshot origin; otherwise the adapter's path plus
+  `OriginStatus` is reported. `owner` is `Nod` only for definitions under the
+  configured intents directory; all other originated definitions are `Hand`;
+  without origin metadata it is `Unknown` and `origin_status.available =
+  false`. Missing origin (`per_instance_origin = false` or absent
+  `definitionsWithLocations`) produces `origin_unavailable`; explain still
+  shows the effective value when available but marks the state
+  `unprovable(origin_unavailable)` when a definition-level claim is needed
+  and never guesses files or priority.
+- **Reach.** Explain evaluates the queried path on every discovered system
+  of the surface (or all systems when `--on` is omitted) and reports
+  `defined_on`, `effective_on` and `not_evaluated` entries. Per-system
+  failures/timeouts are listed in `not_evaluated`, never omitted; reach is
+  limited to discovered systems and says so in coverage. `--on` still
+  computes reach across all discovered systems; the selected system has the
+  detailed observation. If reach evaluation exceeds the budget, remaining
+  systems are `not_evaluated(timeout)` and the report says so (no partial
+  claim as complete).
+- **Explain and base.** Without `--base`, explain performs candidate-only
+  observation and only emits candidate-applicable states (`effective_sole`,
+  `effective_merged`, `effective_default`, `invalid`, `unprovable`); it does
+  not claim `overrules_hand`/`shadowed`/`already_set` without a paired base.
+  With `--base`, paired evaluation per 17.3 adds those states and
+  `base_observation`; base failure is `unprovable(base_evaluation_failed)`
+  while candidate observation remains visible. Explain never requires an
+  intent file or anchor.
+- **Raw detail.** `--raw`/JSON `raw: true` includes per-system redacted
+  `RawDetail` (value/definition Nix output and localised probe detail, capped
+  and redacted; `omitted_reason` when unavailable). Without `--raw` raw
+  detail is absent. Raw text is never the primary error/state; state/code/
+  failure text comes from typed results. `nix` option metadata is untrusted
+  display data (escaped; never interpreted as instructions).
+- **Rule hints / brings.** `brings`/side-effect hints, rule hints and
+  recommended paths are deferred (IDEA-04/CFG-4); CFG-2 does not invent
+  them. Explain reports only evaluated value/definitions/states/reach.
+
+### 17.6 CLI surface, flags, exit codes and policy classification
+
+Existing commands checked before choosing names:
+
+- `nod check` is the repository quality gate (`nixfmt` + `deadnix` + `statix`;
+  `src/config/options.rs:420`, `src/main.rs:492`, `src/commands/cli_policy.rs:92`)
+  and is **not** reused, aliased or changed.
+- `nod config` is the ADR-031 effective operational configuration
+  (`src/config/options.rs:768`, `src/commands/config.rs`, classified as
+  `cli_config` at `src/commands/cli_policy.rs:191`). It has no subcommands
+  today. Bare `nod config` remains unchanged.
+- `nod explain` is free but is **not** added: one canonical command surface
+  avoids a second entry point and keeps policy classification single.
+
+Proposed CLI (Clap subcommands under the existing `config` command; new
+`ConfigCommands` enum in `src/config/options.rs` with an optional subcommand
+on `Commands::Config`, so bare `nod config` keeps its current behavior):
+
+```text
+nod config check [--flake PATH] [--base REV] [--on SYSTEM] [--path OPTION]...
+                 [--surface ID] [--raw]
+nod config explain <OPTION> [--flake PATH] [--base REV] [--on SYSTEM]
+                  [--surface ID] [--raw]
+```
+
+- Global flags remain global: `--json`, `--json-stream`, `--verbose`,
+  `--quiet`, `--color`, `--log-format`, `--policy` (and `NOD_POLICY`,
+  `NOD_CONFIG`, etc.). `--json-stream` is rejected as `invalid_input` (exit
+  2) because both operations declare `streaming_events: false`.
+- Defaults: `--flake .`; `check --base HEAD`; `explain` has no base unless
+  given; `--surface` omitted selects the single registered adapter (NixOS in
+  CFG-2); no `--on` means all discovered systems; no `--path` on check means
+  all changed option paths; `--raw` defaults off. `--no-raw` is not added
+  (raw is opt-in); global `--verbose` affects stderr diagnostics only.
+  `--path` and `--surface` are proposed additions; `--path` repeats and maps
+  to `paths: [[segments]]`; `--on` maps to JSON `system`.
+- `check` accepts `--path` as a filter over changed paths: if no requested
+  path exists on any selected system, return `config.option_not_found` (2);
+  otherwise paths that do not exist on a given system are reported as
+  `not_evaluated(option_not_declared)` if requested. `explain` requires the
+  positional option and returns `config.option_not_found` when absent.
+- **Exit codes (check):** 0 when the report `status` is `proven` or
+  `no_changes`; 1 when analysis completed with `failed` or `unprovable`
+  (the success envelope with the typed report is still printed, like a linter
+  check — `ok: true` means the operation ran, `report.status` is the
+  verdict); 2 invalid input/config/not found/feature disabled; 3 policy
+  refusal or `config.unsupported_surface`; 4 unavailable/timeout/evaluator
+  incompatibility. **Exit codes (explain):** 0 when lookup succeeded and a
+  report is returned (including per-system `unprovable` states); 2
+  invalid/not found/config; 3 policy refusal/unsupported surface; 4
+  unavailable/timeout/incompatibility; 1 evaluation failure when no report
+  can be returned. Existing `ApiError::exit_code` mapping
+  (`crates/nod-application/src/contract.rs:478`) is reused via the new error
+  codes in 17.9; a narrow check-status exit override lives in
+  `src/commands/config_check.rs`/`main.rs` and does not alter the envelope.
+- **Machine mode:** `--json` prints exactly one `Envelope` on stdout with
+  operation `config_check` or `config_explain`; all logs/diagnostics go to
+  stderr; no interactive prompt; human output renders the same report
+  without machine-only fields being guessed. Human wording is
+  presentation (Designer-owned), not normative here.
+- **Policy classification:** `Commands::Config { command: Some(
+  ConfigCommands::Check{..}), .. }` classifies as
+  `AlreadyEnforced { capability: "config_check", mechanism:
+  "catalog_operation" }`; `Explain` likewise with `config_explain`; bare
+  `Commands::Config { .. }` stays `cli_op(cli_ops::CONFIG)`. No new `cli_*`
+  capability is added (in particular not `cli_check`/`cli_explain`). The
+  exhaustive tests in `src/commands/cli_policy.rs`
+  add both leaves; `operation_id` returns the catalog ids; the handlers call
+  authorization themselves with empty host list.
+- **`operation_id` / dispatch.** New `CapabilityId::ConfigCheck` and
+  `ConfigExplain` (17.7) drive dispatch/JSON `operation`; CLI subcommands go
+  through the catalog handlers, not a second implementation.
+- **Feature disabled behavior:** because the subcommands are compiled into
+  Clap, invoking them with the flag off returns typed `config.feature_disabled`
+  (exit 2) before any evaluation; they are documented as experimental. The
+  machine-facing catalog/MCP surface is omitted entirely when disabled
+  (17.8). No `--enable` CLI flag or environment override exists in CFG-2.
+
+### 17.7 Catalog, MCP, API, schemas, policy/audit/event integration
+
+#### 17.7.1 Catalog operations (proposed)
+
+Add to `crates/nod-application/src/catalog.rs` (single source of truth; no
+second tool list): `CapabilityId::ConfigCheck => "config_check"` and
+`CapabilityId::ConfigExplain => "config_explain"`; add
+`CapabilityGroup::Config`; add optional `feature: Option<&'static str>` to
+`CapabilitySpec` (existing entries `None`; both new entries
+`Some("config_layer")`) and an enabled-feature-aware descriptor/tool filter.
+`catalog()` still returns all specifications for schema snapshots and
+exhaustive dispatch tests; `enabled_descriptors(&FeatureSet)`/
+`enabled_specs` filter what is advertised. Operation rows:
+
+| Field | `config_check` | `config_explain` |
+|---|---|---|
+| Title | Check configuration change | Explain configuration option |
+| Effect | `read_only` | `read_only` |
+| Scope | `none` (no fleet host selector; `--on` is a system name inside the report) | `none` |
+| Idempotency | `pure` | `pure` |
+| `open_world` | `true` (Nix evaluation/store/locked inputs) | `true` |
+| `long_running` | `true` | `true` (reach across discovered systems) |
+| `streaming_events` | `false` | `false` |
+| `mcp_exposed` | `true` | `true` |
+| `required_node_capabilities` | `["exec.eval"]` | `["exec.eval"]` |
+| Approval | `ApprovalTargetPolicy::unsupported()` | same |
+| Handler | `operations::config::config_check` | `operations::config::config_explain` |
+| Input / output | `ConfigCheckInput` / `ConfigCheckOutput` | `ConfigExplainInput` / `ConfigExplainOutput` |
+
+MCP: both are MCP tools with the catalog id/name and derived annotations
+(`read_only_hint: true`, `destructive_hint: false`, `idempotent_hint: true`,
+`open_world_hint: true`); they appear in `nod mcp --read-only` (`Effect::
+ReadOnly`) **only when the feature is enabled**. `nod mcp` currently exposes
+59 tools / 30 read-only (`src/commands/mcp.rs` tests); with the flag off
+those counts and the 60-operation catalog remain unchanged, with the flag on
+they become 61 MCP tools / 32 read-only and 62 catalog operations. The
+existing assertions in `crates/nod-application/src/catalog.rs:1811`,
+`operations/capabilities.rs:44`, `operations/dispatch.rs` and
+`src/commands/mcp.rs:544` are updated to be feature-aware (default-off keeps
+the old counts; enabled adds the two). Tool call while disabled returns an
+error envelope with `config.feature_disabled`.
+
+API/daemon: no daemon control method, node capability or socket route is
+added in CFG-2; catalog operations run through the local application service
+and CLI/MCP adapters only. `nod-engine/src/wiring.rs` loads the feature set
+from `.nod.toml`, constructs the config-layer service (source port, NixOS
+adapter, in-memory cache, redactor) and binds it in `AppContext`; handlers
+call `OperationsContext::authorize(capability, &[], now())`
+(`crates/nod-application/src/operations/mod.rs:359`) with the empty host
+list. Policy v1 can allow/deny by capability only (F13); if a matched rule
+returns `require_approval`, CFG-2 fails closed with
+`policy.approval_required` (exit 3) and consumes no approval. Policy v2
+option-path/surface matching is deferred to CFG-5 (17.11); CFG-2 does not
+claim path-level policy. No approval/plan hash fields are accepted.
+
+Audit/events: CFG-2 performs no audit record write and emits no event/stream
+records (consistent with existing read-only operations/CLI; no daemon or
+state directory is required). Audit of read-only config operations and event
+progress are CFG-5/background-proof work; the report itself is the result.
+`audit_cli_command` only audits mutating CLI-only commands
+(`src/commands/cli_policy.rs:356`) and the subcommands are catalog operations,
+so no hidden audit side effect occurs.
+
+#### 17.7.2 DTOs and schema snapshots
+
+Inputs derive `JsonSchema`, `Serialize`, `Deserialize` and
+`#[serde(deny_unknown_fields)]`:
+
+- **`ConfigCheckInput`**: `base: Option<String>` (JSON `base`; default
+  `HEAD`), `surface: Option<String>` (omitted selects the single registered
+  adapter), `system: Option<String>` (CLI `--on`), `paths:
+  Vec<Vec<String>>` (default empty; each inner array is an option path
+  segment list), `raw: bool` (default false).
+- **`ConfigExplainInput`**: `option: Vec<String>` (required, segments),
+  `surface: Option<String>`, `system: Option<String>`, `base:
+  Option<String>`, `raw: bool` (default false).
+- Outputs: **`ConfigCheckOutput { report: CheckReport }`**,
+  **`ConfigExplainOutput { report: ExplainReport }`**.
+
+`CheckReport` fields: `schema_version: u32` (1), `status: CheckStatus`
+(`no_changes|proven|failed|unprovable|not_evaluated`), `base: SourceSummary`,
+`candidate: SourceSummary`, `base_view: { available: bool, used: bool,
+reason: Option<String> }`, `environment: EvalEnvironment`, `limits:
+EvalLimits`, `coverage: CoverageSummary`, `proof: ProofLevels`, `systems:
+Vec<SystemCheckReport>`.
+
+`ExplainReport` fields: `schema_version: u32` (1), `path: ConfigPath`,
+`descriptor: Option<OptionDescriptor>`, `source: SourceSummary`, `base:
+Option<SourceSummary>`, `environment: EvalEnvironment`, `limits:
+EvalLimits`, `coverage: CoverageSummary`, `reach: ReachReport`, `systems:
+Vec<SystemExplainReport>`.
+
+Shared field shapes (all JSON; no secret fields):
+
+- `ConfigPath { kind: "option"|"value", option: [string], below: [string] }`.
+- `SourceSummary { revision: string, source_path: string, digest: string|null,
+  pinned: bool, dirty: bool, tree: string|null, untracked: { count: u32,
+  included: false } }`.
+- `CoverageSummary { surface_id: string, discovered_via: string,
+  hidden_systems: "not_discovered"|"project_expression",
+  unsupported_surfaces: [string], limitations: [string] }`.
+- `EvalEnvironment` fields as 17.2.1; `EvalLimits { query_timeout_secs: u64,
+  total_timeout_secs: u64, concurrency: u32, raw_max_bytes: u64 }`.
+- `ProofLevels { schema_syntax: ProofResult, structural: ProofResult,
+  value_paired: ProofResult, isolation_target_path: ProofResult,
+  isolation_closure: ProofResult, full_systems: ProofResult }` where
+  `ProofResult` is tagged: `{status:"proven"}`; `{status:"failed", failures:
+  [ProofFailure]}`; `{status:"unprovable", reason: ProofReason}`;
+  `{status:"not_evaluated", reason: ProofReason}`. `ProofReason { code:
+  string, detail: string|null }`; `ProofFailure { code: string, detail:
+  string, system: string|null, path: ConfigPath|null }`.
+- `SystemRef { surface_id: string, name: string, closure_attr: string }`.
+- `SystemCheckReport { system: SystemRef, status: CheckStatus, proof:
+  ProofLevels, changes: [PathChange] }`.
+- `PathChange { path: ConfigPath, descriptor: OptionDescriptor|null, state:
+  DerivedState, change: "added"|"modified"|"removed"|"unchanged"|"unknown",
+  base: ObservationSummary|null, candidate: ObservationSummary|null }`.
+- `OptionDescriptor { type_name: string, structured: bool, read_only: bool,
+  merge_strategy: string, destructive: bool, privileged: bool,
+  value_paths_allowed: bool, description: string|null }`.
+- `ObservationSummary { defined: bool, value: ValueRepr, definitions:
+  [Definition], effective_priority: i64|null, origin_status: OriginStatus }`;
+  `OriginStatus { available: bool, reason: string|null, per_instance: bool }`.
+- `ValueRepr` tagged: `{kind:"json", value:<json>}` or `{kind:
+  "unserializable"|"function"|"derivation_without_name"|"unavailable"|
+  "redacted", reason: string|null}`.
+- `Definition { file: string|null, module: string|null, priority: i64|null,
+  strength: "force"|"normal"|"default"|"unknown", owner: "nod"|"hand"|
+  "unknown", effective: bool, value: ValueRepr|null }`.
+- `DerivedState` tagged `kind` with the payload fields from 17.2.1
+  (`files`, `priority` for `shadowed`, `shadowed_hand` for `overrules_hand`,
+  `type_name` for `invalid`, `reason: ProofReason` for `unprovable`).
+- `ReachReport { defined_on: [string], effective_on: [string], not_evaluated:
+  [{system: string, reason: ProofReason}] }`.
+- `SystemExplainReport { system: SystemRef, status: CheckStatus, state:
+  DerivedState, observation: ObservationSummary|null, base_observation:
+  ObservationSummary|null, raw: RawDetail|null }`.
+- `RawDetail { text: string, redacted: bool, truncated: bool,
+  omitted_reason: string|null }` (only populated when `raw: true` and
+  redaction succeeded; never contains secret values).
+
+Committed snapshots (generated by `UPDATE_SCHEMAS=1 cargo test --test
+schema_snapshots`, `tests/schema_snapshots.rs`):
+
+- `docs/reference/schemas/config_check.input.json`
+- `docs/reference/schemas/config_check.output.json`
+- `docs/reference/schemas/config_explain.input.json`
+- `docs/reference/schemas/config_explain.output.json`
+
+`node-config.schema.json` and the existing 60 operation schemas are unchanged
+(additive only). No DTO contains environment variables, argv, secret
+backends, credentials or unredacted raw text; schemas describe `ValueRepr`
+and `RawDetail` as redacted-capable.
+
+### 17.8 Feature gate and configuration
+
+- **Authoritative flag (proposed): `.nod.toml`**
+
+  ```toml
+  [config_layer]
+  enabled = true                 # default false
+  intents_dir = "nod/intents"    # optional, default "nod/intents"
+  ```
+
+  Add `TomlConfigLayer { enabled: bool, intents_dir: Option<PathBuf> }` with
+  `#[serde(deny_unknown_fields)]` to `crates/nod-infrastructure/src/config/
+  toml_config.rs` and `#[serde(default)] pub config_layer: TomlConfigLayer`
+  to `TomlConfig` (currently strict at line 164; parsing is `TomlConfigStore::
+  parse` at line 377). Unknown keys anywhere (including under `[config_layer]`)
+  remain hard config errors (exit 2). `intents_dir` must be relative, non-empty
+  and free of `..`/absolute paths; default `nod/intents`. Ownership
+  classification uses this configured prefix; no path is hardcoded in
+  domain/application. Existing `.nod.toml` files without the section parse
+  unchanged with `enabled = false`.
+- **Feature resolution.** Wiring loads the project config via the existing
+  `.nod.toml` discovery (`TomlConfigStore::new(flake_path)`) and builds a
+  `FeatureSet` (proposed type; `config_layer` present only when
+  `enabled = true`). `AppContext`/`OperationsContext` carry the set;
+  `CapabilitySpec.feature` filters `capabilities_list`, MCP `tools/list` and
+  MCP `tools/call`; CLI `check`/`explain` subcommands also consult it.
+  No environment variable, CLI flag, JSON input field or NixOS module option
+  can enable it in CFG-2; there is no second gate.
+- **No NixOS module / NodeConfig key in CFG-2.** The slice is repository-local,
+  requires no daemon, and `.nod.toml` is the only repository config read by
+  local CLI/MCP; therefore `crates/nod-domain/src/node_config.rs`,
+  `node-config.schema.json` and `modules/nixos/default.nix` are not changed.
+  If CFG-5 exposes the operations through daemon/control or needs a node
+  capability, it adds a `NodeConfig` `[config_layer] enabled` field (default
+  false) mirrored as `options.nod.node.configLayer.enabled` in the module and
+  a capability/feature label; that is explicitly deferred, not claimed now.
+- **Configuration reference.** When implemented, add a `[config_layer]` row to
+  the `.nod.toml` table in `docs/reference/configuration.md` (next to
+  `[defaults]`/`[fleet]`/`[runtime]`), documenting off-by-default, strict
+  unknown-field rejection and `intents_dir`; `docs/agent-guide.md` (embedded
+  as `nod://guide`) documents the commands/catalog after implementation.
+- **Disabled behavior.** `capabilities_list` and MCP list omit the two
+  operations; MCP direct calls and CLI invocations return
+  `config.feature_disabled` (2) before evaluation; no adapter, source,
+  redactor or evaluation work runs. `nod config` bare and `nod check` are
+  unaffected.
+
+### 17.9 Errors and stable codes
+
+Proposed `NodError::ConfigLayer { code: String, detail: String }` in
+`crates/nod-domain/src/errors.rs` with constructor
+`NodError::config_layer(code, detail)`, mapped in
+`crates/nod-application/src/contract.rs` by a stable code table (no new
+`ErrorKind` values; reuse `Config|InvalidInput|NotFound|Refused|Evaluation|
+Capability|Timeout` and existing exit codes). Raw Nix text is never the
+primary `message`/`detail`; vector/exit mapping:
+
+| Code | ApiError kind | Exit | Retryable | Trigger |
+|---|---|---|---|---|
+| `config.feature_disabled` | `config` | 2 | no | `[config_layer] enabled` is false/absent (CLI/MCP/call) |
+| `config.unsupported_surface` | `refused` | 3 | no | surface id not implemented in CFG-2 (or non-NixOS surface requested) |
+| `config.invalid_path` | `invalid_input` | 2 | no | malformed path/segment/quoting |
+| `config.option_not_found` | `not_found` | 2 | no | exact option/value path not declared (details `{path, system?}`) |
+| `config.ambiguous_option` | `invalid_input` | 2 | no | reserved for a future resolver; never emitted in CFG-2 |
+| `config.system_not_found` | `not_found` | 2 | no | `--on` system not discovered |
+| `config.no_systems` | `not_found` | 2 | no | no systems discovered on the surface |
+| `config.base_unavailable` | `config` | 2 | no | base ref not resolvable, non-Git repo, base snapshot not pinned/materializable |
+| `config.base_equal` | `config` | 2 | no | reserved for a future change-requiring operation; CFG-2 returns `no_changes` report instead |
+| `config.lock_unusable` | `config` | 2 | no | read-only lock/materialization preflight fails (`explain` error; `check` level 0 `failed` code) |
+| `config.query_unsupported` | `capability` | 4 | no | typed query/protocol version not supported by adapter/evaluator |
+| `config.impure` | `refused` | 3 | no | evaluation requires impure mode (precondition; never passed `--impure`) |
+| `config.ifd_unavailable` | `capability` | 4 | no | IFD required and disabled by precondition; otherwise honest `not_evaluated(evaluation_failed)` |
+| `config.evaluator_incompatible` | `capability` | 4 | no | selected evaluator flavour/features cannot satisfy a known requirement |
+| `config.evaluation_timeout` | `timeout` | 4 | yes | per-query/total deadline elapsed; child killed |
+| `config.evaluation_failed` | `evaluation` | 1 | no | evaluation failure that prevents returning an explain report / level-0 check report |
+| `config.secret_redaction_failed` | `refused` | 3 | no | requested value/raw output cannot be safely redacted; refuse rather than leak |
+| `config.invalid_result` | `internal` | 1 | no | adapter returned malformed observation (programming/contract error) |
+
+Existing `policy.denied`, `policy.window_closed`, `policy.max_hosts` and
+`policy.approval_required` keep their kinds/exit 3; `invalid_input` (serde
+unknown fields/paths) stays `invalid_input` exit 2. Proof failures/reasons are
+stable codes inside `ProofFailure`/`ProofReason` (not `NodError`):
+`base_evaluation_failed`, `candidate_evaluation_failed`, `base_equal`,
+`no_anchor`, `no_explicit_scope`, `intent_schema_deferred`, `marker_mismatch`,
+`marker_invalid`, `intent_parse_failed`, `impure`, `ifd_unavailable`,
+`evaluator_incompatible`, `timeout`, `origin_unavailable`,
+`hand_under_override_unverified`, `option_not_declared`, `unserializable`,
+`conflicting_definitions`, `invalid_type`, `deferred_cfg4_closure_proof`,
+`level4_deferred`, `redaction_unavailable`. The CLI check-exit rule uses
+`report.status` (17.6), not an error code.
+
+### 17.10 Testing and acceptance
+
+Acceptance means real tests exist and pass; no item may be claimed from this
+contract alone. Proposed test locations: domain unit/property tests
+(`crates/nod-domain/src/config_layer.rs`,
+`crates/nod-domain/tests/config_layer_properties.rs`), application tests with
+fake `SurfaceAdapterPort` (`crates/nod-application/src/use_cases/*`,
+`crates/nod-application/tests/config_layer_service.rs`), infrastructure
+contract + real-Nix fixture tests
+(`crates/nod-infrastructure/src/config_layer/*`,
+`crates/nod-infrastructure/tests/config_layer_integration.rs`), CLI/MCP/
+schema contract tests (`tests/config_cli.rs` or `tests/cli_contract.rs`,
+`tests/mcp_server.rs`, `tests/schema_snapshots.rs`), and feature-gate/module
+fixture checks (`tests/cli_contract.rs`, existing `flake.nix` module-eval only
+if a module change is later made). **No VM is required for CFG-2**: it is
+local read-only evaluation with no daemon activation; full-system/closure VM
+verification arrives with level 4/I3. Verification-matrix row to add when
+implemented:
+
+`| CFG-2 read-only config check/explain (off by default) | Off-by-default [config_layer] gate; paired base/candidate observations; states effective/default/already-set/overrules-hand/shadowed/conflicting/invalid/unprovable; I2 explicit-scope check; deferred I3/level 4; honest not_evaluated/unprovable; no writes/lock/build/daemon/audit; redaction; explain waterfall/reach/ValuePath; catalog/MCP/schema/CLI contract | crates/nod-domain/src/config_layer.rs, crates/nod-domain/tests/config_layer_properties.rs, crates/nod-application/src/operations/config.rs, crates/nod-application/tests/config_layer_service.rs, crates/nod-infrastructure/src/config_layer/*, crates/nod-infrastructure/tests/config_layer_integration.rs, tests/{config_cli,cli_contract,mcp_server,schema_snapshots}.rs, docs/reference/schemas/config_{check,explain}.{input,output}.json |`
+
+Concrete CFG-2 acceptance tests (each named by behavior, not by repository):
+
+1. **Paired hand change.** Base hand module scalar/list/attrset value vs
+   candidate edit: check reports `modified` with old/new values, definitions,
+   files/priorities, state `effective_sole`/`effective_merged`, overall
+   `proven`, exit 0; explain shows the same waterfall.
+2. **Already set / no effect.** Candidate sets the same effective value (or
+   adds a non-winning definition with same result): state `already_set`, no
+   false failure; identical clean tree returns `no_changes` and does not
+   evaluate; `base_equal` reserved code not emitted.
+3. **Equal-priority conflict (R2 case 03/F4).** Two definitions on a
+   non-mergeable path at the same priority: target-forced probe detects
+   `conflicting{files}`, level 2 `failed`, check exit 1, candidate/base
+   exports show both files; no `proven`.
+4. **Shadowing / override (R8/F3).** With a fixture anchor supporting base
+   view and a nod definition at priority 50 over a candidate hand definition:
+   state `overrules_hand{files}` with `shadowed_hand: true`, hand edit is
+   detected even though candidate metadata hides it; with a hand `mkForce`
+   (50) against nod `set` (100): `shadowed{files, priority: 50}`; without
+   base view and with effective nod definitions: level 2
+   `unprovable(hand_under_override_unverified)`, never `proven`.
+5. **Hand change under override detection across base commits.** A hand
+   edit hidden by an override that exists in both base and candidate is
+   found via candidate base view and reported; a hand edit on a path without
+   nod definitions is found via base-revision pairing.
+6. **Missing origin.** Adapter with `per_instance_origin = false` /
+   absent definitions metadata: explain reports `origin_status.available =
+   false`, `origin_unavailable`, empty/unknown files and no guessed priority;
+   definitions proof is `unprovable` where required, never guessed.
+7. **Hidden / non-evaluable systems.** A failing system returns
+   `not_evaluated(candidate_evaluation_failed)` (with redacted raw detail)
+   and appears in `systems`/`reach.not_evaluated`; no systems →
+   `config.no_systems`; hidden-system limitation recorded in coverage; a
+   requested non-NixOS surface → `config.unsupported_surface`.
+8. **Dirty tree, untracked files and base ref.** Dirty tracked edit is
+   evaluated and `dirty: true`; untracked file is excluded, counted and
+   `untracked_included: false`; missing/invalid `--base` →
+   `config.base_unavailable`; base missing/unpinned snapshot never falls back
+   to checkout; base evaluation failure is per-system
+   `not_evaluated(base_evaluation_failed)`.
+9. **Lock and no side effects.** After successful and stale-lock failures,
+   `flake.lock` bytes (and repository status) are unchanged; no build/nix
+   derivation evaluation, no state-dir/audit/cache file is created; `--raw`
+   off omits raw; `--raw` on returns redacted/capped detail.
+10. **Secret redaction.** Sentinel secret values (in value, definition value,
+    raw Nix output, error detail) never appear in JSON, human, stderr, MCP
+    result or any file; redacted marker/reason shown; redactor unavailable
+    fails closed for explain with `config.secret_redaction_failed` and omits
+    raw.
+11. **Feature gate off/on.** `.nod.toml` absent/`enabled=false`: CLI
+    `config_check`/`explain` → `config.feature_disabled` exit 2; catalog
+    `capabilities_list` 60 ops (no config ops), MCP 59 tools/30 read-only; no
+    evaluation process spawned. `enabled=true`: catalog 62 ops, MCP 61 tools/
+    32 read-only, schemas/annotations present. Unknown key under
+    `[config_layer]` is a config error; invalid `intents_dir` rejected; no
+    daemon/node config required (run with empty HOME/state manifest).
+12. **Schema/CLI/MCP contracts.** All four schema snapshots match committed
+    files; inputs reject unknown fields; `--json` one envelope with
+    `operation: "config_check"|"config_explain"`; `--json-stream` rejected;
+    check exit 0/1/2/3/4 mapping; explain exit mapping; `nod check` still
+    runs the quality gate and bare `nod config` still shows runtime config;
+    CLI policy classification samples include both leaves as catalog-enforced.
+13. **Policy.** Deny `config_check`/`config_explain` via v1 policy (including
+    host-scoped rule not matching empty host list) → `policy.denied` exit 3
+    before evaluation; allow → proceeds; `require_approval` →
+    `policy.approval_required`; no approval consumed; no audit entry; MCP
+    `--read-only` includes both only when feature enabled; no double
+    authorization.
+14. **Explain semantics.** Exact option path, dotted/quoting parsing,
+    `ValuePath` below freeform/`attrsOf` with definition-level proof only,
+    descriptor/flag exposure, waterfall strongest-first, reach across all
+    discovered systems with per-system failures listed, `--on` detail plus
+    reach, option not found/`invalid_path` errors, no fuzzy suggestions,
+    `ambiguous_option` never emitted; explain works without base/intents;
+    with `--base` paired states/base observation appear; base failure keeps
+    candidate observation and marks paired state unprovable.
+15. **Proof-level applicability.** No anchor → level 1 `not_evaluated(no_anchor)`;
+    anchor fixture marker correct/mismatch → proven/`failed(marker_mismatch)`;
+    marker with unreadable intent id/scope scan →
+    `not_evaluated(intent_schema_deferred)`; I2 with `--on` proves unchanged
+    out-of-scope and fails listing changed systems; I2 without `--on` is
+    `not_evaluated(no_explicit_scope)`; I3/level 4 always
+    `not_evaluated(deferred...)` and excluded from overall status; no false
+    `proven` in any unprovable case.
+16. **Domain properties.** State derivation truth table (each state requires
+    its evidence; `overrules_hand` needs base hand effective + candidate nod
+    effective; `shadowed` needs nod def present + hand winner; conflict needs
+    equal-priority non-mergeable definitions; unprovable cannot become
+    proven); path parsing; proof aggregation monotonicity; redaction
+    idempotence/sentinel absence; deterministic report ordering (systems,
+    paths, definitions sorted).
+17. **Fixture-class conformance.** Synthetic repositories cover: hand-only
+    flake without nod artifacts (no intent required); freeform/`attrsetOf`
+    value path; `attrsOf submodule` with per-instance origin unavailable when
+    capability false; scanned-module/framework layout with no hardcoded
+    assumptions; dirty worktree; failing system; anchor marker fixture. No
+    `nixfiles`/nine-repo names in shipped production code or tests tied to
+    live repos (synthetic fixtures only, per §11.2).
+18. **No regression.** Existing 60 catalog operations/schema snapshots,
+    `nod check`, `nod config`, `nod eval`, `EvaluatorPort` and module-eval
+    checks remain unchanged; feature off preserves existing counts and
+    behavior.
+
+### 17.11 Compatibility, deferrals and open questions
+
+**Migration/compatibility.** Additive only: no changes to existing catalog
+operations/schemas, `.nod.toml` files without the section, NodeConfig,
+module options, state files, intents, loader/anchor, Git behavior or
+deployment pipeline. No state/schema migration; feature disabled by default;
+enabling is one optional `.nod.toml` section. Implementation must add the
+four schema snapshots, the feature-aware catalog/MCP/CLI tests and (after
+implementation) the verification-matrix row and
+`docs/reference/configuration.md`/`docs/agent-guide.md` entries; none is
+written by this contract.
+
+**Explicit deferrals.**
+
+- **CFG-3/4:** intent JSON schema/loader/anchor authoring, `render`,
+  writes/commits/proposals, operations (`set`/`add`/`override`/
+  `exclude-module`/`retract`/`adopt`/`detach`/`export`), full intent/loader
+  schema validation and ownership lifecycle, repo-own option preference/
+  `brings`, rule hints, base-view anchor authoring, HM/nix-darwin/non-flake/
+  project-expression/hidden-system/output/devshell surfaces, closure I3,
+  level 4 full systems, background eval/streaming progress, persistent/
+  distributed eval cache, `source_coupling`/`cross_system_reference`
+  attribution, plan reuse.
+- **CFG-5+:** Policy v2 option-path/surface rules and read-only audit
+  behavior, approvals/plan binding, forms/UI/API/daemon routes, node/daemon
+  feature flag and capability, service/tenant isolation, customer-held
+  signing, agent path.
+- **Explicitly not in CFG-2:** any write, commit, apply, activation, lock
+  repair, intent creation, closure/build operation, daemon requirement,
+  natural-language option resolution, or claim of complete surface coverage.
+
+**Decisions recorded 2026-12-31 (contract confirmed for implementation):**
+
+1. **CLI naming confirmed:** `nod config check` / `nod config explain` as
+   subcommands under the existing ADR-031 `nod config` command, preserving bare
+   `nod config`; no duplicate top-level `nod explain`, no collision with the
+   existing `nod check` quality gate.
+2. **I3/level 4/streaming confirmed deferred** from CFG-2; CFG-2 reports the
+   limitations honestly and does not claim closure/system proof.
+3. **Level 1 confirmed conditional:** minimal intent-id/scope scan only supports
+   level 1 when the anchor marker `nod.intents.applied` is present; otherwise
+   `not_evaluated(no_anchor)`; unparseable intent data yields
+   `not_evaluated(intent_schema_deferred)`, never `proven`.
+4. **Feature gate confirmed:** `.nod.toml [config_layer]` (strict, default
+   disabled) is the only CFG-2 gate; no NodeConfig/NixOS-module/daemon mirror
+   in CFG-2 (later CFG-5 if a daemon route is added).
+5. **Policy/audit confirmed:** CFG-2 requires v1 capability allow/deny policy
+   only; `require_approval` fails closed; no audit entries for read-only local
+   check/explain; Policy v2 path/surface rules and audit are CFG-5+.
+6. **Unsupported surfaces confirmed refused** as `config.unsupported_surface`
+   in CFG-2 rather than partial read-only evaluation; only `nixos` flake
+   adapter is implemented.
+7. **CLI/JSON names confirmed:** `--on`, `--path`, `--surface`, `--raw`, JSON
+   fields `system`/`paths`/`surface`/`raw`; `explain` without `--base` omits
+   paired ownership states (candidate-only), `--base` enables pairing.
+8. **Local bounds confirmed:** timeouts/concurrency and bounded raw detail;
+   cgroup memory limits are out of scope locally; raw detail is opt-in,
+   redacted fail-closed (omit rather than leak).

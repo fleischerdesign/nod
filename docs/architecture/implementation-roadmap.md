@@ -94,8 +94,8 @@ section's notes; it is never implied to be implemented.
 | Area | Current state |
 |---|---|
 | Now / in flight | `REL-1` done (`307f514` + re-review SHIP); `REL-2` done/recent (v7.2.1 released `ef2a0d2`); `REL-3` done/recent (rollout epoch 41 at `5b0c5761`; all 5 hosts verified incl. `hom-wrk-01`; sync status all healthy/not drifted); `DOC-1` done/recent |
-| Decision blockers | `DEC-1`–`DEC-4`, `DEC-6`; `DEC-5` resolved by CFG-0 (2026-12-31) |
-| Next sequence | `M1.1` done/recent (unreleased local commit); `M1.2`/`M1.3` blocked on `DEC-1`/`DEC-2` |
+| Decision blockers | `DEC-1`/`DEC-2` resolved 2026-12-31 (ADR-091/092 accepted, specs complete); `DEC-3`, `DEC-4`, `DEC-6` open; `DEC-5` resolved by CFG-0 |
+| Next sequence | `M1.1`/`M1.2`/`M1.3` done/recent; `M2.1` next (unblocked) |
 | Committed sequence | `M2` → `M3` → `M4` → `M5` (all `Later`; gated by decisions and earlier milestones) |
 | Parallel planning track | `CFG-0` done; `CFG-1` done/recent (spike + GO with conditions); ADR-095 revision 2 **accepted with conditions 2026-12-31**; `CFG-2` in progress (read-only `check`/`explain`; contract then implementation, off by default); `CFG-3`–`CFG-7` parked |
 | Parked / limits | `AUG-1`–`AUG-19`, `LIM-1`–`LIM-9` (not active work) |
@@ -242,32 +242,66 @@ M1 item is the resulting specification-complete readiness item.
 
 | ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
 |---|---|---|---|---|---|---|
-| `DEC-1` | `Blocked on decision` | Review, accept or change ADR-091 and complete the customer-held deployment authority specification; settle the signing experience and local signing software; the hosting service must not be able to deploy unsigned work | Maintainer/product decision | ADR accepted/revised; spec complete with contracts, signing flow, trust boundary, local signer, hosted limits and negative tests; service-cannot-deploy-unsigned rule recorded | [ADR-091](../adr/091-customer-held-deployment-authorization.md); [customer-held spec](../spec/customer-held-deployment-authority.spec.md) | core nod + separate service repo |
-| `DEC-2` | `Blocked on decision` | Review, accept or change ADR-092 and complete the remote-enrollment specification; unblock device onboarding | Maintainer/product decision | ADR accepted/revised; spec complete with token issuance, enrollment protocol handler, coordinator registration, identity/trust and device UX/security | [ADR-092](../adr/092-remote-device-enrollment.md); [remote enrollment spec](../spec/remote-enrollment.spec.md) | core nod |
+| `DEC-1` | `Done/recent` | Review, accept or change ADR-091 and complete the customer-held deployment authority specification; settle the signing experience and local signing software; the hosting service must not be able to deploy unsigned work | Resolved 2026-12-31 by maintainer direction | ADR-091 **Accepted** 2026-12-31; customer-held spec complete normative (config/wire/state/local rollback/closed remote paths/errors/CLI-catalog-MCP/signing/negative tests); decisions: local rollback default in customer-held mode, coordinator loss not unhealthy, 30-day default validity, Ed25519-only v1 with algorithm id, signature list v1 one signer, CLI/desktop local signer first, primary+offline backup keys; DEC-3 stays open | [ADR-091](../adr/091-customer-held-deployment-authorization.md); [customer-held spec](../spec/customer-held-deployment-authority.spec.md) | core nod + separate service repo |
+| `DEC-2` | `Done/recent` | Review, accept or change ADR-092 and complete the remote-enrollment specification; unblock device onboarding | Resolved 2026-12-31 by maintainer direction | ADR-092 **Accepted** 2026-12-31; remote-enrollment spec complete normative (token model/coordinator registry/wire/limited session/display code/pending TTL 24 h default/retry/re-enrollment/config/catalog-CLI-MCP/policy-audit/errors/migration/negative+VM test plan); operator assigns existing host config/profile; issue not MCP-exposed | [ADR-092](../adr/092-remote-device-enrollment.md); [remote enrollment spec](../spec/remote-enrollment.spec.md) | core nod |
 | `DEC-3` | `Blocked on decision` | Decide where builds run for customers without their own builder, aligned with customer-held signing, untrusted-code isolation, operated builders, quotas and provenance | Product/maintainer decision | Documented decision and updated architecture/spec; builder isolation, trust and quota model accepted | [product plan § Open questions](product-plan.md#open-questions); [customer-held spec](../spec/customer-held-deployment-authority.spec.md); [ADR-095 § 9](../adr/095-intent-compiled-configuration-overlays.md) | product + separate service repo / core nod |
 | `DEC-4` | `Blocked on decision` | Decide how the nod runtime and base system are kept up to date | Product/maintainer decision | Documented update mechanism, compatibility and rollout strategy; tests/docs for base/runtime update path | [product plan § Open questions](product-plan.md#open-questions) | maintainers + core nod / nixfiles |
-| `DEC-5` | `Done/recent` | Deep design review of ADR-095 / "Never write Nix" before any spec rewrite, Phase 0 spike or implementation; decide ADR-095 status (accept/change/reject) | None; resolved 2026-12-31 by CFG-0 | Reviewed design and use-case/edge-case catalogue; ADR-095 revised to revision 2 (Proposed; spike decides final accept/change/reject); spec rewritten; D1–D8 and spike gates R1–R9 recorded | [ADR-095](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md) | core nod |
+| `DEC-5` | `Done/recent` | Deep design review of ADR-095 / "Never write Nix" before any spec rewrite, Phase 0 spike or implementation; decide ADR-095 status (accept/change/reject) | None; resolved 2026-12-31 by CFG-0/CFG-1 | Reviewed design and use-case/edge-case catalogue; ADR-095 revision 2 accepted with CFG-1 conditions (2026-12-31); spec rewritten and CFG-1 spike complete (spec §11.3/§11.4); D1–D8 and R1–R9 recorded | [ADR-095](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md) | core nod |
 | `DEC-6` | `Blocked on decision` | Resolve product/spec open questions before the milestones and claims that depend on them (see mapping below) | Milestone-dependent | Each question mapped below has a recorded answer or an explicit deferral before the named milestone/public claim | [product plan](product-plan.md); [user journeys](user-journeys.md); specs below | maintainers + product / core nod / separate service repo |
 
 ### DEC-1 — customer-held deployment authorization
 
-ADR-091 and the specification are Proposed. Review must settle at least: the
-two-signature model (coordinator schedules, customer authorizes what runs);
-the closed list of remote paths; local rollback on failing health verdicts;
-signing experience and the small local signing application (hosted UI is not
-sufficient authority); acceptable algorithms/hardware keys; offline backup
-key guidance; multi-signature future; and the rule that the service cannot
-deploy unsigned work. `M1.2` is the specification-complete outcome of this
-decision; it gates hosted work, `M3` and `M4`.
+**Resolution (2026-12-31, M1.2).** ADR-091 is **Accepted — implementation not
+started**; the customer-held deployment authority specification is complete
+and normative (1,031 lines): strict `authority.kind = "customer_held"` config
+with coordinator delivery peer, `authorization_keys` (primary + offline backup,
+2..=16), `max_validity_days` default 30 (1..=365), `local_rollback` default
+true; optional feature `release-authorization-v1` with optional
+`GitOpsPermit.release_authorization` preserving v2 signing bytes; canonical
+`ReleaseAuthorization` v1 with signature list and explicit algorithm ids
+(Ed25519-only v1, exactly one signature entry), release ordering/replay/
+downgrade, expiry, closed remote-path table, target verification order, state
+`private/release-authorizations.json` v1 + pull-permit state v3 migration,
+local rollback contract, typed `authorization.*` errors, read-only catalog/
+MCP verification ops plus CLI-only `nod authority keygen/sign/status/verify`,
+signing workflow/key rotation/recovery, hosted limits, migration notes and
+negative/VM test plan. Decisions: local rollback default only in customer-held
+mode (existing modes unchanged); coordinator contact loss not unhealthy;
+30-day default validity; Ed25519-only v1 behind algorithm-open format; v1 one
+signer entry, multi-sig/P-256/phone/HSM later; first signer local CLI/reference
++ small desktop app; managed mode explicit opt-in later; trusted-builder
+statement contract recorded, operator location remains DEC-3.
+
+Original scope record (kept): two-signature model (coordinator schedules,
+customer authorizes what runs); closed remote paths; local rollback on failing
+health verdicts; signing experience and small local signing application
+(hosted UI not sufficient authority); algorithms/hardware keys; offline backup
+key guidance; multi-signature future; service cannot deploy unsigned work.
+`M1.2` gates hosted work, `M3` and `M4`.
 
 ### DEC-2 — remote device enrollment
 
-ADR-092 and the specification are Proposed. Review must settle at least:
-coordinator-owned token issuance/consumption; limited unknown-device session;
-presenting the complete token; atomic consumption and lost-response retry;
-single-device vs batch tokens; naming/re-enrollment; enrollment grants no
-deployment authority; and operator surface (issuing is not MCP-exposed).
-`M1.3` is the specification-complete outcome; it gates `M2.2`.
+**Resolution (2026-12-31, M1.3).** ADR-092 is **Accepted — implementation not
+started**; the remote-enrollment specification is complete and normative
+(973 lines): token kinds single-device/batch/re-enrollment with schema v1
+fields and domain-separated signatures; coordinator as sole registry with
+private `enrollment-registry.json` v1 (0600, atomic, lock, backup caveats);
+optional feature `remote-enrollment-v1` carrying the complete signed token,
+limited one-exchange unknown-device session, 10-step check order,
+idempotent retry/lost response, crash/concurrency semantics, pending
+acceptance/retention default 24 h (1 h..30 days), display code (6-char human
+label only, rate-limited), host-bound re-enrollment with atomic key
+replacement, config/module options, catalog/CLI/MCP operations (issue not
+MCP-exposed; read-only status/list MCP-exposed; revoke/accept/reject
+MCP-exposed with policy/audit), policy/audit/events/metrics, typed error table,
+migration notes, negative matrix + `tests/nixos/vm-enrollment.nix` relay VM
+plan. Decisions: pending TTL default 24 h; display code yes (label only);
+re-enrollment requires host-bound new token and operator acceptance; operator
+matches pending via display code + label + node id; operator assigns existing
+NixOS config/profile at acceptance, no auto config generation; enrollment
+never grants deployment authority; legacy local token_file unchanged.
+`M1.3` gates `M2.2`; screenless/pending UX remains DEC-6, hardware attestation
+later.
 
 ### DEC-3 — build location for customers without a builder
 
@@ -353,15 +387,15 @@ specification work. The scope of the 7.2.1 gate and review notes is tracked in
 ## 3. Next — M1 Foundations
 
 M1 comes from the [product plan § Sequence](product-plan.md#sequence). `M1.1`
-is implemented (unreleased local commit); `M1.2`/`M1.3` may start with
-review/decisions in parallel with `M1.1`, but the decisions are prerequisites
-to claiming implementation under the graduation rule.
+is implemented (unreleased local commit); `M1.2`/`M1.3` are complete
+(ADR-091/092 accepted and specs complete; implementation remains future work
+under their specs).
 
 | ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
 |---|---|---|---|---|---|---|
 | `M1.1` | `Done/recent` | Fix `nod iso --format`: `LocalIsoBuilder` now honours the requested format (`iso`, `raw-efi`, `qcow2`) instead of always building `isoImage`, and refuses unsupported formats typed | None | Unit tests prove format handling (and typed refusal for unsupported formats); VM/boot check where appropriate; CLI/reference docs and CHANGELOG/verification matrix updated | [device images spec](../spec/device-images-and-profiles.spec.md); [day-0 spec](../spec/day0-provisioning-and-scaffolding.spec.md) AC2 | core nod |
-| `M1.2` | `Blocked on decision` | ADR-091 review → accepted/revised; implementation specification completed (contracts, signing flow, trust boundary, local signer, hosted limits, negative tests); gates `M3`/`M4` | `DEC-1` | Accepted/revised ADR; complete normative spec with schemas/state/errors/config/module/CLI/catalog/MCP and negative-test plan for every remote path | [ADR-091](../adr/091-customer-held-deployment-authorization.md); [customer-held spec](../spec/customer-held-deployment-authority.spec.md) | core nod (+ separate service repo for signing app UX) |
-| `M1.3` | `Blocked on decision` | ADR-092 review → accepted/revised; implementation specification completed (token issuance, enrollment protocol handler, coordinator registration, identity/trust, device UX/security); gates `M2.2` | `DEC-2` | Accepted/revised ADR; complete normative spec with schemas/state/errors/config/module/CLI/catalog/MCP and negative/VM test plan | [ADR-092](../adr/092-remote-device-enrollment.md); [remote enrollment spec](../spec/remote-enrollment.spec.md) | core nod |
+| `M1.2` | `Done/recent` | ADR-091 review → accepted; implementation specification completed (contracts, signing flow, trust boundary, local signer, hosted limits, negative tests); gates `M3`/`M4` | `DEC-1` done | ADR-091 Accepted 2026-12-31; complete normative spec with config/wire/state/errors/CLI/catalog/MCP and negative-test plan for every remote path (spec 1,031 lines) | [ADR-091](../adr/091-customer-held-deployment-authorization.md); [customer-held spec](../spec/customer-held-deployment-authority.spec.md) | core nod (+ separate service repo for signing app UX) |
+| `M1.3` | `Done/recent` | ADR-092 review → accepted; implementation specification completed (token issuance, enrollment protocol handler, coordinator registration, identity/trust, device UX/security); gates `M2.2` | `DEC-2` done | ADR-092 Accepted 2026-12-31; complete normative spec with schemas/state/errors/CLI/catalog/MCP and negative/VM test plan (spec 973 lines) | [ADR-092](../adr/092-remote-device-enrollment.md); [remote enrollment spec](../spec/remote-enrollment.spec.md) | core nod |
 
 `M1.1` fix scope: verify the `IsoBuilder` port path and `LocalIsoBuilder`
 honour the requested format end to end (`raw-efi`, `qcow2`, ISO), returning a
@@ -383,7 +417,7 @@ run (no NixOS image fixture in this change); no version bump (unreleased).
 
 | ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
 |---|---|---|---|---|---|---|
-| `M2.1` | `Later` | Self-installing image built through `nod iso --format` (`raw-efi`/`qcow2` etc.) with keys/root of trust, installing the system to disk and booting into the managed device | `M1.1` | VM test from a blank disk produces a bootable installed system in the requested format (full enrolment proven in `M2.2`); image contains no private key and preferably no reusable token; disk overwrite requires explicit confirmation or unattended setting; docs updated | [device images spec](../spec/device-images-and-profiles.spec.md); [user journeys](../architecture/user-journeys.md#the-first-ten-minutes) | core nod |
+| `M2.1` | `Next` | Self-installing image built through `nod iso --format` (`raw-efi`/`qcow2` etc.) with keys/root of trust, installing the system to disk and booting into the managed device | `M1.1` | VM test from a blank disk produces a bootable installed system in the requested format (full enrolment proven in `M2.2`); image contains no private key and preferably no reusable token; disk overwrite requires explicit confirmation or unattended setting; docs updated | [device images spec](../spec/device-images-and-profiles.spec.md); [user journeys](../architecture/user-journeys.md#the-first-ten-minutes) | core nod |
 | `M2.2` | `Later` | Enrollment end to end: operator command to issue/list/revoke a token; daemon/coordinator runtime handler for enrollment messages; device registers and appears in the dashboard; screenless/label/one-device-token UX per spec | `M1.3`, `DEC-2`, `DEC-6` screenless decision | NixOS VM test enrolls a new node through a relay without an inbound port; replay, concurrent redemption, expiry, revocation, wrong tenant, wrong pin, exhausted uses, lost-response retry and crash-around-consumption tests; token issuance not exposed over MCP; no token in logs/events/metrics/audit; policy and audit covered | [remote enrollment spec](../spec/remote-enrollment.spec.md); [ADR-092](../adr/092-remote-device-enrollment.md) | core nod (+ separate service repo for dashboard) |
 | `M2.3` | `Later` | Device-profile NixOS module: container image reference plus env/ports/volumes/restart settings becomes a complete system with digest pinning; foundation for templates P2/P3; no inbound port required | `M2.1`, `DEC-3` as needed | Profile evaluates without nod-specific tools and yields readable configuration; VM test with working and broken image later lands in `M2.4`; Podman/Docker and closure-vs-pulled image decisions resolved per spec; registry credentials use secret backends and never enter the Nix store; templates are thin layers over profiles | [device images spec](../spec/device-images-and-profiles.spec.md); [product plan P2/P3](product-plan.md#product-ideas) | core nod |
 | `M2.4` | `Later` | Container health mapped to systemd/health checks; failed release rolls back without operator action; readable errors without Nix knowledge; offline device catches up | `M2.2`, `M2.3` | VM test with working and broken image proves health failure, automatic rollback without operator action, offline device catch-up after reconnect, and errors naming the setting with raw Nix available as detail; health maps to `requiredUnits`/existing checks; rollback semantics align with ADR-091 if customer-held mode is active | [device images spec](../spec/device-images-and-profiles.spec.md); [health verdicts spec](../spec/health-verdicts.spec.md) | core nod |

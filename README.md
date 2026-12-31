@@ -311,7 +311,7 @@ Hexagonal architecture in workspace crates:
 
 - [Changelog](CHANGELOG.md) — release history and migration notes (including the 6.0.0 store-path breaking changes, 6.0.1/6.0.2/6.0.3/6.0.4 fixes, the 7.0.0 integration/provider protocol v2 breaking changes, the 7.1.0 availability-aware verification/transport fixes, the 7.1.1 CLI/port/diagnostics fixes and the 7.2.0 standalone serving port range/in-band tickets)
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
-- [Nix configuration layer](docs/spec/nix-configuration-layer.spec.md) and [ADR-095](docs/adr/095-intent-compiled-configuration-overlays.md) — proposed planning only (not implemented): CFG-0 revision 2 with typed intent data, a vendored Nix loader and one explicit anchor (or overlay repository), paired base/candidate evaluation proof, derived ownership and hand-written Nix as a first-class input channel; supersedes ADR-094's in-place writing model while retaining the check/evidence direction
+- [Nix configuration layer](docs/spec/nix-configuration-layer.spec.md) and [ADR-095](docs/adr/095-intent-compiled-configuration-overlays.md) — ADR-095 revision 2 accepted with CFG-1 conditions (2026-12-31); CFG-1 spike complete, CFG-2 read-only `check`/`explain` implementation contract complete, implementation pending: typed intent data, a vendored Nix loader and one explicit anchor (or overlay repository), paired base/candidate evaluation proof, derived ownership and hand-written Nix as a first-class input channel; supersedes ADR-094's in-place writing model while retaining the check/evidence direction
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
 - [Implementation roadmap](docs/architecture/implementation-roadmap.md) — living ordered backlog of open work, dependencies, acceptance and decision blockers
 - [Product plan](docs/architecture/product-plan.md) — proposed planning only (not implemented): direction, first demo, gap analysis and proposed direction specs
@@ -327,7 +327,7 @@ Hexagonal architecture in workspace crates:
 - [Store-path benchmark](docs/performance/store-path-benchmark.md), [distributed build D0 spike](docs/performance/distributed-build-d0-spike.md) and [D4 benchmark baseline](docs/performance/distributed-build-benchmark.md)
 - [Verification matrix](docs/verification-matrix.md)
 - [Iroh performance baseline](docs/performance/iroh-baseline.md) and [cache benchmark baseline](docs/performance/cache-benchmark.md)
-- [ADRs](docs/adr/) (historical records; SSH/agentless entries are annotated as superseded; store-path ADR-084, amended cache/GitOps/build ADRs 053/063/064/066–068/070/072–083, and proposed configuration-layer ADRs 094–095) and [specifications](docs/spec/)
+- [ADRs](docs/adr/) (historical records; SSH/agentless entries are annotated as superseded; store-path ADR-084, amended cache/GitOps/build ADRs 053/063/064/066–068/070/072–083, accepted ADR-091/092/095 and superseded configuration-layer ADR-094 writing model) and [specifications](docs/spec/)
 - [Provider authoring](docs/provider-authoring.md)
 
 ## License
