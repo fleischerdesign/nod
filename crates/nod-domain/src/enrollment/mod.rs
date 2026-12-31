@@ -18,8 +18,12 @@ pub use error::{EnrollmentApiKind, EnrollmentError, EnrollmentProtocolKind};
 pub use metrics::{EnrollmentMetrics, EnrollmentRuntimeMetrics};
 pub use registry::{
     DeviceStateFilter, EnrollmentCounters, EnrollmentDeviceRecord, EnrollmentDeviceState,
-    EnrollmentRegistryDocument, EnrollmentTokenRecord, EnrollmentTokenSummary, TokenStatus,
-    TokenStatusFilter, TokenUseRecord, TokenUseState, Transition,
+    EnrollmentDeviceSummary, EnrollmentRegistryDocument, EnrollmentTokenRecord,
+    EnrollmentTokenSummary, TokenStatus, TokenStatusFilter, TokenUseRecord, TokenUseState,
+    Transition, DEFAULT_MAX_PENDING_DEVICES, DEFAULT_MAX_TOKENS, DEFAULT_PENDING_TTL_SECS,
+    DEFAULT_RATE_LIMIT_PER_MINUTE, ENROLLMENT_REGISTRY_SCHEMA_VERSION, MAX_PENDING_DEVICES_LIMIT,
+    MAX_PENDING_TTL_SECS, MAX_RATE_LIMIT_PER_MINUTE, MAX_TOKENS_LIMIT, MIN_PENDING_TTL_SECS,
+    NONCE_GUARD_MAX_ENTRIES, RATE_WINDOW_MAX_ENTRIES,
 };
 pub use request::{EnrollmentRequestV1, EnrollmentResponseStatus, EnrollmentResponseV1};
 pub use token::{

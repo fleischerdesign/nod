@@ -106,6 +106,7 @@ pub struct AppContext {
     shutdown: Option<Arc<dyn ShutdownPort>>,
     features: crate::config_layer::FeatureSet,
     config_layer: Option<Arc<crate::config_layer::ConfigLayerService>>,
+    enrollment_service: Option<Arc<crate::enrollment::EnrollmentService>>,
 }
 
 impl AppContext {
@@ -168,7 +169,22 @@ impl AppContext {
             shutdown: None,
             features: crate::config_layer::FeatureSet::none(),
             config_layer: None,
+            enrollment_service: None,
         }
+    }
+
+    /// Binds the coordinator enrollment service used by enrollment operations.
+    pub fn with_enrollment_service(
+        mut self,
+        service: Option<Arc<crate::enrollment::EnrollmentService>>,
+    ) -> Self {
+        self.enrollment_service = service;
+        self
+    }
+
+    /// The bound coordinator enrollment service, when configured.
+    pub fn enrollment_service(&self) -> Option<Arc<crate::enrollment::EnrollmentService>> {
+        self.enrollment_service.clone()
     }
 
     /// Resolves the evaluator port.

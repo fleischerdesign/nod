@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `enrollment_device_reject`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id for a policy that requires approval.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "node_id": {
+      "description": "Pending device node id.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "reason": {
+      "default": null,
+      "description": "Optional rejection reason (<=256 printable characters).",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "node_id"
+  ],
+  "title": "EnrollmentDeviceRejectInput",
+  "type": "object"
+}

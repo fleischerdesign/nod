@@ -1,0 +1,470 @@
+{
+  "$defs": {
+    "EnrollmentDeviceRejectOutput": {
+      "description": "Output for `enrollment_device_reject`.",
+      "properties": {
+        "device": {
+          "$ref": "#/$defs/EnrollmentDeviceSummary",
+          "description": "Rejected device summary."
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "type": "object"
+    },
+    "EnrollmentDeviceState": {
+      "description": "Device lifecycle state.",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Waiting for operator acceptance.",
+          "type": "string"
+        },
+        {
+          "const": "active",
+          "description": "Active device.",
+          "type": "string"
+        },
+        {
+          "const": "rejected",
+          "description": "Rejected by operator/revocation/stale target.",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "Pending TTL expired.",
+          "type": "string"
+        },
+        {
+          "const": "revoked",
+          "description": "Revoked (accepted re-enrollment replacement).",
+          "type": "string"
+        }
+      ]
+    },
+    "EnrollmentDeviceSummary": {
+      "description": "Secret-free device summary.",
+      "properties": {
+        "accepted_at": {
+          "default": null,
+          "description": "Acceptance time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "accepted_by": {
+          "default": null,
+          "description": "Accepting operator display id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display_code": {
+          "description": "Display code.",
+          "pattern": "^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$",
+          "type": "string"
+        },
+        "display_label": {
+          "description": "Display label.",
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        },
+        "enrolled_at": {
+          "default": null,
+          "description": "Activation time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expired_at": {
+          "default": null,
+          "description": "Expiry time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "first_seen_at": {
+          "description": "First-seen time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "hostname": {
+          "description": "Effective/assigned hostname.",
+          "type": "string"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Labels.",
+          "type": "object"
+        },
+        "node_id": {
+          "description": "Device node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "pending_expires_at": {
+          "default": null,
+          "description": "Pending expiry.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "default": null,
+          "description": "Operator-assigned profile/config reference.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reject_reason": {
+          "default": null,
+          "description": "Rejection reason.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rejected_at": {
+          "default": null,
+          "description": "Rejection time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rejected_by": {
+          "default": null,
+          "description": "Rejecting operator display id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "replaced_by": {
+          "default": null,
+          "description": "Replaced-by marker.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "replaces_node_id": {
+          "default": null,
+          "description": "Re-enrollment marker.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revocation_reason": {
+          "default": null,
+          "description": "Revocation reason.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revoked_at": {
+          "default": null,
+          "description": "Revocation time.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/EnrollmentDeviceState",
+          "description": "Device state."
+        },
+        "tenant": {
+          "description": "Tenant binding.",
+          "type": "string"
+        },
+        "token_id": {
+          "description": "Token id.",
+          "type": "string"
+        },
+        "token_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TokenKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Token kind, when the token record is still retained."
+        },
+        "trust_domain": {
+          "description": "Trust-domain binding.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id",
+        "hostname",
+        "tenant",
+        "trust_domain",
+        "display_code",
+        "display_label",
+        "first_seen_at",
+        "state",
+        "token_id"
+      ],
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/EnrollmentDeviceRejectOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    },
+    "TokenKind": {
+      "description": "Token kind.",
+      "oneOf": [
+        {
+          "const": "single_device",
+          "description": "Single-use device token; may be host-bound and/or a re-enrollment token.",
+          "type": "string"
+        },
+        {
+          "const": "batch",
+          "description": "Multi-use token whose devices remain pending until accepted.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

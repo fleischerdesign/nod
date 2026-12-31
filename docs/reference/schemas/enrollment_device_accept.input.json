@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `enrollment_device_accept`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id for a policy that requires approval.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "hostname": {
+      "default": null,
+      "description": "Optional hostname to assign (1..=255; must match the token binding for\nre-enrollment).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "node_id": {
+      "description": "Pending device node id.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "profile": {
+      "default": null,
+      "description": "Optional existing configuration/profile reference (<=128 printable\ncharacters, opaque).",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "node_id"
+  ],
+  "title": "EnrollmentDeviceAcceptInput",
+  "type": "object"
+}

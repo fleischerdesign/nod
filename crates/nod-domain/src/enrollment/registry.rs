@@ -418,6 +418,8 @@ pub enum Transition {
     /// Token revoked (and optionally pending uses cancelled).
     TokenRevoked {
         /// Token id.
+        token_id: String,
+        /// Revoking principal display id.
         revoked_by: String,
         /// Revocation time.
         revoked_at: Timestamp,
@@ -935,6 +937,7 @@ impl EnrollmentRegistryDocument {
             }
             self.counters.token_revoked = self.counters.token_revoked.saturating_add(1);
             transitions.push(Transition::TokenRevoked {
+                token_id: token_id.to_string(),
                 cancelled_nodes: cancelled,
                 revoked_by: revoked_by.to_string(),
                 revoked_at: now,
@@ -1216,6 +1219,31 @@ impl EnrollmentRegistryDocument {
         now: Timestamp,
         check_nonce: &mut dyn FnMut(&Nonce) -> Result<(), EnrollmentError>,
     ) -> (Result<RedeemOutcome, EnrollmentError>, Vec<Transition>) {
+        self.redeem_with_mode(
+            request,
+            session_node_id,
+            pending_ttl_secs,
+            max_pending_devices,
+            now,
+            false,
+            check_nonce,
+        )
+    }
+
+    /// Like [`Self::redeem`], with an explicit `retry_only` mode for full
+    /// sessions: only an existing `(token_id, node_id)` use may be returned;
+    /// a new use from an already active key fails `enrollment.duplicate_node`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn redeem_with_mode(
+        &mut self,
+        request: &EnrollmentRequestV1,
+        session_node_id: NodeId,
+        pending_ttl_secs: u64,
+        max_pending_devices: u32,
+        now: Timestamp,
+        retry_only: bool,
+        check_nonce: &mut dyn FnMut(&Nonce) -> Result<(), EnrollmentError>,
+    ) -> (Result<RedeemOutcome, EnrollmentError>, Vec<Transition>) {
         let mut transitions = self.cleanup(now);
         let result = (|| {
             // Step 1: request field bounds (including token JSON size).
@@ -1309,6 +1337,10 @@ impl EnrollmentRegistryDocument {
             }
 
             let existing_device = self.devices.get(&session_node_id).cloned();
+
+            if retry_only && existing_use.is_none() {
+                return Err(EnrollmentError::DuplicateNode);
+            }
 
             if let Some(use_record) = existing_use {
                 let Some(device) = existing_device else {

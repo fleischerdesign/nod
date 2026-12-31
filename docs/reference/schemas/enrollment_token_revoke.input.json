@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `enrollment_token_revoke`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id for a policy that requires approval.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason": {
+      "default": null,
+      "description": "Optional revocation reason (<=256 printable characters).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "token_id": {
+      "description": "Token id to revoke.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "token_id"
+  ],
+  "title": "EnrollmentTokenRevokeInput",
+  "type": "object"
+}

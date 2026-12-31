@@ -1,0 +1,86 @@
+{
+  "$defs": {
+    "EnrollmentTokenKindInput": {
+      "description": "Token kind accepted by `enrollment_token_issue` (`single-device`|`batch`).",
+      "oneOf": [
+        {
+          "const": "single-device",
+          "description": "Single-device token.",
+          "type": "string"
+        },
+        {
+          "const": "batch",
+          "description": "Batch token.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `enrollment_token_issue`.",
+  "properties": {
+    "approval_id": {
+      "default": null,
+      "description": "Approval id for a policy that requires approval.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "host": {
+      "default": null,
+      "description": "Optional hostname binding (single-device only; required for\nre-enrollment).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kind": {
+      "$ref": "#/$defs/EnrollmentTokenKindInput",
+      "description": "Token kind (`single-device` or `batch`)."
+    },
+    "max_uses": {
+      "default": null,
+      "description": "Explicit maximum uses (required for batch, 1..=1000; fixed to 1 for\nsingle-device).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "replace_node_id": {
+      "default": null,
+      "description": "Optional active old device node id for a re-enrollment token.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "token_out": {
+      "default": null,
+      "description": "Exclusive output file for the credential (mode 0600, no symlinks or\nexisting paths); the credential is not returned inline when set.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ttl_secs": {
+      "default": null,
+      "description": "Token lifetime in seconds (default 86400; 300..=2592000).",
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "kind"
+  ],
+  "title": "EnrollmentTokenIssueInput",
+  "type": "object"
+}

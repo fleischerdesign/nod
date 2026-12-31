@@ -932,6 +932,126 @@ pub enum Event {
         /// Bounded detail.
         detail: String,
     },
+    /// An enrollment token was issued.
+    EnrollmentTokenIssued {
+        /// Token id.
+        token_id: String,
+        /// Token kind (`single_device` or `batch`).
+        kind: String,
+        /// Optional host binding.
+        #[serde(default)]
+        host_binding: Option<String>,
+        /// Optional replaced old node id.
+        #[serde(default)]
+        replaces_node_id: Option<String>,
+        /// Maximum uses.
+        max_uses: u32,
+        /// Token expiry.
+        expires_at: Timestamp,
+        /// Issuing operator principal display id.
+        issued_by: String,
+    },
+    /// An enrollment token was revoked.
+    EnrollmentTokenRevoked {
+        /// Token id.
+        token_id: String,
+        /// Revoking operator principal display id.
+        revoked_by: String,
+        /// Optional revocation reason.
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// A batch or re-enrollment device is pending operator acceptance.
+    EnrollmentPending {
+        /// Device node id.
+        node_id: String,
+        /// Effective hostname.
+        hostname: String,
+        /// Token id.
+        token_id: String,
+        /// Display code.
+        display_code: String,
+        /// Display label.
+        display_label: String,
+        /// First seen time.
+        first_seen_at: Timestamp,
+        /// Pending expiry time.
+        pending_expires_at: Timestamp,
+    },
+    /// A device became active.
+    EnrollmentActive {
+        /// Device node id.
+        node_id: String,
+        /// Hostname.
+        hostname: String,
+        /// Token id.
+        token_id: String,
+        /// First seen time.
+        first_seen_at: Timestamp,
+        /// Enrollment/acceptance time.
+        enrolled_at: Timestamp,
+        /// Re-enrollment old node id, when a replacement.
+        #[serde(default)]
+        replaces_node_id: Option<String>,
+    },
+    /// A device enrollment was rejected.
+    EnrollmentRejected {
+        /// Device node id.
+        node_id: String,
+        /// Token id.
+        token_id: String,
+        /// Optional reason.
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// A pending device expired by cleanup.
+    EnrollmentExpired {
+        /// Device node id.
+        node_id: String,
+        /// Token id.
+        token_id: String,
+        /// Expiry time.
+        expired_at: Timestamp,
+    },
+    /// An old device was revoked by accepted re-enrollment.
+    EnrollmentReplaced {
+        /// Old device node id.
+        old_node_id: String,
+        /// New device node id.
+        new_node_id: String,
+        /// Hostname.
+        hostname: String,
+        /// Token id.
+        token_id: String,
+    },
+    /// Device-local enrollment state changed (secret-free).
+    EnrollmentLocalState {
+        /// Local state (`pending`, `active`, `failed:<code>`, ...).
+        state: String,
+        /// Token id, when known.
+        #[serde(default)]
+        token_id: Option<String>,
+        /// Device node id.
+        node_id: String,
+        /// Coordinator node id.
+        coordinator_node_id: String,
+        /// Hostname.
+        hostname: String,
+        /// Display code, when known.
+        #[serde(default)]
+        display_code: Option<String>,
+        /// Display label.
+        display_label: String,
+        /// Coordinator first-seen time, when known.
+        #[serde(default)]
+        first_seen_at: Option<Timestamp>,
+        /// Pending expiry, when pending.
+        #[serde(default)]
+        pending_expires_at: Option<Timestamp>,
+        /// Last error code, when failed.
+        #[serde(default)]
+        last_error_code: Option<String>,
+    },
 }
 
 impl Event {
@@ -1018,6 +1138,14 @@ impl Event {
             Event::BuildVerificationFailed { .. } => "build_verification_failed",
             Event::BuildPolicyDenied { .. } => "build_policy_denied",
             Event::BuildRevoked { .. } => "build_revoked",
+            Event::EnrollmentTokenIssued { .. } => "enrollment_token_issued",
+            Event::EnrollmentTokenRevoked { .. } => "enrollment_token_revoked",
+            Event::EnrollmentPending { .. } => "enrollment_pending",
+            Event::EnrollmentActive { .. } => "enrollment_active",
+            Event::EnrollmentRejected { .. } => "enrollment_rejected",
+            Event::EnrollmentExpired { .. } => "enrollment_expired",
+            Event::EnrollmentReplaced { .. } => "enrollment_replaced",
+            Event::EnrollmentLocalState { .. } => "enrollment_local_state",
         }
     }
 }

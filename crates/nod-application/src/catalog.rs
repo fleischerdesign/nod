@@ -36,6 +36,13 @@ use crate::operations::daemon::{
     DaemonMetricsOutput, DaemonOwnershipInput, DaemonOwnershipOutput, DaemonPauseOutput,
     DaemonReloadOutput, DaemonResumeOutput, DaemonStatusOutput, DaemonTriggerOutput,
 };
+use crate::operations::enrollment::{
+    EnrollmentDeviceAcceptInput, EnrollmentDeviceAcceptOutput, EnrollmentDeviceRejectInput,
+    EnrollmentDeviceRejectOutput, EnrollmentDevicesInput, EnrollmentDevicesOutput,
+    EnrollmentStatusInput, EnrollmentStatusOutput, EnrollmentTokenIssueInput,
+    EnrollmentTokenIssueOutput, EnrollmentTokenRevokeInput, EnrollmentTokenRevokeOutput,
+    EnrollmentTokensInput, EnrollmentTokensOutput,
+};
 use crate::operations::fleet::{
     DeployApplyInput, DeploymentOutput, FleetDiffInput, FleetDiffOutput, FleetDriftInput,
     FleetDriftOutput, FleetPlanInput, FleetPlanOutput, FleetStatusInput, FleetStatusOutput,
@@ -1204,6 +1211,128 @@ define_catalog! {
         input_schema: || schema_of::<ConfigExplainInput>(),
         output_schema: || envelope_schema::<ConfigExplainOutput>(),
     }, handler: crate::operations::config::config_explain, input: ConfigExplainInput, output: ConfigExplainOutput;
+    EnrollmentStatus => "enrollment_status", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Enrollment status",
+        description:
+        "Show coordinator enrollment enabled flag, bindings, counts, limits and metrics (no credentials).",
+        group: CapabilityGroup::Coordinator,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.plan"],
+        feature: None,
+        input_schema: || schema_of::<EnrollmentStatusInput>(),
+        output_schema: || envelope_schema::<EnrollmentStatusOutput>(),
+    }, handler: crate::operations::enrollment::enrollment_status, input: EnrollmentStatusInput, output: EnrollmentStatusOutput;
+    EnrollmentTokens => "enrollment_tokens", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Enrollment tokens",
+        description: "List remote enrollment token metadata (never credentials, signatures or nonces).",
+        group: CapabilityGroup::Coordinator,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.plan"],
+        feature: None,
+        input_schema: || schema_of::<EnrollmentTokensInput>(),
+        output_schema: || envelope_schema::<EnrollmentTokensOutput>(),
+    }, handler: crate::operations::enrollment::enrollment_tokens, input: EnrollmentTokensInput, output: EnrollmentTokensOutput;
+    EnrollmentDevices => "enrollment_devices", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Enrollment devices",
+        description: "List remote enrollment devices and pending entries (default pending, cleanup applied first).",
+        group: CapabilityGroup::Coordinator,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.plan"],
+        feature: None,
+        input_schema: || schema_of::<EnrollmentDevicesInput>(),
+        output_schema: || envelope_schema::<EnrollmentDevicesOutput>(),
+    }, handler: crate::operations::enrollment::enrollment_devices, input: EnrollmentDevicesInput, output: EnrollmentDevicesOutput;
+    EnrollmentTokenIssue => "enrollment_token_issue", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Issue enrollment token",
+        description:
+        "Issue a signed single-device or batch enrollment token; returns the credential once and is never exposed over MCP.",
+        group: CapabilityGroup::Coordinator,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: false,
+        required_node_capabilities: &["coordinate.plan"],
+        feature: None,
+        input_schema: || schema_of::<EnrollmentTokenIssueInput>(),
+        output_schema: || envelope_schema::<EnrollmentTokenIssueOutput>(),
+    }, handler: crate::operations::enrollment::enrollment_token_issue, input: EnrollmentTokenIssueInput, output: EnrollmentTokenIssueOutput;
+    EnrollmentTokenRevoke => "enrollment_token_revoke", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Revoke enrollment token",
+        description: "Revoke an enrollment token idempotently and cancel its pending uses; active devices stay active.",
+        group: CapabilityGroup::Coordinator,
+        effect: Effect::Destructive,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.plan"],
+        feature: None,
+        input_schema: || schema_of::<EnrollmentTokenRevokeInput>(),
+        output_schema: || envelope_schema::<EnrollmentTokenRevokeOutput>(),
+    }, handler: crate::operations::enrollment::enrollment_token_revoke, input: EnrollmentTokenRevokeInput, output: EnrollmentTokenRevokeOutput;
+    EnrollmentDeviceAccept => "enrollment_device_accept", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Accept enrollment device",
+        description:
+        "Accept a pending device, optionally assigning a hostname and existing profile reference; re-enrollment revokes the old key atomically.",
+        group: CapabilityGroup::Coordinator,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.plan"],
+        feature: None,
+        input_schema: || schema_of::<EnrollmentDeviceAcceptInput>(),
+        output_schema: || envelope_schema::<EnrollmentDeviceAcceptOutput>(),
+    }, handler: crate::operations::enrollment::enrollment_device_accept, input: EnrollmentDeviceAcceptInput, output: EnrollmentDeviceAcceptOutput;
+    EnrollmentDeviceReject => "enrollment_device_reject", {
+        approval: ApprovalTargetPolicy::open(),
+        title: "Reject enrollment device",
+        description: "Reject a pending device idempotently; re-enrollment leaves the old active key untouched.",
+        group: CapabilityGroup::Coordinator,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["coordinate.plan"],
+        feature: None,
+        input_schema: || schema_of::<EnrollmentDeviceRejectInput>(),
+        output_schema: || envelope_schema::<EnrollmentDeviceRejectOutput>(),
+    }, handler: crate::operations::enrollment::enrollment_device_reject, input: EnrollmentDeviceRejectInput, output: EnrollmentDeviceRejectOutput;
 }
 
 fn parse_input<T: DeserializeOwned>(id: CapabilityId, args: Value) -> Result<T, ApiError> {
@@ -1937,25 +2066,25 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 62);
+        assert_eq!(entries.len(), 69);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 62);
+        assert_eq!(unique.len(), 69);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
         assert_eq!(first, second);
 
         let default_features = crate::config_layer::FeatureSet::none();
-        assert_eq!(enabled_specs(&default_features).len(), 60);
-        assert_eq!(enabled_descriptors(&default_features).len(), 60);
+        assert_eq!(enabled_specs(&default_features).len(), 67);
+        assert_eq!(enabled_descriptors(&default_features).len(), 67);
         let enabled_features = crate::config_layer::FeatureSet::with_config_layer();
-        assert_eq!(enabled_specs(&enabled_features).len(), 62);
-        assert_eq!(enabled_descriptors(&enabled_features).len(), 62);
+        assert_eq!(enabled_specs(&enabled_features).len(), 69);
+        assert_eq!(enabled_descriptors(&enabled_features).len(), 69);
         assert_eq!(
             spec(CapabilityId::ConfigCheck).feature,
             Some(crate::config_layer::CONFIG_LAYER_FEATURE)
@@ -2002,29 +2131,41 @@ mod tests {
         for entry in catalog() {
             assert_eq!(
                 entry.mcp_exposed,
-                entry.id != CapabilityId::CapabilitiesList,
+                entry.id != CapabilityId::CapabilitiesList
+                    && entry.id != CapabilityId::EnrollmentTokenIssue,
                 "unexpected mcp_exposed for {}",
                 entry.id
             );
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            61
+            67
         );
         assert_eq!(
             enabled_specs(&crate::config_layer::FeatureSet::none())
                 .into_iter()
                 .filter(|entry| entry.mcp_exposed)
                 .count(),
-            59
+            65
         );
         assert_eq!(
             enabled_specs(&crate::config_layer::FeatureSet::with_config_layer())
                 .into_iter()
                 .filter(|entry| entry.mcp_exposed)
                 .count(),
-            61
+            67
         );
+        assert!(!spec(CapabilityId::EnrollmentTokenIssue).mcp_exposed);
+        for id in [
+            CapabilityId::EnrollmentStatus,
+            CapabilityId::EnrollmentTokens,
+            CapabilityId::EnrollmentDevices,
+            CapabilityId::EnrollmentTokenRevoke,
+            CapabilityId::EnrollmentDeviceAccept,
+            CapabilityId::EnrollmentDeviceReject,
+        ] {
+            assert!(spec(id).mcp_exposed, "{id} must be MCP-exposed");
+        }
     }
 
     #[test]
@@ -2091,6 +2232,13 @@ mod tests {
             CapabilityId::BuildBuilders,
             CapabilityId::BuildQueue,
             CapabilityId::BuildLeases,
+            CapabilityId::EnrollmentStatus,
+            CapabilityId::EnrollmentTokens,
+            CapabilityId::EnrollmentDevices,
+            CapabilityId::EnrollmentTokenIssue,
+            CapabilityId::EnrollmentTokenRevoke,
+            CapabilityId::EnrollmentDeviceAccept,
+            CapabilityId::EnrollmentDeviceReject,
         ]
         .into_iter()
         .collect();

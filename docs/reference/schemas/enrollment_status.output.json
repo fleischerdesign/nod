@@ -1,0 +1,477 @@
+{
+  "$defs": {
+    "EnrollmentCountsView": {
+      "description": "Read-only counts/gauges.",
+      "properties": {
+        "devices_active": {
+          "description": "Active devices.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "devices_expired": {
+          "description": "Expired devices.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "devices_pending": {
+          "description": "Pending devices.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "devices_rejected": {
+          "description": "Rejected devices.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "devices_revoked": {
+          "description": "Revoked devices.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens_active": {
+          "description": "Active tokens at read time.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens_expired": {
+          "description": "Expired tokens.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens_revoked": {
+          "description": "Revoked tokens.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens_total": {
+          "description": "Retained token records.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "devices_pending",
+        "devices_active",
+        "devices_rejected",
+        "devices_expired",
+        "devices_revoked",
+        "tokens_active",
+        "tokens_revoked",
+        "tokens_expired",
+        "tokens_total"
+      ],
+      "type": "object"
+    },
+    "EnrollmentLimitsView": {
+      "description": "Configured coordinator enrollment limits.",
+      "properties": {
+        "max_pending_devices": {
+          "description": "Maximum pending devices.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_tokens": {
+          "description": "Maximum retained token records.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pending_ttl_secs": {
+          "description": "Pending device retention in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rate_limit_per_minute": {
+          "description": "Per-node-id requests per minute.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pending_ttl_secs",
+        "max_pending_devices",
+        "max_tokens",
+        "rate_limit_per_minute"
+      ],
+      "type": "object"
+    },
+    "EnrollmentMetrics": {
+      "description": "Coordinator enrollment status metrics (counters + derived gauges).",
+      "properties": {
+        "devices_active": {
+          "default": 0,
+          "description": "Current active devices gauge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "devices_expired_total": {
+          "default": 0,
+          "description": "Pending device expirations.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "devices_pending": {
+          "default": 0,
+          "description": "Current pending devices gauge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "devices_rejected_total": {
+          "default": 0,
+          "description": "Device rejections.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "devices_replaced_total": {
+          "default": 0,
+          "description": "Replaced old devices.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "idempotent_retries_total": {
+          "default": 0,
+          "description": "Idempotent retry responses.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rate_limited_total": {
+          "default": 0,
+          "description": "Rate-limited requests.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "registry_lock_timeouts_total": {
+          "default": 0,
+          "description": "Registry lock wait timeouts.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requests_accepted_total": {
+          "default": 0,
+          "description": "New uses accepted (single-device active or pending use).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requests_rejected_total": {
+          "default": 0,
+          "description": "Requests rejected.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "requests_total": {
+          "default": 0,
+          "description": "Enrollment requests accepted into processing.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "token_issued_total": {
+          "default": 0,
+          "description": "Tokens issued.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "token_revoked_total": {
+          "default": 0,
+          "description": "Tokens revoked.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens_active": {
+          "default": 0,
+          "description": "Current active tokens gauge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "EnrollmentStatusView": {
+      "description": "Coordinated status view for `enrollment_status`.",
+      "properties": {
+        "coordinator_node_id": {
+          "description": "Coordinator node id.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "counts": {
+          "$ref": "#/$defs/EnrollmentCountsView",
+          "description": "Device/token counts (gauges derived on read)."
+        },
+        "enabled": {
+          "description": "Whether coordinator enrollment is enabled (always true for a live\nservice; disabled coordinators fail `enrollment.disabled`).",
+          "type": "boolean"
+        },
+        "limits": {
+          "$ref": "#/$defs/EnrollmentLimitsView",
+          "description": "Configured limits."
+        },
+        "metrics": {
+          "$ref": "#/$defs/EnrollmentMetrics",
+          "description": "Enrollment metrics."
+        },
+        "tenant": {
+          "description": "Tenant binding.",
+          "type": "string"
+        },
+        "trust_domain": {
+          "description": "Trust-domain binding.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "enabled",
+        "coordinator_node_id",
+        "tenant",
+        "trust_domain",
+        "counts",
+        "limits",
+        "metrics"
+      ],
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/EnrollmentStatusView",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

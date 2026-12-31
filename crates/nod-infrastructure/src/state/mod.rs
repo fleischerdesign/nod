@@ -7,6 +7,7 @@ pub mod authority_store;
 pub mod coordinator_snapshot;
 pub mod daemon_approval;
 pub mod daemon_audit;
+pub mod enrollment_registry;
 pub mod event_journal;
 pub mod gitops_rollout;
 pub mod integration_lock;
@@ -24,6 +25,9 @@ pub use authority_store::PrivateAuthorityStore;
 pub use coordinator_snapshot::FileCoordinatorSnapshotStore;
 pub use daemon_approval::DaemonApprovalStore;
 pub use daemon_audit::DaemonAuditStore;
+pub use enrollment_registry::{
+    EnrollmentStoreFailpoint, FileEnrollmentRegistryStore, DEFAULT_REGISTRY_LOCK_TIMEOUT,
+};
 pub use event_journal::{
     InMemoryEventLog, JsonlEventLog, TokioEventBroadcast, DEFAULT_BROADCAST_CAPACITY,
     EVENT_ARCHIVE_COUNT, MAX_EVENT_FILE_BYTES,

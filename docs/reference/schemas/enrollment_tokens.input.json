@@ -1,0 +1,48 @@
+{
+  "$defs": {
+    "TokenStatusFilter": {
+      "description": "Token list filter.",
+      "oneOf": [
+        {
+          "const": "active",
+          "description": "Active tokens only.",
+          "type": "string"
+        },
+        {
+          "const": "revoked",
+          "description": "Revoked tokens only.",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "Expired tokens only.",
+          "type": "string"
+        },
+        {
+          "const": "all",
+          "description": "Every retained token record.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `enrollment_tokens`.",
+  "properties": {
+    "state": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TokenStatusFilter"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Filter by token status (active|revoked|expired|all; default all)."
+    }
+  },
+  "title": "EnrollmentTokensInput",
+  "type": "object"
+}

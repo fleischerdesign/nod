@@ -143,6 +143,9 @@ pub async fn execute(
                 );
             }
         }
+        CoordinatorCommands::Enrollment { command } => {
+            crate::commands::enrollment::execute(ctx, command, output).await?;
+        }
         CoordinatorCommands::Leases {
             node_id,
             state,

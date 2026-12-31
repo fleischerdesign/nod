@@ -18,6 +18,7 @@ pub mod daemon;
 pub mod dashboard;
 pub mod diff;
 pub mod drift;
+pub mod enrollment;
 pub mod eval;
 pub mod exec;
 pub mod export;

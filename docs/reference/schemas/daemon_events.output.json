@@ -4016,6 +4016,429 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "description": "An enrollment token was issued.",
+          "properties": {
+            "data": {
+              "properties": {
+                "expires_at": {
+                  "description": "Token expiry.",
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "host_binding": {
+                  "default": null,
+                  "description": "Optional host binding.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "issued_by": {
+                  "description": "Issuing operator principal display id.",
+                  "type": "string"
+                },
+                "kind": {
+                  "description": "Token kind (`single_device` or `batch`).",
+                  "type": "string"
+                },
+                "max_uses": {
+                  "description": "Maximum uses.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "replaces_node_id": {
+                  "default": null,
+                  "description": "Optional replaced old node id.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "token_id": {
+                  "description": "Token id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token_id",
+                "kind",
+                "max_uses",
+                "expires_at",
+                "issued_by"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "enrollment_token_issued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An enrollment token was revoked.",
+          "properties": {
+            "data": {
+              "properties": {
+                "reason": {
+                  "default": null,
+                  "description": "Optional revocation reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "revoked_by": {
+                  "description": "Revoking operator principal display id.",
+                  "type": "string"
+                },
+                "token_id": {
+                  "description": "Token id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "token_id",
+                "revoked_by"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "enrollment_token_revoked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A batch or re-enrollment device is pending operator acceptance.",
+          "properties": {
+            "data": {
+              "properties": {
+                "display_code": {
+                  "description": "Display code.",
+                  "type": "string"
+                },
+                "display_label": {
+                  "description": "Display label.",
+                  "type": "string"
+                },
+                "first_seen_at": {
+                  "description": "First seen time.",
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "hostname": {
+                  "description": "Effective hostname.",
+                  "type": "string"
+                },
+                "node_id": {
+                  "description": "Device node id.",
+                  "type": "string"
+                },
+                "pending_expires_at": {
+                  "description": "Pending expiry time.",
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "token_id": {
+                  "description": "Token id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "node_id",
+                "hostname",
+                "token_id",
+                "display_code",
+                "display_label",
+                "first_seen_at",
+                "pending_expires_at"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "enrollment_pending",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A device became active.",
+          "properties": {
+            "data": {
+              "properties": {
+                "enrolled_at": {
+                  "description": "Enrollment/acceptance time.",
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "first_seen_at": {
+                  "description": "First seen time.",
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "hostname": {
+                  "description": "Hostname.",
+                  "type": "string"
+                },
+                "node_id": {
+                  "description": "Device node id.",
+                  "type": "string"
+                },
+                "replaces_node_id": {
+                  "default": null,
+                  "description": "Re-enrollment old node id, when a replacement.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "token_id": {
+                  "description": "Token id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "node_id",
+                "hostname",
+                "token_id",
+                "first_seen_at",
+                "enrolled_at"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "enrollment_active",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A device enrollment was rejected.",
+          "properties": {
+            "data": {
+              "properties": {
+                "node_id": {
+                  "description": "Device node id.",
+                  "type": "string"
+                },
+                "reason": {
+                  "default": null,
+                  "description": "Optional reason.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "token_id": {
+                  "description": "Token id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "node_id",
+                "token_id"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "enrollment_rejected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A pending device expired by cleanup.",
+          "properties": {
+            "data": {
+              "properties": {
+                "expired_at": {
+                  "description": "Expiry time.",
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "node_id": {
+                  "description": "Device node id.",
+                  "type": "string"
+                },
+                "token_id": {
+                  "description": "Token id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "node_id",
+                "token_id",
+                "expired_at"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "enrollment_expired",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An old device was revoked by accepted re-enrollment.",
+          "properties": {
+            "data": {
+              "properties": {
+                "hostname": {
+                  "description": "Hostname.",
+                  "type": "string"
+                },
+                "new_node_id": {
+                  "description": "New device node id.",
+                  "type": "string"
+                },
+                "old_node_id": {
+                  "description": "Old device node id.",
+                  "type": "string"
+                },
+                "token_id": {
+                  "description": "Token id.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "old_node_id",
+                "new_node_id",
+                "hostname",
+                "token_id"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "enrollment_replaced",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Device-local enrollment state changed (secret-free).",
+          "properties": {
+            "data": {
+              "properties": {
+                "coordinator_node_id": {
+                  "description": "Coordinator node id.",
+                  "type": "string"
+                },
+                "display_code": {
+                  "default": null,
+                  "description": "Display code, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "display_label": {
+                  "description": "Display label.",
+                  "type": "string"
+                },
+                "first_seen_at": {
+                  "default": null,
+                  "description": "Coordinator first-seen time, when known.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "hostname": {
+                  "description": "Hostname.",
+                  "type": "string"
+                },
+                "last_error_code": {
+                  "default": null,
+                  "description": "Last error code, when failed.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "node_id": {
+                  "description": "Device node id.",
+                  "type": "string"
+                },
+                "pending_expires_at": {
+                  "default": null,
+                  "description": "Pending expiry, when pending.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "description": "Local state (`pending`, `active`, `failed:<code>`, ...).",
+                  "type": "string"
+                },
+                "token_id": {
+                  "default": null,
+                  "description": "Token id, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "state",
+                "node_id",
+                "coordinator_node_id",
+                "hostname",
+                "display_label"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "enrollment_local_state",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ]
     },

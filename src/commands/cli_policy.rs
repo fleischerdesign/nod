@@ -126,6 +126,33 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
             crate::config::options::CoordinatorCommands::Leases { .. } => {
                 already_catalog(CapabilityId::CoordinatorLeases)
             }
+            crate::config::options::CoordinatorCommands::Enrollment { command } => match command {
+                crate::config::options::EnrollmentCommands::Status { .. } => {
+                    already_catalog(CapabilityId::EnrollmentStatus)
+                }
+                crate::config::options::EnrollmentCommands::Token { command } => match command {
+                    crate::config::options::EnrollmentTokenCommands::Issue { .. } => {
+                        already_catalog(CapabilityId::EnrollmentTokenIssue)
+                    }
+                    crate::config::options::EnrollmentTokenCommands::List { .. } => {
+                        already_catalog(CapabilityId::EnrollmentTokens)
+                    }
+                    crate::config::options::EnrollmentTokenCommands::Revoke { .. } => {
+                        already_catalog(CapabilityId::EnrollmentTokenRevoke)
+                    }
+                },
+                crate::config::options::EnrollmentCommands::Device { command } => match command {
+                    crate::config::options::EnrollmentDeviceCommands::List { .. } => {
+                        already_catalog(CapabilityId::EnrollmentDevices)
+                    }
+                    crate::config::options::EnrollmentDeviceCommands::Accept { .. } => {
+                        already_catalog(CapabilityId::EnrollmentDeviceAccept)
+                    }
+                    crate::config::options::EnrollmentDeviceCommands::Reject { .. } => {
+                        already_catalog(CapabilityId::EnrollmentDeviceReject)
+                    }
+                },
+            },
         },
         Commands::Audit { verify: true, .. } => already_control(cli_ops::AUDIT_VERIFY),
         Commands::Audit { verify: false, .. } => already_catalog(CapabilityId::AuditList),

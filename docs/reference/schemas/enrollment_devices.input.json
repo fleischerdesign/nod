@@ -1,0 +1,58 @@
+{
+  "$defs": {
+    "DeviceStateFilter": {
+      "description": "Device list filter.",
+      "oneOf": [
+        {
+          "const": "pending",
+          "description": "Pending devices only (default list).",
+          "type": "string"
+        },
+        {
+          "const": "active",
+          "description": "Active devices only.",
+          "type": "string"
+        },
+        {
+          "const": "rejected",
+          "description": "Rejected devices only.",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "Expired devices only.",
+          "type": "string"
+        },
+        {
+          "const": "revoked",
+          "description": "Revoked devices only.",
+          "type": "string"
+        },
+        {
+          "const": "all",
+          "description": "Every retained device record.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `enrollment_devices`.",
+  "properties": {
+    "state": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DeviceStateFilter"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Filter by device state (pending|active|rejected|expired|revoked|all;\ndefault pending)."
+    }
+  },
+  "title": "EnrollmentDevicesInput",
+  "type": "object"
+}

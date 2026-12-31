@@ -270,7 +270,14 @@
         "build_queue",
         "build_leases",
         "config_check",
-        "config_explain"
+        "config_explain",
+        "enrollment_status",
+        "enrollment_tokens",
+        "enrollment_devices",
+        "enrollment_token_issue",
+        "enrollment_token_revoke",
+        "enrollment_device_accept",
+        "enrollment_device_reject"
       ],
       "type": "string"
     },

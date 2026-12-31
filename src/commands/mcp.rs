@@ -545,7 +545,7 @@ mod tests {
             .filter(|entry| entry.mcp_exposed)
             .map(tool_for)
             .collect();
-        assert_eq!(tools.len(), 59);
+        assert_eq!(tools.len(), 65);
         assert!(!tools.iter().any(|tool| tool.name == "capabilities_list"));
         let names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
         let expected: Vec<String> = enabled_specs(&server.features)
@@ -563,7 +563,7 @@ mod tests {
             .filter(|entry| entry.mcp_exposed)
             .map(tool_for)
             .collect();
-        assert_eq!(enabled_tools.len(), 61);
+        assert_eq!(enabled_tools.len(), 67);
         assert!(enabled_tools.iter().any(|tool| tool.name == "config_check"));
         assert!(enabled_tools
             .iter()
@@ -573,7 +573,7 @@ mod tests {
             .filter(|entry| entry.mcp_exposed && entry.effect == Effect::ReadOnly)
             .map(tool_for)
             .collect();
-        assert_eq!(enabled_read_only.len(), 32);
+        assert_eq!(enabled_read_only.len(), 35);
 
         let read_only = NodMcpServer::new("/tmp/flake", true);
         let read_only_tools: Vec<Tool> = enabled_specs(&read_only.features)
@@ -581,7 +581,7 @@ mod tests {
             .filter(|entry| entry.mcp_exposed && entry.effect == Effect::ReadOnly)
             .map(tool_for)
             .collect();
-        assert_eq!(read_only_tools.len(), 30);
+        assert_eq!(read_only_tools.len(), 33);
         assert!(!read_only_tools
             .iter()
             .any(|tool| tool.name == "daemon_trigger"));

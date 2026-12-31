@@ -20,6 +20,7 @@ pub mod context;
 pub mod contract;
 pub mod coordinator;
 pub mod desired_validation;
+pub mod enrollment;
 pub mod execution;
 pub mod gitops_build;
 pub mod gitops_plan;

@@ -36,6 +36,7 @@ pub mod config;
 pub mod coordinator;
 pub mod daemon;
 pub mod dispatch;
+pub mod enrollment;
 pub mod fleet;
 pub mod inputs;
 pub mod integration;
@@ -65,6 +66,8 @@ pub struct OperationsContext {
     system: Option<Arc<dyn SystemPort>>,
     store_path_cancellation: Option<StorePathCancellation>,
     features: crate::config_layer::FeatureSet,
+    audit_store: Option<Arc<dyn nod_domain::ports::audit_store::AuditStorePort>>,
+    enrollment_service: Option<Arc<crate::enrollment::EnrollmentService>>,
 }
 
 /// Default shared governance state directory (`/var/lib/nod`).
@@ -99,6 +102,8 @@ impl OperationsContext {
         let system = app.system();
         let state_dir = app.state_dir().unwrap_or_else(|| system.state_dir());
         let features = app.features();
+        let audit_store = app.audit_store().ok();
+        let enrollment_service = app.enrollment_service();
         Self {
             actor: app.actor(),
             principal: None,
@@ -117,6 +122,8 @@ impl OperationsContext {
             system: Some(system),
             store_path_cancellation: None,
             features,
+            audit_store,
+            enrollment_service,
         }
     }
 
@@ -141,7 +148,54 @@ impl OperationsContext {
             system: None,
             store_path_cancellation: None,
             features: crate::config_layer::FeatureSet::none(),
+            audit_store: None,
+            enrollment_service: None,
         }
+    }
+
+    /// Binds a signed audit store for operations executed on a bare context.
+    pub fn with_audit_store(
+        mut self,
+        store: Option<Arc<dyn nod_domain::ports::audit_store::AuditStorePort>>,
+    ) -> Self {
+        self.audit_store = store;
+        self
+    }
+
+    /// The bound audit store, when configured.
+    pub fn audit_store_opt(
+        &self,
+    ) -> Option<Arc<dyn nod_domain::ports::audit_store::AuditStorePort>> {
+        self.audit_store
+            .clone()
+            .or_else(|| self.app.as_ref().and_then(|app| app.audit_store().ok()))
+    }
+
+    /// Binds the coordinator enrollment service used by enrollment operations.
+    pub fn with_enrollment_service(
+        mut self,
+        service: Option<Arc<crate::enrollment::EnrollmentService>>,
+    ) -> Self {
+        self.enrollment_service = service;
+        self
+    }
+
+    /// The bound coordinator enrollment service, when available.
+    pub fn enrollment_service_opt(&self) -> Option<Arc<crate::enrollment::EnrollmentService>> {
+        self.enrollment_service
+            .clone()
+            .or_else(|| self.app.as_ref().and_then(|app| app.enrollment_service()))
+    }
+
+    /// Resolves the coordinator enrollment service or reports it disabled.
+    pub fn enrollment_service(
+        &self,
+    ) -> Result<Arc<crate::enrollment::EnrollmentService>, ApiError> {
+        self.enrollment_service_opt().ok_or_else(|| {
+            ApiError::from(NodError::enrollment(
+                nod_domain::enrollment::EnrollmentError::Disabled,
+            ))
+        })
     }
 
     /// Binds a cooperative store-path cancellation token for this operation
@@ -415,8 +469,13 @@ impl OperationsContext {
 
     /// Checks daemon-backed audit availability before a destructive mutation.
     pub async fn preflight_audit(&self) -> Result<(), ApiError> {
-        let app = self.app()?;
-        app.preflight_audit().await.map_err(ApiError::from)
+        if let Some(store) = &self.audit_store {
+            return store.preflight().await.map_err(ApiError::from);
+        }
+        if let Some(app) = &self.app {
+            return app.preflight_audit().await.map_err(ApiError::from);
+        }
+        Ok(())
     }
 }
 

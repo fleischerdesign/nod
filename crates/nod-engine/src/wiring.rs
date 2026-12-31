@@ -290,6 +290,8 @@ fn production_with_config(
     let input_files = Arc::new(LocalInputFiles);
     let system = Arc::new(OsSystemPort);
     let actor = identity::current_actor();
+    let service_audit_store = audit_store.clone();
+    let service_keypair = keypair.clone();
     let mut inner = AppContext::new(
         evaluator.clone(),
         local_deployer.clone(),
@@ -445,7 +447,7 @@ fn production_with_config(
         .with_process_runner(process_runner)
         .with_input_files(input_files)
         .with_system(system)
-        .with_state_dir(state_dir)
+        .with_state_dir(state_dir.clone())
         .with_gitops_rollout(rollout_store.clone())
         .with_pull_permit_state(pull_permit_store.clone())
         .with_coordinator_snapshot_store(Some(coordinator_snapshot_store))
@@ -471,6 +473,50 @@ fn production_with_config(
     }
     if let Some(service) = store_path_service {
         ctx = ctx.with_store_path_service(service);
+    }
+    if let Some(coordinator) = node_config
+        .coordinator
+        .as_ref()
+        .filter(|coordinator| coordinator.enrollment.enabled)
+    {
+        if !coordinator.enabled {
+            return Err(NodError::config(
+                "coordinator.enrollment.enabled requires coordinator.enabled = true",
+            ));
+        }
+        let coordinator_id = coordinator.parsed_node_id()?.ok_or_else(|| {
+            NodError::config("coordinator.enrollment.enabled requires coordinator.node_id")
+        })?;
+        if coordinator_id != service_keypair.node_id() {
+            return Err(NodError::config(
+                "coordinator.node_id must equal the coordinator node identity key",
+            ));
+        }
+        let tenant = node_config
+            .trust
+            .tenant
+            .clone()
+            .ok_or_else(|| NodError::config("coordinator enrollment requires trust.tenant"))?;
+        let trust_domain = node_config.trust.trust_domain.clone().ok_or_else(|| {
+            NodError::config("coordinator enrollment requires trust.trust_domain")
+        })?;
+        let store = nod_infrastructure::state::FileEnrollmentRegistryStore::new(
+            &state_dir,
+            coordinator_id,
+            tenant.clone(),
+            trust_domain.clone(),
+        );
+        let events = ctx.event_sink();
+        let service = nod_application::enrollment::EnrollmentService::new(
+            service_keypair,
+            coordinator.enrollment.clone(),
+            tenant,
+            trust_domain,
+            Arc::new(store),
+            Some(service_audit_store),
+            events,
+        )?;
+        ctx = ctx.with_enrollment_service(Some(Arc::new(service)));
     }
     if let Some(governance) = governance {
         ctx = governance.apply(ctx);
@@ -644,6 +690,7 @@ impl Governance {
             .with_coordinator_snapshot_store(Some(Arc::new(FileCoordinatorSnapshotStore::new(
                 &self.state_dir,
             ))))
+            .with_audit_store(self.audit_store.clone())
             .with_state_dir(self.state_dir.clone())
     }
 

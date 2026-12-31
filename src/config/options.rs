@@ -1085,6 +1085,11 @@ pub enum CoordinatorCommands {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
+    /// Remote device enrollment status, tokens and device acceptance
+    Enrollment {
+        #[command(subcommand)]
+        command: EnrollmentCommands,
+    },
 }
 
 impl CoordinatorCommands {
@@ -1095,6 +1100,174 @@ impl CoordinatorCommands {
             | CoordinatorCommands::Nodes { state_dir, .. }
             | CoordinatorCommands::Queue { state_dir, .. }
             | CoordinatorCommands::Leases { state_dir, .. } => state_dir.as_ref(),
+            CoordinatorCommands::Enrollment { command } => command.common().state_dir.as_ref(),
+        }
+    }
+}
+
+/// Shared `nod coordinator enrollment` flags.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct EnrollmentCommonArgs {
+    /// Coordinator state directory (defaults to NOD_STATE_DIR)
+    #[arg(long)]
+    pub state_dir: Option<PathBuf>,
+    /// Explicit node configuration file (defaults to NOD_NODE_CONFIG or /etc/nod/node.toml)
+    #[arg(long)]
+    pub node_config: Option<PathBuf>,
+}
+
+/// Token kind CLI value (`single-device` maps to `single_device`).
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrollmentTokenKindArg {
+    /// Single-device token (activates immediately unless re-enrollment)
+    SingleDevice,
+    /// Batch token (devices remain pending until accepted)
+    Batch,
+}
+
+/// `nod coordinator enrollment` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum EnrollmentCommands {
+    /// Show coordinator enrollment status and metrics
+    Status {
+        #[command(flatten)]
+        common: EnrollmentCommonArgs,
+    },
+    /// Enrollment token commands
+    Token {
+        #[command(subcommand)]
+        command: EnrollmentTokenCommands,
+    },
+    /// Enrollment device commands
+    Device {
+        #[command(subcommand)]
+        command: EnrollmentDeviceCommands,
+    },
+}
+
+impl EnrollmentCommands {
+    /// Shared flags for this enrollment subcommand.
+    pub fn common(&self) -> &EnrollmentCommonArgs {
+        match self {
+            EnrollmentCommands::Status { common } => common,
+            EnrollmentCommands::Token { command } => command.common(),
+            EnrollmentCommands::Device { command } => command.common(),
+        }
+    }
+}
+
+/// `nod coordinator enrollment token` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum EnrollmentTokenCommands {
+    /// Issue a signed enrollment token (credential printed or written once)
+    Issue {
+        /// Token kind (`single-device` or `batch`)
+        #[arg(long, value_enum)]
+        kind: EnrollmentTokenKindArg,
+        /// Bind the token to a hostname
+        #[arg(long)]
+        host: Option<String>,
+        /// Re-enrollment target active old node id (requires --host and single-device)
+        #[arg(long)]
+        replace_node_id: Option<String>,
+        /// Maximum uses (required for batch 1..=1000; single-device is fixed to 1)
+        #[arg(long)]
+        max_uses: Option<u32>,
+        /// Token lifetime in seconds (default 86400, bounds 300..=2592000)
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        /// Write the token exclusively to PATH (mode 0600; refuses symlinks/existing)
+        #[arg(long)]
+        token_out: Option<PathBuf>,
+        /// Approval id for a policy that requires approval
+        #[arg(long)]
+        approval_id: Option<String>,
+        #[command(flatten)]
+        common: EnrollmentCommonArgs,
+    },
+    /// List token metadata (never credentials, signatures or nonces)
+    List {
+        /// Filter by token state (active, revoked, expired, all; default all)
+        #[arg(long)]
+        state: Option<String>,
+        #[command(flatten)]
+        common: EnrollmentCommonArgs,
+    },
+    /// Revoke an enrollment token idempotently
+    Revoke {
+        /// Token id
+        token_id: String,
+        /// Optional revocation reason
+        #[arg(long)]
+        reason: Option<String>,
+        /// Approval id for a policy that requires approval
+        #[arg(long)]
+        approval_id: Option<String>,
+        #[command(flatten)]
+        common: EnrollmentCommonArgs,
+    },
+}
+
+impl EnrollmentTokenCommands {
+    /// Shared flags for this token subcommand.
+    pub fn common(&self) -> &EnrollmentCommonArgs {
+        match self {
+            EnrollmentTokenCommands::Issue { common, .. }
+            | EnrollmentTokenCommands::List { common, .. }
+            | EnrollmentTokenCommands::Revoke { common, .. } => common,
+        }
+    }
+}
+
+/// `nod coordinator enrollment device` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum EnrollmentDeviceCommands {
+    /// List enrollment devices (default pending, cleanup applied first)
+    List {
+        /// Filter by device state (pending, active, rejected, expired, revoked, all)
+        #[arg(long)]
+        state: Option<String>,
+        #[command(flatten)]
+        common: EnrollmentCommonArgs,
+    },
+    /// Accept a pending device by node id
+    Accept {
+        /// Pending device node id (64 lowercase hex)
+        node_id: String,
+        /// Hostname to assign (must match the token binding for re-enrollment)
+        #[arg(long)]
+        hostname: Option<String>,
+        /// Existing profile/configuration reference
+        #[arg(long)]
+        profile: Option<String>,
+        /// Approval id for a policy that requires approval
+        #[arg(long)]
+        approval_id: Option<String>,
+        #[command(flatten)]
+        common: EnrollmentCommonArgs,
+    },
+    /// Reject a pending device by node id
+    Reject {
+        /// Pending device node id (64 lowercase hex)
+        node_id: String,
+        /// Optional rejection reason
+        #[arg(long)]
+        reason: Option<String>,
+        /// Approval id for a policy that requires approval
+        #[arg(long)]
+        approval_id: Option<String>,
+        #[command(flatten)]
+        common: EnrollmentCommonArgs,
+    },
+}
+
+impl EnrollmentDeviceCommands {
+    /// Shared flags for this device subcommand.
+    pub fn common(&self) -> &EnrollmentCommonArgs {
+        match self {
+            EnrollmentDeviceCommands::List { common, .. }
+            | EnrollmentDeviceCommands::Accept { common, .. }
+            | EnrollmentDeviceCommands::Reject { common, .. } => common,
         }
     }
 }
