@@ -38,6 +38,7 @@ pub mod identity;
 pub mod info;
 pub mod integration_revision;
 pub mod local_rollback;
+pub mod nix_diagnostics;
 pub mod node_config;
 pub mod ownership;
 pub mod permit;

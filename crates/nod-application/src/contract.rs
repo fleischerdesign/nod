@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use nod_domain::errors::NodError;
 use nod_domain::event::EventRecord;
+use nod_domain::nix_diagnostics;
 use nod_domain::ports::daemon_control::DaemonControlError;
 use nod_domain::time::Timestamp;
 
@@ -111,6 +112,14 @@ pub struct ErrorBody {
     /// Optional structured details.
     #[serde(default)]
     pub details: Option<Value>,
+    /// Setting path extracted from an evaluation/Nix error, when known
+    /// (ADR-098).
+    #[serde(default)]
+    pub setting: Option<String>,
+    /// Bounded raw Nix output (last 16 KiB) for evaluation errors, kept as
+    /// detail instead of the primary message (ADR-098).
+    #[serde(default)]
+    pub raw_detail: Option<String>,
 }
 
 /// Success envelope body.
@@ -171,7 +180,7 @@ impl<T> Envelope<T> {
             schema_version: SCHEMA_VERSION,
             ok: false,
             operation: operation.into(),
-            error: error.body,
+            error: *error.body,
         })
     }
 
@@ -192,8 +201,8 @@ impl<T> Envelope<T> {
 /// Typed application/control error converted into an [`ErrorBody`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiError {
-    /// Machine-readable body.
-    pub body: ErrorBody,
+    /// Machine-readable body (boxed so `Result<T, ApiError>` stays small).
+    pub body: Box<ErrorBody>,
 }
 
 impl ApiError {
@@ -204,14 +213,16 @@ impl ApiError {
         retryable: bool,
     ) -> Self {
         Self {
-            body: ErrorBody {
+            body: Box::new(ErrorBody {
                 kind,
                 code: code.into(),
                 message: message.into(),
                 retryable,
                 hint: None,
                 details: None,
-            },
+                setting: None,
+                raw_detail: None,
+            }),
         }
     }
 
@@ -471,6 +482,18 @@ impl ApiError {
         self
     }
 
+    /// Attaches the setting path responsible for the error.
+    pub fn with_setting(mut self, setting: impl Into<String>) -> Self {
+        self.body.setting = Some(setting.into());
+        self
+    }
+
+    /// Attaches bounded raw Nix output detail.
+    pub fn with_raw_detail(mut self, raw_detail: impl Into<String>) -> Self {
+        self.body.raw_detail = Some(raw_detail.into());
+        self
+    }
+
     /// Process exit code for this error.
     ///
     /// 0 success; 1 operation failure; 2 invalid input/config/not found;
@@ -514,8 +537,19 @@ impl From<NodError> for ApiError {
     fn from(error: NodError) -> Self {
         let message = error.to_string();
         match error {
-            NodError::Evaluation { .. } => {
-                Self::new(ErrorKind::Evaluation, "evaluation", message, false)
+            NodError::Evaluation { detail } => {
+                let diagnostic = nix_diagnostics::classify(&detail);
+                let mut api = Self::new(
+                    ErrorKind::Evaluation,
+                    "evaluation",
+                    diagnostic.message,
+                    false,
+                );
+                api.body.setting = diagnostic.setting;
+                if !detail.is_empty() {
+                    api.body.raw_detail = Some(nix_diagnostics::tail_detail(&detail));
+                }
+                api
             }
             NodError::Deployment { .. } => {
                 Self::new(ErrorKind::Deployment, "deployment", message, false)
@@ -812,7 +846,9 @@ impl From<DaemonControlError> for ApiError {
 
 impl From<ErrorBody> for DaemonControlError {
     fn from(body: ErrorBody) -> Self {
-        Self::from(ApiError { body })
+        Self::from(ApiError {
+            body: Box::new(body),
+        })
     }
 }
 
@@ -1609,5 +1645,44 @@ mod tests {
             assert_eq!(api.exit_code(), exit, "exit for {code}");
             assert_eq!(api.body.retryable, retryable, "retryable for {code}");
         }
+    }
+
+    #[test]
+    fn evaluation_error_carries_readable_message_setting_and_bounded_raw_detail() {
+        let raw = format!(
+            "error: Failed assertions:\n- nod.deviceProfile.containers.app.health.http requires a published TCP port or network = \"host\"\n{}tail-marker",
+            "x".repeat(20 * 1024)
+        );
+        let api: ApiError = NodError::evaluation(raw).into();
+        assert_eq!(api.body.kind, ErrorKind::Evaluation);
+        assert_eq!(
+            api.body.setting.as_deref(),
+            Some("nod.deviceProfile.containers.app.health.http")
+        );
+        assert!(api
+            .body
+            .message
+            .contains("requires a published TCP port or network"));
+        assert!(!api.body.message.contains("tail-marker"));
+        let detail = api.body.raw_detail.as_deref().expect("raw detail");
+        assert!(detail.len() <= nod_domain::nix_diagnostics::RAW_DETAIL_LIMIT);
+        assert!(detail.ends_with("tail-marker"));
+
+        let json = serde_json::to_value(&api.body).unwrap();
+        assert_eq!(
+            json["setting"],
+            "nod.deviceProfile.containers.app.health.http"
+        );
+        assert!(json["raw_detail"]
+            .as_str()
+            .unwrap()
+            .ends_with("tail-marker"));
+    }
+
+    #[test]
+    fn non_evaluation_errors_do_not_attach_raw_detail() {
+        let api: ApiError = NodError::config("bad setting").into();
+        assert!(api.body.setting.is_none());
+        assert!(api.body.raw_detail.is_none());
     }
 }

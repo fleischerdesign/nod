@@ -217,9 +217,25 @@
           "description": "Human-readable message.",
           "type": "string"
         },
+        "raw_detail": {
+          "default": null,
+          "description": "Bounded raw Nix output (last 16 KiB) for evaluation errors, kept as\ndetail instead of the primary message (ADR-098).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "retryable": {
           "description": "Whether retrying may succeed.",
           "type": "boolean"
+        },
+        "setting": {
+          "default": null,
+          "description": "Setting path extracted from an evaluation/Nix error, when known\n(ADR-098).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

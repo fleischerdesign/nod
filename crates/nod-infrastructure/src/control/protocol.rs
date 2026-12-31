@@ -526,7 +526,7 @@ pub fn application_rpc_error(body: ErrorBody) -> RpcError {
 /// Converts a daemon control error into a JSON-RPC error object.
 pub fn control_error_rpc_error(error: DaemonControlError) -> RpcError {
     let api: ApiError = error.into();
-    application_rpc_error(api.body)
+    application_rpc_error(*api.body)
 }
 
 /// Reconstructs a typed daemon control error from a JSON-RPC error object.
@@ -534,7 +534,9 @@ pub fn daemon_error_from_rpc(error: RpcError) -> DaemonControlError {
     if error.code == APPLICATION_ERROR_CODE {
         if let Some(data) = error.data.clone() {
             if let Ok(body) = serde_json::from_value::<ErrorBody>(data) {
-                return DaemonControlError::from(ApiError { body });
+                return DaemonControlError::from(ApiError {
+                    body: Box::new(body),
+                });
             }
         }
         return DaemonControlError::ProtocolError(format!(

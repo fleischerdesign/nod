@@ -146,6 +146,15 @@ impl OutputOptions {
             OutputMode::Human => {
                 let mut stderr = io::stderr().lock();
                 let _ = writeln!(stderr, "Error: {error}");
+                if let Some(setting) = &error.body.setting {
+                    let _ = writeln!(stderr, "  setting: {setting}");
+                }
+                if error.body.raw_detail.is_some() {
+                    let _ = writeln!(
+                        stderr,
+                        "  raw Nix output is available with --json (raw_detail)"
+                    );
+                }
                 if let Some(next_open) = error
                     .body
                     .details

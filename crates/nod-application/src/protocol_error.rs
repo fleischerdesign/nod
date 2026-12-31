@@ -101,14 +101,16 @@ pub fn api_error_from_protocol(body: &ProtocolErrorBody) -> ApiError {
         };
         let sanitized = body.sanitized();
         return ApiError {
-            body: ErrorBody {
+            body: Box::new(ErrorBody {
                 kind,
                 code: sanitized.code,
                 message: sanitized.message,
                 retryable: sanitized.retryable,
                 hint: sanitized.hint,
                 details: sanitized.details,
-            },
+                setting: None,
+                raw_detail: None,
+            }),
         };
     }
     let kind = match body.kind {
@@ -126,14 +128,16 @@ pub fn api_error_from_protocol(body: &ProtocolErrorBody) -> ApiError {
     };
     let sanitized = body.sanitized();
     ApiError {
-        body: ErrorBody {
+        body: Box::new(ErrorBody {
             kind,
             code: sanitized.code,
             message: sanitized.message,
             retryable: sanitized.retryable,
             hint: sanitized.hint,
             details: sanitized.details,
-        },
+            setting: None,
+            raw_detail: None,
+        }),
     }
 }
 

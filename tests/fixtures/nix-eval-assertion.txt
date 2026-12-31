@@ -1,0 +1,20 @@
+error:
+       … while evaluating an expression to select 'drvPath' on it
+         at «string»:19:38:
+           18|   };
+           19| in eval.config.system.build.toplevel.drvPath
+             |                                      ^
+           20|
+
+       … while calling the 'head' builtin
+         at /nix/store/c1xyi3s21swm96npifci3kgh60xf3yig-z2kjkccr1gmsf8700v48sh6inr5w2zj5-source/lib/attrsets.nix:1729:13:
+         1728|           if length values == 1 || pred here (elemAt values 1) (head values) then
+         1729|             head values
+             |             ^
+         1730|           else
+
+       (stack trace truncated; use '--show-trace' to show the full trace)
+
+       error:
+       Failed assertions:
+       - nod.deviceProfile.containers.app.health.http requires a published TCP port or network = "host" (set nod.deviceProfile.containers.app.health.http.port or publish a TCP host port)

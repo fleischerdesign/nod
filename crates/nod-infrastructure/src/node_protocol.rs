@@ -1045,8 +1045,8 @@ async fn handle_server_stream(
                             sink.emit(Event::GitOpsPermitRejected {
                                 permit_id: permit.permit_id.clone(),
                                 target: Some(permit.target_host.clone()),
-                                code: api.body.code,
-                                detail: api.body.message,
+                                code: api.body.code.clone(),
+                                detail: api.body.message.clone(),
                             });
                         }
                         send_message(
