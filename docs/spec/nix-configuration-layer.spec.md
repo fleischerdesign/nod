@@ -578,8 +578,29 @@ Surface rules:
 - **NixOS** — `extendModules` verified on nixfiles (F1). Anchor can be applied
   per system through `extendModules` or a module-list entry.
 - **Home Manager** — standalone `extendModules` verified (F8); as a NixOS
-  submodule it is a nested mount (prefix and handle in `Mount`). Shared HM
-  modules are a mount over all users.
+  submodule it is a nested mount with option prefix
+  `["home-manager","users",<user>]`. R7 verified per-user intent dispatch by
+  injecting an HM submodule anchor per `home-manager.users.<user>.imports` with
+  the static user string from adapter plumbing (no decision-file edits); the
+  HM namespace has its own `nod.intents.applied` marker independent of the
+  top-level NixOS marker. `home-manager.sharedModules` alone works for
+  host-scoped/all-user mounts but cannot statically filter per user: using
+  `config.home.username` or `_module.args.name` inside `imports` causes
+  infinite recursion, so per-user intents require per-user adapter handles.
+  Origins inside nested HM are available only through the F7 `valueMeta` path
+  (`options.home-manager.users.valueMeta.attrs.<user>.configuration.options...`),
+  not a direct `options.home-manager.users.<user>...` path.
+- **Non-flake / legacy configurations** — R7 verified a project-expression
+  adapter (`project.nix`) exposing discovery (`systemNames`, `systems.<name>`
+  with `surface`, `closureAttr`, `baseAttr`, `mounts`), baseline/base-view/
+  candidate handles and anchor wiring through the adapter module list without
+  editing `configuration.nix`; legacy `<nixpkgs/nixos>` evaluation of
+  `configuration.nix` yields the same drvPath. If users run raw non-flake
+  `nixos-rebuild` directly, it bypasses the project expression unless
+  `configuration.nix` imports the anchor or an overlay-repo root is used; the
+  adapter must make the project/overlay root the only deployable truth or
+  refuse raw-path deployment of claimed systems. Plain `shell.nix`/`mkShell`
+  has no option system and needs a block/wrapper or a patch.
 - **nix-darwin** — unverified; spike R7 must prove `extendModules` or an anchor;
   until then darwin is out of scope for writes and only explain/check if
   evaluable. ADR-095 revision 1 §6's "no macOS" sentence is replaced by this
@@ -1109,7 +1130,8 @@ normative for specs, tests and UI copy.
 
 | Situation | Rule |
 |---|---|
-| Flake vs non-flake | Flakes first surface; non-flake/legacy configs use adapter or project expression, anchor via imports or overlay repo; committed surface verified by R7; refuse only if genuinely unevaluable |
+| Flake vs non-flake | Flakes first surface; non-flake/legacy configs use adapter or project expression, anchor via imports or overlay repo; R7 verified project-expression adapter; raw non-flake `nixos-rebuild` bypasses project expression unless anchor import/overlay root used — adapter must keep one deployable truth; refuse only if genuinely unevaluable |
+| HM sharedModules with per-user scope | Shared modules work for host-scoped/all-user mounts; per-user filtering via `config.home.username`/`_module.args.name` in `imports` recurses; use per-user static adapter handle with prefix `home-manager.users.<user>` |
 | Pure/impure, IFD, fetchers, unfree | `EvalEnvironment` records settings; impure → `unprovable`/non-deterministic evidence; IFD gated with builder; unfree from repo config |
 | `specialArgs`, `_module.args`, custom module functions | Code path in base/blocks/patches; `check`/`explain` evaluate normally; typed intent only where option descriptors exist; never guess semantics |
 | Flake outputs without options (`packages`, `apps`, `checks`, `formatter`, `templates`) | Blocks with option interface or hand Nix/patch; `check` covers output changes; no fake form |
@@ -1594,13 +1616,43 @@ plumbing edits only, decision files untouched; logs under
   `services.postgresqlBackup.enable=false` and repository feature false, so
   the repository abstraction is distinguishable and preferred. Resolution and
   ranking implementation remain future code.
-- **R7 partial:** darwin anchors/markers worked on `Mic92` (`evo`), `mitchellh`
-  (3 darwin systems evaluated), `NixOS/infra` (15 darwin), `ryan4yin` (2
-  darwin), `jakehamilton` (`halite`); hidden systems via project expression
-  worked on `jakehamilton`. Cross-arch toplevel evaluation depends on a
-  platform builder/IFD availability. HM nested mount, standalone HM anchor
-  wiring, flake inputs surface, non-flake configs, devshell blocks, and
-  flake outputs remain unverified.
+- **R7 darwin/hidden partial:** darwin anchors/markers worked on `Mic92`
+  (`evo`), `mitchellh` (3 darwin systems evaluated), `NixOS/infra` (15
+  darwin), `ryan4yin` (2 darwin), `jakehamilton` (`halite`); hidden systems via
+  project expression worked on `jakehamilton`. Cross-arch toplevel evaluation
+  depends on a platform builder/IFD availability.
+- **R7b non-flake + nested HM results (2026-12-31):**
+  - *Non-flake:* `/tmp/opencode/cfg-1-r7b-nonflake` (no `flake.nix`);
+    `project.nix` adapter appended `./nod/anchor.nix` to the NixOS module list
+    in plumbing, passed `hostname`/`nodIntentsEnabled`, exposed
+    `systems.r7b-probe` with `closureAttr`/`baseAttr`/`mounts`. Baseline,
+    base view and candidate all gave the same NixOS `drvPath`
+    (`wq3hpg33...drv`); marker `[]`; legacy `<nixpkgs/nixos>` eval and
+    `default.nix` gave the same drvPath; `shell.nix` evaluated as plain
+    `mkShell` (`06b1jjib...drv`) with no option surface. Raw non-flake
+    `nixos-rebuild` on `configuration.nix` bypasses `project.nix` unless the
+    anchor import/overlay root is used — deployed-truth rule added to §7.3.
+    CppNix was present but non-flake eval ran on Lix only; `nixos-rebuild`
+    itself not invoked.
+  - *Nested Home Manager:* `/tmp/opencode/cfg-1-r7b-nixfiles` (nixfiles
+    scratch, ed993e4c) with per-user HM anchor injected via
+    `homeManagerUsers.<user>.imports` plumbing (`lib/mk-system.nix`), no host/
+    user decision edits. Intent surface `home-manager`, scope
+    `{systems:["hom-wrk-01"], users:["philipp"]}`, path
+    `["nod","r7b","probe","value"]` yielded HM marker
+    `["hm-probe-set"]`, value `"from-hm-intent"`, top-level marker `[]`,
+    out-of-scope host `[]`/`base`, no-intent copy `[]`/`base`; HM baseline vs
+    candidate `drvPath` identical (`xdphs0q...drv`, 35.47 s vs 33.07 s) because
+    probe option is not in the closure. Origin via F7 path
+    `options.home-manager.users.valueMeta.attrs.philipp.configuration.options...`
+    showed `nod/intents/hm-probe-set.json`. `home-manager.sharedModules` with
+    `config.home.username` or `_module.args.name` in `imports` caused infinite
+    recursion; host-scoped/all-user shared mount works but cannot enforce
+    per-user selectors — per-user static handle required. HM activation/build
+    not run.
+  - *Still open from R7:* flake inputs, flake outputs, devshell block (R7a
+    running); standalone HM anchor wiring not exercised; overlay-repo mode not
+    exercised.
 - **R8 (constructed hand-under-override case):** base view (no intents) with
   hand module `cfg1.number = 2` shows value 2 and `files=[".../hand.nix"]`;
   candidate with the same hand module plus intent `override=5` shows value 5
@@ -1621,9 +1673,8 @@ plumbing edits only, decision files untouched; logs under
   byte stability would depend on a renderer not yet built. D1 (data + loader)
   retained; a committed generated-Nix alternative would still need a
   regeneration check and remains rejected.
-- **R7 still open:** inputs surface, non-flake adapter, devshell blocks,
-  nested HM mount anchor, flake outputs; darwin/hidden system evidence above
-  is partial only.
+- **R7 still open:** flake inputs surface, flake outputs, devshell blocks
+  (R7a); standalone HM anchor wiring and overlay-repo mode were not exercised.
 - **Kill-gate snapshot:** R1 **passed 9/9 with caveats**; R2 **passed ~21
   cases with zero false "proven"**; R3 **passed only with mandatory
   closure-diff attribution** (source coupling in 4/9, all attributed); R4
