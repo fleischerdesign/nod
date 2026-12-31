@@ -1235,8 +1235,9 @@ normative for specs, tests and UI copy.
 ## 11. CFG-0 / CFG-1 spike: risks, experiments and kill gates
 
 Throwaway probe kit in `/tmp/opencode` or a scratch repository. Nothing is
-written to `nod` or the nine repositories/nixfiles. Results are reported **per
-repository**, never as an average, including failures. Thresholds below are
+written to `nod` or the nine evidence repositories (including `nixfiles`).
+Results are reported **per repository**, never as an average, including
+failures. Thresholds below are
 proposals for maintainers to fix before the spike starts.
 
 **First reversible experiment:** run R1 and R3 on `nixfiles` only. Scratch copy
@@ -1332,6 +1333,45 @@ Acceptance rules:
   a silent "unsupported" or a repo-specific branch.
 - All thresholds and fixture expectations are proposals until CFG-1 records
   per-repository results.
+
+### 11.3 Spike progress log (living)
+
+**2026-12-31 — first reversible experiment R1 + R3 on `nixfiles` (pass for
+this repository; CFG-1 remains in progress).**
+
+- **Setup:** throwaway clone `/tmp/opencode/cfg-1-nixfiles` at nixfiles
+  `ed993e4c` on `mob-nb-01`, Lix 2.95.4. No changes to `nod` or the real
+  `nixfiles` checkout. Scratch commits `0e893439` (anchor/loader + probe
+  intents) and `244483c2` (text-only no-op intent change). A 13-line anchor
+  module was added to `globalModules` in `flake.nix` (plumbing only; zero
+  edits to decision files), plus a 25-line loader that reads
+  `nod/intents/*.json` via `builtins.fromJSON`, validates required fields and
+  computes the I1 marker. Two probe intents used `retract`: `probe-cld-ops`
+  scoped to `cld-ops-01`, and `probe-noop` scoped to a non-existent system
+  (`__no_system__`) so it applies nowhere.
+- **R1 result (nixfiles):** marker `nod.intents.applied` evaluated on all five
+  systems: `cld-ops-01` → `["probe-cld-ops"]`; `cld-edge-01`, `hom-srv-01`,
+  `hom-wrk-01`, `mob-nb-01` → `[]`. Warm marker evaluation took 0–1 s per
+  host. Anchor wiring passed without touching `hosts/`, `modules/`, `roles/`
+  or `features/`.
+- **R3 result (nixfiles):** base commit vs candidate commit `0e893439` vs
+  text-only no-op commit `244483c2`: toplevel `drvPath` identical for all five
+  systems in all comparisons (0/5 changed; 0 % source coupling in this
+  probe), despite configuration references to `flake`/`self` in the repo.
+  `--offline` was used after warming the store.
+- **R4 partial measurement:** full toplevel `drvPath` evaluation warm took
+  `cld-edge-01` 14–16 s, `cld-ops-01` 12 s, `hom-srv-01` 24–25 s,
+  `hom-wrk-01` 28–29 s, `mob-nb-01` 29 s per host (sequential). Marker queries
+  were 0–1 s. The first `hom-srv-01` evaluation without a warmed bootstrap
+  store took 81 s and built an IFD dependency (`bun2nix`/`openchamber`); with
+  `--offline` it failed before that artifact was in the store. **Finding for
+  R4/CFG-4:** some evaluable hosts use IFD; proof/eval sandboxes must either
+  provision/pin these derivations or enable IFD with a builder/cache, and
+  "IFD off by default" makes such hosts `unprovable` unless policy/config
+  provisions them. Recorded as a spike finding; no design change decided yet.
+- **Still open:** R2 trap cases, R1/R3 on the remaining eight evidence
+  repositories, full R4 paired-eval budgets, R5–R9; no production code and no
+  result outside the per-repository report above.
 
 ## 12. Delivery phases and roadmap mapping
 

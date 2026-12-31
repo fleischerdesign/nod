@@ -362,9 +362,9 @@ implementation.
 
 ### CFG-1 — Phase 0 spike (next; no production code)
 
-Throwaway experiments in `/tmp/opencode` or a scratch repository against
-`nixfiles` and the nine evidence repositories. Results per repository including
-failures, no averages. Kill gates before any implementation:
+Throwaway experiments in `/tmp/opencode` or a scratch repository against the
+nine evidence repositories (including `nixfiles`). Results per repository
+including failures, no averages. Kill gates before any implementation:
 
 | Rank | Risk | Kill / change threshold |
 |---|---|---|
