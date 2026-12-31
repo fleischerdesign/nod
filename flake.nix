@@ -1633,6 +1633,11 @@
           nodModule = self.nixosModules.default;
         });
 
+        vm-device-profile = pkgs.testers.nixosTest (import ./tests/nixos/vm-device-profile.nix {
+          inherit pkgs;
+          nodModule = self.nixosModules.default;
+        });
+
         vm-daemon = pkgs.testers.nixosTest (import ./tests/nixos/vm-daemon.nix {
           inherit pkgs nod;
           nodModule = self.nixosModules.default;
