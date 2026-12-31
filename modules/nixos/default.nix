@@ -494,6 +494,7 @@ let
       null;
 in
 {
+  imports = [ ./device-image.nix ];
 
   options.nod = {
 

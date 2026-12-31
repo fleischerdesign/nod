@@ -1,6 +1,7 @@
 # nod — Product Plan
 
-> **Status:** Proposed — planning only; no implementation claimed.
+> **Status:** Proposed — planning only for the remaining product phases;
+> M2.1 self-installing device image (layout v1, ADR-096) is implemented.
 > **Date:** 2026-12-30
 > **Scope:** Product direction, first end-to-end demo, gap analysis against
 > 7.1.1, and the split between this repository and the hosted service.
@@ -137,8 +138,8 @@ any regulation. An SBOM can be added once
 ## First demo
 
 One uninterrupted flow on one device type. `x86_64-linux` is the proposed first
-platform because the current image path already targets ISO output; ARM/SD
-images follow later.
+platform because the image path (including the M2.1 self-installing layout-v1
+image) targets x86_64 UEFI; ARM/SD images follow later.
 
 1. Boot a prepared image on a real device.
 2. The device enrolls and appears in a minimal web dashboard.
@@ -162,7 +163,7 @@ augmentation direction the flow does not need.
 
 | Step | Available today | Missing |
 |---|---|---|
-| Image | `nod iso` builds the host's requested format (`isoImage`, `raw` or `qcow`); the 7.1.1 `--format` defect is fixed in M1.1 (unreleased) | No generic device image that installs itself to disk |
+| Image | `nod iso` builds the host's requested format (`isoImage`, `raw` or `qcow`); the 7.1.1 `--format` defect is fixed in M1.1 (unreleased). `nod.deviceImage` (M2.1, ADR-096) builds a self-installing layout-v1 image for `x86_64-linux` UEFI (raw/qcow2) and installs offline to disk; private keys/tokens stay out of the image | No device-profile module; enrollment (M2.2); no ARM/SD, Disko, ISO or reproducibility claim |
 | Enrollment | Signed one-time tokens, local token-file enrollment in the daemon, enrollment wire messages | No operator command to issue tokens, and no runtime handler for the enrollment messages: a device cannot yet register itself with a coordinator |
 | Connectivity | Outbound Iroh with relays and TLS fallback | Operated relay; soak tests behind real NAT/CGNAT |
 | Container | Any NixOS configuration can be deployed | Device-profile module mapping an image reference and settings to a system; image digest pinning |
@@ -184,8 +185,10 @@ claim implementation:
    **ADR-091 Accepted 2026-12-31, normative spec complete (M1.2);
    implementation not started.**
 3. [Device images and profiles](../spec/device-images-and-profiles.spec.md) —
-   self-installing images and container-based device systems. **Proposed —
-   planning only; format fix M1.1 done; self-installing image M2.1 next.**
+   self-installing images and container-based device systems. **Phase 3a
+   self-installing image (M2.1, layout v1) implemented per
+   [ADR-096](../adr/096-self-installing-device-image.md); phase 3b enrollment
+   remains M2.2 and device-profile phases remain proposed.**
 4. [Nix configuration layer](../spec/nix-configuration-layer.spec.md) — change
    any typed part of a Nix configuration without writing code. **ADR-095
    revision 2 Accepted with CFG-1 conditions; CFG-1 spike complete; CFG-2
@@ -244,8 +247,9 @@ it is needed and limits the damage of a mistake.
 
 1. **M1 — Foundations:** `nod iso --format` fixed (M1.1, unreleased); review
    ADR-091 and ADR-092; complete their specs.
-2. **M2 — Device path:** self-installing image, enrollment end to end,
-   device-profile module, container health and rollback in a VM test.
+2. **M2 — Device path:** self-installing image (M2.1 done, ADR-096),
+   enrollment end to end (M2.2), device-profile module (M2.3), container health
+   and rollback in a VM test (M2.4).
 3. **M3 — Demo:** minimal web UI in the service repository, physical hardware,
    one-page guide.
 4. **M4 — Pilots:** one isolated instance per pilot, long-running devices with a

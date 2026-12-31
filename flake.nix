@@ -31,6 +31,58 @@
           extra
         ];
       };
+      mkDeviceImageConfig = extra: lib.nixosSystem {
+        inherit system;
+        modules = [
+          self.nixosModules.default
+          ({ ... }: {
+            system.stateVersion = "24.11";
+            networking.hostName = "device";
+          })
+          extra
+        ];
+      };
+      moduleDeviceImageDisabledBaseline = lib.nixosSystem {
+        inherit system;
+        modules = [
+          self.nixosModules.default
+          ({ ... }: {
+            system.stateVersion = "24.11";
+            fileSystems."/" = {
+              device = "/dev/null";
+              fsType = "ext4";
+            };
+            boot.loader.grub.enable = false;
+            disabledModules = [ ./modules/nixos/device-image.nix ];
+          })
+        ];
+      };
+      moduleDeviceImageEnabled = mkDeviceImageConfig ({ ... }: {
+        nod.deviceImage.enable = true;
+      });
+      moduleDeviceImageEspLabel = mkDeviceImageConfig ({ ... }: {
+        nod.deviceImage.enable = true;
+        nod.deviceImage.layout.espLabel = "ESP";
+      });
+      moduleDeviceImageRootLabel = mkDeviceImageConfig ({ ... }: {
+        nod.deviceImage.enable = true;
+        nod.deviceImage.layout.rootLabel = "nixos";
+      });
+      moduleDeviceImageNodeId = mkDeviceImageConfig ({ ... }: {
+        nod.deviceImage.enable = true;
+        nod.node.identity.nodeId = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+      });
+      moduleDeviceImageSecretStore = mkDeviceImageConfig ({ ... }: {
+        nod.deviceImage.enable = true;
+        nod.node.identity.keyPath = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-secret-node.key";
+      });
+      moduleDeviceImageOverwriteAllow = mkDeviceImageConfig ({ ... }: {
+        nod.deviceImage.enable = true;
+        nod.deviceImage.install.overwrite = "allow";
+      });
+      moduleDeviceImageBadRoot = mkModuleConfig ({ ... }: {
+        nod.deviceImage.enable = true;
+      });
       moduleEnabled = mkModuleConfig ({ ... }: {
         nod.daemon = {
           enable = true;
@@ -933,6 +985,38 @@
         assert moduleIntegrations.config.services.nod.fleet.integrations.example.env_files == [ "${integrationEnvFixture}" ];
         assert moduleIntegrations.config.services.nod.fleet.integrations.example.policy == { protect = [ "keep" ]; max_deletions = 1; };
         assert builtins.elem integrationProviderFixture moduleIntegrations.config.systemd.services.nod-daemon.path;
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleDeviceImageEnabled.config.assertions) == 0;
+        assert moduleDeviceImageEnabled.config.nod.deviceImage.baseName == "nod-device";
+        assert moduleDeviceImageEnabled.config.nod.deviceImage.install.overwrite == "empty-only";
+        assert moduleDeviceImageEnabled.config.nod.deviceImage.install.unattended == false;
+        assert moduleDeviceImageEnabled.config.nod.deviceImage.install.afterInstall == "reboot";
+        assert moduleDeviceImageEnabled.config.nod.deviceImage.install.minDiskSizeMiB == null;
+        assert moduleDeviceImageEnabled.config.nod.deviceImage.layout.espSizeMiB == 512;
+        assert moduleDeviceImageEnabled.config.nod.deviceImage.layout.espLabel == "NOD-ESP";
+        assert moduleDeviceImageEnabled.config.nod.deviceImage.layout.rootLabel == "nod-root";
+        assert moduleDeviceImageEnabled.config.fileSystems."/".device == "/dev/disk/by-label/nod-root";
+        assert moduleDeviceImageEnabled.config.fileSystems."/".fsType == "ext4";
+        assert moduleDeviceImageEnabled.config.fileSystems."/boot".device == "/dev/disk/by-label/NOD-ESP";
+        assert moduleDeviceImageEnabled.config.fileSystems."/boot".fsType == "vfat";
+        assert moduleDeviceImageEnabled.config.fileSystems."/boot".options == [ "umask=0077" ];
+        assert moduleDeviceImageEnabled.config.boot.loader.systemd-boot.enable;
+        assert !moduleDeviceImageEnabled.config.boot.loader.grub.enable;
+        assert !moduleDeviceImageEnabled.config.boot.loader.efi.canTouchEfiVariables;
+        assert moduleDeviceImageEnabled.config.system.build ? raw;
+        assert moduleDeviceImageEnabled.config.system.build ? qcow;
+        assert moduleDeviceImageEnabled.config.system.build.raw.name == "nod-image-nod-device-raw";
+        assert moduleDeviceImageEnabled.config.system.build.qcow.name == "nod-image-nod-device-qcow2";
+        assert !(moduleDisabled.config.system.build ? raw);
+        assert !(moduleDisabled.config.system.build ? qcow);
+        assert moduleDisabled.config.fileSystems."/".device == "/dev/null";
+        assert moduleDisabled.config.system.build.toplevel.drvPath == moduleDeviceImageDisabledBaseline.config.system.build.toplevel.drvPath;
+        assert builtins.any (a: !a.assertion && a.message == "nod.deviceImage.layout.espLabel must not be \"ESP\" (reserved by make-disk-image.nix for the installer ESP)") moduleDeviceImageEspLabel.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "nod.deviceImage.layout.rootLabel must not be \"nod-installer\" or \"nixos\"") moduleDeviceImageRootLabel.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "nod.deviceImage requires nod.node.identity.nodeId = null (the node key is generated on first boot)") moduleDeviceImageNodeId.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "nod.deviceImage: nod.node.identity.keyPath must not point into /nix/store (the image contains no private keys)") moduleDeviceImageSecretStore.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "nod.deviceImage.install.overwrite = \"allow\" requires nod.deviceImage.install.unattended = true") moduleDeviceImageOverwriteAllow.config.assertions;
+        assert builtins.any (a: !a.assertion && lib.hasInfix "deviceImage owns the disk layout" a.message) moduleDeviceImageBadRoot.config.assertions;
+        assert builtins.elem integrationProviderFixture moduleIntegrations.config.systemd.services.nod-daemon.path;
         assert lib.hasInfix "test -e" moduleIntegrations.config.systemd.services.nod-daemon.preStart;
         assert builtins.any (key: lib.hasSuffix "integration-desired.json.drv" key) (builtins.attrNames (builtins.getContext moduleIntegrations.config.systemd.services.nod-daemon.preStart));
         assert builtins.any (key: lib.hasSuffix "integration.env.drv" key) (builtins.attrNames (builtins.getContext moduleIntegrations.config.systemd.services.nod-daemon.preStart));
@@ -975,6 +1059,21 @@
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["capabilities"]["enabled"] == []; assert d["transport"]["iroh"]["enabled"] is False; assert "standalone_port_range" not in d["transport"]["iroh"]; assert "tls_fallback" not in d["transport"]; a=d["artifacts"]; assert a["enabled"] is False; assert "cache_dir" not in a; assert "nix_store_root" not in a; assert "max_closure_paths" not in a; assert "require_nix_signatures" not in a; assert "trusted_nix_public_keys" not in a; assert "serve_store_paths" not in a; assert "http_cache" not in a; c=d["cache"]; assert c["enabled"] is False; assert c["namespace"] == "default"; assert c["chunk_pool"] == "isolated"; assert c["compression"] == "zstd"; assert c["compression_level"] == 3; assert c["default_compression"] == "zstd"; assert c["quota"]["max_bytes"] == 10737418240; assert c["trust"]["require_manifest_signature"] is True; assert c["trust"]["require_nix_signatures"] is True; assert c["trust"]["allow_unsigned"] is False; assert c["trust"]["conflict_policy"] == "reject"; assert c["trust"]["proof_of_possession"] == "require_on_duplicate"; assert c["stage"]["max_bytes"] == 268435456; assert c["fetch"]["max_parallel_sources"] == 2; st=d["store"]; assert "nix_store_root" not in st; assert "state_dir" not in st; assert st["serve"]["enabled"] is False; assert st["serve"]["serve_paths"] == []; assert "namespaces" not in st["serve"]; assert "allow_store_paths" not in st["serve"]; assert st["serve"]["max_concurrent_exports"] == 4; assert st["serve"]["manifest_cache_entries"] == 256; assert st["trust"] == {"trusted_nodes":[],"trusted_nix_keys":[],"revoked_nix_keys":[],"require_manifest_signature":True,"require_nix_signatures":True,"content_addressed_exempt":True}; assert st["limits"] == {"max_chunk_bytes":1048576,"max_chunks":2532409,"max_manifest_bytes":268435456,"max_nar_bytes":0,"max_closure_paths":1000000,"max_references_per_path":100000,"max_closure_page_entries":1024,"max_chunk_request_entries":64,"max_closure_spool_bytes":268435456,"max_plan_metadata_bytes":536870912}; assert st["transfer"] == {"max_parallel_paths":2,"max_parallel_chunks":8,"max_sources":8,"request_timeout_secs":30,"path_timeout_secs":3600,"quarantine_secs":60,"retry_attempts":2}; assert st["staging"] == {"max_bytes":0,"max_disk_percent":50,"min_free_bytes":1073741824,"ttl_secs":3600,"max_concurrent_transfers":4,"cleanup_interval_secs":30}; assert st["cleanup"] == {"temp_ttl_secs":3600,"stale_lease_ttl_secs":86400,"published_root_ttl_secs":86400}; assert d.get("peers", {}) == {}; h=c["http"]; assert h["enabled"] is False; assert "listen" not in h; assert h["read_policy"] == "authenticated"; assert h["allow_agent_tokens"] is True; assert h["max_concurrent_requests"] == 64; assert h["priority"] == 30; pc=c["peer"]; assert pc["enabled"] is False; assert pc["max_bytes"] == 1073741824; assert "max_disk_percent" not in pc; assert pc["namespaces"] == []; assert pc["allow_store_paths"] == []; assert pc["ttl_secs"] == 86400; assert pc["max_concurrent_requests"] == 8; assert pc["max_requests_per_sec"] == 0; assert pc["max_bytes_per_sec"] == 0; assert pc["max_manifests"] == 4096; assert pc["eviction_policy"] == "lru"; sd=c["seeding"]; assert sd["wave_preference"] is True; assert "rollout_wave" not in sd; assert sd["rollback"] is False; assert sd["max_chunks_per_peer"] == 64; assert sd["max_parallel_chunks_per_peer"] == 4; assert sd["publish_availability"] is True; pf=c["prefetch"]; assert pf["enabled"] is False; assert pf["namespaces"] == []; assert pf["allow_store"] is False; assert pf["allow_tier1b"] is False; assert pf["max_paths"] == 256; sg=c["signing"]; assert "primary_key" not in sg; assert sg["overlap_keys"] == []; st=c["storage"]; assert st["backend"] == "local"; s3=st["s3"]; assert "endpoint" not in s3; assert "bucket" not in s3; assert s3["prefix"] == ""; assert s3["region"] == "us-east-1"; assert s3["path_style"] is False; assert "access_key_id_file" not in s3; assert "secret_access_key_file" not in s3; assert "access_key_id_env" not in s3; assert "secret_access_key_env" not in s3; assert s3["timeout_secs"] == 30; assert s3["connect_timeout_secs"] == 5; assert s3["max_retries"] == 3; assert s3["retry_backoff_ms"] == 200; assert s3["multipart_threshold_bytes"] == 8388608; assert s3["multipart_part_size_bytes"] == 8388608; assert s3["read_your_writes"] is True; sc=c["scrub"]; assert sc["enabled"] is False; assert sc["interval_secs"] == 86400; assert sc["verify_variants"] is True; assert sc["auto_repair"] is False; bt=c["build_through"]; assert bt["enabled"] is False; assert bt["namespaces"] == []; assert bt["builders"] == []; assert bt["max_concurrent_builds"] == 2; assert bt["max_requests_per_sec"] == 0; assert bt["timeout_secs"] == 600; assert bt["negative_cache_ttl_secs"] == 60; assert bt["negative_cache_max_entries"] == 256; assert bt["recursion_budget"] == 32; assert bt["allowed_derivers"] == []; assert bt["allowed_store_paths"] == []; assert bt["min_free_bytes"] == 0; assert bt["sign_outputs"] is True; f=d["audit"]["forward"]; assert "peer" not in f; assert f["interval_secs"] == 5; assert f["max_records"] == 64; assert f["retry_backoff_secs"] == 5; assert f["max_backoff_secs"] == 300; p=d["policy"]; assert p["trust_anchors"] == []; assert "system_path" not in p; assert "local_path" not in p' ${moduleDefault.config.environment.etc."nod/node.toml".source}
           touch $out
         '';
+      deviceImagePlanTool = pkgs.writeShellApplication {
+        name = "nod-image-install-plan";
+        runtimeInputs = [
+          pkgs.coreutils
+          pkgs.findutils
+          pkgs.jq
+          pkgs.gptfdisk
+          pkgs.dosfstools
+          pkgs.e2fsprogs
+          pkgs.util-linux
+          pkgs.gnugrep
+          pkgs.gawk
+        ];
+        text = builtins.readFile ./modules/nixos/device-image/nod-image-install.sh;
+      };
     in
     {
       nixosModules.default = import ./modules/nixos/default.nix;
@@ -1099,6 +1198,21 @@
         '';
 
         module-eval = moduleCheck;
+
+        device-image-plan = pkgs.runCommand "nod-device-image-plan" {
+          nativeBuildInputs = [
+            pkgs.bash
+            pkgs.jq
+          ];
+        } ''
+          bash ${./tests/device-image-plan.sh} ${lib.getExe deviceImagePlanTool}
+          touch $out
+        '';
+
+        vm-image-install = pkgs.testers.nixosTest (import ./tests/nixos/vm-image-install.nix {
+          inherit pkgs nod;
+          nodModule = self.nixosModules.default;
+        });
 
         vm-daemon = pkgs.testers.nixosTest (import ./tests/nixos/vm-daemon.nix {
           inherit pkgs nod;

@@ -11,6 +11,38 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **Self-installing device image (M2.1, ADR-096, layout v1)**: adds the
+  off-by-default `nod.deviceImage` NixOS module
+  (`modules/nixos/device-image.nix`, installer system in
+  `modules/nixos/device-image/installer.nix`, shellcheck-clean
+  `modules/nixos/device-image/nod-image-install.sh`). On `x86_64-linux` UEFI
+  hosts it owns `system.build.raw` and `system.build.qcow` (single raw build
+  source), producing `<baseName>.img`/`.qcow2` plus `nod-image.json` schema
+  `nod-image/v1` and `SHA256SUMS`; output directories contain public trust
+  material only (no private keys, SSH host keys, machine-id or reusable
+  tokens). Options cover `baseName`, target selection/unattended/overwrite
+  policy/after-install action/minimum disk size, and ESP/root labels and size;
+  enabled payload hosts get by-label ext4/vfat mounts and systemd-boot with
+  assertions (layout ownership, label uniqueness, no pinned node id, no secret
+  paths in `/nix/store`, overwrite allow requires unattended). The minimal
+  installer runs offline `nixos-install` from `/dev/disk/by-label/nod-installer`
+  and reports
+  `nod-install: result=<installed|already-installed|refused|failed> reason=<code> stage=<stage>`;
+  installed-same never writes and powers off, busy refuses, non-empty requires
+  `overwrite = "allow"`, interactive confirmation requires `erase <disk>` on
+  tty1, and a failed install leaves `installing.json` for partial-same retry.
+  `NodConfig` gains a strict camelCase plain-data `DeviceImageConfig` mirror;
+  `nod iso` attaches a hint (`set nod.deviceImage.enable = true or provide your
+  own image module`) when a `raw-efi`/`qcow2` build fails on a host without
+  `deviceImage.enable`, without refusing before the build or changing `iso`.
+  Proof: pure `device-image-plan` check, module-eval fixtures/assertions, Rust
+  config/hint tests, and `tests/nixos/vm-image-install.nix` (raw P1, first/
+  second target boot P2a/P2b, manifest/checksum/image scan, qcow2
+  already-installed overlay P3, non-empty refusal P4, ambiguous target P5).
+  Limits: no Disko, ARM/SD, ISO replacement, rollback/recovery or bit-for-bit
+  reproducibility claim; enrollment is M2.2 (phase 3b). No schema snapshot
+  change (NodConfig/NodeConfig DTO snapshots unchanged).
+
 - **CFG-2 read-only configuration check/explain (off by default)**: adds the
   experimental `nod config check` and `nod config explain` subcommands and
   read-only catalog/MCP operations `config_check`/`config_explain` (group

@@ -39,6 +39,15 @@ node is not a nod transport.
 - When `--json` is provided, it outputs the result envelope with the built
   image/store path information; it is a CLI-only leaf (not a catalog
   operation, not MCP-exposed) and policy-classified as `cli_iso`.
+- The self-installing device image module (`nod.deviceImage`, layout v1,
+  ADR-096) owns `system.build.raw`/`config.system.build.qcow` when enabled and
+  produces the installer medium. `nod iso` does not refuse `raw-efi`/`qcow2`
+  before building (M1.1 and `nixos-generators` compatibility remain); if the
+  build fails and the host has `deviceImage.enable = false` it adds the hint
+  `set nod.deviceImage.enable = true or provide your own image module`.
+  `--format iso`/`isoImage` is unchanged. See
+  [device images and profiles](device-images-and-profiles.spec.md) and
+  [ADR-096](../adr/096-self-installing-device-image.md).
 
 ### AC3: Bootstrap and Rescue Are Out of Band
 - `nod bootstrap`, `--disko`, `--no-kexec`, `ProvisionerPort` bootstrap and
@@ -47,6 +56,12 @@ node is not a nod transport.
   delivering one-time enrollment tokens and rescuing an unreachable node are
   external operator actions; external SSH for rescue is allowed but is not a
   nod adapter.
+- The self-installing device image (ADR-096) keeps disk installation out of
+  the Rust `nod` command: building the medium is a NixOS module output and
+  wiping/formatting happens only in the installer that runs on the target when
+  the medium boots (with explicit confirmation or the configured unattended
+  setting). `nod iso` only builds images; it never writes to a disk or target
+  device. Enrollment remains out of band (M2.2 owns phase 3b tokens).
 
 ### AC4: Quality Gate
 - 100% test pass on `cargo test`.

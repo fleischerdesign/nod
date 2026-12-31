@@ -543,7 +543,35 @@ configuration table above. Additional validation and behavior:
 Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
 `expectedCapabilities`, `roles`, `tags`, `availability` (`always-on` default or
 `intermittent`; ADR-090), `dependsOn`, `description`, `build`, `rollout`,
-`healthChecks`, `hooks`, `daemon`, `node`).
+`healthChecks`, `hooks`, `daemon`, `node`, `deviceImage`).
+
+`options.nod.deviceImage` (off by default, ADR-096, layout v1) builds a
+self-installing installer medium for `x86_64-linux` hosts and owns
+`system.build.raw`/`system.build.qcow` when enabled. Options:
+
+- `enable` (`false`), `baseName` (`nod-${hostName}`);
+- `install.targetDevice` (null = single eligible disk), `install.unattended`
+  (`false`), `install.overwrite` (`empty-only` default or `allow`; `allow`
+  requires `unattended = true`), `install.afterInstall` (`reboot`/`poweroff`),
+  `install.minDiskSizeMiB` (null = payload NAR * 1.3 + ESP + 1 GiB);
+- `layout.espSizeMiB` (128..=4096, default 512), `layout.espLabel` (`NOD-ESP`;
+  not `ESP`), `layout.rootLabel` (`nod-root`; not `nod-installer`/`nixos`).
+
+Enabled payload hosts get mkDefault root/boot filesystems by label (ext4 /
+vfat `umask=0077`) and systemd-boot with EFI variables untouched; assertions
+require x86_64-linux, matching disk layout, no pinned `nodeId`, no
+secret/token/key paths in `/nix/store` and unattended overwrite allow. Output
+directories hold `<baseName>.img`/`.qcow2`, `nod-image.json` (`nod-image/v1`,
+public `trust` only) and `SHA256SUMS`. `NodConfig` carries a strict camelCase
+`DeviceImageConfig` mirror for host discovery (unknown fields rejected). The
+installer script reports
+`nod-install: result=<installed|already-installed|refused|failed> reason=<code> stage=<stage>`;
+installed-same never writes, busy refuses and non-empty disks require
+`overwrite = "allow"`. No private keys/tokens, Disko, ARM/SD, ISO or
+bit-for-bit reproducibility claim; enrollment remains M2.2. The full contract
+is in
+[device-images-and-profiles.spec.md](../spec/device-images-and-profiles.spec.md)
+and [ADR-096](../adr/096-self-installing-device-image.md).
 `options.nod.node.transport.iroh.standalonePortRange` (`{ start; end; }`,
 default `null`) mirrors
 `transport.iroh.standalone_port_range` and asserts `start <= end`, at most 16

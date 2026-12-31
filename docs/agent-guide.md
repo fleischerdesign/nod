@@ -85,6 +85,43 @@ Open taxonomies are data or validated ids, not closed lists:
 and `qcow2` map to `config.system.build.isoImage`, `config.system.build.raw`
 and `config.system.build.qcow` respectively; unsupported values fail with a
 typed configuration error listing the supported formats before Nix runs.
+When a `raw-efi`/`qcow2` build fails and the host has
+`config.nod.deviceImage.enable == false`, the error adds the hint `set
+nod.deviceImage.enable = true or provide your own image module`; nod does not
+refuse before building and `--format iso`/`isoImage` is unchanged.
+
+**Self-installing device image (ADR-096, layout v1, M2.1).** Enable
+`nod.deviceImage.enable = true` on an `x86_64-linux` host to own
+`system.build.raw` and `system.build.qcow` (plain definitions; conflicting
+definitions fail). Options: `baseName` (default `nod-${hostName}`),
+`install.targetDevice` (null = single eligible disk), `install.unattended`
+(default false), `install.overwrite` (`empty-only` default; `allow` requires
+`unattended = true`), `install.afterInstall` (`reboot`/`poweroff`),
+`install.minDiskSizeMiB` (null = payload NAR * 1.3 + ESP + 1 GiB),
+`layout.espSizeMiB` (128..4096, default 512), `layout.espLabel` (`NOD-ESP`,
+not `ESP`) and `layout.rootLabel` (`nod-root`, not `nod-installer`/`nixos`).
+The payload gets mkDefault `/` ext4 and `/boot` vfat by label, systemd-boot on,
+GRUB off and EFI variables untouched; assertions require matching filesystems,
+`nod.node.identity.nodeId = null`, no secret paths into `/nix/store`, and
+`overwrite = "allow"` only with unattended. Each output directory holds
+`<baseName>.img`/`.qcow2`, `nod-image.json` (schema `nod-image/v1`, public
+`trust` only, no private keys/tokens/ADR-091 authorization keys) and
+`SHA256SUMS`.
+
+The minimal installer boots from `/dev/disk/by-label/nod-installer`, runs
+`nod-image-install` once after local-fs (interactive tty1 `erase <disk>`
+confirmation unless unattended), and reports
+`nod-install: result=<installed|already-installed|refused|failed>
+reason=<code> stage=<stage>`. Installed-same never writes and powers off;
+busy refuses; non-empty requires `overwrite = "allow"`; unattended proceeds
+for empty/partial-same (or non-empty with allow). Layout v1 is GPT/EFI
+(`nod-esp` ef00 + `nod-root` 8304), offline `nixos-install`, verification,
+`installed.json` marker, no rollback, no Disko/ARM/ISO/reproducibility claim.
+Only public trust material is in the image; first boot creates
+`/var/lib/nod/private/node.key`. Phase 3b/M2.2 owns seed tokens
+(`/nod-seed/enrollment.token`) and remote enrollment; M2.1 makes no enrollment
+claim. The script has a pure testable `--plan-only --lsblk-json` mode and the
+VM proof is `tests/nixos/vm-image-install.nix`.
 
 Configuration is strict; unknown fields, aliases and legacy names are
 rejected:

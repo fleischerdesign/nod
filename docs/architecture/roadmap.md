@@ -245,6 +245,29 @@
 - `nod exec` is an argv-only `exec.command` capability (disabled by default,
   policy/approval gated, audited, no PTY, not MCP-exposed).
 
+### Self-installing device image (M2.1, ADR-096)
+- Off-by-default `nod.deviceImage` NixOS module builds a minimal installer
+  closure plus payload (`x86_64-linux` GPT/EFI layout v1) and owns
+  `system.build.raw`/`system.build.qcow` (single raw source) with
+  `<baseName>.img`/`.qcow2`, `nod-image.json` (`nod-image/v1`, public trust
+  material only) and `SHA256SUMS`.
+- Installer script selects/classifies targets read-only first
+  (`installed-same`/`partial-same`/`empty`/`non-empty`/`busy`), never writes on
+  installed-same, refuses non-empty unless `overwrite = "allow"` (requires
+  unattended), requires interactive `erase <disk>` otherwise, installs
+  offline via `nixos-install`, verifies the payload/boot files/guards, writes
+  `installed.json`, and reports a single
+  `nod-install: result=... reason=... stage=...` line.
+- `NodConfig` carries a strict camelCase `DeviceImageConfig` mirror; `nod iso`
+  keeps `iso` untouched and adds the device-image hint on raw-efi/qcow2 build
+  failures when disabled.
+- Limits: layout v1 only, no private keys/tokens/SSH host keys/machine-id in
+  the image (node key created on first boot), no Disko, ARM/SD, ISO
+  replacement, rollback/recovery or bit-for-bit reproducibility claim;
+  enrollment remains M2.2 phase 3b. Proof: `device-image-plan` check,
+  module-eval fixtures/assertions, Rust config/hint tests and
+  `tests/nixos/vm-image-install.nix`.
+
 ### Node runtime, capabilities and open model
 - Unified `nod` binary / `nod daemon` runtime with systemd unit, private/shared
   state permissions, UDS control socket and peer-credential authorization;
@@ -578,7 +601,10 @@ against 7.1.1 and the split between this repository and the hosted service:
   ([ADR-091](../adr/091-customer-held-deployment-authorization.md), **accepted
   2026-12-31, normative spec complete; implementation not started**)
 - [Device images and profiles](../spec/device-images-and-profiles.spec.md)
-  (proposed; format fix M1.1 done, self-installing image M2.1 next)
+  (phase 3a self-installing image layout v1 implemented in M2.1 per
+  [ADR-096](../adr/096-self-installing-device-image.md); phase 3b enrollment
+  M2.2 and device-profile phases proposed; no private keys/tokens, Disko,
+  ARM/SD, ISO or reproducibility claim)
 - [Nix configuration layer](../spec/nix-configuration-layer.spec.md)
   ([ADR-095](../adr/095-intent-compiled-configuration-overlays.md), **accepted
   revision 2 with CFG-1 conditions 2026-12-31; CFG-1 spike complete, CFG-2

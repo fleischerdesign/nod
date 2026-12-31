@@ -158,6 +158,118 @@ impl Default for DaemonEndpointConfig {
     }
 }
 
+/// How the installer treats a target disk that already contains data
+/// (`options.nod.deviceImage.install.overwrite`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeviceImageOverwrite {
+    /// Only install to empty disks and same-image partial installs.
+    #[default]
+    EmptyOnly,
+    /// Allow a non-empty disk when the installation is explicitly confirmed.
+    Allow,
+}
+
+impl DeviceImageOverwrite {
+    /// Stable kebab-case label used in config and manifests.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceImageOverwrite::EmptyOnly => "empty-only",
+            DeviceImageOverwrite::Allow => "allow",
+        }
+    }
+}
+
+/// Action after the installer completes (`options.nod.deviceImage.install.afterInstall`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeviceImageAfterInstall {
+    /// Reboot the device after installation.
+    #[default]
+    Reboot,
+    /// Power off the device after installation.
+    Poweroff,
+}
+
+impl DeviceImageAfterInstall {
+    /// Stable kebab-case label used in config and manifests.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceImageAfterInstall::Reboot => "reboot",
+            DeviceImageAfterInstall::Poweroff => "poweroff",
+        }
+    }
+}
+
+/// Installation behaviour of a self-installing device image
+/// (1:1 with `options.nod.deviceImage.install`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceImageInstallConfig {
+    #[serde(default)]
+    pub target_device: Option<String>,
+    #[serde(default)]
+    pub unattended: bool,
+    #[serde(default)]
+    pub overwrite: DeviceImageOverwrite,
+    #[serde(default)]
+    pub after_install: DeviceImageAfterInstall,
+    #[serde(default, rename = "minDiskSizeMiB")]
+    pub min_disk_size_mib: Option<u32>,
+}
+
+/// Disk layout of a self-installing device image
+/// (1:1 with `options.nod.deviceImage.layout`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceImageLayoutConfig {
+    #[serde(default = "default_device_image_esp_size_mib", rename = "espSizeMiB")]
+    pub esp_size_mib: u32,
+    #[serde(default = "default_device_image_esp_label")]
+    pub esp_label: String,
+    #[serde(default = "default_device_image_root_label")]
+    pub root_label: String,
+}
+
+fn default_device_image_esp_size_mib() -> u32 {
+    512
+}
+
+fn default_device_image_esp_label() -> String {
+    "NOD-ESP".to_string()
+}
+
+fn default_device_image_root_label() -> String {
+    "nod-root".to_string()
+}
+
+impl Default for DeviceImageLayoutConfig {
+    fn default() -> Self {
+        Self {
+            esp_size_mib: default_device_image_esp_size_mib(),
+            esp_label: default_device_image_esp_label(),
+            root_label: default_device_image_root_label(),
+        }
+    }
+}
+
+/// Self-installing device image options (1:1 with `options.nod.deviceImage`).
+///
+/// Plain data only: the image contains public material, never private keys or
+/// tokens (ADR-096).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeviceImageConfig {
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default)]
+    pub base_name: Option<String>,
+    #[serde(default)]
+    pub install: DeviceImageInstallConfig,
+    #[serde(default)]
+    pub layout: DeviceImageLayoutConfig,
+}
+
 /// The full flake `config.nod` surface (ADR-004 tier 3). Deserializes from
 /// Nix-evaluated JSON (camelCase).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +297,9 @@ pub struct NodConfig {
     pub hooks: HooksConfig,
     #[serde(default)]
     pub daemon: DaemonEndpointConfig,
+    /// Self-installing device image options (off by default).
+    #[serde(default)]
+    pub device_image: DeviceImageConfig,
     /// Node runtime configuration when the flake embeds `nod.node`.
     #[serde(
         default,
@@ -519,5 +634,114 @@ mod tests {
         )
         .unwrap();
         assert!(null_node.node.is_none());
+    }
+
+    #[test]
+    fn device_image_config_mirrors_nix_camel_case_payload() {
+        let payload = r#"{
+          "build": {},
+          "rollout": {},
+          "healthChecks": {"systemd": {}},
+          "hooks": {},
+          "deviceImage": {
+            "enable": true,
+            "baseName": "nod-device",
+            "install": {
+              "targetDevice": "/dev/vdb",
+              "unattended": true,
+              "overwrite": "allow",
+              "afterInstall": "poweroff",
+              "minDiskSizeMiB": 8192
+            },
+            "layout": {
+              "espSizeMiB": 256,
+              "espLabel": "DEV-ESP",
+              "rootLabel": "dev-root"
+            }
+          }
+        }"#;
+        let nod = serde_json::from_str::<NodConfig>(payload).unwrap();
+        assert!(nod.device_image.enable);
+        assert_eq!(nod.device_image.base_name.as_deref(), Some("nod-device"));
+        assert_eq!(
+            nod.device_image.install.target_device.as_deref(),
+            Some("/dev/vdb")
+        );
+        assert!(nod.device_image.install.unattended);
+        assert_eq!(
+            nod.device_image.install.overwrite,
+            DeviceImageOverwrite::Allow
+        );
+        assert_eq!(
+            nod.device_image.install.after_install,
+            DeviceImageAfterInstall::Poweroff
+        );
+        assert_eq!(nod.device_image.install.min_disk_size_mib, Some(8192));
+        assert_eq!(nod.device_image.layout.esp_size_mib, 256);
+        assert_eq!(nod.device_image.layout.esp_label, "DEV-ESP");
+        assert_eq!(nod.device_image.layout.root_label, "dev-root");
+
+        let encoded = serde_json::to_value(&nod.device_image).unwrap();
+        assert_eq!(encoded["install"]["targetDevice"], "/dev/vdb");
+        assert_eq!(encoded["install"]["overwrite"], "allow");
+        assert_eq!(encoded["install"]["afterInstall"], "poweroff");
+        assert_eq!(encoded["install"]["minDiskSizeMiB"], 8192);
+        assert_eq!(encoded["layout"]["espSizeMiB"], 256);
+        assert_eq!(encoded["layout"]["espLabel"], "DEV-ESP");
+        assert_eq!(encoded["layout"]["rootLabel"], "dev-root");
+        let round_trip: DeviceImageConfig = serde_json::from_value(encoded).unwrap();
+        assert_eq!(round_trip, nod.device_image);
+    }
+
+    #[test]
+    fn device_image_config_defaults_and_absent_payload_are_disabled() {
+        let nod = serde_json::from_str::<NodConfig>(
+            r#"{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(nod.device_image, DeviceImageConfig::default());
+        assert!(!nod.device_image.enable);
+        assert!(nod.device_image.base_name.is_none());
+        assert!(!nod.device_image.install.unattended);
+        assert_eq!(
+            nod.device_image.install.overwrite,
+            DeviceImageOverwrite::EmptyOnly
+        );
+        assert_eq!(
+            nod.device_image.install.after_install,
+            DeviceImageAfterInstall::Reboot
+        );
+        assert_eq!(nod.device_image.layout.esp_size_mib, 512);
+        assert_eq!(nod.device_image.layout.esp_label, "NOD-ESP");
+        assert_eq!(nod.device_image.layout.root_label, "nod-root");
+
+        // Nix serializes every option with its defaults; an empty nested
+        // object must also resolve to the same defaults.
+        let explicit_empty = serde_json::from_str::<NodConfig>(
+            r#"{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{},"deviceImage":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit_empty.device_image, DeviceImageConfig::default());
+        assert_eq!(DeviceImageOverwrite::EmptyOnly.as_str(), "empty-only");
+        assert_eq!(DeviceImageOverwrite::Allow.as_str(), "allow");
+        assert_eq!(DeviceImageAfterInstall::Reboot.as_str(), "reboot");
+        assert_eq!(DeviceImageAfterInstall::Poweroff.as_str(), "poweroff");
+    }
+
+    #[test]
+    fn device_image_config_rejects_unknown_fields_and_values() {
+        for payload in [
+            r#"{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{},"deviceImage":{"enable":true,"unknown":1}}"#,
+            r#"{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{},"deviceImage":{"install":{"bogus":true}}}"#,
+            r#"{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{},"deviceImage":{"layout":{"extra":"x"}}}"#,
+            r#"{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{},"deviceImage":{"install":{"overwrite":"always"}}}"#,
+            r#"{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{},"deviceImage":{"install":{"afterInstall":"halt"}}}"#,
+            r#"{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{},"deviceImage":{"install":{"minDiskSizeMiB":-1}}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<NodConfig>(payload).is_err(),
+                "invalid deviceImage payload must be rejected: {payload}"
+            );
+        }
     }
 }

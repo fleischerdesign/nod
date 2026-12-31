@@ -95,8 +95,8 @@ section's notes; it is never implied to be implemented.
 |---|---|
 | Now / in flight | `REL-1` done (`307f514` + re-review SHIP); `REL-2` done/recent (v7.2.1 released `ef2a0d2`); `REL-3` done/recent (rollout epoch 41 at `5b0c5761`; all 5 hosts verified incl. `hom-wrk-01`; sync status all healthy/not drifted); `DOC-1` done/recent |
 | Decision blockers | `DEC-1`/`DEC-2` resolved 2026-12-31 (ADR-091/092 accepted, specs complete); `DEC-3`, `DEC-4`, `DEC-6` open; `DEC-5` resolved by CFG-0 |
-| Next sequence | `M1.1`/`M1.2`/`M1.3` done/recent; `M2.1` next (unblocked) |
-| Committed sequence | `M2` → `M3` → `M4` → `M5` (all `Later`; gated by decisions and earlier milestones) |
+| Next sequence | `M1.1`/`M1.2`/`M1.3`/`M2.1` done/recent; `M2.2` next in the device path (not yet unblocked for implementation) |
+| Committed sequence | `M2.1` done/recent; `M2.2` → `M2.3` → `M2.4` then `M3` → `M4` → `M5` (`Later`; gated by decisions and earlier milestones) |
 | Parallel planning track | `CFG-0` done; `CFG-1` done/recent (spike + GO with conditions); ADR-095 revision 2 **accepted with conditions 2026-12-31**; `CFG-2` done/recent (read-only `config_check`/`config_explain` implemented off by default with tests/docs); `CFG-3`–`CFG-7` parked |
 | Parked / limits | `AUG-1`–`AUG-19`, `LIM-1`–`LIM-9` (not active work) |
 
@@ -417,10 +417,37 @@ run (no NixOS image fixture in this change); no version bump (unreleased).
 
 | ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
 |---|---|---|---|---|---|---|
-| `M2.1` | `Next` | Self-installing image built through `nod iso --format` (`raw-efi`/`qcow2` etc.) with keys/root of trust, installing the system to disk and booting into the managed device | `M1.1` | VM test from a blank disk produces a bootable installed system in the requested format (full enrolment proven in `M2.2`); image contains no private key and preferably no reusable token; disk overwrite requires explicit confirmation or unattended setting; docs updated | [device images spec](../spec/device-images-and-profiles.spec.md); [user journeys](../architecture/user-journeys.md#the-first-ten-minutes) | core nod |
+| `M2.1` | `Done/recent` | Self-installing device image layout v1 (ADR-096): `nod.deviceImage` owns `system.build.raw`/`qcow` (single raw source), public-only `nod-image/v1` manifest and `SHA256SUMS`, minimal offline installer with target selection/classification/confirmation state machine, strict `DeviceImageConfig` mirror and `nod iso` raw/qcow failure hint; installs the system to disk and boots it | `M1.1` | Pure `device-image-plan` check, module-eval fixtures/assertions, Rust config/hint tests and VM `vm-image-install` (raw P1 to blank 4 GiB and reboot; P2a/P2b first/second boot checks incl. node key/installed.json/image scan/checksums; qcow2 P3 installed-same overlay unchanged; P4 non-empty refusal unchanged; P5 ambiguous-target no writes); image contains no private key/reusable token/SSH host key; overwrite requires explicit confirmation or unattended/allow setting; docs updated. Full enrollment remains `M2.2` | [device images spec](../spec/device-images-and-profiles.spec.md); [ADR-096](../adr/096-self-installing-device-image.md); [user journeys](../architecture/user-journeys.md#the-first-ten-minutes) | core nod |
 | `M2.2` | `Later` | Enrollment end to end: operator command to issue/list/revoke a token; daemon/coordinator runtime handler for enrollment messages; device registers and appears in the dashboard; screenless/label/one-device-token UX per spec | `M1.3`, `DEC-2`, `DEC-6` screenless decision | NixOS VM test enrolls a new node through a relay without an inbound port; replay, concurrent redemption, expiry, revocation, wrong tenant, wrong pin, exhausted uses, lost-response retry and crash-around-consumption tests; token issuance not exposed over MCP; no token in logs/events/metrics/audit; policy and audit covered | [remote enrollment spec](../spec/remote-enrollment.spec.md); [ADR-092](../adr/092-remote-device-enrollment.md) | core nod (+ separate service repo for dashboard) |
 | `M2.3` | `Later` | Device-profile NixOS module: container image reference plus env/ports/volumes/restart settings becomes a complete system with digest pinning; foundation for templates P2/P3; no inbound port required | `M2.1`, `DEC-3` as needed | Profile evaluates without nod-specific tools and yields readable configuration; VM test with working and broken image later lands in `M2.4`; Podman/Docker and closure-vs-pulled image decisions resolved per spec; registry credentials use secret backends and never enter the Nix store; templates are thin layers over profiles | [device images spec](../spec/device-images-and-profiles.spec.md); [product plan P2/P3](product-plan.md#product-ideas) | core nod |
 | `M2.4` | `Later` | Container health mapped to systemd/health checks; failed release rolls back without operator action; readable errors without Nix knowledge; offline device catches up | `M2.2`, `M2.3` | VM test with working and broken image proves health failure, automatic rollback without operator action, offline device catch-up after reconnect, and errors naming the setting with raw Nix available as detail; health maps to `requiredUnits`/existing checks; rollback semantics align with ADR-091 if customer-held mode is active | [device images spec](../spec/device-images-and-profiles.spec.md); [health verdicts spec](../spec/health-verdicts.spec.md) | core nod |
+
+`M2.1` resolution (2026-12-31, unreleased local commit on `develop`): the
+`nod.deviceImage` NixOS module (`modules/nixos/device-image.nix`, imported by
+`modules/nixos/default.nix`) builds a minimal installer closure plus payload
+(`modules/nixos/device-image/installer.nix`) and a shellcheck-clean
+`modules/nixos/device-image/nod-image-install.sh`, owning layout-v1
+`system.build.raw`/`.qcow` outputs (`<baseName>.img`/`.qcow2`,
+`nod-image.json` schema `nod-image/v1`, `SHA256SUMS`). Enabled payload hosts get
+by-label ext4/vfat mounts and systemd-boot with layout/label/no-pinned-node-id/
+no-store-secret/overwrite-policy assertions; disabled hosts have no raw/qcow
+and unchanged toplevel. The installer verifies the medium, selects/classifies
+targets read-only first (installed-same never writes and powers off; busy
+refuses; non-empty requires `overwrite = "allow"` and unattended; interactive
+confirmation requires `erase <disk>` on tty1), partitions/formats, installs
+offline via `nixos-install`, verifies payload/boot files/guards (removing only
+empty state directories created by `nixos-enter` activation/tmpfiles),
+renames `installing.json` to `installed.json` and reports one
+`nod-install: result=... reason=... stage=...` line. `NodConfig` has a strict
+camelCase `DeviceImageConfig` mirror; `nod iso` adds the device-image hint on
+raw-efi/qcow2 failures when disabled without refusing before build or changing
+`iso`. Proof: `device-image-plan` check, module-eval fixtures/assertions, Rust
+config/hint tests, schema snapshots unchanged, and `vm-image-install`
+(P1/P2a/P2b/P3/P4/P5; KVM). Limits: `x86_64-linux` UEFI layout v1 only, no
+Disko/ARM/SD/ISO replacement/rollback/recovery/bit-for-bit reproducibility
+claim; image carries public material only and first boot creates the node key;
+enrollment is M2.2 phase 3b. Proof record is in
+[verification matrix](../verification-matrix.md).
 
 **M2 exit criteria (from the product plan).** The first demo has five steps:
 boot a prepared image on a real device; the device enrolls and appears in a
