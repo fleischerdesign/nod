@@ -22,7 +22,9 @@
 > port ranges with in-band ticket addressing (ADR-093, released in 7.2.0),
 > graceful closure of the lazy one-shot CLI Iroh endpoint, the 7.2.1
 > connection-cache/direct-only relay-safe auxiliary endpoint fix, and the
-> proposed configuration layer (ADR-094/095, planning only; the living
+> proposed configuration layer (ADR-094 superseded writing model; ADR-095
+> revision 2: typed intent data + vendored loader/anchor, paired evaluation
+> proof, hand-written Nix first-class; planning only — the living
 > [implementation roadmap](implementation-roadmap.md) tracks open work).
 
 ## Purpose

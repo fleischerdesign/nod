@@ -1,5 +1,21 @@
 # ADR-051: Governance Policy, Approvals, Plan Binding and Actor Audit
 
+> **Proposed amendment (Policy v2, ADR-095 revision 2, 2026-12-31 — planning
+> only, not implemented):** the configuration layer (ADR-095 revision 2)
+> requires rules that can also match the resolved option path and surface, not
+> only hosts/tags/roles. Planned policy v2 rules gain optional `surfaces` (open
+> surface ids/globs) and `option_paths` (globs over resolved `OptionPath`
+> segments, for example `services.nginx.*` or `boot.*`). Matching runs on paths
+> and systems resolved from the proposal, never on the words typed. First-match
+> order, fail-closed parsing, default effect and "a restricted scope never
+> matches an empty host set" stay unchanged. New read-only capabilities
+> (`config_resolve`, `config_explain`, `config_check`, `config_prove`) and
+> mutating `config_propose` (branch write) stay separate from commit/merge and
+> apply capabilities; commit approvals bind the proposal digest while apply
+> keeps binding the ADR-076 plan hash. The current implementation remains
+> policy v1 until the configuration-layer slice lands and updates the
+> [governance policy spec](../spec/governance-policy.spec.md) and schemas.
+
 > **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. Approvals moved to the daemon-private `approvals.json` v3 with requests/assertions, policy became a strict system/local/platform conjunction with fail-closed reload, and audit became the signed v5 chain — see ADR-058–061.
 
 - **Status:** Accepted

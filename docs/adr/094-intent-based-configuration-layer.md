@@ -6,9 +6,11 @@
 - **Would refine:** ADR-006 (target selection), ADR-014 (flake management), ADR-021 (scaffolding)
 - **Related:** ADR-047 (machine interface), ADR-051 (governance), ADR-076 (deterministic plan), [ADR-095](095-intent-compiled-configuration-overlays.md) (supersedes the writing model), [nix-configuration-layer.spec.md](../spec/nix-configuration-layer.spec.md)
 
-> **Writing model superseded (2026-12-30):** [ADR-095](095-intent-compiled-configuration-overlays.md)
-> replaces in-place editing of existing files with intent-compiled configuration
-> overlays and evaluation proof. This ADR's check-first direction, evaluation
+> **Writing model superseded (2026-12-30; revised 2026-12-31):**
+> [ADR-095](095-intent-compiled-configuration-overlays.md) revision 2 replaces
+> in-place editing of existing files with typed intent data, a vendored Nix
+> loader and one explicit anchor (or overlay repository) plus paired
+> base/candidate evaluation proof. This ADR's check-first direction, evaluation
 > proof, repository measurements and edge cases remain input to ADR-095 and the
 > [specification](../spec/nix-configuration-layer.spec.md).
 

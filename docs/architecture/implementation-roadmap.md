@@ -3,9 +3,9 @@
 > **Status:** Living operational document — updated at every release and plan
 > change; not an architecture or decision record (accepted ADRs and
 > specifications remain authoritative for decisions and contracts).
-> **Date:** 2026-12-30
+> **Date:** 2026-12-31
 > **Deciders / maintainers:** maintainers
-> **State:** `develop` at `307f514` plus current release/operations context.
+> **State:** `develop` at `ef2a0d2` (v7.2.1) plus current release/operations context.
 > **Related:** [product plan](product-plan.md),
 > [user journeys](user-journeys.md),
 > [business plan](business-plan.md),
@@ -93,11 +93,11 @@ section's notes; it is never implied to be implemented.
 
 | Area | Current state |
 |---|---|
-| Now / in flight | `REL-1` done (`307f514` + re-review SHIP); `REL-2`/`REL-3` in progress (7.2.1 release/rollout); `DOC-1` documentation fixes applied |
-| Decision blockers | `DEC-1`–`DEC-6` |
+| Now / in flight | `REL-1` done (`307f514` + re-review SHIP); `REL-2`/`REL-3` in progress (7.2.1 release/rollout); `DOC-1` done/recent |
+| Decision blockers | `DEC-1`–`DEC-4`, `DEC-6`; `DEC-5` resolved by CFG-0 (2026-12-31) |
 | Next sequence | `M1.1`; `M1.2`/`M1.3` blocked on `DEC-1`/`DEC-2` |
 | Committed sequence | `M2` → `M3` → `M4` → `M5` (all `Later`; gated by decisions and earlier milestones) |
-| Parallel planning track | `CFG-0`; `CFG-1` blocked on `CFG-0`/ADR decision; `CFG-2`–`CFG-7` parked |
+| Parallel planning track | `CFG-0` done (ADR-095 revision 2 + spec rewrite); `CFG-1` next (spike, not started); `CFG-2`–`CFG-7` parked |
 | Parked / limits | `AUG-1`–`AUG-19`, `LIM-1`–`LIM-9` (not active work) |
 
 ## 1. Now — in flight (7.2.1 residual cleanup and docs)
@@ -107,7 +107,7 @@ section's notes; it is never implied to be implemented.
 | `REL-1` | `Done/recent` | Correct the 7.2.1 Iroh transport change after the independent review verdict DON'T SHIP; keep the accepted pull-permit range-ticket test | Independent review findings | Re-review verdict SHIP on `307f514`; targeted tests repeated; full standard gate passes at the release commit | Commits `62b1621`, `dba17b8`, `307f514`; review handoff; [ADR-093](../adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md) | core nod |
 | `REL-2` | `In progress` | Release `nod` 7.2.1 with corrected transport work, accepted test, and local ADR-095 documentation commit `1050551` | `REL-1`, release documentation updates (`DOC-1`) | Version bump, CHANGELOG, honest doc updates, gate at exact release commit, fast-forward push, annotated tag `v7.2.1`, GitHub release, `gh release view` verified | [CHANGELOG](../../CHANGELOG.md); [verification matrix](../verification-matrix.md); [product plan](product-plan.md) | core nod |
 | `REL-3` | `In progress` | Pin nixfiles to `v7.2.1`, gate it and complete the rollout across all five hosts | `REL-2` | nixfiles gate passes; rollout state completed; all per-host and integration checks pass and are recorded | nixfiles repository; [ADR-093](../adr/093-standalone-serving-endpoint-port-range-and-in-band-ticket-addressing.md) | nixfiles |
-| `DOC-1` | `In progress` | Bring documentation in line with ADR-094/095 and the living roadmap; verify older Proposed ADR disposition | None; partly supports `REL-2` | Links resolve; overview ADR list and README configuration-layer entry repaired; spec superseded notice clear; roadmap linked from product plan/roadmap/overview/README; ADRs 029/030/031 disposition recorded | [overview](overview.md); [README](../../README.md); [nix-configuration-layer spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md); [ADR-095](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
+| `DOC-1` | `Done/recent` | Bring documentation in line with ADR-094/095 and the living roadmap; verify older Proposed ADR disposition | None; partly supports `REL-2` | Links resolve; overview ADR list and README configuration-layer entry repaired; spec body rewritten in CFG-0; roadmap linked from product plan/roadmap/overview/README; ADRs 029/030/031 disposition recorded | [overview](overview.md); [README](../../README.md); [nix-configuration-layer spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md); [ADR-095](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
 
 ### REL-1 — 7.2.1 transport correction
 
@@ -208,11 +208,9 @@ Iroh same-identity serving relay limitation).
   ADR-095.
 - README lacks the configuration-layer/ADR-095 entry in its documentation
   index; add it.
-- `docs/spec/nix-configuration-layer.spec.md` body still describes the
-  superseded in-place model. A top update note exists; the full rewrite
-  belongs to `CFG-0` after the deep design review (see `DEC-5`), with the
-  Phase 0 spike testing the revised design before any implementation — not a
-  quick edit before the review.
+- `docs/spec/nix-configuration-layer.spec.md` body still described the
+  superseded in-place model at the time of DOC-1; the full CFG-0 rewrite
+  (2026-12-31, ADR-095 revision 2) is now done — see `CFG-0`/`DEC-5` below.
 - Implementation-roadmap link added from the product plan, architecture
   roadmap, architecture overview and README docs index (done in this change).
 - Review the older Proposed ADRs [029](../adr/029-post-activation-health-verdicts.md),
@@ -248,7 +246,7 @@ M1 item is the resulting specification-complete readiness item.
 | `DEC-2` | `Blocked on decision` | Review, accept or change ADR-092 and complete the remote-enrollment specification; unblock device onboarding | Maintainer/product decision | ADR accepted/revised; spec complete with token issuance, enrollment protocol handler, coordinator registration, identity/trust and device UX/security | [ADR-092](../adr/092-remote-device-enrollment.md); [remote enrollment spec](../spec/remote-enrollment.spec.md) | core nod |
 | `DEC-3` | `Blocked on decision` | Decide where builds run for customers without their own builder, aligned with customer-held signing, untrusted-code isolation, operated builders, quotas and provenance | Product/maintainer decision | Documented decision and updated architecture/spec; builder isolation, trust and quota model accepted | [product plan § Open questions](product-plan.md#open-questions); [customer-held spec](../spec/customer-held-deployment-authority.spec.md); [ADR-095 § 9](../adr/095-intent-compiled-configuration-overlays.md) | product + separate service repo / core nod |
 | `DEC-4` | `Blocked on decision` | Decide how the nod runtime and base system are kept up to date | Product/maintainer decision | Documented update mechanism, compatibility and rollout strategy; tests/docs for base/runtime update path | [product plan § Open questions](product-plan.md#open-questions) | maintainers + core nod / nixfiles |
-| `DEC-5` | `Blocked on decision` | Deep design review of ADR-095 / "Never write Nix" before any spec rewrite, Phase 0 spike or implementation; decide ADR-095 status (accept/change/reject) | None; next planning step after this roadmap | Reviewed design and use-case/edge-case catalogue; ADR-095 disposition; revised specification or rewrite plan; current phases acknowledged as provisional | [ADR-095](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md) | core nod |
+| `DEC-5` | `Done/recent` | Deep design review of ADR-095 / "Never write Nix" before any spec rewrite, Phase 0 spike or implementation; decide ADR-095 status (accept/change/reject) | None; resolved 2026-12-31 by CFG-0 | Reviewed design and use-case/edge-case catalogue; ADR-095 revised to revision 2 (Proposed; spike decides final accept/change/reject); spec rewritten; D1–D8 and spike gates R1–R9 recorded | [ADR-095](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md) | core nod |
 | `DEC-6` | `Blocked on decision` | Resolve product/spec open questions before the milestones and claims that depend on them (see mapping below) | Milestone-dependent | Each question mapped below has a recorded answer or an explicit deferral before the named milestone/public claim | [product plan](product-plan.md); [user journeys](user-journeys.md); specs below | maintainers + product / core nod / separate service repo |
 
 ### DEC-1 — customer-held deployment authorization
@@ -289,11 +287,24 @@ devices. It affects the self-installing image/base-system update path (`M2.1`,
 
 ### DEC-5 — deep design review for the Nix configuration layer / "Never write Nix"
 
-The deep case, edge-case, alternative and trade-off review must happen **with
-maintainers before the spec rewrite, the Phase 0 spike, or any
-implementation**. The current ADR-095 phases are provisional pending this
-review and the spike outcome. The review's concrete deliverable is tracked as
-`CFG-0`; it is the next planning step after this roadmap.
+**Resolution (2026-12-31, CFG-0).** The deep design review completed with the
+Architect: read-only probes on `nixfiles` and the nine-repository evidence
+produced decisions **D1–D8** (intents as data plus vendored Nix loader;
+generated Nix only preview/export; one anchor or overlay repo, never a side
+wrapper flake; operations `set`/`add`/`override`/`exclude-module`/`retract`
+with fixed priorities 100/50 and no `unset` of base values; derived ownership
+and paired base/candidate evaluation; proof levels 0–4; evidence core and
+typed ports; repository-canonical schema versioning; Policy v2). ADR-095 was
+revised to **revision 2** and the
+[specification](../spec/nix-configuration-layer.spec.md) rewritten (domain and
+ports, coexistence/single-truth model, U1–U5 use cases, full edge-case
+register, WP1–WP12 work packages, spike gates R1–R9). ADR-095 stays
+**Proposed**; CFG-1 spike results decide final accept/change/reject. No code
+was implemented and no spike was run by CFG-0. Related ADRs carry proposed
+amendments: ADR-051 (Policy v2), ADR-063 (repository-canonical artifact schema
+exception), ADR-016/071 (typed `EvaluationPort`, closure/diff reuse).
+
+Original scope (kept as review record):
 
 Scope to cover (reference list; not every point must be decided in the
 roadmap itself, but each must be analysed in the review):
@@ -442,31 +453,32 @@ that remain binding:
 
 ## 8. Parallel planning and validation track — Nix configuration layer / "Never write Nix"
 
-Planning only. ADR-095 is **Proposed** and the specification's body still
-describes ADR-094's superseded in-place writing model (top update note added;
-rewrite belongs here). This track is separate from M1–M5 per the product plan:
-`CFG-1` needs nothing from M1–M3 and must not block the device demo; later
-slices may replace demo-specific forms where ready in time. **No implementation
-and no Phase 0 spike may start before the `CFG-0`/`DEC-5` deep design review
-completes and an accepted ADR + spec exist.** The new-feature trigger rule
-applies to starting any implementation in this track; `CFG-0` planning is the
-required next planning step regardless.
+Planning only. ADR-095 is **Proposed revision 2** and the specification is
+rewritten for **CFG-0** (2026-12-31). This track is separate from M1–M5 per
+the product plan: `CFG-1` needs nothing from M1–M3 and must not block the
+device demo; later slices may replace demo-specific forms where ready in time.
+**No implementation may start before the CFG-1 spike kills its gates R1–R4 and
+maintainers accept ADR-095 + spec.** The new-feature trigger rule applies to
+starting any implementation in this track; `CFG-1` is next and is throwaway
+planning validation only.
 
 | ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
 |---|---|---|---|---|---|---|
-| `CFG-0` | `Parallel` | Deep design review + use cases/edge cases (`DEC-5` scope); update/replace the spec (current body is superseded); decide ADR-095 status accept/change/reject | None (next planning step after this roadmap) | Reviewed design and use-case/edge-case catalogue; ADR-095 disposition recorded; revised spec or explicit rewrite plan; no code claimed | [ADR-095](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md) | core nod |
-| `CFG-1` | `Blocked on decision` | Phase 0 throwaway spike (no production code) against `nixfiles` + the nine evidence repositories; per-repo report including failures (no averages); go/change/reject gate | `CFG-0` / `DEC-5` outcome | Per-repo answers: extendability (`extendModules`/adapter/project hook); option metadata/effective values/origins via `nix eval --json` with cold/warm time and memory; ~20 worked cases produce the requested value on the exact scope with no unintended system diffs; repo-own options discovered/preferred (`nixfiles` PostgreSQL brings backup/monitoring); custom frameworks/hidden systems/macOS; idempotence, diff/base byte preservation, export/freeze; go/change/reject decision | [ADR-095 § Delivery phases](../adr/095-intent-compiled-configuration-overlays.md); [spec § Evidence](../spec/nix-configuration-layer.spec.md#evidence-from-nine-repositories) | core nod |
-| `CFG-2` | `Parked / on trigger` | Phase 1 read-only `check`/`explain`: structure-independent, no intent file; Entrance A and agents; may be the first deliverable if accepted | `CFG-1` outcome; accepted ADR/spec; trigger rule | Implemented slice behind off-by-default config with typed proof, tests/VM where applicable, verification matrix and docs | [ADR-095 Phase 1](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md) | core nod |
-| `CFG-3` | `Parked / on trigger` | Phase 2a greenfield intent compiler: profiles/templates/container systems (P2/P3/device entrance); first compiler slice before existing-repo overlays; may replace demo-specific forms if ready, must not block the demo | `CFG-2` or accepted plan; trigger rule | Typed intent → generated overlay → evaluation proof (`Value`/`Isolation`/`System`) for in-scope systems with no unintended diffs; tests/VM; docs | [ADR-095 Phase 2a](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
-| `CFG-4` | `Parked / on trigger` | Phase 2b existing-repository overlay compiler: prefer repo-own options, generated overlay modules/wrapper flake committed to the customer repo, proof, rollout, undo, export/freeze | `CFG-3`, `CFG-1` evidence; trigger rule | Overlay commits a reviewable diff to customer Git; repo stays buildable without nod; proof/conflict/forced-value handling; export/freeze produces standalone Nix; undo tested | [ADR-095 § 2–4](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
-| `CFG-5` | `Parked / on trigger` | Phase 3 forms/interfaces/policy/service integration: generated forms UI/CLI/MCP over typed operations; policies on resolved paths/systems; approvals/plan-hash; secret references only; service tenant integration; customer Git canonical | `CFG-3`/`CFG-4`; accepted plan; trigger rule | Same typed proposal from all surfaces; policy/approval/audit/plan-hash tests; no secret values; service DB drafts/caches only; docs/schemas | [ADR-095 § 8–9](../adr/095-intent-compiled-configuration-overlays.md) | core nod + separate service repo |
-| `CFG-6` | `Parked / on trigger` | Phase 4 building blocks: descriptor contract, conformance tests, versioned registry, provenance/signing, compatibility, curated trust | `CFG-4`; trigger rule | Block descriptor/version/conformance contract and tests; registry/provenance/signing/compatibility/trust policy documented and tested | [ADR-095 § 7 / Phase 4](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
-| `CFG-7` | `Parked / on trigger` | Phase 5 agent path: agents create modules/patches through the same typed operations with the same proof/policy/approval/audit; agents never approve or sign | `CFG-5`/`CFG-6`; trigger rule | Agent proposal path reuses typed operations; tests prove no approval/sign authority; audit attribution; no language model in deterministic core | [ADR-095 § 7](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
+| `CFG-0` | `Done/recent` | Deep design review + use cases/edge cases (`DEC-5` scope); rewrite spec; decide ADR-095 disposition | None; completed 2026-12-31 | CFG-0 design review recorded: ADR-095 revision 2 with D1–D8, rewritten spec with domain/ports, coexistence/single-truth model, U1–U5 use cases, full edge-case register, WP1–WP12 work packages, spike gates R1–R9; proposed amendments to ADR-016/051/063/071; no code claimed | [ADR-095](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md) | core nod |
+| `CFG-1` | `Next` | Phase 0 throwaway spike (no production code) against `nixfiles` + the nine evidence repositories; per-repo report including failures (no averages); go/change/reject gate | `CFG-0` done; maintainer go-ahead; needs nothing from M1–M3 | Kill gates R1–R4 before implementation: R1 anchor/overlay works on every repo or design change; R2 zero false "proven" on ~20 trap cases vs hand ground truth; R3 source-coupling attribution for I3; R4 paired-eval p95 ≤ 10 s warm for ≤5 systems, ≤2 GB RSS (>30 s → model change). R5–R9 shape spec: loader vs generated Nix, metadata coverage/RSS, inputs/HM/darwin/devshells, shadow-detection 100 %, repo-own PostgreSQL "brings". First experiment R1+R3 on `nixfiles` scratch copy. Thresholds are maintainer proposals. | [ADR-095 § Delivery phases](../adr/095-intent-compiled-configuration-overlays.md); [spec § 11](../spec/nix-configuration-layer.spec.md#11-cfg-0--cfg-1-spike-risks-experiments-and-kill-gates) | core nod |
+| `CFG-2` | `Parked / on trigger` | Phase 1 read-only `check`/`explain`: structure-independent, no intent file; uses paired base/candidate evaluation; Entrance A and agents; may be the first deliverable if accepted | `CFG-1` outcome; accepted ADR/spec; trigger rule | Implemented slice behind off-by-default config with typed proof levels, tests/VM where applicable, verification matrix and docs | [ADR-095 Phase 1](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md) | core nod |
+| `CFG-3` | `Parked / on trigger` | Phase 2a greenfield intent compiler: profiles/templates/container systems (P2/P3/device entrance); same artifacts as CFG-4 (anchor + loader + intent data); first compiler slice before existing-repo overlays; must not block the demo | `CFG-2` or accepted plan; trigger rule | Typed intent data → anchor/loader → proof levels 0–4 for in-scope systems with no unintended diffs; plain build works without nod; tests/VM; docs | [ADR-095 Phase 2a](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
+| `CFG-4` | `Parked / on trigger` | Phase 2b existing-repository intent compiler: repo-own option preference, intent data + vendored loader/anchor or overlay-repo mode (no committed generated Nix), proof/conflicts/overrides, adopt/detach/release, commit/rollout/undo, export/freeze | `CFG-3`, `CFG-1` evidence (R1–R4 killed); trigger rule | Reviewable Git diff to customer repo; repo stays buildable without nod; plain `nix build` includes intents; conflict/shadowed/forced handling; export/freeze standalone Nix; undo tested | [ADR-095 § 2–6](../adr/095-intent-compiled-configuration-overlays.md); [spec § 7](../spec/nix-configuration-layer.spec.md#7-architecture-and-operating-principles) | core nod |
+| `CFG-5` | `Parked / on trigger` | Phase 3 forms/interfaces/policy/service integration: generated forms UI/CLI/MCP over typed operations; Policy v2 on resolved option paths/surfaces/systems; proposal/plan-hash approvals; secret references only; service tenant integration; customer Git canonical | `CFG-3`/`CFG-4`; accepted plan; trigger rule | Same typed proposal from all surfaces; policy v2/approval/audit tests; no secret values; service DB drafts/caches only; docs/schemas | [ADR-095 § 7](../adr/095-intent-compiled-configuration-overlays.md); [spec § 7.9/7.11](../spec/nix-configuration-layer.spec.md#79-policy-governance-security-and-signing-d8) | core nod + separate service repo |
+| `CFG-6` | `Parked / on trigger` | Phase 4 building blocks: descriptor contract, conformance tests, versioned registry, provenance/signing, compatibility, curated trust | `CFG-4`; trigger rule | Block declares options as parameter interface; descriptor/version/conformance tests; registry/provenance/signing/compatibility/trust documented and tested | [ADR-095 § 7 / Phase 4](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
+| `CFG-7` | `Parked / on trigger` | Phase 5 agent path: agents create intents/patches through the same typed operations with the same proof/policy/approval/audit; agents never approve or sign; prompt-injection defense and action log | `CFG-5`/`CFG-6`; trigger rule | Agent proposal path reuses typed operations; tests prove no approval/sign authority; metadata treated untrusted; attribution/action log; no language model in deterministic core | [ADR-095 § 7](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
 
-`CFG-1` explicit constraints: throwaway tooling only; report each repository
-individually including failures; no average; must not block M1–M3; needs
-nothing from M1–M3; no implementation until the spike and ADR outcome are
-known, and no spike until `CFG-0` completes.
+`CFG-1` explicit constraints: throwaway tooling only in `/tmp/opencode` or a
+scratch repository; report each repository individually including failures; no
+average; must not block M1–M3; needs nothing from M1–M3; no production code
+and no implementation until R1–R4 are killed and the ADR outcome is known;
+thresholds are proposals for maintainers to fix before the spike starts; the
+first experiment is R1+R3 on a `nixfiles` scratch copy.
 
 ## 9. Parked / on-trigger — Nix-augmentation directions (planning only, not committed)
 

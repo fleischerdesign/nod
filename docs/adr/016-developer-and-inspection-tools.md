@@ -1,5 +1,15 @@
 # ADR-016: Developer & Inspection Tools (Eval, REPL, Info)
 
+> **Forward note (ADR-095 revision 2, 2026-12-31 — planning only, not
+> implemented):** the configuration layer does not extend the string-based
+> `eval_expr` contract. It introduces a typed `EvaluationPort` with typed
+> `Query`/`Observation` values for option/value/origin extraction; domain and
+> application code never assemble Nix expression strings, and Nix snippets stay
+> in `infrastructure/`. Existing `nod eval`/`eval_expr` remain for direct CLI
+> inspection until a later accepted slice changes them. See
+> [ADR-095 revision 2](095-intent-compiled-configuration-overlays.md) and the
+> [configuration-layer spec](../spec/nix-configuration-layer.spec.md).
+
 > **Historical note (I8):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context.
 
 ## Context

@@ -1,5 +1,16 @@
 # ADR-071: Evaluate Once, Realize Once — Batched Closure Builds
 
+> **Forward note (ADR-095 revision 2, 2026-12-31 — planning only, not
+> implemented):** the configuration layer's isolation proof (proof level 3,
+> I3) and full-system proof (level 4) reuse this ADR's `resolve_closures` and
+> the existing closure-diff pipeline instead of building a second closure
+> pipeline. The layer's typed `EvaluationPort` queries supplement
+> `EvaluatorPort`; they do not change deployment resolution/realization
+> semantics. Source-coupling changes (embedding `self`/`./.`) must be
+> attributed with closure diff rather than reported as isolation failure. See
+> [ADR-095 revision 2](095-intent-compiled-configuration-overlays.md) D5/D6 and
+> the [configuration-layer spec](../spec/nix-configuration-layer.spec.md).
+
 > **Amended by GitOps 2.0 (ADRs 075–079):** the placement cascade now includes
 > the `[gitops.build]` builder pool with ordered fallbacks and deterministic
 > fan-out (ADR-077); previews (`nod plan`, `nod sync --plan`/`--dry-run`) no

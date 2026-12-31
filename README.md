@@ -311,7 +311,7 @@ Hexagonal architecture in workspace crates:
 
 - [Changelog](CHANGELOG.md) — release history and migration notes (including the 6.0.0 store-path breaking changes, 6.0.1/6.0.2/6.0.3/6.0.4 fixes, the 7.0.0 integration/provider protocol v2 breaking changes, the 7.1.0 availability-aware verification/transport fixes, the 7.1.1 CLI/port/diagnostics fixes and the 7.2.0 standalone serving port range/in-band tickets)
 - [Agent guide](docs/agent-guide.md) — operating contract embedded as `nod://guide`
-- [Nix configuration layer](docs/spec/nix-configuration-layer.spec.md) and [ADR-095](docs/adr/095-intent-compiled-configuration-overlays.md) — proposed planning only (not implemented): intent-compiled configuration overlays superseding ADR-094's in-place writing model while retaining the check/evidence direction
+- [Nix configuration layer](docs/spec/nix-configuration-layer.spec.md) and [ADR-095](docs/adr/095-intent-compiled-configuration-overlays.md) — proposed planning only (not implemented): CFG-0 revision 2 with typed intent data, a vendored Nix loader and one explicit anchor (or overlay repository), paired base/candidate evaluation proof, derived ownership and hand-written Nix as a first-class input channel; supersedes ADR-094's in-place writing model while retaining the check/evidence direction
 - [Architecture overview](docs/architecture/overview.md) and [roadmap](docs/architecture/roadmap.md)
 - [Implementation roadmap](docs/architecture/implementation-roadmap.md) — living ordered backlog of open work, dependencies, acceptance and decision blockers
 - [Product plan](docs/architecture/product-plan.md) — proposed planning only (not implemented): direction, first demo, gap analysis and proposed direction specs

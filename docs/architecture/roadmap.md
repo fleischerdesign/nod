@@ -577,8 +577,9 @@ against 7.1.1 and the split between this repository and the hosted service:
   ([ADR-091](../adr/091-customer-held-deployment-authorization.md), proposed)
 - [Device images and profiles](../spec/device-images-and-profiles.spec.md)
 - [Nix configuration layer](../spec/nix-configuration-layer.spec.md)
-  ([ADR-095](../adr/095-intent-compiled-configuration-overlays.md), proposed;
-  in-place writing model from
+  ([ADR-095](../adr/095-intent-compiled-configuration-overlays.md), proposed
+  revision 2 — CFG-0: typed intent data + vendored loader/anchor, paired
+  evaluation proof, hand-written Nix first-class; in-place writing model from
   [ADR-094](../adr/094-intent-based-configuration-layer.md) superseded,
   check/evidence direction retained)
 

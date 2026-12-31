@@ -1,77 +1,163 @@
-# nod — Nix Configuration Layer Specification (Proposed)
+# nod — Nix Configuration Layer Specification (CFG-0, Proposed)
 
-> **Status:** Proposed — planning only; no implementation claimed. Nix behaviour
-> described here is not yet live-tested, except where measurements are cited.
-> **Date:** 2026-12-30
-> **Update:** The writing model in this specification (in-place edits to
-> existing Nix files) is superseded by
-> [ADR-095](../adr/095-intent-compiled-configuration-overlays.md), which
-> replaces it with intent-compiled configuration overlays and evaluation proof.
-> The check/explain analysis, evidence from nine repositories and worked cases
-> remain planning input for ADR-095 and the revised design.
-> **Related:** [ADR-094](../adr/094-intent-based-configuration-layer.md)
-> (proposed; writing model superseded),
-> [ADR-095](../adr/095-intent-compiled-configuration-overlays.md) (proposed),
-> [product plan](../architecture/product-plan.md),
-> [user journeys](../architecture/user-journeys.md),
-> [Nix augmentation planning](../architecture/nix-augmentation.md),
-> [ADR-006](../adr/006-unified-target-selection.md),
-> [ADR-014](../adr/014-flake-and-lockfile-management.md),
+> **Status:** Proposed — planning only; no implementation claimed.
+> **Date:** 2026-12-31
+> **Revision:** CFG-0 deep-design revision 2. This document and
+> [ADR-095](../adr/095-intent-compiled-configuration-overlays.md) replace the
+> earlier intent-compiled overlay draft (generated Nix modules committed next
+> to intents, side wrapper flake, `unset` of base values). The check/explain
+> direction, the evidence from nine repositories and the worked cases remain
+> input. The in-place writing model of
+> [ADR-094](../adr/094-intent-based-configuration-layer.md) stays superseded.
+> **No spike has run yet.** Everything that depends on live evaluation beyond
+> the facts recorded in [Verified environment facts](#verified-environment-facts)
+> is explicitly marked unverified. The CFG-1 spike must pass its kill gates
+> before any implementation starts.
+> **Related:** [ADR-095](../adr/095-intent-compiled-configuration-overlays.md)
+> (Proposed, revision 2), [ADR-094](../adr/094-intent-based-configuration-layer.md)
+> (writing model superseded), [ADR-016](../adr/016-developer-and-inspection-tools.md),
 > [ADR-018](../adr/018-pluggable-secrets-management.md),
 > [ADR-042](../adr/042-configuration-surface.md),
 > [ADR-047](../adr/047-machine-interface-contract.md),
+> [ADR-051](../adr/051-governance-policy-approvals-and-actor-audit.md),
+> [ADR-063](../adr/063-capability-model-runtime-and-open-taxonomies.md),
+> [ADR-069](../adr/069-coordinator-worker-and-self-hosted-boundary.md),
+> [ADR-071](../adr/071-evaluate-once-realize-once.md),
 > [ADR-076](../adr/076-deterministic-gitops-plan-and-hash.md),
+> [ADR-090](../adr/090-availability-aware-fleet-verification-and-late-host-convergence.md),
+> [ADR-091](../adr/091-customer-held-deployment-authorization.md),
+> [ADR-092](../adr/092-remote-device-enrollment.md),
+> [ADR-095](../adr/095-intent-compiled-configuration-overlays.md),
+> [product plan](../architecture/product-plan.md),
+> [user journeys](../architecture/user-journeys.md),
+> [implementation roadmap](../architecture/implementation-roadmap.md),
+> [Nix augmentation planning](../architecture/nix-augmentation.md),
+> [NixOS VM verification](nixos-vm-verification.spec.md),
 > [fleet static analysis](fleet-static-analysis.spec.md),
 > [Nix update automation](nix-update-automation.spec.md),
 > [device images and profiles](device-images-and-profiles.spec.md).
 
-## Context and motivation
+## 1. Context and motivation
 
-People should be able to use what Nix offers without writing Nix code, and be
-able to move to Nix code at any time without starting over. Beginners get a safe
-way in, experts save routine work, and teams can review changes in plain
-language.
+People should be able to configure a Nix fleet and still write Nix by hand
+where they want to. They must never be forced to choose between the two, and
+a repository must never carry two competing records of the same fact.
 
-## Relationship to existing capabilities and specifications
+Three observations set the design:
 
-- Uses existing evaluation, plan, diff, rollout and rollback. It creates
-  configuration changes, not a second deployment path.
-- Flake inputs keep using the existing update path (ADR-014).
-- Secret values stay with the configured secret backends (ADR-018).
+1. In-place editing of foreign Nix source cannot carry "never write Nix". The
+   nine-repository study (section 3) measured at most 40 % of past commits as
+   mechanically writable and found repository layouts, custom frameworks,
+   generated files and hidden systems that no placement heuristic covers.
+2. The Nix module system can **add** definitions and merge them, but it cannot
+   remove a definition another module contributed. Any model that promises
+   "unset a base value" is dishonest about Nix semantics.
+3. Evaluated metadata hides definitions that lose a priority contest. A single
+   evaluation cannot tell whether nod overruled a hand-written value or a
+   hand-written value overruled nod. Coexistence needs paired evaluation.
+
+The design therefore separates three things:
+
+- **Desired declarations** in the user's Git repository: hand-written Nix and
+  typed nod intents, merged by Nix's ordinary module system.
+- **Derived facts**: effective values, origins, ownership states and diffs,
+  computed from evaluation and never stored as a second truth.
+- **Effects**: proposals, commits, approvals, plans and rollouts, each with
+  their own authority and evidence.
+
+### 1.1 Goals
+
+1. Cover every typed part of NixOS, Home Manager, nix-darwin, flakes/inputs,
+   overlays, development environments, images/outputs and repository-own
+   frameworks through open surface descriptors and adapters.
+2. Let users set, add, override, retract, adopt and explain values on hosts,
+   roles, tags, groups, inventories or fleets without writing Nix.
+3. Keep hand-written Nix first-class: unbounded expressiveness, unchanged
+   workflow, plain `nix build`/`nixos-rebuild` working without nod.
+4. Prove every change before it has effect: value in scope, isolation on other
+   systems, complete system evaluation, deterministic digests and evidence.
+5. Give CLI, UI, API, MCP, agents, blocks and the service one typed model and
+   one proof path, with writing/committing and applying separately authorized.
+6. Leave an open exit: export/freeze produces ordinary standalone Nix; detach
+   releases one managed piece; the base repository is never owned by nod.
+
+### 1.2 Non-goals and explicit limits
+
+- nod does not promise to remove a definition that hand-written Nix
+  contributed; see `override`, `exclude-module`, `retract` and the refusal
+  rules in section 7.4.
+- nod does not edit hand-written Nix files on its own. Adoption may *offer* a
+  proven deletion patch through the same patch path agents and humans use; it
+  is a separate, reviewed change.
+- nod is not a Nix formatter, refactoring engine, package manager or a general
+  code generator. New logic lives in hand-written Nix, pinned building blocks
+  or verified patches.
+- nod does not promise that every option has a form, that every configuration
+  is evaluable, or that evaluation is cheap. It promises to say so honestly.
+- No configuration of systems without an evaluable flake in the first slices;
+  a project expression or overlay-repository adapter may expose hidden ones.
+- No application data management, no Windows support. macOS/nix-darwin scope
+  is decided by the CFG-1 spike (unverified `extendModules`, see section 7.3).
+- Core stays complete and self-hosted with no tenant, billing or SaaS logic
+  (ADR-069).
+
+### 1.3 The single-truth invariant
+
+There are two **input channels** and one **truth**:
+
+- **Inputs:** hand-written Nix in the base repository, and typed intents in the
+  same repository. Both are declarations that enter the same Nix module
+  evaluation.
+- **The truth:** the evaluated configuration produced from that Git commit by
+  the same Nix evaluation that is built and rolled out. For a system, its
+  effective configuration and closure are the only answer to "what is it?".
+- **No second record:** nod stores no ownership map, no parallel desired state
+  and no committed generated-Nix copy. Service databases hold drafts and caches
+  only. A proposal may render Nix for preview/export, but that rendering is an
+  artifact, not a source of truth.
+- **No second deployment path:** there is one anchor (or one overlay
+  repository) whose build output includes intents. A side wrapper flake that
+  leaves the base `nixosConfigurations` deployable without intents is rejected
+  because it creates two deployable truths.
+
+What nod *owns* is exactly its intent files. What hand-written Nix owns is
+everything else. Ownership is a property of where a declaration lives, not a
+stored flag. `explain` and `check` derive who defined an effective value and
+which declaration won from paired evaluation (section 9).
+
+"Intent vs effective value" is not two truths: intent is the request, the
+evaluated system is the result. Defaults, `mkIf`, merging and derived values
+can make them differ; the proof and `explain` make that difference visible
+instead of hiding it.
+
+## 2. Relationship to existing nod capabilities
+
+- Uses the existing evaluation, plan, diff, closure resolution, rollout,
+  approval and rollback paths. It adds a configuration source, not a second
+  deployment pipeline.
+- Flake inputs keep using the existing update path (ADR-014); input changes
+  are a separate narrow surface (section 7.3).
+- Secret values stay with configured secret backends (ADR-018); intents carry
+  symbolic references, never secret values.
 - Service declarations for DNS, login and similar external systems keep using
-  integrations.
-- Fleet static analysis stays read-only; its findings can appear in previews.
+  integrations (ADR-088/089).
+- Fleet static analysis (AUG-12) stays read-only; its findings can appear as
+  attachments to a proposal.
+- Applying keeps approvals bound to the deterministic plan hash (ADR-076) and
+  customer-held signing (ADR-091). Committing a proposal to Git and applying a
+  plan are separate capabilities with separate authority.
+- ADRs 047–050 govern the machine interface, daemon runtime, control protocol
+  and fleet ownership; this layer adds catalog operations but no new shell,
+  exec or remote transport.
 
-## Goals and non-goals
-
-### Goals
-
-1. Cover every part of Nix that exposes typed values, through open surface
-   descriptors.
-2. Check changes in any configuration whose systems can be evaluated, and edit
-   where the structure allows it. State clearly when it does not.
-3. Change the place where a careful person would change it, and show the diff
-   before writing.
-4. Show the real effect of a change before it is written or applied.
-5. Offer the same operations to CLI, UI, MCP and API.
-6. Remain fully usable and buildable without nod.
-
-### Non-goals and limits
-
-- No editor, formatter or refactoring tool for arbitrary Nix code.
-- nod does not write conditions, functions or new modules mechanically.
-- No promise that every option has a good form. Some types are too open.
-- No management of application data.
-- No support for configurations without a flake in the first slices.
-
-## Evidence from nine repositories
+## 3. Evidence from nine repositories
 
 Nine public configurations with different structures were read, and up to 350
 recent commits of each were classified. This measures source code only. **No
-configuration was evaluated**, so nothing here shows that nod finds the right
-place.
+configuration was evaluated in that study**, so it does not show that nod
+finds the right place; it shows why in-place writing is not the foundation.
 
-### How structures differ, and what breaks
+### 3.1 How structures differ, and what breaks
 
 | Repository | Structure | What a simple approach gets wrong |
 |---|---|---|
@@ -85,11 +171,11 @@ place.
 | [ryan4yin/nix-config](https://github.com/ryan4yin/nix-config) | host switches inline in a list in an output file, scanned directories | there is no host module file for them; system names are composed |
 | [jakehamilton/config](https://github.com/jakehamilton/config) | own project framework; the flake exposes only macOS systems | nod does not even find the NixOS systems |
 
-### How often a mechanical edit could be enough
+### 3.2 How often a mechanical edit could be enough
 
-A commit counts as supported only if *all* its changes to configuration files fit
-the edit shapes below. Commits that touch only packages, libraries, tests or
-`flake.nix` are left out.
+A commit counts as supported only if *all* its changes to configuration files
+fit the edit shapes below. Commits that touch only packages, libraries, tests
+or `flake.nix` are left out.
 
 | Repository | Commits | Supported shapes | Needs code | Files added or moved | Embedded text |
 |---|---|---|---|---|---|
@@ -105,440 +191,1122 @@ the edit shapes below. Commits that touch only packages, libraries, tests or
 | **Total** | **1,644** | **660 (40 %)** | **701 (43 %)** | **178 (11 %)** | **105 (6 %)** |
 
 The parser reproduced all 2,112 Nix files of these repositories exactly
-(for the first one without its checks).
-
-Reading the numbers correctly:
+(for the first one without its checks). Reading the numbers correctly:
 
 - 40 % is an **upper bound** for what nod could write mechanically. It says
   nothing about finding the place.
 - The authors are experts and often combine several changes in one commit.
-  Everyday requests of less experienced users may be simpler. That is an
+  Everyday requests of less experienced users may be simpler; that is an
   assumption, not a result.
 - The classification is a rough script, not a reviewed study.
 
-### Conclusions
+### 3.3 Conclusions
 
-1. No fixed set of layouts can cover this variety. nod must not contain a list of
-   known structures.
+1. No fixed set of layouts can cover this variety. nod must not contain a list
+   of known structures.
 2. **Checking is far more general than writing.** To check a change, nod needs
    only the evaluated systems before and after. It does not matter how the
    repository is organised or who wrote the change.
-3. Mechanical editing is a convenience for the simple share of changes. The rest
-   needs a person or an agent, and benefits from the same check.
+3. Writing must be structural and typed: intent data enters through an explicit
+   anchor, not through edits to foreign source. Logic that typing cannot cover
+   needs a block or a verified patch, both proven by the same check.
 
-## Coverage of Nix
+## 4. Verified environment facts
 
-Three levels describe what a user can do without writing code:
+The CFG-0 deep review performed read-only probes on 2026-12-31 against
+`nixfiles` at `ed993e4c` with Lix 2.95.4 on `mob-nb-01`. Both repositories were
+clean before and after. These facts drive the design; every other Nix
+behaviour claim in this specification is a spike question (section 14).
 
-- **Edit:** nod sets the values itself.
-- **Parameters:** someone writes the logic in Nix once; nod uses and configures
-  it.
-- **Code:** remains handwritten; nod explains and locates it.
+| ID | Fact | Result / status |
+|---|---|---|
+| F1 | `nixosConfigurations.<h>` exposes `extendModules` | **verified** (`hasExtend: true` on nixfiles) |
+| F2 | Cost of one option query on one host | **verified** (one host, one laptop): cold 6.8 s / 257 MB; warm 0.8–1.4 s / 290–530 MB |
+| F3 | After an intent `mkForce` (priority 50), do `definitionsWithLocations`/`files` still show the overruled base definition? | **verified: no.** Only the nod definition remains, `highestPrio: 50`; lower-priority definitions are invisible |
+| F4 | A plain intent (priority 100) against a different base value at 100 on a `bool` | **verified:** evaluation fails (conflict throw; `tryEval` returns `success:false`) |
+| F5 | `_file = "nod/intents/abc.json"` attributes the definition to the intent file | **verified** (appears in `options.environment.etc.files`) |
+| F6 | `mkIf false { undeclared.option = …; }` evaluates | **verified:** no (`tryEval` false); error cause inferred, text not inspected |
+| F7 | Per-instance origins inside `attrsOf submodule` | **verified** on nixpkgs `27.05.20261217` only: `options.users.users.valueMeta.attrs.<n>.configuration.options.<o>.files` works |
+| F8 | Home Manager standalone exposes `extendModules` | **verified** at rev `2bceff14` (`modules/default.nix:74`) |
+| F9 | nixfiles discovers modules recursively by marker files (`nixos.nix`/`home.nix`) | **verified** (`lib/discovery.nix`); a generated file with a marker name inside a scanned directory would be imported on **all** hosts |
+| F10 | nixfiles deliberately removed `flake.rev`/`lastModifiedDate` because every commit changed closures | **verified** (`features/services/portal/nixos.nix:33-36`); other repositories likely still couple (unverified) |
+| F11 | nod discovery/evaluation is hard-wired to `nixosConfigurations`; `eval_expr` builds expression strings | **verified** (`crates/nod-infrastructure/src/nix/cli_evaluator.rs:179,302,368,1239-1257`) |
+| F12 | `GitPort` has no write/commit operations | **verified** (`crates/nod-domain/src/ports/git.rs:18-53`) |
+| F13 | Policy v1 scopes by capability and hosts only, no option-path dimension | **verified** ([ADR-051](../adr/051-governance-policy-approvals-and-actor-audit.md) §2) |
+| F14 | ADR-063 §4 rejects legacy layouts instead of migrating them | **verified** ([ADR-063](../adr/063-capability-model-runtime-and-open-taxonomies.md) §4); conflicts with intent files living in the user repository unless an exception is recorded |
+| F15 | ADR-095 §6 said nod does not manage Windows or macOS | **verified**; conflicts with the expanded nix-darwin scope and is resolved in revision 2 by moving macOS decision to the spike |
+
+## 5. Coverage of Nix and surfaces
+
+Three levels describe how far a user can go without writing code:
+
+- **Intent:** nod writes typed data that the loader turns into module
+  definitions.
+- **Parameters:** someone writes the logic in Nix once (or a pinned block is
+  used); nod configures it through typed parameters.
+- **Code:** handwritten Nix in the base repository, a block, or a verified
+  agent/human patch; nod explains and proves it.
 
 | Part of Nix | Example | Level |
 |---|---|---|
-| System options | services, networking, firewall, desktop, boot, hardware | Edit |
-| Accounts and permissions | users, groups, access keys | Edit |
-| User environment | dotfiles, shell, editor, themes through Home Manager | Edit |
-| Structured service settings | freeform `settings`, virtual hosts, mounts | Edit |
-| Packages | installed programs, selected package version for a service | Edit |
-| Containers and virtual machines | declared through their options | Edit |
-| Timers and simple units | run a command every night | Edit |
-| Flake inputs | add a module source, pin or follow an input | Edit |
-| Cache and Nix settings | trusted caches, garbage collection | Edit, with trust warning |
-| Secrets | which secret a service uses | Edit the reference, never the value |
+| System options | services, networking, firewall, desktop, boot, hardware | Intent |
+| Accounts and permissions | users, groups, access keys | Intent |
+| User environment | dotfiles, shell, editor, themes through Home Manager | Intent through HM mount |
+| Structured service settings | freeform `settings`, virtual hosts, mounts | Intent for structured types; symbolic/block for freeform leaves |
+| Packages | installed programs, package version for a service | Intent with package symbolic reference |
+| Containers and virtual machines | declared through their options | Intent |
+| Timers and simple units | run a command every night | Intent |
+| Flake inputs | add a module source, pin or follow an input | Separate narrow input surface (literal edit or sub-flake; spike R7) |
+| Cache and Nix settings | trusted caches, garbage collection | Intent with trust policy |
+| Secrets | which secret a service uses | Intent with secret reference; never the value |
 | Building blocks | "web application with domain and login" | Parameters |
-| Development environments | tools and variables of a project | Edit for simple shells, otherwise Parameters |
-| Images, tests and other outputs | build an ISO, run a check | Parameters |
+| Development environments | tools and variables of a project | Intent for option-based shells/blocks; plain `mkShell` needs a block |
+| Images, tests and other outputs | build an ISO, run a check | Parameters / blocks |
 | Disk layout | partitions and encryption | Parameters; destructive, separate confirmation |
-| Package overrides and overlays | patch or rebuild a package | Parameters |
-| New packages, functions, conditions | package an own application | Code |
+| Package overrides and overlays | patch or rebuild a package | Parameters (block/overlay intent) |
+| New packages, functions, conditions | package an own application | Code (base, block or verified patch) |
 
-Each row is a surface or a type within one. New surfaces are added as
-descriptors with an adapter. The core knows none of these examples.
+A **surface** qualifies when it can list its systems and mounts, describe option
+types, report effective values and origins, and receive definitions through an
+extension hook or an overlay repository. A surface that lacks one of these is
+read-only. New surfaces are descriptors and adapters; the core names none of
+the examples above.
 
-A surface qualifies if it can list its paths, describe their types, report
-effective values and origins, and accept one of the supported edits or an
-existing write path. A surface that lacks one of these is read-only.
+### 5.1 Surfaces and mounts
 
-## How a user interacts
+A surface is described by an open id (ADR-063), not a closed enum:
 
-### One loop everywhere
+- **NixOS system** — top-level `nixosConfigurations.<name>`.
+- **Home Manager** — standalone `homeConfigurations.<name>`, or a *mount*
+  inside a host surface at `["home-manager", "users", <u>]`, or shared HM
+  modules for all users. Nested HM is a submodule; the mount contract carries
+  the option prefix and evaluation handle.
+- **nix-darwin** — `darwinConfigurations.<name>`; extension support is
+  unverified (spike R7) and its deployment scope must be decided explicitly.
+- **Flake outputs and inputs** — inputs are a literal in `flake.nix` and cannot
+  be added by a module anchor; they use a separate narrow surface (section
+  7.3).
+- **Development environments, images, tests, packages** — only where an option
+  system exists; plain `mkShell`, `packages.*` and raw outputs are blocks that
+  bring their own option interface.
+- **Repository-own frameworks** — adapter declares how to discover systems and
+  where the anchor or overlay goes; hidden systems are exposed through a
+  project expression.
 
-1. **Say** what you want.
-2. **Resolve:** nod finds matching options and asks only if several fit.
-3. **Preview:** the effect in plain language, with details on request.
-4. **Confirm:** the shown diff is written.
-5. **Apply:** now, later or through the team's review.
-6. **Verify:** nod reports what is actually effective.
-
-### Vocabulary
-
-Names are proposals; collisions with existing commands must be checked.
-
-| Command | Meaning |
-|---|---|
-| `nod add <thing>` | find the best way to provide something and propose it |
-| `nod remove <thing>` | remove the definition, wherever it is |
-| `nod set <path> <value>` | set any typed value |
-| `nod unset <path>` | remove an explicit value so the default applies again |
-| `nod explain <thing>` | what it is, its value, where it comes from, why it is there |
-| `nod undo` | reverse the last change nod wrote, if the place is unchanged |
-
-`add` and `set` differ in precision: `add` accepts everyday words, `set` accepts
-exact paths. Both create the same intents.
-
-### Resolution of everyday words
-
-For `nod add <thing>`, candidates are collected in this order:
-
-1. options defined by the user's own modules;
-2. installed building blocks;
-3. upstream options that enable a program or service;
-4. plain packages.
-
-The order ranks suggestions; it is not permission to guess. With one clear match
-nod shows it in the preview. With several it asks and explains the difference,
-for example "database server on this machine" or "only the command-line client".
-Without a terminal, ambiguity is a typed error that lists the candidates.
-
-### Example
+A system reference is:
 
 ```text
-$ nod add postgresql --on hom-wrk-01
-
-  Enable your feature "Central PostgreSQL Database" on hom-wrk-01
-
-  Brings     PostgreSQL 18, daily dump at 02:00, monitoring, backup
-  Data       /var/lib/postgresql (stays if you remove the feature)
-  Affects    hom-wrk-01 only; 4 other hosts keep their value
-
-  hosts/hom-wrk-01/configuration.nix
-  +  my.features.services.postgresql.enable = true;
-
-  [w]rite   write and [a]pply   [o]ther place   [d]etails   [c]ancel
+SystemRef {
+  surface_id: string,           // open id, e.g. "nixos", "home-manager", "darwin"
+  name: string,                 // system name
+  closure_attr: string,         // e.g. "nixosConfigurations.hom-wrk-01"
+  mounts: [Mount],              // nested surfaces with option prefix and handle
+  base_view: Handle,            // handle for paired base evaluation
+}
 ```
 
-This illustrates the target behaviour for a repository with its own feature
-module. Without such a module, nod would propose the upstream option.
+## 6. Domain model and ports
 
-"Brings" and similar lines appear only if nod can derive them from the evaluated
-configuration. Otherwise the preview says that it does not know.
+All types are pure domain data. No Nix expression strings, no option names, no
+framework names hardcoded in `domain/` or `application/`.
 
-### Different people, same mechanism
+### 6.1 Option descriptors and observations
 
-| Person | Typical use |
-|---|---|
-| Beginner | everyday words, forms, confirm |
-| Experienced Nix user | `set` and `explain`, own modules as before |
-| Team | the change becomes a commit or review proposal with a readable summary |
-| Enterprise | own building blocks and policies about who may change which paths |
-| Agent | the same typed proposal; writing and applying follow policy |
+- **`OptionPath`** — declared option path as a list of segments (names such as
+  `example.com` contain dots). **`ValuePath`** — a path below a freeform or
+  `attrsOf` leaf that has no declared option descriptor. Proof claims about
+  types apply only to `OptionPath` with structured types.
+- **`OptionDescriptor`** — `surface_id`, `path: OptionPath`, type descriptor
+  (open, structured when available), constraints, default if representable,
+  documentation (untrusted text), visibility, `read_only`/derived flag, merge
+  strategy, origin, `brings`/side effects metadata (only if derived), flags
+  `destructive`, `privileged`, policy categories, and `valuePath` limits.
+- **`Definition`** — value definition with file/module/priority/strength/origin
+  when available.
+- **`ObservedValue`** — effective value if serializable, typed reason otherwise
+  (`unserializable`, `function`, `derivation-without-name`, `unavailable`), all
+  visible definitions, effective priority class, and the paired state below.
+- **States** (derived, never stored): `effective-sole`, `effective-merged`,
+  `already-set` (same value), `overrules-hand{files}`, `shadowed{files, prio}`,
+  `conflicting{files}`, `invalid{type}`, `unprovable{reason}`.
+- **Reach** — systems on which a definition is effective or would become
+  effective; computed per evaluation, recorded in the proposal, never stored in
+  the intent as a second fact.
 
-## Design
+### 6.2 Intent
 
-### Domain model and ports
+An intent is a JSON document under the repository's intents directory (default
+`nod/intents/<id>.json`), one intent per file, schema versioned. JSON is chosen
+because the Nix loader reads it with `builtins.fromJSON`, which structurally
+cannot evaluate code. The file is plain typed data, reviewable and
+merge-friendly.
 
-- **`SurfaceDescriptor`**: id, supported scopes and operations, adapter.
-- **`OptionDescriptor`**: path, type description, documentation, default, origin,
-  visibility, read-only flag.
-- **`ObservedValue`**: effective value or a typed reason why it cannot be shown,
-  plus the definitions behind it.
-- **`Site`**: a place in the source: file, syntactic position, edit shape,
-  condition, nearby comment, reach.
-- **`Intent`**: surface, scope, path, operation and value.
-- **`Candidate`**: an edit at a site with the reasons for its rank.
-- **`ChangeProposal`**: chosen edits, base digest, proof result and diff.
-- **Ports:** query a surface, index source files, evaluate a copy, format a file.
+```json
+{
+  "schema_version": 1,
+  "id": "postgresql-hom-wrk-01",
+  "surface": "nixos",
+  "scope": { "systems": ["hom-wrk-01"] },
+  "path": ["my", "features", "services", "postgresql", "enable"],
+  "op": "set",
+  "value": { "kind": "literal", "data": true },
+  "reason": "Enable the central PostgreSQL feature on the workstation",
+  "actor": "user:philipp"
+}
+```
 
-Paths are lists of segments, because names such as `example.com` contain dots.
+Required fields: `schema_version`, `id` (unique, stable, filename matches),
+`surface`, `scope`, `path`, `op`, `value` (except `retract`/`exclude-module`),
+`reason`, `actor`. Optional: `priority` only if the operation permits it (never
+below 50), `freeze` acknowledgment, `preconditions`, `idempotency_key`,
+`provenance` (parent intent, template/block source), `unit` metadata for forms.
+Unknown fields are rejected by schema validation (fail-closed).
 
-### Where: finding the place
+**Value kinds** (`kind` is an open string validated against registered kinds):
 
-**1. Collect evidence**
-
-| Source | Tells | Weakness |
+| Kind | Payload | Meaning |
 |---|---|---|
-| Definition origins from evaluation | which files define a value on a system | missing for some modules, see below |
-| Module graph from evaluation | which files a system imports | does not show conditions |
-| Syntax index of the repository | exact position and shape | does not show whether code is active |
-| Placement rules of the project | the user's decision | must be maintained |
+| `literal` | JSON scalar, list, object | Typed data; must match the option type; never code |
+| `package` | attr path segments / package id | Resolved against the evaluated package set by the loader/adapter; not a Nix expression string |
+| `secret` | backend, name/path, field | Reference to the configured secret backend (ADR-018); never the value |
+| `block` | block id, version/pin, parameters | Pinned block plus typed parameters |
+| `template` | template id/version, parameters | Template/device-profile parameters |
+| `default` | none | The option's evaluated default, only representable if the default serializes; expressed through `override` semantics |
 
-No single source is sufficient. Origins name a file but not the exact position,
-so they are combined with the syntax index.
+Paths are lists of segments. A dotted string is accepted at the CLI and split
+with quoting rules; the stored intent always uses segments. Secret-like
+plain-text values are refused as a safety net; evaluated configuration is
+readable in the Nix store.
 
-**The path in a file is not always the option path.** A file may contribute to a
-named group, sit inside a custom wrapper or be translated by a library. nod
-therefore searches for the *end* of the path and treats the beginning as
-unknown.
+**Scope selector** — canonical selector: systems, roles, tags, groups,
+inventory selectors, include/exclude, `all`, tenant/fleet boundary where the
+service maps it to the repository. The selector is stored as written; when a
+proposal is built, it is resolved against the base evaluation to explicit
+system names and the resolution is recorded in the proposal and evidence. The
+proof covers exactly the resolved names. `check` flags a selector whose
+resolution now differs from the last proposal's coverage. Intents that write
+the paths defining roles/tags/selectors are refused as circular.
 
-**If the origin is missing**, nod finds the place by experiment: it changes a
-candidate in a copy and observes which systems and values react. This needs no
-knowledge of the structure, but costs one evaluation per attempt, so the number
-of attempts is limited.
+**Operations** — the complete set is defined in section 7.4. There is no
+`unset` of a base value. `retract` only removes nod's own intent.
 
-**Which systems count.** Reach covers every system the repository builds,
-including macOS and standalone user environments that nod does not deploy.
-Otherwise nod would call a shared file "Linux only" and change a Mac unnoticed.
-If some systems cannot be evaluated, the preview says so.
+### 6.3 Proposal, digest and evidence
 
-**2. Determine reach**
+- **`ChangeProposal`** — base snapshot, intent set, resolved scope, rendered
+  Nix preview, semantic diff per system, proof result per level, policy
+  decision, approval/signature requirements, rollback plan, evidence
+  attachments.
+- **`SourceSnapshot`** — existing ADR-076 source snapshot of the repository
+  revision (base commit + clean/dirty state + filters).
+- **`EvalEnvironment`** — Nix flavour and version (Lix/CppNix), system, pure
+  mode, IFD allowed flag, allowed-uris digest, relevant Nix settings digest,
+  loader version.
+- **`ProposalDigest`** — canonical hash of
+  `{base_source_snapshot, lock_digest, intent_set_digest, loader_version, resolved_scope, eval_environment}`.
+  Any change recomputes the proposal.
+- **`Evidence`** — `{proposal_digest, per_system[level → result + digests], attachments[]}`.
+  **`Attachment`** — `{kind: open string, digest, producer, signature?}`.
+  SBOM, impact, static-analysis findings, pre-rollout verification,
+  attestation, checkpoints and bisect links are attachment kinds later, not
+  fields now.
+- **Approvals** bind `proposal_digest` for commit/merge; apply keeps binding
+  the ADR-076 `plan_hash`. A plan records the proposal digest it came from.
+- **Typed result** for every proof level:
+  `proven | failed | unprovable(reason) | not_evaluated(reason)`.
 
-For an existing definition, reach is the set of systems on which it appears as an
-active definition of that value. For a new assignment, nod assumes the reach of
-its closest siblings in the same block. The assumption is tested by the proof.
+### 6.4 Ports
 
-**3. Match with the scope**
+These ports exist from day one so later capabilities do not force a redesign:
 
-| Situation | Proposal |
-|---|---|
-| Existing definition, reach equals scope | change it there |
-| Existing definition reaches more systems | add a value for the requested system in its own module |
-| Existing definition reaches fewer systems | show both options: widen it or add more places |
-| No definition, one module with matching reach and related values | add it there |
-| No definition, one system requested | that system's own module |
-| Several equal places | ask, showing what else is in each file |
-| No module reaches exactly this group | write to each system, or propose a shared module |
-
-**4. Remember**
-
-"Always here?" stores a rule: path pattern, scope and file. Rules can also
-*forbid* a place and explain the alternative, for example "ports are derived from
-the inventory". Rules are data in the project configuration and are listed by
-`nod explain`.
-
-### What: choosing the option
-
-1. Search the declared options, including those of the repository.
-2. For an upstream option, look for modules in the repository that define it and
-   declare an own switch in the same module.
-3. Test each switch in a copy: does the upstream value follow?
-4. Prefer the repository's own switch and state what else it brings.
-5. If there is no switch, look for a module file that defines the upstream value
-   and is imported by other systems. The proposal is then to import that file.
-
-If the request matches several different things, nod asks.
-
-### How: writing the change
-
-| Shape found | Edit |
-|---|---|
-| `x = 5;` | replace the literal |
-| `x = lib.mkDefault 5;` | replace the literal inside and keep the wrapper |
-| `x = [ pkgs.a ];` | add `pkgs.b` |
-| `x = with pkgs; [ a ];` | add `b` |
-| `x = with pkgs; [ a ] ++ …;` | add to the literal part |
-| `a.b = { … };` | add inside the block |
-| `a.b.c = …;` as neighbours | add in the same dotted form |
-| `imports = [ ./a.nix ];` | add or remove a path to an existing file |
-| string with interpolation, function, `if` | show, do not edit |
-
-- The element notation is derived from its neighbours. If a name inside `with`
-  could mean something else there, the explicit form is used.
-- A comment next to a changed value is shown in the preview, because it may
-  explain why the value is what it is. Comments are never removed silently.
-- The formatter declared by the project runs on the changed file only. If this
-  changes unrelated lines, nod keeps the minimal edit instead.
-- User input is always written as an escaped literal, never as code.
-
-### Proof
-
-| Level | Checks | Used |
+| Port | Contract | First implementation |
 |---|---|---|
-| Syntax | the file parses and only the intended nodes changed | always |
-| Value | the value is in force on every system in scope | before offering a diff |
-| Isolation | the same path is unchanged on all other systems | before offering a diff |
-| System | complete systems evaluate; differences are listed | before applying, or in the background |
+| `SurfaceAdapterPort` | `discover_systems()`, `extension_method`, typed `query(system, Query) → Observation`, `capabilities`, `render(intent_set)` (preview/export), `eval_environment()` | NixOS adapter; HM/darwin via spike R7 |
+| `EvaluationPort` | typed `Query`/`Observation` (successor to string-based `eval_expr` for this layer); no expression strings in domain/application | Nix CLI adapter in infrastructure |
+| `EvalCachePort` | lookup/store by canonical digest (source narHash, lock, `EvalEnvironment`, system, query) | local first; distributed later |
+| `SourceFetchPort` | fetch/inspect source snapshots | local Git first; signed mirror later (AUG-10) |
+| `EvidenceStorePort` | content-addressed evidence and attachments | local store first |
+| `IntentRepoPort` | read the intent set at a revision; write a branch commit atomically; push on request | Git adapter; `GitPort` currently has no writes (F12) |
+| `PolicyPort` | v2 policy including option paths and surface globs (ADR-051 amendment) | policy engine extension; v1 remains current until implemented |
+| `EvaluatorPort` (existing) | unchanged for deployment; closure proof reuses `resolve_closures` and `closure_diff` | existing Nix adapter; no second closure pipeline |
 
-The value check catches wrong places. The system check catches side effects such
-as an additional service or failed assertion. The preview always says which
-levels have completed. Systems outside the scope can still show a different
-result if they embed the source tree; nod reports this separately instead of
-calling it a side effect.
+Nix query snippets and Nix rendering live only in `infrastructure/`. Domain
+and application never assemble Nix text.
 
-A value can be *effective*, *already set*, *overruled* by a stronger definition,
-*conflicting* or *invalid*. Each result names the definitions involved.
+## 7. Architecture and operating principles
 
-### Merge traps
+### 7.1 Intents as data, loader instead of committed generated Nix (D1)
 
-- An ordinary list definition replaces a list that was declared with weak
-  strength, instead of joining it.
-- A value defined in two places with the same strength is an error, unless the
-  type can merge or both are equal.
-- A forced definition elsewhere wins over any normal edit.
+Two owners for one fact is rejected. The intent file is the single owner of a
+nod-managed value. A small **loader** (vendored Nix file, versioned with the
+repository layout) reads intent JSON and emits ordinary module definitions for
+the target system. Generated Nix is never committed as the managed form; it is
+rendered only for preview, review and export/freeze.
 
-nod does not calculate these cases itself. It reads the evaluated result and
-compares it with the request, including elements that disappeared.
+Why the loader qualifies:
 
-### State, consistency and idempotency
+- `builtins.fromJSON` reads data and cannot execute user-provided code.
+- No generator-version churn in Git, no generated-file drift, no hand edits to
+  a generated file that the next generation overwrites. The "edited generated
+  file" case disappears; editing the JSON is just editing typed data.
+- One fact has one owner. Retraction is deleting an intent file.
 
-- A proposal is bound to a digest of the source tree and lock file. If they
-  changed meanwhile, it is located and proven again.
-- Writes are atomic for the whole proposal, including changes to several
-  systems.
-- Repeating the same intent changes nothing.
-- nod changes only the lines shown in the diff and leaves unrelated uncommitted
-  work alone. If the same file has uncommitted changes, the preview says so.
-  Committing is configurable and off for local use.
+Honest costs: Nix users prefer reviewing Nix over JSON; the loader is a small
+interpreter whose bugs affect every repository using it. Therefore the loader
+is versioned, conformance-tested, kept minimal, and preview/export always
+render readable Nix. ADR-094 rejected a "JSON with loader" as a *second format
+beside in-place edits*; under this design the intent format exists either way,
+so the generated Nix copy is the duplicate, not the loader.
 
-### Trust, security, policy, approvals and audit
+Loader contract:
 
-- Policy can limit surfaces, paths and scopes per actor. The check runs on the
-  resolved paths, not on the words the user typed.
-- Path rules alone are insufficient, because some options run arbitrary commands
-  as root. Policies should be allowlists.
-- Secret-like values are refused as plain text, since evaluated configuration is
-  readable in the Nix store. Detection is a safety net, not a guarantee.
-- Adding an input, building block or cache introduces foreign code or trust and
-  needs its own confirmation that shows the source.
-- Documentation strings and descriptors are untrusted text for display and are
-  never treated as instructions for an agent.
+- Pure Nix using only `builtins` and the module-provided `lib`; **no flake input
+  on nod**.
+- Vendored in the repository with a version identifier recorded in evidence.
+- Reads only the configured intents directory, validates `schema_version` and
+  required fields, rejects unknown fields and malformed JSON fail-closed (an
+  evaluation error names the file).
+- Computes applied intent ids **statically per system name** (never a
+  cross-host `mkIf` naming undeclared options; F6) and exposes marker option
+  `nod.intents.applied = [ids]` per system.
+- Applies definitions at fixed priorities from section 7.4; never computes
+  priority from observed base values.
+- Resolves symbolic value kinds only through registered adapters; unresolved or
+  unsupported kinds fail closed.
+- Exposes a base view (loader disabled) for paired evaluation: either a
+  separate output (`nodBase.*`) or an adapter-flippable parameter; spike R1
+  decides per surface. If a second output triggers an unknown-output warning
+  in `nix flake check`, the adapter documents/avoids it.
 
-### CLI, catalog, MCP and schemas
+### 7.2 One anchor or overlay repository, never a side wrapper flake (D2)
 
-Reading, proposing and writing are separate catalog operations. Applying uses the
-existing deployment operations. Under ADR-006 the positional argument of host
-commands is the target; here it is the subject, so targets are given with
-`--on`, `--tag`, `--role` or `--all`. The ADR review must decide whether this
-exception is acceptable.
+The base repository receives exactly **one explicit anchor** that wires the
+loader into every output, or—when the base is read-only, remote, generated or
+otherwise not editable—the systems are exposed through an **overlay
+repository** that pins the base as a flake input and re-exports the systems.
 
-Selecting several systems asks whether to write the value to each system or to a
-group they share, because later members differ.
+- The anchor is a module list entry or a repository-own extension point
+  (`extendModules` where available). It is not a second flake in front of the
+  base. A wrapper flake would leave the base `nixosConfigurations` deployable
+  without intents: plain `nixos-rebuild` would silently drop them. That is two
+  deployable truths and is rejected.
+- One root per flake: `.nod.toml` names the intents directory (default
+  `nod/intents`) and the anchor configuration. One intent per file keyed by id
+  makes Git merges trivial.
+- In overlay-repository mode, the overlay repository is the only deploy root.
+  nod refuses to deploy systems claimed by an overlay from the base root.
+- The anchor and loader are repository-canonical schema-bearing artifacts and
+  are versioned (D7); forward migration is a reviewable commit, an explicit
+  exception to ADR-063 §4 (see the ADR-063 amendment).
+- Plain `nix build` works without nod installed because the loader uses only
+  Nix builtins and `lib`.
 
-### UI
+### 7.3 Surface adapters and extension methods
 
-Forms are generated from option types: switch, choice, number, text, list,
-nested group. Values that no form can represent, or whose place cannot be
-edited, are shown with their location and marked as such. Building blocks may
-supply order and labels but no separate logic.
+Adapter contract (data-described, open taxonomy per ADR-063):
 
-### Observability and errors
+- `discover_systems() → [SystemRef{surface_kind, name, closure_attr, mounts}]`
+- `extension_method ∈ {extend_modules, anchor_module_list, overlay_repo}`
+- `query(system, typed Query) → Observation`
+- `capabilities {per_instance_origin, structured_types, disabled_modules, …}`
+- `render(intent_set)` (preview/export only)
+- `eval_environment()` descriptor
 
-Errors keep their stable code, name the affected path and file, suggest the next
-step and give access to the unmodified Nix output. If nod cannot interpret an
-error, it says so and shows the original.
+Surface rules:
 
-## Worked cases
+- **NixOS** — `extendModules` verified on nixfiles (F1). Anchor can be applied
+  per system through `extendModules` or a module-list entry.
+- **Home Manager** — standalone `extendModules` verified (F8); as a NixOS
+  submodule it is a nested mount (prefix and handle in `Mount`). Shared HM
+  modules are a mount over all users.
+- **nix-darwin** — unverified; spike R7 must prove `extendModules` or an anchor;
+  until then darwin is out of scope for writes and only explain/check if
+  evaluable. ADR-095 revision 1 §6's "no macOS" sentence is replaced by this
+  explicit decision process.
+- **Flake inputs** — the `inputs` attribute is a literal in `flake.nix`; no
+  module anchor can add an input. Honest options: a narrow, proven in-place
+  edit of the `inputs` literal plus `nix flake lock` (ADR-094 shape, separate
+  input surface with its own proof), or a nod-owned whole sub-flake. Spike R7
+  decides; the surface is never advertised before it is proven.
+- **Devshells, images, tests, packages** — only option-based outputs are
+  option surfaces; plain `mkShell`/`packages.*` are covered by blocks that
+  declare an option interface, wired by the anchor.
+- **Generated/framework flake** (`mightyiam/infra`, `jakehamilton/config`,
+  snowfall-style frameworks) — anchor placement is an adapter concern; when the
+  flake is generated, overlay-repo mode is the fallback.
+- **Hidden or non-evaluable systems** — a project expression may expose them;
+  per system the result is `not_evaluated(reason)` and isolation for that
+  system is `unprovable`, never assumed. Non-evaluable systems are never
+  silently dropped from scope accounting.
+- **Custom frameworks / scanned modules** — evaluation decides; the adapter
+  only wires. F9 (recursive marker-file discovery in nixfiles) shows why a
+  loader/anchor must never drop a file with a marker name into a scanned
+  directory; intents live under `nod/intents` and the loader stays out of the
+  scan.
+- **Per-instance origins** — adapter capability `per_instance_origin`; verified
+  only on nixpkgs `27.05.20261217` (F7). Without it, `explain` says "origin
+  unavailable" rather than guessing.
 
-Expected results for the example repository, by reading its code. They become
-fixtures for the spike; none has been executed yet.
+### 7.4 Operations and the fixed priority ladder (D3)
 
-| # | Request | Expected place and form | Why |
+The module system adds definitions; it cannot remove another module's
+definitions. Operations therefore describe what Nix can actually do:
+
+| Operation | Nix effect | Priority | Rules |
 |---|---|---|---|
-| 1 | Android tools off on `mob-nb-01` | change the literal in its `configuration.nix` | defined there, reach is one host |
-| 2 | Gaming off on `mob-nb-01` only | new assignment in its `configuration.nix` | the role sets a default for all personal computers, so its reach is too wide |
-| 3 | Gaming off on all personal computers | literal inside `mkDefault` in `roles/pc.nix` | reach equals scope |
-| 4 | PostgreSQL on `hom-wrk-01` | the repository's own feature switch in the host file | upstream option would skip backup and monitoring |
-| 5 | A graphical program for the user on personal computers | bare name in the list in `profiles/graphical.nix` | list uses `with pkgs`, reach is the graphical profile |
-| 6 | A command-line tool for the user everywhere | question: `profiles/core.nix` or `home.nix` | both hold package lists and may reach the same machines today; which one is meant is the author's convention |
-| 7 | One more group for the user on one host | warning before writing | the role defines the list with weak strength; a plain list in the host would drop the other groups |
-| 8 | Different port for Mealie | literal in the feature module | defined there, active only where the feature is enabled |
-| 9 | Open a firewall port on a host | explanation instead of an edit, if a rule says so | the repository derives ports from its inventory |
-| 10 | A service without a feature module | upstream option in the host file, or an agent writes a feature module | nod states that the upstream option lacks the repository's usual integration |
-| 11 | Allow an unfree package | location in `flake.nix` | the package set is created there, so the system option has no effect |
-| 12 | Newer release of an input pinned by tag | literal in `flake.nix` plus lock update | the version is part of the address |
-| 13 | PostgreSQL on `hom-srv-01` | no edit: already active | the Paperless feature enables it; found only by evaluation, since the host file does not mention it |
-| 14 | PostgreSQL off on `hom-srv-01` | no edit; nod names Paperless as the reason | another feature defines the same value, so a plain opposite value would conflict |
+| `set` | ordinary definition | 100 | Sets the option to a typed value. Equal-priority base definition may conflict loudly. |
+| `add` | list/attrset merge definition | 100 | Adds list elements or attrset keys; optional `order` maps to `mkOrder`. Merge conflicts follow Nix type semantics. |
+| `override` | `lib.mkForce` definition | 50 | Explicit, recorded override. The preview shows the base definitions it will shadow. Used also for "back to default" only via `default` kind and only if the default serializes. Never called `unset`. |
+| `exclude-module` | `disabledModules` entry | n/a | Coarse: removes the module (and its option declarations) from the system. Proof lists the fallout. Accepts file path or module key per adapter capability. |
+| `retract` | delete nod's intent file | n/a | Always clean; only affects nod-owned definitions. Does not remove hand-written definitions. |
 
-## Edge cases
+Rules for all operations:
 
-| Situation | Behaviour |
+- **No `unset` of a base value.** There is no native meaning; pretending
+  otherwise is a false promise. "Turn off a feature" prefers a repository
+  option (e.g. `my.features.services.x.enable = false`); otherwise `override`
+  to `false` is explicit; otherwise a typed refusal.
+- **Fixed priority ladder:** `set`/`add` = 100, `override` = 50; floor is 50.
+  nod never goes below 50 and never escalates into a priority war. If the base
+  locks a value with `mkForce` (50) or stronger, nod refuses: "value is locked
+  by hand at <file>".
+- **No base-dependent priorities.** The compiled output is a function of
+  `(intents, loader version)` only. Emitting 100 only because the base uses
+  `mkDefault` is rejected because it makes output depend on observed state.
+- **Equal priority conflict** (e.g. base 100 + intent `set` 100 on a
+  non-mergeable type) is the desired loud coexistence behaviour: Nix evaluation
+  fails, state `conflicting{files}`, nothing is auto-resolved.
+- **Lists/attrsets:** `add` merges; list order via `order`/`mkOrder`.
+  Removing an element or key contributed by the base cannot filter it from
+  inside the same fixpoint; it requires a **snapshot override** (`override`
+  with a value computed from the base minus the element) only with an explicit
+  `freeze` acknowledgment stored in the intent. The proof flags later base
+  additions as shadowed.
+- **Static per-system dispatch:** the loader applies definitions only to named
+  systems. Never `mkIf (role ∈ config…)` across heterogeneous hosts (F6).
+- **Role/tag selectors** are resolved against the base evaluation when the
+  proposal is built; the resolved explicit names are recorded in the proposal
+  and evidence. Changing role definitions inside intents is refused as
+  circular; `check` flags selector drift.
+- **Freeform / `apply` / coercions / `types.raw`:** prove at definition level
+  (nod's `_file` is among the highest-priority files, F5) and at final value
+  when serializable. Distinguish `OptionPath` (declared) from `ValuePath`
+  (below freeform/attrsOf leaf); type-safety claims only where structured
+  types exist. `nestedTypes`/`getSubOptions` support is version-dependent.
+
+### 7.5 Ownership and derived states; paired evaluation (D4)
+
+Ownership is derived: nod owns exactly the intent files; everything else is
+hand-written. No ownership map is stored or migrated.
+
+Because evaluated metadata hides overruled definitions (F3), every proof runs
+**two evaluations per affected system**: the **base** evaluation (loader
+disabled) and the **candidate** evaluation (loader enabled). The anchor or
+adapter exposes the base view. States are computed in the domain from the two
+observations:
+
+- `effective-sole`, `effective-merged`, `already-set`;
+- `overrules-hand{files}` — a base definition was effective in the base
+  evaluation and is not effective in the candidate;
+- `shadowed{files, prio}` — nod's definition is not among the highest-priority
+  definitions;
+- `conflicting{files}`, `invalid{type}`, `unprovable{reason}`.
+
+Localise failures with per-path `tryEval` probes and keep raw Nix error text as
+detail. Never parse error messages across Lix/CppNix; `tryEval` coverage of
+every type error is unverified and part of the spike.
+
+A pure-Nix flake check cannot detect hand edits shadowed by a nod `override`
+because Nix hides the loser (F3). `nod check` must run in CI for that guarantee;
+this limit is stated in the UI and docs.
+
+### 7.6 Coexistence with hand-written Nix
+
+Both channels remain first-class in the same repository and system:
+
+| Situation | Rule |
 |---|---|
-| Module is imported through `import file` instead of a path | evaluation may not know its file; nod falls back to the syntax index and lets the proof decide. The example repository does this for user configurations |
-| Values inside nested configurations such as Home Manager | separate surface with its own origins and graph |
-| Modules are found by scanning directories | works, since only the evaluated result counts; a new file must be known to Git first |
-| Module is generated or inline in `flake.nix` | editable only if the value has a supported shape |
-| Definition comes from an input, not from this repository | never edited; nod proposes an override in the repository |
-| File is generated or marked as not to be edited | respected through rules and known markers |
-| Value is computed from others | nod shows the inputs of the calculation if it can, and does not replace the calculation by a constant |
-| Same file is used by several systems | the preview lists all of them |
-| Value has a comment explaining it | the comment is part of the preview |
-| Service removed | its data remains; the preview says so |
-| Option renamed or removed after an update | reported in the update preview with affected places |
-| Systems use different package sets | each is evaluated against its own |
-| Package is unfree, insecure or unavailable | reason and choices; never enabled silently |
-| Evaluation fails before any change | nod shows the existing problem first and does not edit |
-| Repository is remote or read-only | typed refusal, or a review proposal where configured |
-| Repository is deployed by pushing to a branch | applying means committing or proposing a review there; nod never switches the machine directly and never pushes without confirmation |
-| Two people edit at the same time | digest check, then a normal Git conflict |
-| Activation fails and the machine rolls back | the source still contains the change; nod marks it as failed and offers to reverse it before the next rollout |
-| Change could cut off access to the machine | highlighted when detectable; otherwise use a trial period |
-| Repository exposes its systems in an unusual way | the project configuration names an expression that returns them; without it nod reports that it finds no systems |
-| `flake.nix` or another file is generated | nod edits the source if the user names it, otherwise only shows the location |
-| Elements of a list depend on the machine | the element is shown with its condition; adding to the unconditional part is allowed |
-| Host file uses a custom format | found by experiment, or explained without an edit |
-| No place passes the proof | nothing is written; nod reports what it tried |
+| Hand edit and intent on the same scalar, same priority | Both at 100 on non-mergeable type → evaluation fails loudly; `conflicting` names both files. Nothing written. |
+| Hand edit under a nod `override` | Silently shadowed in Nix, but paired evaluation detects and reports `shadowed{files}`. Only `nod check` sees it; pure Nix does not. |
+| Same list | `add` merges; order via optional `order`. Adopting elements at 100 duplicates them, so adoption requires releasing the hand definition or using `override`. |
+| Same attrset | Merges per key; leaf conflicts behave as scalars. |
+| Base `mkForce` (50) against nod `override` | Refused; nod never goes below 50. |
+| Hand-edited "generated file" | No generated file exists in managed form; editing intent JSON is editing data, validated and proven. |
+| Deleted intent | `retract`: deletion visible in Git diff; next proposal proves the result. |
+| Corrupt intent JSON | `fromJSON`/schema validation fails closed, naming the file. Blast radius can be all systems if the loader reads all files; accepted because silently deploying without an intent is worse. |
+| Base refactor/rename | Renamed option still works via module warning; `check` offers path migration. Removed option → evaluation error naming the intent. Renamed/removed host → "selector matches no system" is an error (empty restricted scope never matches, ADR-051). |
+| Several nod roots/branches/worktrees | One root per flake (`.nod.toml`); one file per intent (id-named). A proposal binds the base commit; base movement recomputes it. Two roots claiming the same systems is a fleet-ownership conflict (ADR-050). |
+| Read-only/remote/generated base | Overlay-repository mode: separate repo with base as locked flake input, anchor and loader in overlay flake, systems re-exported. Overlay repo is the deploy root; nod refuses to deploy claimed systems from base root. |
+| `adopt` | Two phases: (1) claim, an intent equal to the effective hand value (fine for merge-equal types, not for lists); (2) optional release, a **proven deletion patch** of the hand literal through the same patch path agents use. nod never edits base files on its own. |
+| `detach` one intent / `export --freeze` | Render to plain Nix in a hand location, remove intent, and for freeze also loader and anchor. Proof: every system's `drvPath` is identical, or attributed source-coupling differences only. |
+| Plain `nix build` without nod | Holds if anchor and loader use only `builtins`/`lib`, have no flake input on nod, and loader is vendored/versioned. |
+| Where ownership lives | Nowhere extra. Intents are nod-owned; everything else hand-owned. Stored acknowledgments (`override`, `freeze`, adopt claim) are fields inside the intent. Only intent schema migrates (D7). |
 
-## Delivery phases and proof strategy
+### 7.7 Proof machine and evidence (D5/D6)
 
-### Slice 0 — Spike
+Every proposal yields typed per-system results:
 
-Throwaway experiments against the nine repositories above and a minimal
-single-file configuration. Results are reported per repository, including
-failures; an average would hide structures that do not work at all.
+| Level | Name | Checks | Default gate |
+|---|---|---|---|
+| 0 | Schema/syntax | Intent schema validates; loader parses; repository flake evaluates syntax | commit/merge and apply |
+| 1 | Structural (I1) | Marker option `nod.intents.applied = [ids]` matches on every system: out-of-scope `[]`, in-scope exact ids. Proves wiring and catches accidental scanned imports (F9). Cheap. | commit/merge and apply |
+| 2 | Value in scope | Paired evaluation: requested value effective on exactly the resolved scope systems; definition-level proof for non-serializable values; states `effective/already-set/overrules-hand/shadowed/conflicting/invalid` | commit/merge and apply |
+| 3 | Isolation | I2: target path unchanged on out-of-scope systems (cheap). I3: closure `drvPath` base vs candidate for out-of-scope systems (expensive; same work as `nod plan`/`resolve_closures`) | I2 commit/merge; I3 apply |
+| 4 | Full systems | Complete systems evaluate; assertions, warnings and unintended differences listed; in-scope before merge, all systems before apply, background when long | in-scope commit/merge; all apply |
 
-| Question | Needed result |
+- I3 reuses the existing plan pipeline (`resolve_closures`, `closure_diff`) and
+  `nix/closure_diff.rs`; no second closure pipeline is built.
+- **Source coupling (F10):** committing intent files changes the flake's
+  `self` store path; repositories that embed `self`/`./.` change `drvPath`s on
+  all systems even for an intent that touches no host. Report
+  `changed: source_coupling` and attribute via closure diff; never report
+  "isolated" or "failed" without attribution. Spike R3 measures the share.
+- **Determinism:** an `EvalEnvironment` descriptor goes into every cache key
+  and evidence. `--impure` repositories yield `unprovable(impure)` or evidence
+  marked non-deterministic; never a silent pass. IFD is off by default and
+  needs a builder when enabled; unfree is read from the repository's own
+  configuration; hidden/non-evaluable systems are `not_evaluated(reason)` and
+  `unprovable` for isolation.
+- **Caching:** keyed by `(source narHash, lock, EvalEnvironment, system,
+  query)`. Any commit changes the source hash, so Nix's own eval cache does not
+  help across proposals; reuse between commits (e.g. upstream option metadata)
+  is an optimization to measure, not a contract.
+- **Gating policy:** levels 0–2 + I2 + in-scope level 4 before commit/merge;
+  I3 + level 4 on all systems before apply, bound to the plan hash. A policy
+  may require stricter gates; the evidence states which levels ran and their
+  results.
+- **Failures:** a wrong candidate or failed proof writes nothing; nod reports
+  what it tried and what failed. Unprovable requests end in typed refusals.
+- **Plan reuse:** full-system/closure proof uses the existing deterministic
+  plan machinery; the plan records the proposal digest.
+
+### 7.8 Git, proposals, commit and rollout
+
+- The user's Git repository is canonical: intents, loader, anchor and
+  hand-written Nix are committed together; service databases only hold drafts
+  and caches that can be exported.
+- `IntentRepoPort` reads the intent set at a revision and writes a branch
+  commit atomically (branch/PR creation and push only on explicit authority).
+  Existing `GitPort` has no write API (F12); writes stay behind this new port,
+  not scattered in application code.
+- Writing/committing and applying are separate capabilities. A proposal binds
+  `ProposalDigest`; changes to base/lock/intents/loader recompute it.
+- Apply uses the existing rollout path: plan hash, approvals, canaries, change
+  windows, late catch-up (ADR-090), auto-rollback, store-path distribution and
+  checkpoints. Config rollback and system-generation rollback are separate
+  operations; `nod undo`/`retract` reverts intent and proves again.
+- Adoption and release edits to hand-written files, if requested, go through
+  the verified patch path with proof/policy/approval; nod never edits base
+  files on its own.
+- Idempotent: repeating the same intent changes nothing. Atomicity: writing a
+  proposal's files is all-or-nothing; deleting/replacing several intents is one
+  commit.
+
+### 7.9 Policy, governance, security and signing (D8)
+
+Current policy v1 matches capabilities on hosts/tags/roles (`ADR-051` §2, F13).
+The configuration layer requires **Policy v2** (amendment to ADR-051):
+
+- Rules gain optional `surfaces` (open ids/globs) and `option_paths` (glob over
+  resolved `OptionPath` segments; e.g. `services.nginx.*`, `boot.*`). Matching
+  happens on resolved paths, not typed words. First-match order, fail-closed
+  parse and default semantics stay as in ADR-051.
+- Restricted scope matching keeps "restricted scope never matches an empty
+  host set". Operations without hosts evaluate with empty host list as before.
+- Policy can gate operations (`config_resolve`, `config_explain`,
+  `config_check`, `config_prove` read-only; `config_propose` mutating on a
+  branch; commit/merge and apply separate capabilities), require approval, bind
+  plan/proposal digests, constrain max hosts and privileged/destructive
+  options.
+- **Secrets** are references only (ADR-018); never values in intents, logs,
+  evaluation, evidence or Nix store. Secret-like plain-text detection is a
+  safety net, not a guarantee.
+- **Privileged/destructive options** (root services, disk layout, boot,
+  firewall, users/SSH keys) are flagged in descriptors and need allowlists,
+  approvals, canaries and customer-held signing where applicable.
+- **Approvals and audit** keep ADR-051/058–061 semantics; commit approval binds
+  `ProposalDigest`; apply approval binds plan hash; audit records actor,
+  capability, resolved paths/scope, proposal digest, evidence digests and
+  outcome. Agents never approve or sign.
+- **Untrusted code** (foreign repository modules, blocks, agent patches) is
+  isolated in pure evaluation/build sandboxes: no secrets during evaluation,
+  per-tenant/ephemeral workers for hosted evaluation, cgroup memory/time
+  bounds, locked fetches only, IFD off by default, quotas. Provenance and
+  signatures follow the supply-chain/block contracts.
+- **Customer-held signing (ADR-091)** stays authoritative: hosted service may
+  prepare intents, commits, plans and proof; the customer signs releases
+  locally. Hosted UI is not sufficient deployment authority.
+- **Agent boundaries:** agents use the same typed operations and proofs; they
+  never get approve/sign/apply authority; documentation and option metadata are
+  untrusted data, never instructions; action attribution and deterministic
+  action-log/replay; rate/cost/offline controls; stale-cache and
+  prompt-injection cases covered by tests.
+
+### 7.10 Building blocks
+
+A **block** is a typed, parameterised Nix module whose options are its
+parameter interface, pinned as a flake input or vendored path, plus a
+`BlockDescriptor` carrying only what evaluation cannot provide:
+
+- version, provenance and signature, compatibility range, conformance tests,
+  examples, "brings" claims (verified by proof), required capabilities and
+  policy categories.
+- Form schema comes from evaluated option metadata; no second schema.
+- Using a block = an `import`-like intent with a module reference plus `set`
+  intents on its option paths.
+- Repository-own modules become blocks automatically where they already
+  encapsulate a decision.
+- Registry with versions/pins/signatures/compatibility/trust; repository-own
+  options preferred over upstream; fallback states what the repository
+  abstraction would have brought and what it bypasses.
+- Code enters only through (a) hand-written base, (b) pinned blocks, (c)
+  patch proposals from humans/agents; all three pass the same proof, policy,
+  approval and audit.
+
+### 7.11 Interfaces
+
+Same typed operations across CLI, UI, API, MCP and service clients through the
+capability catalog (ADR-047); no second tool list.
+
+| Command (proposed names) | Meaning |
 |---|---|
-| Do the worked cases produce the expected place? | each case passes or is explained |
-| How often is the first candidate right, and how often must nod ask? | measured on real past commits: compare nod's proposal with what the author did |
-| Does any proven change have a wrong value or reach? | none |
-| Are origins and module graph available, also for nested and scanned modules? | documented gaps with a fallback |
-| How long do value, isolation and system proofs take? | measured cold and warm; value and isolation should take a few seconds |
-| Do edits preserve everything else in the file? | byte comparison outside the edit |
-| Do supported Nix flavours give the same results? | yes, or documented |
+| `nod add <thing>` | Resolve everyday words to candidate intents/options/blocks; ask if ambiguous |
+| `nod set <path> <value>` | Set a typed value at priority 100 |
+| `nod override <path> <value>` | Explicit recorded override at priority 50; shows shadowed base |
+| `nod retract <id>` | Delete a nod-owned intent (never removes hand definitions) |
+| `nod exclude-module <module>` | `disabledModules` entry; proof lists fallout |
+| `nod check` | Analyze any change (hand, intent, agent, update) against base; proof and conflicts |
+| `nod explain <thing>` | Value, origins, reach, states, ownership, rule hints, raw Nix option |
+| `nod adopt <path>` | Claim an effective hand value as intent; optional proven release patch |
+| `nod detach <id>` / `nod export --freeze` | Render to plain Nix; freeze also removes loader/anchor |
+| `nod undo` | Reverse last config change or retract intent; proves again; system rollback separate |
 
-Replaying past commits is the most honest test, because their correct result is
-already known.
+- Reading, proposing, committing and applying are separate catalog operations
+  with separate authorizations.
+- Under ADR-006 the positional argument of host commands is the target; here it
+  is the subject, so targets use `--on`, `--tag`, `--role`, `--all`. The ADR
+  review must decide whether this exception is acceptable.
+- Forms are generated from option types: switch, choice, number, text, list,
+  nested group; unsupported types show their location/read-only state and
+  symbolic/block path.
+- Offline and no-terminal clients get typed errors/candidate lists; raw Nix
+  output is always available as detail; localized messages; accessible forms.
+- Ambiguous natural language returns typed choices, never a guess; agents
+  receive the same typed choices.
 
-### Slice 1 — Check any change
+### 7.12 SaaS and control-plane boundary
 
-nod compares the evaluated systems before and after a change that somebody else
-wrote: a person, an agent or an update. It shows which systems are affected, which
-values changed and what was not intended. This works independently of the
-repository's structure and is useful without any editing.
+The core is complete and self-hosted (ADR-069): no tenants, billing, pricing or
+entitlements. The hosted service owns UI, accounts, tenancy, operated
+coordinator/relay, builders, quotas, billing and reports.
 
-### Slice 2 — Explain
+- Customer's Git repo canonical; service DB drafts/caches only, exportable.
+- Customer without Git can use a service-hosted per-tenant Git repo that can be
+  exported in full.
+- Shared hosted evaluation/build of untrusted repository/block/agent code needs
+  per-tenant or ephemeral isolation, no secrets during evaluation, separated
+  stores/caches, provenance and quotas.
+- Tenant isolation covers store, cache, builder, evaluation, evidence and audit
+  retention; cross-tenant cache poisoning and stale caches are tested.
+- Service outage/local fallback: core works locally without service; drafts can
+  be exported; core/service version drift handled by typed negotiation (future
+  AUG-8/contract work).
+- Exit/self-hosted parity: full export of intents, history, evidence and device
+  identities; service cannot deploy unsigned work (ADR-091).
 
-Read-only: value, origin, reach and the place nod *would* edit. This tests the
-hardest part without risk.
+### 7.13 Future capabilities and hooks
 
-### Slice 3 — Edit
+All future capabilities consume the same domain types/attachments/ports; none
+gets a second configuration path:
 
-`set`, `unset`, `add` and `remove` for literals and lists on systems, with
-preview, proof and placement rules.
+| Capability | Contract / hook from day one |
+|---|---|
+| Pre-rollout verification (AUG-11) | Verification result as `Attachment`; proof gate hook; generated change executed in throwaway environment before apply |
+| Nix-aware update/security automation (AUG-18) | Option rename/deprecation/advisory detections become typed proposals/migrations with proof; never auto-deploy |
+| SBOM/impact analysis (AUG-6) | Semantic option/package/service graph derived from evaluation; SBOM/impact as attachments; incomplete data marked |
+| Fleet static analysis (AUG-12) | Read-only rule packs over fact model/option descriptors; findings attachments; false positives visible |
+| Service-aware rolling upgrades (AUG-13) | Service graph from options/blocks; workload-aware waves over existing rollout scheduler |
+| Fleet bisect/change attribution (AUG-14) | Intent history is git history; read-only timeline + attribution over evidence/plan history |
+| Generation checkpoints/DR (AUG-5) | Intent history + system generations + declared data as checkpoint; restore config/system/data separately |
+| Attested secrets/workload identity (AUG-4) | Secret reference kind + policy + attestation; release lease; no value in eval/store |
+| Trust domains/delegation (AUG-19) | Signed intent/block/input bundles, scoped expiring delegation, cross-signing, revocation/replay |
+| Offline/airgap (AUG-17) | Signed offline bundles; offline-first reconcile within authority; replay protection; no CRDT merge |
+| Distributed eval cache (AUG-9) | `EvalCachePort` canonical key; signed/verified serve; poisoning isolation |
+| Flake-input mirror/registry (AUG-10) | `SourceFetchPort`; lock-pinned signed bundles; mirror outage/corrupt handling |
+| Remote environments/devshells (AUG-3) | New surface descriptors on the same intent/proof/policy model |
+| Zero-trust access (AUG-15) | Service descriptors/capability sessions over Iroh; no shell/new listener |
+| Hardware/node attestation (AUG-16) | Attester/verifier descriptors; attestation attachments and gates |
+| Supply-chain provenance (AUG-1) | Attachment/evidence chain: intent hash → base/block/input digests → proof → policy/approval/signature → rollout/audit |
+| Elastic/federated builders (AUG-7) | Builder descriptors/provenance/quotas; isolation; evaluation sandbox reuse |
+| Nix evolution adoption (AUG-8) | `EvalEnvironment` records flavour/version/features; gated behaviour; compatibility fixture matrix |
+| Product ideas P1–P6 | Templates/containers (P2/P3), forms (P4), config layer (P4a), assisted ops (P5), evidence report (P6) use the same objects/operations |
 
-### Slice 4 — More scopes
+## 8. Use cases and acceptance criteria
 
-User environments, groups of systems, inputs and review proposals.
+The full end state covers all five use-case groups. Each item has a testable
+outcome; "acceptance" means VM/integration or contract tests plus honest
+documentation, not marketing claims.
 
-### Slice 5 — Interfaces
+### U1 — Devices, templates, greenfield, edge
 
-Generated forms and MCP operations over the same proposals.
+| ID | Outcome | Acceptance |
+|---|---|---|
+| U1.1 | Choose a template/profile (website, container app, kiosk, signage, gateway, small server, IoT), enter parameters (env, ports, volumes, storage, domain/login, health), generate a complete NixOS system | Evaluates without nod-specific runtime; form generated from block/option metadata; preview shows brings/risks |
+| U1.2 | Build self-installing image, flash and boot | Requested image format (`raw-efi`/`qcow2`/ISO) produced; VM boot from blank disk; no private key/reusable token in image |
+| U1.3 | Enroll device with token/label, no screen/keyboard, no inbound port | Enrollment end-to-end over relay (ADR-092); replay/expiry/revocation tests |
+| U1.4 | Change one setting; update; failed update rolls back automatically | Health failure triggers rollback without operator action; data in declared volumes preserved |
+| U1.5 | Fleet of identical template devices with per-device overrides; replace device | Template change affects fleet; override survives; replace keeps role/keys; per-device scope proof |
+| U1.6 | Offline/airgap device; update window/timezone; storage full; RTC/time | Catch-up after reconnect; signed offline bundle; clear refusal/errors; no data loss |
+| U1.7 | Hardware attestation; image root of trust; factory reset/reflash; ARM/SD later | Attestation evidence attachment/gate; signed image root; reset/reflash runbook; ARM/SD marked deferred with reason |
+| U1.8 | Data persistence across rollback/update | Declared data paths preserved; config vs system vs data rollback distinct and proven |
 
-### Slice 6 — Building blocks
+### U2 — Existing NixOS fleets
 
-Descriptor contract, conformance tests and a small first set of blocks.
+| ID | Outcome | Acceptance |
+|---|---|---|
+| U2.1 | Set/retract/add/override on host/role/tag/group/all | Proposal with resolved scope, semantic diff, proof levels; conflict and shadowed cases loud |
+| U2.2 | Service on/off, packages, users, SSH keys, groups, firewall, ports, timers, units, DNS, network, containers/VMs, freeform settings | Typed intents for structured types; symbolic/block for freeform; destructive/privileged flagged |
+| U2.3 | Flake inputs/lock, overlays, package overrides | Narrow input surface proven or explicitly deferred (spike R7); overlay/package param via blocks |
+| U2.4 | Secrets referenced | Only reference kind in intent; no value in Git/eval/log/store; policy on release |
+| U2.5 | Add/remove/rename host or role; selectors | Selector resolution recorded; empty match error; circular writes refused; fleet ownership conflict on double claim |
+| U2.6 | `explain` value/origin/reach/impact; `check` for any hand/agent edit | Paired evaluation states; origin unavailable honest; raw Nix detail; no false reach |
+| U2.7 | Preview/prove, commit/PR/review, approval, rollout/canary/change-window | Separate catalog capabilities; proposal digest/plan hash; audit; existing rollout gates |
+| U2.8 | Late catch-up, offline host, drift detection/repair | Existing ADR-090 behavior reused; drift/check reports; repair is a proven proposal |
+| U2.9 | Config vs system vs data rollback; checkpoints/DR | `retract`/undo re-proves config; generation rollback separate; checkpoints as attachment/hook |
+| U2.10 | Adopt existing values; export/freeze and exit | Claim + optional proven release patch; freeze yields standalone Nix; drvPath equality or attributed source coupling; plain build works |
+| U2.11 | Hand-written Nix continues | Base files untouched; plain `nix build` includes intents via anchor/loader; hand edit + intent conflict/shadow behavior per section 7.6 |
 
-## Risks and open product decisions
+### U3 — Governed team, SaaS, enterprise
 
-- **Speed.** One host value takes about a second in the example repository. Five
-  hosts and several candidates add up. Values must be queried in one evaluation
-  where possible.
-- **Memory.** The example repository notes several GiB for each complete host
-  evaluation. System proofs must run one after another on small machines.
-- **Limited reach of mechanical edits.** At most 40 % of the examined commits fit.
-  The feature must not be advertised as "never write Nix again".
-- **Questions.** If nod asks too often, people will edit by hand. Replayed commits
-  show how often this would happen.
-- **Metadata.** Origins and the module graph are only partly documented by
-  Nixpkgs and may change between releases.
-- **Existing tools.** `nix-editor` already changes a named file from the command
-  line. The value of nod lies in finding the place and proving the result; if
-  that does not work reliably, this feature is not worth building.
-- How much of the example preview, such as "brings backup", can be derived from
-  evaluation without repository-specific knowledge?
-- Should `nod undo` also offer to return the running system? Configuration and
-  system state are different things.
-- Who maintains the first building blocks, and what quality do they promise?
-- Which surfaces follow after system, user and inputs? Development environments
-  are a candidate, because they are useful without NixOS.
+| ID | Outcome | Acceptance |
+|---|---|---|
+| U3.1 | UI/API forms and natural language | Forms generated from types; NL returns typed choices; same operations as CLI/MCP |
+| U3.2 | Plain-language impact/"brings" and raw Nix access | Derived from evaluation only; unknown says so; raw Nix diff/logs always reachable |
+| U3.3 | Customer Git/PR integration; service drafts + local signing (ADR-091) | Service prepares branch/PR; customer signs locally; service cannot deploy unsigned work |
+| U3.4 | Roles/policy per option/path/scope/actor; approvals/plan hash/audit | Policy v2 tests on resolved paths; first-match/fail-closed; audit attribution; no secret leak |
+| U3.5 | Evidence report/SBOM/provenance; tenant separation; quotas/costs | Attachments/evidence content-addressed; tenant isolation in store/cache/builder/eval; quotas enforced in service, not core |
+| U3.6 | Hosted/own builders; trust domains/delegation; offline bundles | Isolated evaluation/build; signed bundles; delegation scoped/expiring/revocable; no browser-only deploy authority |
+| U3.7 | Onboarding/offboarding/export; self-hosted parity; service outage fallback | Export full intent/history/evidence/identities; core works locally; version drift typed; exit tested |
+
+### U4 — Agent-native operations
+
+| ID | Outcome | Acceptance |
+|---|---|---|
+| U4.1 | NL request → typed candidates/intents; ambiguity as typed choice | Agent receives same candidates/errors; no guessing; unresolved returns typed question |
+| U4.2 | Agent proposes, proves, shows diff; code/module patch for uncovered logic | Patch proposal goes through same proof/policy/approval/audit; never own execution path |
+| U4.3 | Incident/drift repair; update/migration proposals | Read-only diagnosis first; proposal proven; no auto-deploy |
+| U4.4 | Agents never sign/approve; prompt-injection defense; attribution; action log/replay | Capability tests prove no approve/sign authority; docs/metadata treated untrusted; audit actor and operation; deterministic log |
+| U4.5 | Rate/cost/offline; concurrent agents/users; scope escape and exfiltration tests | Limits in service/agent layer; stale cache/version checks; concurrency conflict via proposal digest; eval sandbox no network/secrets beyond policy |
+
+### U5 — Future nod capabilities
+
+All items in section 7.13 map to acceptance in their own specs; this
+specification fixes the shared hooks: evidence attachments, `EvalEnvironment`,
+typed queries, evaluation sandbox/cache key, intent history, provenance chain,
+policy v2 and action/audit attribution. No future feature may introduce a
+second configuration truth, generated-file copy or agent-only path.
+
+## 9. Work packages
+
+All twelve work packages are binding; order follows technical dependency, not
+scope reduction. Each package lands behind off-by-default configuration and
+proves its slice (unit/property/integration/failure/VM as appropriate) before
+the next claims it.
+
+| WP | Outcome | Key acceptance | Depends on |
+|---|---|---|---|
+| WP1 Surface/adapter framework + evaluation service | Open surface descriptors, discovery, typed queries, mounts, extension methods, eval sandbox, cache interface, `EvalEnvironment` | NixOS adapter passes R1; HM mount/darwin/inputs resolved by R7; no expression strings in domain/app; typed `Query`/`Observation` port | CFG-1 spike |
+| WP2 Intent/desired-state model + Git storage | Schema-versioned JSON intents, scopes, operations, symbolic values, `ProposalDigest`, `IntentRepoPort`, adopt/detach/import, drift/conflict/undo/checkpoints hooks | Schema snapshots; atomic branch commit; retract/idempotency; selector resolution recorded; migration policy D7 | WP1 |
+| WP3 Compiler/loader/anchor + generators | Vendored loader, anchor/overlay wiring, fixed priority ladder, op-to-Nix mapping, render preview/export, templates/device/container/devshells blocks | R1 anchor/overlay; R5 loader vs generated; byte-stable render; plain `nix build` without nod; no generated Nix committed | WP1, WP2 |
+| WP4 Proof/verification machine | Paired evaluation, levels 0–4, I1/I2/I3, semantic diff, source-coupling attribution, closure reuse, cache, evidence, pre-rollout hook | R2 zero false proven; R3 attribution; R4 budgets; impure/IFD/unfree/hidden honest results; plan reuse | WP1–WP3 |
+| WP5 Options/types/description layer | Type probing, constraints, descriptors, `brings`, destructive/privileged flags, docs, repo-option ranking, form metadata | R6 metadata coverage/time/RSS; R9 PostgreSQL bring; form generation from types; freeform `ValuePath` distinction | WP1 |
+| WP6 Building blocks | Block contract, author tools, conformance tests, version/provenance/signature, registry, composition, trust, first complete set | Block declares options as parameter interface; signed/versioned; conformance suite; repository modules usable | WP3, WP5 |
+| WP7 Agent path | Typed ops, patch/module proposals, proof/policy/approval/audit, prompt-injection defense, never sign/approve, offline/cost/replay | No approve/sign capability; same proof path; untrusted metadata tests; deterministic action log | WP4–WP6 |
+| WP8 Interfaces | CLI/UI/API/MCP parity, generated forms, natural language, typed errors/localization, offline/no-terminal, service client | One catalog; same proposal from every surface; schema snapshots; accessible forms; raw Nix detail | WP2, WP4, WP5 |
+| WP9 Policy/governance/evidence/signing | Policy v2 on resolved paths/scopes/surfaces, approvals/proposal digest, audit, provenance, SBOM/impact attachments, customer-held signing | ADR-051 amendment implemented; resolved-path tests; no secret values; audit attribution; service cannot bypass signer | WP4, WP8 |
+| WP10 SaaS/control-plane boundary | Customer Git/draft sync, webhooks/PRs, builder/eval isolation, quotas, tenants, export/offboarding, trust domains | Tenant isolation tests; no tenant/billing in core; export full state; service outage fallback | WP8, WP9 + service repo |
+| WP11 Lifecycle/operations | Git workflow, rollout integration, drift/repair, rollback/checkpoints, schema migration, offline bundles, device lifecycle/enrollment/images | U2.7–U2.10, U1 lifecycle; undo/rollback separation; schema migration reviewable; migration/rollback VM tests | WP2–WP4, WP9 |
+| WP12 Future hooks | Contracts/test cases for eval cache, mirror, update automation, static analysis, service graph, bisect, remote envs, attestation, provenance, Nix evolution | Each future spec uses the shared types/attachments/ports; no second path; baseline tests | WP4, WP9 |
+
+## 10. Edge-case register
+
+Every row has a defined rule; none may be silently mis-handled. The register is
+normative for specs, tests and UI copy.
+
+### 10.1 Representation and types
+
+| Situation | Rule |
+|---|---|
+| Path segment contains dots or unusual names | Store segments; CLI quoting/splitting rules; never naive string split |
+| Option missing, renamed or deprecated | Evaluation error names intent path; `check` offers path migration; never guess a new path |
+| Type conflict / wrong value type | Schema/type proof fails before write; typed error; no coercion beyond Nix's own |
+| `null`/unset vs default | No `unset` of base; `default` only as representable `override`; otherwise refuse/explain |
+| Functions, derivations, paths | Not literal values; symbolic refs or blocks; otherwise unprovable/explain |
+| Strings with interpolation/quotes/injection | Serialized as JSON data and escaped by Nix loader; never concatenated into code |
+| Complex types (submodule, union, attrset, list, attrsOf) | Structured forms when descriptor supports; `ValuePath` distinction; unsupported types read-only/symbolic |
+| Freeform settings without option descriptors | Prove definition-level (`_file`/priority) and final value when serializable; no type-safety claim |
+| `apply`, coercions, `types.raw` | Effective value differs from definition; report both; definition-level proof |
+| Origin unavailable | `explain` says unavailable; never guesses; structural overlay still allowed |
+
+### 10.2 Merge semantics and Nix module behaviour
+
+| Situation | Rule |
+|---|---|
+| Defaults/weak/strong/force/override/order | Read from evaluation; fixed intent ladder; no recomputation or base-dependent priorities |
+| List replace vs merge | `add` merges; weak-list replacement traps shown; snapshot override needs `freeze` acknowledgment |
+| Attrset recursion | Merges per key; leaf conflicts as scalars |
+| Equal-priority conflict | Loud evaluation failure + `conflicting{files}`; nothing auto-resolved |
+| Already set / overruled / shadowed | Derived states with definitions; `overrules-hand`/`shadowed` from paired evaluation |
+| `mkIf` and dynamic conditions | Effect from evaluation; loader dispatches statically per system name (F6); never cross-host guard naming undeclared options |
+| Computed/derived values | Show inputs if derivable; never replace computation by constant |
+| Assertions, warnings, side effects | Level 4 lists all; failed assertions fail proposal; warnings visible |
+| Feature sets multiple upstream values (PostgreSQL + backup + monitoring) | Prefer repository option; preview lists `brings` derived by diff; fallback states bypass |
+| `unset`/remove against base definition | Not offered as `unset`; use repository option, `override`, `exclude-module`, or refusal |
+| `mkForce` base lock | Refuse override below floor 50; name file/priority |
+| `disabledModules` fallout | `exclude-module` proof lists removed options and downstream errors; coarse operation requires confirmation |
+| Non-evaluable `mkIf false` undeclared option | F6: evaluation can fail even under `mkIf false`; static dispatch and spike probe protect |
+
+### 10.3 Evaluation and discovery
+
+| Situation | Rule |
+|---|---|
+| Flake vs non-flake | Evaluable flakes first; non-flake stubborn case refused with reason |
+| Pure/impure, IFD, fetchers, unfree | `EvalEnvironment` records settings; impure → `unprovable`/non-deterministic evidence; IFD gated with builder; unfree from repo config |
+| Existing evaluation errors | Show existing problem first; never write/edit |
+| Warnings | Collected, attributed, shown; not hidden |
+| Huge option tree (memory/time) | On-demand subtree queries; R6 threshold (8 GB RSS → subtree only); background full eval |
+| Cache invalidation | Key includes source narHash/lock/EvalEnvironment/system/query; commit changes hash; never reuse stale across base/tenant |
+| Lock/source drift, dirty/filtered git | `SourceSnapshot` records dirty/filter; proposal recomputed on movement; dirty state visible |
+| Hidden systems via project expression | Project expression/adapter exposes; without it typed "no systems" error |
+| ARM/x86/macOS/HM/nested | Surface/mount adapters; unverified surfaces read-only until proven |
+| CppNix vs Lix differences | `EvalEnvironment` flavour/version; never parse error text; fixture matrix (AUG-8) |
+| Nix evolution/rename/deprecation | Surface adapter handles; `check` proposes migration; never auto-apply |
+| Eval sandbox / foreign code | Pure, locked fetches, IFD off, cgroup limits, no secrets, per-tenant ephemeral in service |
+| Source coupling (`self`/`./.`) | Report `changed: source_coupling`; attribute via closure diff; never claim isolation without attribution (F10) |
+
+### 10.4 Scope and placement
+
+| Situation | Rule |
+|---|---|
+| Empty role/group | Restricted empty scope never matches (ADR-051); selector error |
+| Overlapping scopes | All matching systems; duplicate intent claims detected; conflict if contradictory |
+| Include/exclude, all vs deployable | Canonical selector resolved to explicit systems; portable/deployable distinction recorded |
+| New/removed/renamed hosts | New host matches selector on next proof; removed host error if selector matches none; rename detected by git/adapter |
+| Per-device overrides | Template fleet: base template scope + device override; proof covers override; removing template does not delete device data |
+| Non-evaluable systems in isolation | `not_evaluated(reason)`; isolation `unprovable`; never dropped from accounting |
+| Offline hosts | Config change still proven against flake; rollout uses late catch-up; pending state honest |
+| Tenant boundaries | Surface/scope never crosses tenant; service maps tenant to repo; isolation tests |
+| Template fleets | Structural system extension + isolation proof; template version pin; per-device overrides explicit |
+| Selector writes role/tag | Refused as circular |
+
+### 10.5 Ownership, Git and lifecycle
+
+| Situation | Rule |
+|---|---|
+| Hand edit vs intent | Derived ownership; conflicts loud; shadowed via paired eval + `nod check` in CI |
+| Merge conflicts / concurrent proposals | One intent per file; `ProposalDigest` binds base; any movement recomputes; normal Git conflict on same file |
+| Write/commit/apply separated | Distinct catalog capabilities/authorization; commit atomically on branch; apply only on approved plan |
+| Read-only/remote/branch-protected repo | Overlay-repo mode or PR-only; typed refusal where impossible; never force push |
+| Generated-file ownership / export / freeze | No managed generated Nix; preview/export render standalone; freeze removes loader/anchor and proves equality |
+| Upstream base update | Re-evaluate, migration hints, selector drift, proof again; never auto-merge intents |
+| Deleted/corrupt intent or generated file | Deleted = retract; corrupt = fail-closed naming file; no silent skip |
+| Rollback config/system/data | Separate operations: `retract`/undo re-proves config; generation rollback conditional; data rollback only declared data |
+| Partial rollout / drift | Existing rollout state/resume; drift detection via `check`; repair is a proposal |
+| Service/package removed | Data remains; preview says so |
+| Schema/state migrations | Repo-canonical artifacts versioned forward with reviewable commit (D7); nod state follows existing one-current-schema policy with explicit migration where accepted |
+| Backup/restore, checkpoints | Intent + system generations + declared data checkpoint hook; restore over all layers with proof; data vs config explicit |
+
+### 10.6 Security, policy and trust
+
+| Situation | Rule |
+|---|---|
+| Foreign code (repo/block/agent) | Isolated eval/build sandbox; no secrets during eval; provenance/signature; quotas |
+| Secrets | References only; never values/logs/argv/eval/store; secret-like plaintext refused; release policy |
+| Privileged/destructive options | Flagged; allowlists/approvals/canaries/customer-held signing; separate confirmation |
+| Policy allowlists on resolved paths/scopes | Policy v2; first-match; fail-closed; restricted scope empty never matches |
+| Approval/plan/proposal hash | Commit approval binds `ProposalDigest`; apply binds plan hash; mismatch denies |
+| Audit/attribution | Signed audit chain; actor/capability/resolved path/digest/outcome; no secrets |
+| Prompt injection from docs/metadata | Treated as untrusted data; never instructions; structured outputs only |
+| Block/input provenance/signature | Pinned versions, signature/provenance, compatibility, trust policy; unsigned warns/denies per policy |
+| Tenant isolation in store/cache/builder/eval | Separate namespaces/stores/keys; cross-tenant tests; no shared mutable cache |
+| Eval DoS/quotas | Per-tenant memory/time/cpu quotas in service; cgroup bounds locally |
+| Delegation/replay/revocation | Scoped, expiring, revocable; replay protection; offline bundle verification |
+| Attestation | Evidence/attachment; gates verified; no claim without verifier |
+| Data deletion/export | Export intents/history/evidence/identities; deletion honors tenant retention and legal policy |
+| Customer-held signing | Non-bypassable; hosted UI cannot deploy unsigned; local signer obtains digests from trusted builder |
+| `tryEval` coverage/error parsing | Raw text retained; no message parsing across Nix flavours; coverage verified in spike |
+
+### 10.7 UX and forms
+
+| Situation | Rule |
+|---|---|
+| Ambiguous everyday language | Typed candidate list with explanations; never a guess |
+| Multiple matches (client/server, repo/upstream) | Show difference and recommend repo option; ask or typed error without terminal |
+| Non-formulable types | Show location/read-only; symbolic/block path; no fake form |
+| Destructive actions | Explicit confirmation incl. data-loss warning; policy/approval required |
+| Slow proofs | Show completed levels; run heavy I/O in background; never call unproven "done" |
+| Understandable errors + raw Nix | Stable error code, path/file, next step, unmodified raw output |
+| Read-only / rule hints | `explain` shows raising rule and alternative (e.g. derived ports) |
+| Offline/MCP/no terminal | Typed errors/candidates; same catalog semantics; no interactive-only dead ends |
+| Localization/accessibility | Localized messages, accessible generated forms, keyboard nav; raw Nix available |
+| Undo expectation | `retract`/undo explains config vs system rollback; preview shows consequences |
+| Graduation to Nix anytime | Export/detach/freeze; base hand Nix untouched; `nix build` works without nod |
+
+### 10.8 Devices, edge and offline
+
+| Situation | Rule |
+|---|---|
+| No screen/keyboard; label/one-time token | Enrollment token/label flow; single-use, expiry, revocation; no inbound port |
+| Wi-Fi before first contact; unstable network | Image/network config pre-enrollment; resumable updates; offline queue |
+| Factory reset/reflash; image root of trust | Signed image/root of trust; reset/reflash runbook; no private key/reusable token in image |
+| Raw-EFI/qcow2/hardware differences | Requested format honored; hardware descriptor/VM tests; unsupported format typed error |
+| Storage full; RTC/time | Preflight checks; honest error; time/window logic tolerates clock skew |
+| Container digest/ports/volumes/health | Digest-pinned image; declared volumes persist; health mapped to units/checks; failed update rolls back |
+| Update window/timezone | Policy/window evaluation in fleet ops; device applies when allowed; late hosts catch up |
+| Device replacement | Role/keys transferred; old device revoked; data policy explicit |
+| Offline/airgap bundles; ARM/SD | Signed bundle, import/verify, offline reconcile; ARM/SD deferred honestly |
+| Attestation | Evidence/gate; missing attestation blocks where policy requires |
+
+### 10.9 SaaS and hosted
+
+| Situation | Rule |
+|---|---|
+| Git canonical vs service drafts | Drafts non-canonical/exportable; only Git commit is truth; service has no shadow desired state |
+| Webhooks/PR/branch protection | Service prepares branch/PR; respects protection; local signer; no bypass |
+| Customer without Git | Hosted per-tenant Git repo, fully exportable; no lock-in |
+| Local offline signer | Customer-run signer obtains trusted builder digests; offline backup keys guidance; multi-sig future |
+| Builder/eval isolation/reproducibility/provenance | Per-tenant/ephemeral; no secrets; provenance; reproducibility checks; quotas/costs |
+| Evidence/audit retention | Tenant policy; export; deletion; tamper-evident audit |
+| Tenant onboarding/offboarding | Complete export/delete; keys/identity handled; no cross-tenant residue |
+| Service outage/local fallback | Core works standalone; drafts/local commits export; reconnect reconciles |
+| Core/service version drift | Typed capability negotiation; no silent mismatch; compatibility matrix (AUG-8) |
+| Billing/entitlements outside core | Core has no pricing/tenant/entitlement logic (ADR-069) |
+| Trust domains across customers | Explicit domain descriptors, isolated keys/policy/audit; scoped delegation/cross-signing |
+| Exit/self-hosted parity | Full state/evidence export; same core features offline; exit tested |
+
+### 10.10 Agents
+
+| Situation | Rule |
+|---|---|
+| Mis-resolution/hallucinated paths | Typed operations validate paths against evaluation; unknown path/option error; no freeform Nix generation |
+| Prompt injection from docs/options | Untrusted text for display; never instructions; no tool escalation from content |
+| Agent edits generated files | No managed generated files exist; agent edits intents via typed ops or proposes patch |
+| Module/patch path | Same proof/policy/approval/audit as humans; patch in branch worktree |
+| Approval/signing | Agents never approve/sign; capability tests enforce |
+| Attribution/audit | Actor=agent, prompt/task context reference, operations, digests; deterministic action log/replay |
+| Rate/cost/offline | Limits in service/agent layer; core deterministic; offline typed errors |
+| Stale eval cache | `EvalEnvironment`/source hash key; never serve stale across proposal/tenant |
+| Multiple agents/users | Concurrent proposals conflict by digest/Git; no hidden lock; one winner via normal review |
+| Scope escape | Resolved scope/policy enforced on paths/systems; tenant boundary; tests |
+| Data exfiltration via eval/network | Eval sandbox network/fetch policy; no secrets; locked inputs only; audit |
+| Human review | Required where policy demands; agent cannot self-approve |
+
+### 10.11 Future integrations
+
+| Situation | Rule |
+|---|---|
+| Eval cache stale/poisoned/cross-tenant | Canonical key + signature/verification; tenant separation; never trust unverified entries |
+| Flake mirror corrupt/offline | Lock-pinned signed bundles; verify digest/signature; fallback to existing store/input; honest offline error |
+| Pre-rollout environment diverges | Verification evidence records environment/digests; divergence blocks gate or marks unverified |
+| SBOM/impact incomplete | State incomplete; attachments carry producer/scope; never claim completeness |
+| Static analysis false positives | Rules explainable/severity; findings advisory attachments; suppression audited |
+| Service graph gaps | Missing edges visible; upgrade waves conservative; no unsafe assumption |
+| Bisect needs config history | Intent history = Git history; read-only timeline; missing history honest |
+| Checkpoints data vs config | Separate restore scopes; declared data only; proof/verification per layer |
+| Block provenance/update renames | Pinned/signed blocks; compatibility; renames as migration proposals with proof |
+| Trust domain cross-signing | Explicit delegation/expiry/revocation; replay protection; audit across domains |
+| Remote-env surface | Descriptor/mount on same model; no second config path |
+| Nix fork differences | `EvalEnvironment` features; fixture matrix; gated adapters |
+
+## 11. CFG-0 / CFG-1 spike: risks, experiments and kill gates
+
+Throwaway probe kit in `/tmp/opencode` or a scratch repository. Nothing is
+written to `nod` or the nine repositories/nixfiles. Results are reported **per
+repository**, never as an average, including failures. Thresholds below are
+proposals for maintainers to fix before the spike starts.
+
+**First reversible experiment:** run R1 and R3 on `nixfiles` only. Scratch copy
+in `/tmp/opencode`, about 60 lines of loader/anchor, one empty intent, compare
+`nix eval .#nixosConfigurations.<h>.config.system.build.toplevel.drvPath` for
+all five hosts base vs candidate, and check the I1 marker. That decides D2 and
+D5 for one real repository without touching `nod` or `nixfiles`.
+
+| Rank | Risk | Experiment | Kill / change threshold |
+|---|---|---|---|
+| **R1** | Anchor or overlay wiring is infeasible on some structures | Per repository (nixfiles + the 9): place anchor, no-op loader, check I1 marker on every system; on generated/hidden structures try overlay-repo mode | **Kill gate before implementation.** Every repository: anchor **or** overlay works with zero edits to decision files. Any repository where neither works → design change. |
+| **R2** | False proof: "proven" while system is wrong | ~20 cases incl. F3/F4 traps, base `mkForce`, `mkIf`, lists, attrsOf, `apply`, freeform, `disabledModules`, nixfiles PostgreSQL feature; compare against hand-written ground truth (`drvPath`) | **Kill gate before implementation. Zero false "proven".** One occurrence → stop and redesign that proof level. |
+| **R3** | Source coupling makes I3 useless | Commit one intent that applies to no system; compare all toplevel `drvPath`s base vs candidate | **Kill gate before implementation.** Measure share of systems whose drvPath changes. Over ~20 % in a repository → I3 must be closure-diff attributed; if attribution cannot separate coupling from real change, I3 cannot serve as isolation evidence. |
+| **R4** | Paired-evaluation cost | Warm/cold time and RSS for levels 1–3(I2) per scope (1, 5, all systems); I3 and level 4 per system versus `nod plan` | **Kill gate before implementation.** Interactive budget: p95 ≤ 10 s warm for ≤5 systems, ≤2 GB RSS. Over 30 s → interactive model changes. |
+| R5 | Loader vs generated Nix | Implement both for 5 cases; compare review readability, `_file` attribution, byte stability, injection surface | Change D1 only if loader cannot express a case generated Nix can |
+| R6 | Metadata coverage | Per repository: share of option paths with structured types; freeform share; `valueMeta` availability; full-tree extraction time and RSS | Full tree over 8 GB RSS → on-demand subtree queries only |
+| R7 | Inputs, HM, darwin, devshells | Add-input via literal edit vs sub-flake (Lix **and** CppNix); HM nested mount; darwin `extendModules`; devshell block | Per surface: works, or recorded as out of scope with reason |
+| R8 | Shadowing detection | Hand edit under a nod override; verify `check` flags it from paired evaluation | Must flag 100 % of constructed cases |
+| R9 | Own-option preference | nixfiles PostgreSQL: diff upstream values between base and candidate to derive "brings" | Backup and monitoring appear as brought effects |
+
+R1–R4 must be killed before implementation; R5–R9 shape the spec afterwards.
+
+### 11.1 Worked cases
+
+The old placement fixtures become semantic/proof fixtures. Expected results by
+reading the repository; none has been executed yet. They become spike fixtures
+for both hand ground truth and intent compilation.
+
+| # | Request | Expected effect | Why |
+|---|---|---|---|
+| 1 | Android tools off on `mob-nb-01` | `set` host feature/value to false; proof shows in-scope host only | base definition reaches one host |
+| 2 | Gaming off on `mob-nb-01` only | `set` on host at 100 overrides role default/weak; preview shows shadowing | role default reaches more hosts |
+| 3 | Gaming off on all personal computers | one intent on role scope; resolved explicit systems recorded | scope matches role membership |
+| 4 | PostgreSQL on `hom-wrk-01` | repository feature option preferred; brings backup, monitoring, storage | evaluation diff confirms side effects (R9) |
+| 5 | Graphical program for user on personal computers | `add` package to package list with order; merge semantics proven | list merges by type; reachable only via profiles |
+| 6 | CLI tool for user everywhere | ambiguity question: profile list vs home list; both reach same machines | resolution returns typed choice |
+| 7 | One more group for user on one host | `add` with correct list/order; weak-list trap shown, no replace | weak list replacement is a merge trap |
+| 8 | Different port for Mealie | `set` feature port; proof shows service effect | feature module defines it, active where enabled |
+| 9 | Open firewall port on host | refusal + rule hint (derived inventory port) | derived/read-only rule; no silent edit |
+| 10 | Service without feature module | upstream option intent or block/agent patch; preview states missing integration | no repository abstraction; fallback honest |
+| 11 | Allow unfree package | intent on flake/package-set surface or refusal if not option surface | package set created in flake; spike R7 decides surface |
+| 12 | Newer input pinned by tag | separate input surface edit + lock, or deferred per R7 | input is literal in `flake.nix` |
+| 13 | PostgreSQL on `hom-srv-01` | `already-set`/no-op: Paperless enables it; explain names Paperless | found only by evaluation |
+| 14 | PostgreSQL off on `hom-srv-01` | conflicting/refusal naming Paperless unless explicit override; preview shows what breaks | another feature defines the same value; no silent opposite |
+| 15 | Hand value under nod override | `shadowed{files}` detected by paired eval; `nod check` reports | F3 hides loser in one eval |
+| 16 | Hand mkForce vs nod override | refusal, value locked by hand | floor 50; no priority war |
+| 17 | `exclude-module` a feature file | proof lists removed options/fallout; confirmation | coarse disabledModules behavior |
+| 18 | Corrupt intent JSON | evaluation fails closed, names file; nothing written | fromJSON/schema validation |
+| 19 | Snapshot override of base list element | requires `freeze` acknowledgment; later base additions flagged shadowed | lists cannot filter in same fixpoint |
+| 20 | Export/freeze | standalone Nix builds; drvPaths equal or only source-coupling attributed; plain build works | exit proof |
+
+## 12. Delivery phases and roadmap mapping
+
+The CFG track is separate from product milestones M1–M5 and must not block the
+device demo. No implementation starts before ADR-095 is accepted/changed and
+CFG-1 spike gates pass.
+
+| Phase / roadmap item | Content | Gate |
+|---|---|---|
+| CFG-0 (`DEC-5`) — design review | This spec, ADR-095 revision 2, D1–D8, use cases, edge-case register, spike plan | **Done — this revision**; ADR stays Proposed pending spike |
+| CFG-1 — spike | Throwaway R1–R9, per repository; first R1+R3 on nixfiles scratch copy | Kill gates R1–R4; outcome go/change/reject; no production code |
+| CFG-2 — read-only check/explain | `check` any change + `explain` using paired evaluation; no intent required | Accepted ADR/spec; trigger rule; tests/VM; docs |
+| CFG-3 — greenfield intent compiler | Templates/device profiles/containers: anchor + loader + intents (same artifacts as existing-repo path) | P2/P3/device entrance; may replace demo forms; proven schema/loader |
+| CFG-4 — existing-repository intent compiler | Loader/anchor or overlay repo, repo-own option preference, conflicts/overrides, adopt/detach, commit, proof, rollout/undo, export/freeze | CFG-1 evidence; R1–R3 resolved; reviewable diff; plain build |
+| CFG-5 — forms/interfaces/policy/service | Generated forms UI/CLI/MCP, policy v2, approvals, audit, tenant integration, customer Git canonical | Same typed proposal from all surfaces; policy/approval tests |
+| CFG-6 — building blocks | Descriptor/conformance/version/registry/provenance/signing/compatibility/trust | Block contract; conformance suite; curated trust |
+| CFG-7 — agent path | Agents create intents/patches through same ops/proof/policy/approval/audit; never approve/sign | Capability tests; untrusted metadata; action log/replay |
+
+## 13. Decisions, open questions and unverified items
+
+### 13.1 Decisions fixed by this revision (D1–D8)
+
+- **D1** Intents as data + vendored loader; generated Nix only preview/export.
+- **D2** One explicit anchor or overlay repository; never a side wrapper flake;
+  I1 marker option `nod.intents.applied`.
+- **D3** Operations `set`, `add`, `override`, `exclude-module`, `retract`;
+  fixed priority ladder 100/50, floor 50; no base-dependent priorities; static
+  per-name dispatch.
+- **D4** Derived ownership/states; paired base-vs-candidate evaluation; anchor
+  exposes base view.
+- **D5** Proof levels 0–4 with typed per-system results; I3/level 4 reuse
+  `resolve_closures`/`closure_diff`; source-coupling attribution.
+- **D6** Evidence core (`ProposalDigest`, `EvalEnvironment`, attachments) and
+  ports (`SurfaceAdapterPort`, `EvaluationPort`, `EvalCachePort`,
+  `SourceFetchPort`, `EvidenceStorePort`, `IntentRepoPort`, Policy v2).
+- **D7** Schema versioning for repository-canonical artifacts (intents, loader,
+  anchor) with forward migration as reviewable commits; exception to ADR-063 §4.
+- **D8** Policy v2 with option-path and surface globs; ADR-051 amendment.
+
+### 13.2 Open questions
+
+- Should ADR-095 be accepted now or after CFG-1? Current status: Proposed,
+  revision 2; spike outcome decides accept/change/reject.
+- Which surfaces after NixOS/HM are committed (nix-darwin, inputs, devshells)?
+  R7 decides; do not claim before.
+- Do the proposed R1–R4 thresholds fit maintainers' expectations?
+- Who maintains the first block set, and what quality/signature promise applies?
+- Where do customers without builders build? (DEC-3, product question)
+- Should `nod undo` also offer system generation rollback, or keep config undo
+  and generation rollback separate commands? (Suggested: separate, explicit.)
+
+### 13.3 Unverified items (must be answered by spike or later contract work)
+
+- nix-darwin `extendModules`: `nix eval --json <darwin-flake>#darwinConfigurations.<h> --apply 'c: c ? extendModules'` on a darwin repo (e.g. Mic92/dotfiles, jakehamilton/config).
+- `valueMeta` availability per nixpkgs version across the 9 repos.
+- F6 error cause with raw message (rerun without `tryEval`).
+- `disabledModules` with repo-relative path from an intent module (probe Misterio77/nix-config with one feature file).
+- Base view through anchor (`nodBase` output vs loader toggle) and `nix flake check` behaviour.
+- Relative-path sub-flake inputs on Lix 2.95 and current CppNix.
+- `tryEval` coverage of type errors on Lix vs CppNix.
+- Full-system evaluation cost per host on the nine repos and nixfiles (old ~50 s/host estimate not measured in review).
+- Source coupling share in the 9 repositories (R3).
+- All thresholds in section 11 are proposals, not decided.
+- Whether plain `mkShell`/devshells via blocks is enough for the first
+  committed surface set.
+
+## 14. Risks and rejected alternatives
+
+### 14.1 Risks and mitigations
+
+| Risk | Mitigation / gate |
+|---|---|
+| False proof destroys trust | R2 zero false "proven"; paired evaluation; typed results; raw details |
+| Evaluation cost/memory | R4 budgets; on-demand queries; background full eval; reuse plan pipeline; cache key per environment |
+| Source coupling invalidates closure isolation | R3; attribute `source_coupling`; fallback to I1+I2 plus in-scope level 4 labelled weaker |
+| Loader is a small interpreter with repository-wide blast radius | Minimal pure loader, versioned, conformance suite, fail-closed, preview/export readable Nix; R5 comparison |
+| Metadata missing/version drift | `per_instance_origin` capability; honest "origin unavailable"; no guessing; AUG-8 fixture matrix |
+| Hidden/unevaluable systems | Project expression/adapter; `not_evaluated`/`unprovable`; never silently drop |
+| Shadowed hand edits invisible to pure Nix | `nod check` in CI; explicit limit documented; paired eval coverage R8 |
+| Inputs cannot be added by anchor | Separate narrow surface or defer; R7; never fake an anchor solution |
+| Repo structures where anchor impossible | Overlay-repo mode; adapter; R1 kill gate per repo |
+| Confusion of ownership / two truths | Single anchor, no generated copy, derived ownership, loud conflicts, docs explain single-truth invariant |
+| Privileged options / secrets | Descriptor flags, policy v2, approvals, no secret values, customer-held signing, sandboxing |
+| Hosted builder/eval untrusted code | Per-tenant/ephemeral isolation, no secrets, quotas, provenance, tenant-separated caches |
+| Scope creep across future features | Shared types/ports/attachments; WP12; no second config path; trigger rule |
+
+### 14.2 Rejected alternatives
+
+- **In-place AST/source editing (ADR-094 writing model).** Hard ceiling
+  ≤ 40 %, placement heuristics, per-candidate experiments.
+- **A managed directory or format as competing source of truth.** Splits
+  decisions and bypasses repository modules. Intents are the single owner of
+  nod-managed values; base stays hand-owned.
+- **Committing generated Nix beside intents.** Two owners for one fact; drift,
+  hand-edit overwrite, generator churn. Generated Nix only preview/export.
+- **Side wrapper flake.** Leaves base outputs deployable without intents:
+  two deployable truths; `nixos-rebuild` silently drops intents.
+- **`unset` of base values.** Nix module system cannot remove foreign
+  definitions; false promise. Use repo option, `override`, `exclude-module`,
+  `retract`, refusal.
+- **Base-dependent or escalating priorities.** Output would depend on observed
+  base; priority war. Fixed ladder/floor; refuse against hand lock.
+- **Stored ownership/state map.** A second truth that can diverge; derive from
+  paired evaluation instead.
+- **Hardcoded per-feature forms/templates only.** Scales badly; hardcodes
+  options/packages/services in core; violates ADR-063.
+- **Raw text or code generation from user input.** Untyped input cannot be
+  proven/policy-bounded; injection into privileged configuration.
+- **Fixed repository layout/framework.** Excludes existing configurations the
+  product must serve; overlay repo/anchor adapter instead.
+- **Browser-only auto-deploy without customer-held signing.** Violates
+  ADR-091; service would hold deployment authority.
+- **One evaluation per proof (no base view).** Cannot see overruled/shadowed
+  definitions (F3); rejected for coexistence.
+
+## 15. Documentation impact and follow-up
+
+This revision is recorded in:
+
+- [ADR-095](../adr/095-intent-compiled-configuration-overlays.md) revision 2
+  (Proposed; decisions D1–D8, spike gates R1–R9, coexistence/single-truth
+  invariant).
+- [ADR-051](../adr/051-governance-policy-approvals-and-actor-audit.md)
+  amendment: Policy v2 option-path/surface globs (proposed, not implemented).
+- [ADR-063](../adr/063-capability-model-runtime-and-open-taxonomies.md)
+  amendment: carve-out for schema-versioned repository-canonical artifacts
+  (D7).
+- [ADR-016](../adr/016-developer-and-inspection-tools.md) and
+  [ADR-071](../adr/071-evaluate-once-realize-once.md) notes: typed
+  `EvaluationPort` queries for this layer; reuse `resolve_closures` and
+  closure diff; no expression strings in domain/application.
+- [implementation roadmap](../architecture/implementation-roadmap.md): CFG-0
+  done, CFG-1 next (spike), work-package mapping.
+- [product plan](../architecture/product-plan.md), [overview](../architecture/overview.md)
+  and [README](../../README.md): wording updated to intent data + loader/anchor
+  instead of committed generated Nix overlays.
+- Nine-repository evidence remains the planning input; it is not a measure of
+  this model until the spike runs.

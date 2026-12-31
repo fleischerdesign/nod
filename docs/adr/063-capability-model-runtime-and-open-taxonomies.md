@@ -1,5 +1,19 @@
 # ADR-063: Capability Model, Unified Node Runtime and Open Taxonomies
 
+> **Proposed amendment (ADR-095 revision 2, 2026-12-31 — planning only, not
+> implemented):** section 4 ("One current configuration and state schema; no
+> compatibility layer") applies to nod runtime/daemon state, `.nod.toml`,
+> `NodeConfig` and approvals/audit layouts. Repository-canonical configuration
+> artifacts introduced by the configuration layer — intent files, the vendored
+> Nix loader and its anchor — are intentionally schema-versioned **in the
+> user's Git repository** and migrate forward through reviewable commits
+> (`schema_version`, migration tooling, proof and normal Git history). This is
+> an explicit narrow exception to section 4: those artifacts are user-owned
+> repository data whose history must stay readable, not nod runtime state.
+> Service/nod state still follows the one-current-schema rule; no compatibility
+> shim is implied for node state or config files. See
+> [ADR-095 revision 2](095-intent-compiled-configuration-overlays.md) D7.
+
 - **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-23
 - **Deciders:** maintainers
