@@ -271,6 +271,16 @@ API, F12), Policy v2. Nix snippets and rendering live only in infrastructure.
   evaluated option metadata (no second schema). Repository-own options are
   preferred over upstream; fallback states what the repository abstraction
   would have brought and bypassed.
+- **Community sharing** uses standard Git/flake propagation (pinned revision +
+  `narHash`) and optional federated registries as indexes, never a walled
+  garden or new package format. Templates are pinned base+anchor/loader+
+  starter intents; layers/presets compose pinned blocks; existing upstream
+  modules are usable directly without a nod descriptor (descriptor adds
+  version/signature/conformance). Discovery shows source, provenance,
+  capabilities and compatibility; trust policy restricts registries/signers/
+  capabilities; yanked/deprecated pins stay buildable and updates are proven
+  proposals. Full contract:
+  [specification §7.10.1](../spec/nix-configuration-layer.spec.md#7101-distribution-discovery-and-community-sharing).
 - **Code** enters only through hand-written base, pinned blocks, or verified
   patch proposals from humans/agents; all pass the same proof, policy, approval
   and audit. Intents never carry code; the loader makes that structural.

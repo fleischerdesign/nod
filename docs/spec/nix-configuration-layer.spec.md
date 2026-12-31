@@ -479,6 +479,7 @@ These ports exist from day one so later capabilities do not force a redesign:
 | `SourceFetchPort` | fetch/inspect source snapshots | local Git first; signed mirror later (AUG-10) |
 | `EvidenceStorePort` | content-addressed evidence and attachments | local store first |
 | `IntentRepoPort` | read the intent set at a revision; write a branch commit atomically; push on request | Git adapter; `GitPort` currently has no writes (F12) |
+| `BlockRegistryPort` (optional) | list/search block descriptors, versions, owners and trust metadata; resolve reference to pinned source | local/Git/HTTP/federated index adapters; core works without registry using flake URLs/paths |
 | `PolicyPort` | v2 policy including option paths and surface globs (ADR-051 amendment) | policy engine extension; v1 remains current until implemented |
 | `EvaluatorPort` (existing) | unchanged for deployment; closure proof reuses `resolve_closures` and `closure_diff` | existing Nix adapter; no second closure pipeline |
 
@@ -814,6 +815,61 @@ parameter interface, pinned as a flake input or vendored path, plus a
 - Code enters only through (a) hand-written base, (b) pinned blocks, (c)
   patch proposals from humans/agents; all three pass the same proof, policy,
   approval and audit.
+
+#### 7.10.1 Distribution, discovery and community sharing
+
+Sharing is a first-class requirement, not a hosted-only feature. There is no
+new package format: content lives in ordinary Git repositories, flakes, or
+archives and is pinned by revision plus `narHash` like any Nix input. A
+registry is an optional index/adapter over those sources; the core works with
+plain flake URLs or local paths and can run fully offline.
+
+| Shareable artifact | What it is | How it is consumed and updated |
+|---|---|---|
+| Module / block | Normal Nix module whose options are its parameter interface, plus a small descriptor manifest holding only what evaluation cannot provide (version, provenance/signature, compatibility range, conformance tests, examples, "brings" claims, capabilities, policy categories) | Pinned flake input/vendored path + import intent and `set` intents on its option paths; `nod block add/update/remove`; update is a proven proposal with new params, deprecations/renames and side-effect diff; rollback by pin |
+| Repository-own module | Existing module in the user's repo that already encapsulates a decision | Automatically exposed as a block from evaluated options; no rewrite or republication needed |
+| Existing upstream Nix module | Any `nixosModules`/`homeModules`/`darwinModules` flake output without a nod descriptor | Usable directly as a flake input; form schema and docs come from evaluated option metadata; a descriptor is optional (adds version/signature/conformance) |
+| Template / profile | Pinned base flake (for example NixOS host, container app, kiosk, Home Manager, DevShell) + anchor/loader + starter intents and block set with parameter schema | `nod new --template <ref>` instantiates a project with intents, not copied generated Nix; template version is pinned; updating the template is a diff + proof, never a silent overwrite; export/freeze yields plain Nix |
+| Layer / preset | Named composition of blocks + pinned inputs + typed defaults (for example "hardened server", "kiosk with web-app and monitoring") | Added as pinned input and imported by intents; composed by normal Nix module merge; conflicts/overrides visible |
+| Policy/trust bundle | Signed policy rules, allowlists, trust-domain descriptors | Applied as configuration; validated fail-closed; never grants an agent sign/approve authority |
+
+**Authoring and publishing.** A module author writes ordinary Nix and declares
+options; a small manifest or flake output exposes the descriptor, and
+conformance tests (for example NixVM checks) live with the module. CI can
+evaluate the module to generate the form schema/descriptor snapshot, sign the
+release (open provenance/signature formats compatible with Git/flake pinning
+and future AUG-1 supply-chain provenance) and publish a Git tag/flake ref or
+push metadata to a registry. No second option schema is maintained by hand.
+
+**Registries are federated adapters, not a walled garden.** An optional
+`BlockRegistryPort` (local index, Git-hosted index, HTTP registry or
+federated registries) lists descriptors/versions/owners/trust metadata and
+resolves a reference to a pinned source fetched through `SourceFetchPort`;
+content and verification never depend on registry availability. Curated or
+official registries can be run by the community or the hosted service, while
+private/enterprise registries and self-hosted mirrors follow the same
+contract. Export always includes the pinned inputs/block refs; airgap/offline
+bundles (AUG-17, AUG-10) carry the same pins.
+
+**Discovery and ranking.** Search and natural-language resolution return
+typed candidates over evaluated options and block metadata; repository-own
+options are preferred, then installed blocks, upstream options and plain
+packages (matching the resolution order). Each candidate shows source,
+version/pin, provenance/signature status, capabilities (privileged, secrets,
+network, destructive), compatibility and required trust. Ranking never hides
+source or bypasses policy; an unsigned/unknown block is allowed only where
+policy explicitly permits it.
+
+**Trust and lifecycle.** Pins (revision + `narHash`) and signatures/provenance
+are verified; policy can restrict allowed registries, signers, block ids and
+capabilities; dependency confusion is prevented by pinned sources/ids rather
+than mutable names; yanked/deprecated versions stay in existing locks and
+produce update/migration proposals rather than breaking builds; security
+advisories can flag affected pins and propose proven updates. Untrusted block
+code runs in the evaluation/build sandbox; hosted shared builders isolate
+tenants. Licenses and ownership metadata are carried in descriptors; trust
+domains (AUG-19) allow organizations to curate private sets without changing
+the core.
 
 ### 7.11 Interfaces
 
