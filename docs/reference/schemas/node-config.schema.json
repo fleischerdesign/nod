@@ -2222,7 +2222,8 @@
             "actions": [
               "switch"
             ],
-            "enabled": false
+            "enabled": false,
+            "local_rollback": false
           },
           "description": "Target-side pull permit worker configuration."
         },
@@ -2315,6 +2316,11 @@
         "enabled": {
           "default": false,
           "description": "Whether the target runs the signed permit executor.",
+          "type": "boolean"
+        },
+        "local_rollback": {
+          "default": false,
+          "description": "Roll back to the captured running closure after a `Degraded`\npost-activation verdict (ADR-098). Defaults false; the NixOS module\nderives true when `nod.deviceProfile.enable` is set.",
           "type": "boolean"
         }
       },

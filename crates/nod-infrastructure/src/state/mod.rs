@@ -12,6 +12,7 @@ pub mod event_journal;
 pub mod gitops_rollout;
 pub mod integration_lock;
 pub mod json_sync_state;
+pub mod local_rollback;
 pub mod platform_policy_store;
 pub mod pull_permit;
 pub mod runtime_lock;
@@ -34,6 +35,7 @@ pub use event_journal::{
 };
 pub use gitops_rollout::JsonGitOpsRolloutStore;
 pub use json_sync_state::{JsonSyncStateStore, RuntimeLock, SyncLock};
+pub use local_rollback::PrivateLocalRollbackStore;
 pub use platform_policy_store::PrivatePlatformPolicyStore;
 pub use pull_permit::PrivatePullPermitStore;
 pub use runtime_lock::FileRuntimeLock;

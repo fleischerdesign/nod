@@ -477,6 +477,13 @@ let
       pull = {
         enabled = node.gitops.pull.enabled;
         actions = node.gitops.pull.actions;
+        local_rollback =
+          if node.gitops.pull.localRollback != null then
+            node.gitops.pull.localRollback
+          else if config.nod.deviceProfile.enable then
+            true
+          else
+            null;
       };
     };
   } // lib.optionalAttrs (node.coordinator != null) {
@@ -3322,6 +3329,18 @@ in
                           default = [ "switch" ];
                           description = ''
                             Actions accepted from signed pull permits.
+                          '';
+                        };
+                        localRollback = lib.mkOption {
+                          type = lib.types.nullOr lib.types.bool;
+                          default = null;
+                          description = ''
+                            Roll back to the captured running closure after a
+                            failing post-activation health verdict (ADR-098).
+                            Null derives the default from
+                            `nod.deviceProfile.enable` (true for device
+                            profiles, false for existing pull targets); an
+                            explicit true/false wins.
                           '';
                         };
                       };

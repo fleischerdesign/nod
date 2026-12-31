@@ -2075,6 +2075,11 @@ pub struct GitOpsPullConfig {
     /// Actions accepted from signed permits.
     #[serde(default = "default_gitops_pull_actions")]
     pub actions: Vec<GitOpsPullAction>,
+    /// Roll back to the captured running closure after a `Degraded`
+    /// post-activation verdict (ADR-098). Defaults false; the NixOS module
+    /// derives true when `nod.deviceProfile.enable` is set.
+    #[serde(default)]
+    pub local_rollback: bool,
 }
 
 fn default_gitops_pull_actions() -> Vec<GitOpsPullAction> {
@@ -2086,6 +2091,7 @@ impl Default for GitOpsPullConfig {
         Self {
             enabled: false,
             actions: default_gitops_pull_actions(),
+            local_rollback: false,
         }
     }
 }

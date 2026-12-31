@@ -72,8 +72,8 @@ use nod_infrastructure::provision::LocalIsoBuilder;
 use nod_infrastructure::secret::PluggableSecretStore;
 use nod_infrastructure::state::{
     DaemonApprovalStore, DaemonAuditStore, FileCoordinatorSnapshotStore, JsonGitOpsRolloutStore,
-    LocalAuditStore, PrivateApprovalStore, PrivateAuthorityStore, PrivatePlatformPolicyStore,
-    PrivatePullPermitStore,
+    LocalAuditStore, PrivateApprovalStore, PrivateAuthorityStore, PrivateLocalRollbackStore,
+    PrivatePlatformPolicyStore, PrivatePullPermitStore,
 };
 use nod_infrastructure::state::{FileRuntimeLock, FileSyncLock, JsonSyncStateStore, SyncLock};
 use nod_infrastructure::storage::integration_state::FileIntegrationState;
@@ -265,6 +265,7 @@ fn production_with_config(
         .unwrap_or_else(default_state_dir);
     let rollout_store = Arc::new(JsonGitOpsRolloutStore::new(&state_dir));
     let pull_permit_store = Arc::new(PrivatePullPermitStore::new(&state_dir));
+    let local_rollback_store = Arc::new(PrivateLocalRollbackStore::new(&state_dir));
     let coordinator_snapshot_store: Arc<
         dyn nod_domain::ports::coordinator::CoordinatorSnapshotStorePort,
     > = Arc::new(FileCoordinatorSnapshotStore::new(&state_dir));
@@ -317,6 +318,7 @@ fn production_with_config(
     .with_state_dir(state_dir.clone())
     .with_gitops_rollout(rollout_store.clone())
     .with_pull_permit_state(pull_permit_store.clone())
+    .with_local_rollback_state(local_rollback_store.clone())
     .with_coordinator_snapshot_store(Some(coordinator_snapshot_store.clone()));
     if let Some(service) = &artifact_service {
         inner = inner.with_artifact_service(service.clone());
@@ -450,6 +452,7 @@ fn production_with_config(
         .with_state_dir(state_dir.clone())
         .with_gitops_rollout(rollout_store.clone())
         .with_pull_permit_state(pull_permit_store.clone())
+        .with_local_rollback_state(local_rollback_store.clone())
         .with_coordinator_snapshot_store(Some(coordinator_snapshot_store))
         .with_build_state_store(build_state_store)
         .with_build_lock(build_lock)
@@ -978,6 +981,7 @@ pub fn with_sync(ctx: AppContext, state_dir: &Path) -> Result<AppContext, NodErr
         .with_state_dir(state_dir.to_path_buf())
         .with_gitops_rollout(Arc::new(JsonGitOpsRolloutStore::new(state_dir)))
         .with_pull_permit_state(Arc::new(PrivatePullPermitStore::new(state_dir)))
+        .with_local_rollback_state(Arc::new(PrivateLocalRollbackStore::new(state_dir)))
         .with_sync_state(Arc::new(JsonSyncStateStore::new(state_dir)))
         .with_build_state_store(Arc::new(JsonBuildCampaignStore::new(state_dir)))
         .with_build_lock(Arc::new(FileBuildCampaignLock::new(state_dir)))
@@ -1898,7 +1902,8 @@ effect = "allow"
             .with_node_config(target_config.clone())
             .with_node_keypair(target_keypair.clone())
             .with_store_path_service(target_store_service.clone())
-            .with_pull_permit_state(permit_store.clone()),
+            .with_pull_permit_state(permit_store.clone())
+            .with_local_rollback_state(Arc::new(PrivateLocalRollbackStore::new(&target_state))),
         );
         let registry = load_capability_registry(&target_config).unwrap();
         let environment = detect_runtime_environment(&target_config);

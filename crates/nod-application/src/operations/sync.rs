@@ -42,22 +42,32 @@ pub async fn pull_status(
         .node_config()
         .and_then(|config| config.gitops.as_ref())
         .is_some_and(|gitops| gitops.pull.enabled);
+    let local_rollback_enabled = app
+        .node_config()
+        .and_then(|config| config.gitops.as_ref())
+        .is_some_and(|gitops| gitops.pull.local_rollback);
     let target_host = Some(app.system().hostname()).filter(|host| !host.is_empty());
-    match app.pull_permit_state() {
+    let mut status = match app.pull_permit_state() {
         Some(store) => match store.load().await? {
-            Some(state) => Ok(state.status(enabled)),
-            None => Ok(PullPermitStatus {
+            Some(state) => state.status(enabled),
+            None => PullPermitStatus {
                 enabled,
                 target_host,
                 ..Default::default()
-            }),
+            },
         },
-        None => Ok(PullPermitStatus {
+        None => PullPermitStatus {
             enabled,
             target_host,
             ..Default::default()
-        }),
-    }
+        },
+    };
+    let rollback_state = match app.local_rollback_state() {
+        Some(store) => store.load().await?.unwrap_or_default(),
+        None => Default::default(),
+    };
+    status.local_rollback = rollback_state.status(local_rollback_enabled);
+    Ok(status)
 }
 
 /// Input for `sync_status`.
@@ -1121,6 +1131,7 @@ mod operation_tests {
             detail: None,
             health: Some(HealthVerdict::Healthy),
             findings: Vec::new(),
+            local_rollback: None,
             finished_at: stamp,
             duration_ms: Some(5),
         });
@@ -1139,6 +1150,7 @@ mod operation_tests {
                 pull: GitOpsPullConfig {
                     enabled: true,
                     actions: vec![GitOpsPullAction::Switch],
+                    local_rollback: false,
                 },
                 ..Default::default()
             }),
@@ -1212,6 +1224,7 @@ mod operation_tests {
                 pull: GitOpsPullConfig {
                     enabled: true,
                     actions: vec![GitOpsPullAction::Switch],
+                    local_rollback: false,
                 },
                 ..Default::default()
             }),

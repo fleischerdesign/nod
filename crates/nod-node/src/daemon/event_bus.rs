@@ -426,6 +426,9 @@ impl EventBus {
                     snapshot.metrics.pull_health_verdicts.record(verdict);
                 }
             }
+            Event::PullLocalRollback { outcome, .. } => {
+                snapshot.metrics.pull_local_rollbacks.record(outcome);
+            }
             Event::RolloutResumed { .. } => {
                 snapshot.metrics.rollout_resumes =
                     snapshot.metrics.rollout_resumes.saturating_add(1);
@@ -1032,6 +1035,12 @@ mod tests {
             detail: Some("failed".into()),
             verdict: Some("degraded".into()),
         });
+        bus.emit(Event::PullLocalRollback {
+            permit_id: "p-3".into(),
+            target: "target-a".into(),
+            outcome: "succeeded".into(),
+            reason_code: None,
+        });
         bus.emit(Event::RolloutResumed {
             revision: "abc".into(),
             plan_hash: "sha256:plan".into(),
@@ -1056,9 +1065,10 @@ mod tests {
         assert_eq!(metrics.permits_failed, 1);
         assert_eq!(metrics.pull_health_verdicts.healthy, 1);
         assert_eq!(metrics.pull_health_verdicts.degraded, 1);
+        assert_eq!(metrics.pull_local_rollbacks.succeeded, 1);
         assert_eq!(metrics.rollout_resumes, 1);
         assert_eq!(metrics.rollout_resets, 1);
-        assert_eq!(metrics.events_emitted, 7);
+        assert_eq!(metrics.events_emitted, 8);
     }
 
     #[tokio::test]

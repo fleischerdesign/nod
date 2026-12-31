@@ -16,6 +16,7 @@ use crate::canonical::canonical_json_without_fields;
 use crate::errors::NodError;
 use crate::health::{HealthFinding, HealthVerdict};
 use crate::identity::{NodeId, NodeKeypair, Nonce, Signature};
+use crate::local_rollback::{LocalRollbackOutcome, LocalRollbackStatusView};
 use crate::node_config::GitOpsPullAction;
 use crate::store_path::validate_nix_store_path;
 use crate::time::Timestamp;
@@ -372,6 +373,9 @@ pub struct PullPermitExecutionRecord {
     /// Readable findings derived from the health verdict and origin map.
     #[serde(default)]
     pub findings: Vec<HealthFinding>,
+    /// Structured device-local rollback outcome, when one was assessed.
+    #[serde(default)]
+    pub local_rollback: Option<LocalRollbackOutcome>,
     /// Finish time.
     pub finished_at: Timestamp,
     /// Wall-clock duration in milliseconds, when measured.
@@ -425,6 +429,9 @@ pub struct PullPermitStatus {
     /// Number of recorded executed permits.
     #[serde(default)]
     pub executed_count: usize,
+    /// Device-local rollback state summary (ADR-098).
+    #[serde(default)]
+    pub local_rollback: LocalRollbackStatusView,
     /// Last state update time, when known.
     #[serde(default)]
     pub updated_at: Option<Timestamp>,
@@ -686,6 +693,7 @@ impl PullPermitState {
                 .collect(),
             latest_result: self.results.last().cloned(),
             executed_count: self.executed_permit_ids.len(),
+            local_rollback: LocalRollbackStatusView::default(),
             updated_at: self.updated_at,
         }
     }
@@ -833,6 +841,7 @@ mod tests {
         state.validate().unwrap();
         let record = &state.results[0];
         assert!(record.findings.is_empty());
+        assert!(record.local_rollback.is_none());
         assert_eq!(
             record.health,
             Some(HealthVerdict::Degraded {
@@ -840,7 +849,8 @@ mod tests {
             })
         );
         let status = state.status(true);
-        assert!(status.latest_result.is_some());
+        assert!(!status.local_rollback.enabled);
+        assert!(status.local_rollback.outcomes.is_empty());
     }
 
     #[test]

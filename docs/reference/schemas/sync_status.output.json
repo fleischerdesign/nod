@@ -2336,6 +2336,204 @@
         }
       ]
     },
+    "LocalRollbackInFlight": {
+      "additionalProperties": false,
+      "description": "Durable record of the rollback attempt in progress.",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/GitOpsPullAction",
+          "description": "Activation action (`switch`, `test`, `boot`)."
+        },
+        "health": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HealthVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Health verdict observed for the new closure, when known (kept so a\nresumed execution reports the original verdict)."
+        },
+        "permit_id": {
+          "description": "Permit whose activation is being tracked.",
+          "type": "string"
+        },
+        "previous_closure": {
+          "default": null,
+          "description": "Running closure captured before activation, when one existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stage": {
+          "$ref": "#/$defs/LocalRollbackStage",
+          "description": "Current durable stage."
+        },
+        "started_at": {
+          "description": "Start time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "target_closure": {
+          "description": "Closure being activated.",
+          "type": "string"
+        },
+        "target_host": {
+          "description": "Target host binding.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "permit_id",
+        "target_host",
+        "action",
+        "target_closure",
+        "stage",
+        "started_at"
+      ],
+      "type": "object"
+    },
+    "LocalRollbackOutcome": {
+      "additionalProperties": false,
+      "description": "Recorded outcome of one local rollback attempt.",
+      "properties": {
+        "detail": {
+          "default": null,
+          "description": "Safe bounded detail (never container logs or secret material).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "finished_at": {
+          "description": "Completion time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "permit_id": {
+          "default": "",
+          "description": "Permit the attempt belongs to.",
+          "type": "string"
+        },
+        "previous_closure": {
+          "default": null,
+          "description": "Captured previous closure, when one existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason_code": {
+          "default": null,
+          "description": "Stable reason code, when not a plain success.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/LocalRollbackStatus",
+          "description": "Terminal outcome status."
+        }
+      },
+      "required": [
+        "status",
+        "finished_at"
+      ],
+      "type": "object"
+    },
+    "LocalRollbackStage": {
+      "description": "Durable stage of one device-local rollback attempt.",
+      "oneOf": [
+        {
+          "const": "activating",
+          "description": "Activation of the new closure is in progress.",
+          "type": "string"
+        },
+        {
+          "const": "observing",
+          "description": "The new closure activated; health is being observed.",
+          "type": "string"
+        },
+        {
+          "const": "rolling_back",
+          "description": "The captured previous closure is being activated again.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "The outcome has been recorded.",
+          "type": "string"
+        }
+      ]
+    },
+    "LocalRollbackStatus": {
+      "description": "Result of one device-local rollback attempt.",
+      "oneOf": [
+        {
+          "const": "succeeded",
+          "description": "The captured previous closure was restored and judged healthy.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Rollback itself failed (activation error or no captured closure).",
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "Rollback was skipped (for example a first boot with no previous closure).",
+          "type": "string"
+        },
+        {
+          "const": "rollback_unhealthy",
+          "description": "The restored system is also `Degraded`.",
+          "type": "string"
+        }
+      ]
+    },
+    "LocalRollbackStatusView": {
+      "description": "Summary of local rollback state exposed on pull status.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Whether `gitops.pull.local_rollback` is enabled for this target.",
+          "type": "boolean"
+        },
+        "in_flight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocalRollbackInFlight"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Current in-flight record, when an attempt is tracked."
+        },
+        "outcomes": {
+          "default": [],
+          "description": "Recent bounded outcomes.",
+          "items": {
+            "$ref": "#/$defs/LocalRollbackOutcome"
+          },
+          "type": "array"
+        },
+        "quarantine": {
+          "default": [],
+          "description": "Bounded failed-closure quarantine.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "NetworkPolicy": {
       "description": "Semantic step network requirement/policy.",
       "oneOf": [
@@ -2443,6 +2641,18 @@
           ],
           "default": null,
           "description": "Health verdict observed during execution, when available."
+        },
+        "local_rollback": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LocalRollbackOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Structured device-local rollback outcome, when one was assessed."
         },
         "permit_id": {
           "description": "Permit id.",
@@ -2597,6 +2807,16 @@
           ],
           "default": null,
           "description": "Most recent execution record, when any."
+        },
+        "local_rollback": {
+          "$ref": "#/$defs/LocalRollbackStatusView",
+          "default": {
+            "enabled": false,
+            "in_flight": null,
+            "outcomes": [],
+            "quarantine": []
+          },
+          "description": "Device-local rollback state summary (ADR-098)."
         },
         "pending": {
           "default": [],

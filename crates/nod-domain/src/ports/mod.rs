@@ -29,6 +29,7 @@ pub mod identity;
 pub mod input_files;
 pub mod integration_runtime;
 pub mod iso_builder;
+pub mod local_rollback;
 pub mod policy_loader;
 pub mod process;
 pub mod pull_permit;

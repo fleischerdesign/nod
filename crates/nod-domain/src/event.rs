@@ -671,6 +671,20 @@ pub enum Event {
         #[serde(default)]
         verdict: Option<String>,
     },
+    /// A target assessed or performed a device-local rollback after a
+    /// post-activation `Degraded` verdict (ADR-098).
+    PullLocalRollback {
+        /// Permit id.
+        permit_id: String,
+        /// Target host.
+        target: String,
+        /// Outcome label (`succeeded`, `failed`, `skipped`,
+        /// `rollback_unhealthy`).
+        outcome: String,
+        /// Stable reason code, when not a plain success.
+        #[serde(default)]
+        reason_code: Option<String>,
+    },
     /// An interrupted GitOps rollout resumed from persisted state.
     RolloutResumed {
         /// Git revision being rolled out.
@@ -1115,6 +1129,7 @@ impl Event {
             Event::GitOpsPermitAccepted { .. } => "gitops_permit_accepted",
             Event::GitOpsPermitRejected { .. } => "gitops_permit_rejected",
             Event::GitOpsPermitExecuted { .. } => "gitops_permit_executed",
+            Event::PullLocalRollback { .. } => "pull_local_rollback",
             Event::RolloutResumed { .. } => "rollout_resumed",
             Event::RolloutReset { .. } => "rollout_reset",
             Event::BuildPlanPreviewed { .. } => "build_plan_previewed",

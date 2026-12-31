@@ -339,6 +339,38 @@ pub struct StoreDistributionMetrics {
     pub active_exports: u64,
 }
 
+/// Device-local rollback outcomes counted without host/closure labels.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PullLocalRollbackMetrics {
+    /// Successful rollbacks.
+    #[serde(default)]
+    pub succeeded: u64,
+    /// Failed rollbacks.
+    #[serde(default)]
+    pub failed: u64,
+    /// Skipped rollbacks (for example no previous closure).
+    #[serde(default)]
+    pub skipped: u64,
+    /// Restored system was still degraded.
+    #[serde(default)]
+    pub rollback_unhealthy: u64,
+}
+
+impl PullLocalRollbackMetrics {
+    /// Counts one outcome label.
+    pub fn record(&mut self, outcome: &str) {
+        match outcome {
+            "succeeded" => self.succeeded = self.succeeded.saturating_add(1),
+            "failed" => self.failed = self.failed.saturating_add(1),
+            "skipped" => self.skipped = self.skipped.saturating_add(1),
+            "rollback_unhealthy" => {
+                self.rollback_unhealthy = self.rollback_unhealthy.saturating_add(1)
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Post-activation health verdicts counted without host/closure labels.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PullHealthVerdictMetrics {
@@ -432,6 +464,9 @@ pub struct RuntimeMetrics {
     /// Pull permits that failed execution on this daemon as a target.
     #[serde(default)]
     pub permits_failed: u64,
+    /// Device-local rollback outcomes by label (ADR-098).
+    #[serde(default)]
+    pub pull_local_rollbacks: PullLocalRollbackMetrics,
     /// Post-activation health verdicts by label (ADR-098).
     #[serde(default)]
     pub pull_health_verdicts: PullHealthVerdictMetrics,

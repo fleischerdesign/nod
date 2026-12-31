@@ -19,6 +19,11 @@ use nod_domain::capability::{builtin, NodeCapabilityId};
 use nod_domain::errors::NodError;
 use nod_domain::event::Event;
 use nod_domain::health::{HealthFinding, HealthVerdict};
+use nod_domain::local_rollback::{
+    LocalRollbackInFlight, LocalRollbackOutcome, LocalRollbackStage, LocalRollbackState,
+    LocalRollbackStatus, PULL_CLOSURE_QUARANTINED_CODE, REASON_NO_PREVIOUS_CLOSURE,
+    REASON_ROLLBACK_UNHEALTHY,
+};
 use nod_domain::node_config::GitOpsPullAction;
 use nod_domain::permit::{
     GitOpsPermit, PullPermitExecutionRecord, PullPermitExecutionStatus, PullPermitState,
@@ -131,6 +136,7 @@ pub struct PullPermitWorker {
     runtime: Arc<PullPermitRuntime>,
     executor: Arc<dyn CapabilityExecutorPort>,
     process_lock: Mutex<()>,
+    fallback_local_state: std::sync::Mutex<LocalRollbackState>,
 }
 
 struct PullFailure {
@@ -175,19 +181,55 @@ impl PullPermitWorker {
             runtime,
             executor,
             process_lock: Mutex::new(()),
+            fallback_local_state: std::sync::Mutex::new(LocalRollbackState::new()),
+        }
+    }
+
+    fn local_rollback_enabled(&self) -> bool {
+        self.ctx
+            .node_config()
+            .and_then(|config| config.gitops.as_ref())
+            .is_some_and(|gitops| gitops.pull.local_rollback)
+    }
+
+    async fn load_local_rollback_state(&self) -> Result<LocalRollbackState, NodError> {
+        match self.ctx.local_rollback_state() {
+            Some(store) => Ok(store.load().await?.unwrap_or_default()),
+            None => Ok(self
+                .fallback_local_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()),
+        }
+    }
+
+    async fn save_local_rollback_state(&self, state: &LocalRollbackState) -> Result<(), NodError> {
+        match self.ctx.local_rollback_state() {
+            Some(store) => store.save(state).await,
+            None => {
+                *self
+                    .fallback_local_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = state.clone();
+                Ok(())
+            }
         }
     }
 
     /// Current target pull status.
     pub async fn status(&self) -> PullPermitStatus {
-        match self.runtime.status().await {
+        let mut status = match self.runtime.status().await {
             Ok(status) => status,
             Err(_) => PullPermitStatus {
                 enabled: true,
                 target_host: Some(self.runtime.target_host().to_string()),
                 ..Default::default()
             },
-        }
+        };
+        let enabled = self.local_rollback_enabled();
+        let state = self.load_local_rollback_state().await.unwrap_or_default();
+        status.local_rollback = state.status(enabled);
+        status
     }
 
     /// Executes all currently queued permits in sequence and returns the count.
@@ -224,7 +266,10 @@ impl PullPermitWorker {
         let mut failure: Option<PullFailure> = None;
         let mut health: Option<HealthVerdict> = None;
         let mut findings: Vec<HealthFinding> = Vec::new();
+        let mut local_rollback_outcome: Option<LocalRollbackOutcome> = None;
         let mut stage = "authorization".to_string();
+        let rollback_enabled = self.local_rollback_enabled();
+        let mut rollback_state: Option<LocalRollbackState> = None;
 
         if !self.runtime.action_allowed(permit.action) {
             failure = Some(PullFailure {
@@ -239,7 +284,15 @@ impl PullPermitWorker {
             failure = Some(PullFailure::from_error("authorization", error));
         } else if permit.action == GitOpsPullAction::Rollback {
             stage = "pull".into();
-            if let Err(error) = self.preflight_rollback_closure(permit).await {
+            let target_running = !permit.expected_closure.is_empty()
+                && self.current_closure(permit).await.as_deref()
+                    == Some(permit.expected_closure.as_str());
+            if target_running {
+                // The coordinator's rollback is already complete locally (for
+                // example after a device-local rollback): no-op, no second
+                // switch (ADR-098).
+                stage = "completed".into();
+            } else if let Err(error) = self.preflight_rollback_closure(permit).await {
                 failure = Some(error);
             } else {
                 stage = "rollback".into();
@@ -255,14 +308,15 @@ impl PullPermitWorker {
                     Ok(_) => match self.observe_health(permit).await {
                         Ok((verdict, observed_findings)) => {
                             findings = observed_findings;
-                            health = Some(verdict.clone());
                             if verdict.is_failure() {
                                 failure = Some(PullFailure {
                                     stage: "health",
                                     code: "gitops.pull_health_failed".into(),
                                     detail: format!("health after rollback: {:?}", verdict),
                                 });
+                                health = Some(verdict);
                             } else {
+                                health = Some(verdict);
                                 stage = "completed".into();
                             }
                         }
@@ -273,9 +327,41 @@ impl PullPermitWorker {
             }
         } else {
             stage = "pull".into();
-            if let Err(error) = self.acquire_closure(permit).await {
-                failure = Some(error);
-            } else {
+            match self.load_local_rollback_state().await {
+                Ok(state) => rollback_state = Some(state),
+                Err(error) => {
+                    failure = Some(PullFailure::from_error("activation", error));
+                }
+            }
+            if failure.is_none()
+                && rollback_enabled
+                && rollback_state
+                    .as_ref()
+                    .is_some_and(|state| state.is_quarantined(&permit.expected_closure))
+            {
+                failure = Some(PullFailure {
+                    stage: "activation",
+                    code: PULL_CLOSURE_QUARANTINED_CODE.into(),
+                    detail: format!(
+                        "closure {} is quarantined after a failed activation health verdict",
+                        permit.expected_closure
+                    ),
+                });
+            }
+            let existing_inflight = rollback_state
+                .as_ref()
+                .and_then(|state| state.in_flight.as_ref())
+                .filter(|entry| {
+                    entry.permit_id == permit.permit_id
+                        && entry.target_closure == permit.expected_closure
+                })
+                .cloned();
+            if failure.is_none() && existing_inflight.is_none() {
+                if let Err(error) = self.acquire_closure(permit).await {
+                    failure = Some(error);
+                }
+            }
+            if failure.is_none() {
                 stage = "activation".into();
                 let already_active = match permit.action {
                     GitOpsPullAction::Switch | GitOpsPullAction::Boot => self
@@ -284,51 +370,51 @@ impl PullPermitWorker {
                         .is_some_and(|current| current == permit.expected_closure),
                     _ => false,
                 };
-                if already_active {
-                    stage = "verification".into();
-                    match self.observe_health(permit).await {
-                        Ok((verdict, observed_findings)) => {
-                            findings = observed_findings;
-                            health = Some(verdict.clone());
-                            if verdict.is_failure() {
+
+                let mut handled = false;
+                if let Some(inflight) = existing_inflight.clone() {
+                    match inflight.stage {
+                        LocalRollbackStage::Done => {
+                            handled = true;
+                            health = inflight.health.clone();
+                            local_rollback_outcome = rollback_state
+                                .as_ref()
+                                .and_then(|state| state.outcome_for_permit(&permit.permit_id))
+                                .cloned();
+                            if let Some(verdict) = health.clone().filter(HealthVerdict::is_failure)
+                            {
                                 failure = Some(PullFailure {
                                     stage: "health",
                                     code: "gitops.pull_health_failed".into(),
                                     detail: format!("health after activation: {:?}", verdict),
                                 });
+                            } else {
+                                stage = "verification".into();
                             }
                         }
-                        Err(error) => failure = Some(PullFailure::from_error("health", error)),
-                    }
-                } else {
-                    match self
-                        .execute_handler(
-                            builtin::EXEC_ACTIVATE,
-                            permit,
-                            json!({
-                                "host": permit.target_host,
-                                "closure": permit.expected_closure,
-                                "action": permit.action.as_str(),
-                                "verbose": false,
-                            }),
-                            "activate",
-                        )
-                        .await
-                    {
-                        Ok(result) => {
-                            findings = parse_findings(&result);
-                            match parse_health_verdict(&result, "exec.activate") {
-                                Ok(verdict) => {
+                        LocalRollbackStage::Observing => {
+                            handled = true;
+                            let verdict_result = match inflight.health.clone() {
+                                Some(verdict) => Ok((verdict, Vec::new())),
+                                None => self.observe_health(permit).await,
+                            };
+                            match verdict_result {
+                                Ok((verdict, observed_findings)) => {
+                                    findings = observed_findings;
                                     health = Some(verdict.clone());
-                                    if verdict.is_failure() {
-                                        failure = Some(PullFailure {
-                                            stage: "health",
-                                            code: "gitops.pull_health_failed".into(),
-                                            detail: format!(
-                                                "health after activation: {:?}",
-                                                verdict
-                                            ),
-                                        });
+                                    let (verdict_failure, outcome) = self
+                                        .after_activation_verdict(
+                                            permit,
+                                            permit.action,
+                                            inflight.previous_closure.clone(),
+                                            verdict,
+                                            rollback_enabled,
+                                            &mut rollback_state,
+                                        )
+                                        .await;
+                                    local_rollback_outcome = outcome;
+                                    if let Some(fail) = verdict_failure {
+                                        failure = Some(fail);
                                     } else {
                                         stage = "verification".into();
                                     }
@@ -338,7 +424,204 @@ impl PullPermitWorker {
                                 }
                             }
                         }
-                        Err(error) => failure = Some(PullFailure::from_error("activation", error)),
+                        LocalRollbackStage::RollingBack => {
+                            handled = true;
+                            let verdict_result = match inflight.health.clone() {
+                                Some(verdict) => Ok((verdict, Vec::new())),
+                                None => self.observe_health(permit).await,
+                            };
+                            match verdict_result {
+                                Ok((verdict, observed_findings)) => {
+                                    findings = observed_findings;
+                                    health = Some(verdict.clone());
+                                    let (verdict_failure, outcome) = self
+                                        .after_activation_verdict(
+                                            permit,
+                                            permit.action,
+                                            inflight.previous_closure.clone(),
+                                            verdict,
+                                            rollback_enabled,
+                                            &mut rollback_state,
+                                        )
+                                        .await;
+                                    local_rollback_outcome = outcome;
+                                    if let Some(fail) = verdict_failure {
+                                        failure = Some(fail);
+                                    } else {
+                                        stage = "verification".into();
+                                    }
+                                }
+                                Err(error) => {
+                                    failure = Some(PullFailure::from_error("health", error))
+                                }
+                            }
+                        }
+                        LocalRollbackStage::Activating => {
+                            if already_active {
+                                handled = true;
+                                match self.observe_health(permit).await {
+                                    Ok((verdict, observed_findings)) => {
+                                        findings = observed_findings;
+                                        health = Some(verdict.clone());
+                                        let (verdict_failure, outcome) = self
+                                            .after_activation_verdict(
+                                                permit,
+                                                permit.action,
+                                                inflight.previous_closure.clone(),
+                                                verdict,
+                                                rollback_enabled,
+                                                &mut rollback_state,
+                                            )
+                                            .await;
+                                        local_rollback_outcome = outcome;
+                                        if let Some(fail) = verdict_failure {
+                                            failure = Some(fail);
+                                        } else {
+                                            stage = "verification".into();
+                                        }
+                                    }
+                                    Err(error) => {
+                                        failure = Some(PullFailure::from_error("health", error))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !handled {
+                    if already_active {
+                        stage = "verification".into();
+                        match self.observe_health(permit).await {
+                            Ok((verdict, observed_findings)) => {
+                                findings = observed_findings;
+                                health = Some(verdict.clone());
+                                if verdict.is_failure() {
+                                    failure = Some(PullFailure {
+                                        stage: "health",
+                                        code: "gitops.pull_health_failed".into(),
+                                        detail: format!("health after activation: {:?}", verdict),
+                                    });
+                                }
+                            }
+                            Err(error) => failure = Some(PullFailure::from_error("health", error)),
+                        }
+                    } else {
+                        let previous_closure = if let Some(entry) = &existing_inflight {
+                            entry.previous_closure.clone()
+                        } else {
+                            self.current_closure(permit).await
+                        };
+                        if let Some(state) = rollback_state.as_mut() {
+                            state.in_flight = Some(LocalRollbackInFlight {
+                                permit_id: permit.permit_id.clone(),
+                                target_host: permit.target_host.clone(),
+                                action: permit.action,
+                                target_closure: permit.expected_closure.clone(),
+                                previous_closure: previous_closure.clone(),
+                                stage: LocalRollbackStage::Activating,
+                                health: None,
+                                started_at: now_ts,
+                            });
+                            if let Err(error) = self.save_local_rollback_state(state).await {
+                                failure = Some(PullFailure::from_error("activation", error));
+                            }
+                        }
+                        if failure.is_none() {
+                            match self
+                                .execute_handler(
+                                    builtin::EXEC_ACTIVATE,
+                                    permit,
+                                    json!({
+                                        "host": permit.target_host,
+                                        "closure": permit.expected_closure,
+                                        "action": permit.action.as_str(),
+                                        "verbose": false,
+                                    }),
+                                    "activate",
+                                )
+                                .await
+                            {
+                                Ok(result) => {
+                                    findings = parse_findings(&result);
+                                    match parse_health_verdict(&result, "exec.activate") {
+                                        Ok(verdict) => {
+                                            health = Some(verdict.clone());
+                                            if let Some(state) = rollback_state.as_mut() {
+                                                if let Some(entry) = state.in_flight.as_mut() {
+                                                    if entry.permit_id == permit.permit_id {
+                                                        entry.stage = LocalRollbackStage::Observing;
+                                                        entry.health = Some(verdict.clone());
+                                                    }
+                                                }
+                                                if let Err(error) =
+                                                    self.save_local_rollback_state(state).await
+                                                {
+                                                    failure = Some(PullFailure::from_error(
+                                                        "activation",
+                                                        error,
+                                                    ));
+                                                }
+                                            }
+                                            if failure.is_none() {
+                                                let (verdict_failure, outcome) = self
+                                                    .after_activation_verdict(
+                                                        permit,
+                                                        permit.action,
+                                                        previous_closure,
+                                                        verdict,
+                                                        rollback_enabled,
+                                                        &mut rollback_state,
+                                                    )
+                                                    .await;
+                                                local_rollback_outcome = outcome;
+                                                if let Some(fail) = verdict_failure {
+                                                    failure = Some(fail);
+                                                } else {
+                                                    stage = "verification".into();
+                                                }
+                                            }
+                                        }
+                                        Err(error) => {
+                                            failure = Some(PullFailure::from_error("health", error))
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    if let Some(state) = rollback_state.as_mut() {
+                                        if state.in_flight.as_ref().is_some_and(|entry| {
+                                            entry.permit_id == permit.permit_id
+                                        }) {
+                                            state.in_flight = None;
+                                            if let Err(save_error) =
+                                                self.save_local_rollback_state(state).await
+                                            {
+                                                tracing::warn!(
+                                                    %save_error,
+                                                    "failed to save local rollback state"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    failure = Some(PullFailure::from_error("activation", error));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if local_rollback_outcome.is_none() {
+            if let Some(state) = rollback_state.as_mut() {
+                if state
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|entry| entry.permit_id == permit.permit_id)
+                {
+                    state.in_flight = None;
+                    if let Err(error) = self.save_local_rollback_state(state).await {
+                        tracing::warn!(%error, "failed to clear local rollback in-flight state");
                     }
                 }
             }
@@ -373,9 +656,161 @@ impl PullPermitWorker {
             detail,
             health,
             findings,
+            local_rollback: local_rollback_outcome,
             finished_at: now(),
             duration_ms: Some(elapsed_ms(started)),
         }
+    }
+
+    /// Handles a post-activation verdict. Only `Degraded` returned by an
+    /// activation performed by this execution may trigger device-local
+    /// rollback (ADR-098).
+    async fn after_activation_verdict(
+        &self,
+        permit: &GitOpsPermit,
+        action: GitOpsPullAction,
+        previous_closure: Option<String>,
+        verdict: HealthVerdict,
+        rollback_enabled: bool,
+        rollback_state: &mut Option<LocalRollbackState>,
+    ) -> (Option<PullFailure>, Option<LocalRollbackOutcome>) {
+        if !verdict.is_failure() {
+            return (None, None);
+        }
+        let failure = PullFailure {
+            stage: "health",
+            code: "gitops.pull_health_failed".into(),
+            detail: format!("health after activation: {:?}", verdict),
+        };
+        if rollback_enabled && matches!(action, GitOpsPullAction::Switch | GitOpsPullAction::Test) {
+            let outcome = self
+                .attempt_local_rollback(permit, action, previous_closure, &verdict, rollback_state)
+                .await;
+            return (Some(failure), Some(outcome));
+        }
+        (Some(failure), None)
+    }
+
+    async fn attempt_local_rollback(
+        &self,
+        permit: &GitOpsPermit,
+        action: GitOpsPullAction,
+        previous_closure: Option<String>,
+        verdict: &HealthVerdict,
+        rollback_state: &mut Option<LocalRollbackState>,
+    ) -> LocalRollbackOutcome {
+        if rollback_state.is_none() {
+            *rollback_state = Some(LocalRollbackState::new());
+        }
+        let state = rollback_state.as_mut().expect("rollback state initialized");
+        state.quarantine_closure(&permit.expected_closure);
+        if state
+            .in_flight
+            .as_ref()
+            .is_none_or(|entry| entry.permit_id != permit.permit_id)
+        {
+            state.in_flight = Some(LocalRollbackInFlight {
+                permit_id: permit.permit_id.clone(),
+                target_host: permit.target_host.clone(),
+                action: permit.action,
+                target_closure: permit.expected_closure.clone(),
+                previous_closure: previous_closure.clone(),
+                stage: LocalRollbackStage::RollingBack,
+                health: Some(verdict.clone()),
+                started_at: now(),
+            });
+        } else if let Some(entry) = state.in_flight.as_mut() {
+            entry.stage = LocalRollbackStage::RollingBack;
+            entry.health = Some(verdict.clone());
+            if entry.previous_closure.is_none() {
+                entry.previous_closure = previous_closure.clone();
+            }
+        }
+        if let Err(error) = self.save_local_rollback_state(state).await {
+            tracing::warn!(%error, "failed to persist local rollback stage");
+        }
+
+        let outcome = if let Some(previous) = previous_closure {
+            let restore_action = if action == GitOpsPullAction::Test {
+                "test"
+            } else {
+                "switch"
+            };
+            match self
+                .execute_handler(
+                    builtin::EXEC_ACTIVATE,
+                    permit,
+                    json!({
+                        "host": permit.target_host,
+                        "closure": previous,
+                        "action": restore_action,
+                        "verbose": false,
+                    }),
+                    "local-rollback",
+                )
+                .await
+            {
+                Ok(result) => match parse_health_verdict(&result, "local rollback") {
+                    Ok(restored) if restored.is_failure() => LocalRollbackOutcome {
+                        permit_id: permit.permit_id.clone(),
+                        status: LocalRollbackStatus::RollbackUnhealthy,
+                        previous_closure: Some(previous.clone()),
+                        reason_code: Some(REASON_ROLLBACK_UNHEALTHY.into()),
+                        detail: Some(format!("restored closure {previous} is still degraded")),
+                        finished_at: now(),
+                    },
+                    Ok(_) => LocalRollbackOutcome {
+                        permit_id: permit.permit_id.clone(),
+                        status: LocalRollbackStatus::Succeeded,
+                        previous_closure: Some(previous.clone()),
+                        reason_code: None,
+                        detail: None,
+                        finished_at: now(),
+                    },
+                    Err(error) => LocalRollbackOutcome {
+                        permit_id: permit.permit_id.clone(),
+                        status: LocalRollbackStatus::Failed,
+                        previous_closure: Some(previous.clone()),
+                        reason_code: Some("gitops.local_rollback_failed".into()),
+                        detail: Some(error.to_string()),
+                        finished_at: now(),
+                    },
+                },
+                Err(error) => LocalRollbackOutcome {
+                    permit_id: permit.permit_id.clone(),
+                    status: LocalRollbackStatus::Failed,
+                    previous_closure: Some(previous.clone()),
+                    reason_code: Some("gitops.local_rollback_failed".into()),
+                    detail: Some(error.to_string()),
+                    finished_at: now(),
+                },
+            }
+        } else {
+            LocalRollbackOutcome {
+                permit_id: permit.permit_id.clone(),
+                status: LocalRollbackStatus::Skipped,
+                previous_closure: None,
+                reason_code: Some(REASON_NO_PREVIOUS_CLOSURE.into()),
+                detail: None,
+                finished_at: now(),
+            }
+        };
+
+        if let Some(state) = rollback_state.as_mut() {
+            state.push_outcome(outcome.clone());
+            if let Some(entry) = state.in_flight.as_mut() {
+                if entry.permit_id == permit.permit_id {
+                    entry.stage = LocalRollbackStage::Done;
+                    entry.health = Some(verdict.clone());
+                }
+            }
+            if let Err(error) = self.save_local_rollback_state(state).await {
+                tracing::warn!(%error, "failed to persist local rollback outcome");
+            }
+        }
+        self.emit_local_rollback(permit, &outcome);
+        self.record_local_rollback_audit(permit, &outcome).await;
+        outcome
     }
 
     /// Rollback preflight: when the permit pins a previous closure digest,
@@ -617,6 +1052,51 @@ impl PullPermitWorker {
         }
     }
 
+    fn emit_local_rollback(&self, permit: &GitOpsPermit, outcome: &LocalRollbackOutcome) {
+        if let Some(sink) = self.ctx.event_sink() {
+            sink.emit(Event::PullLocalRollback {
+                permit_id: permit.permit_id.clone(),
+                target: permit.target_host.clone(),
+                outcome: outcome.status.as_str().to_string(),
+                reason_code: outcome.reason_code.clone(),
+            });
+        }
+    }
+
+    async fn record_local_rollback_audit(
+        &self,
+        permit: &GitOpsPermit,
+        outcome: &LocalRollbackOutcome,
+    ) {
+        let Ok(store) = self.ctx.audit_store() else {
+            return;
+        };
+        let mut detail = format!(
+            "gitops local rollback permit={} outcome={} previous={}",
+            permit.permit_id,
+            outcome.status.as_str(),
+            outcome.previous_closure.as_deref().unwrap_or("none")
+        );
+        if let Some(reason) = &outcome.reason_code {
+            detail.push_str(&format!(" reason={reason}"));
+        }
+        if let Some(outcome_detail) = &outcome.detail {
+            detail.push_str(&format!(" detail={outcome_detail}"));
+        }
+        let entry = AuditEntry::new(
+            &permit.target_host,
+            AuditOperation::rollback(),
+            outcome.status.as_str(),
+        )
+        .with_actor_chain(vec![Principal::node(permit.signer, permit.tenant.clone())])
+        .with_plan_hash(permit.plan_hash.clone())
+        .with_capability("gitops.pull")
+        .with_detail(detail);
+        if let Err(error) = store.record(entry).await {
+            tracing::warn!(%error, "failed to record local rollback audit entry");
+        }
+    }
+
     async fn record_audit(&self, permit: &GitOpsPermit, record: &PullPermitExecutionRecord) {
         let Ok(store) = self.ctx.audit_store() else {
             return;
@@ -730,6 +1210,7 @@ mod tests {
     use nod_domain::ports::deployer::DeployerPort;
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::events::EventSink;
+    use nod_domain::ports::local_rollback::LocalRollbackStatePort;
     use nod_domain::time::from_unix_secs;
 
     #[derive(Default)]
@@ -743,6 +1224,33 @@ mod tests {
             Ok(self.state.lock().await.clone())
         }
         async fn save(&self, state: &PullPermitState) -> Result<(), NodError> {
+            *self.state.lock().await = Some(state.clone());
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemoryLocalRollbackStore {
+        state: Mutex<Option<LocalRollbackState>>,
+    }
+
+    impl MemoryLocalRollbackStore {
+        async fn seed(&self, state: LocalRollbackState) {
+            *self.state.lock().await = Some(state);
+        }
+
+        async fn snapshot(&self) -> Option<LocalRollbackState> {
+            self.state.lock().await.clone()
+        }
+    }
+
+    #[async_trait]
+    impl LocalRollbackStatePort for MemoryLocalRollbackStore {
+        async fn load(&self) -> Result<Option<LocalRollbackState>, NodError> {
+            Ok(self.state.lock().await.clone())
+        }
+        async fn save(&self, state: &LocalRollbackState) -> Result<(), NodError> {
+            state.validate()?;
             *self.state.lock().await = Some(state.clone());
             Ok(())
         }
@@ -842,6 +1350,7 @@ mod tests {
     struct FakeExecutor {
         calls: StdMutex<Vec<CapabilityRequest>>,
         pull_results: StdMutex<VecDeque<Result<serde_json::Value, NodError>>>,
+        activate_healths: StdMutex<VecDeque<HealthVerdict>>,
         activate_error: StdMutex<Option<NodError>>,
         rollback_error: StdMutex<Option<NodError>>,
         health: StdMutex<HealthVerdict>,
@@ -853,6 +1362,7 @@ mod tests {
             Self {
                 calls: StdMutex::new(Vec::new()),
                 pull_results: StdMutex::new(VecDeque::new()),
+                activate_healths: StdMutex::new(VecDeque::new()),
                 activate_error: StdMutex::new(None),
                 rollback_error: StdMutex::new(None),
                 health: StdMutex::new(HealthVerdict::Healthy),
@@ -862,6 +1372,10 @@ mod tests {
 
         fn push_pull(&self, result: Result<serde_json::Value, NodError>) {
             self.pull_results.lock().unwrap().push_back(result);
+        }
+
+        fn push_activate_health(&self, verdict: HealthVerdict) {
+            self.activate_healths.lock().unwrap().push_back(verdict);
         }
 
         fn calls(&self) -> Vec<CapabilityRequest> {
@@ -913,7 +1427,20 @@ mod tests {
                     if let Some(error) = self.activate_error.lock().unwrap().clone() {
                         return Err(error);
                     }
-                    json!({ "health": self.health.lock().unwrap().clone(), "findings": [] })
+                    let verdict = self
+                        .activate_healths
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| self.health.lock().unwrap().clone());
+                    if let Some(closure) = request
+                        .arguments
+                        .get("closure")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        *self.current_closure.lock().unwrap() = Some(closure.to_string());
+                    }
+                    json!({ "health": verdict, "findings": [] })
                 }
                 builtin::EXEC_HEALTH => {
                     json!({ "health": self.health.lock().unwrap().clone(), "findings": [] })
@@ -949,6 +1476,7 @@ mod tests {
             pull: GitOpsPullConfig {
                 enabled: true,
                 actions: vec![GitOpsPullAction::Switch, GitOpsPullAction::Rollback],
+                local_rollback: false,
             },
             ..Default::default()
         });
@@ -1020,6 +1548,36 @@ mod tests {
         Arc<RecordingEvents>,
         Arc<RecordingAudit>,
     ) {
+        queued_worker_inner(config, permits, actions, executor, None).await
+    }
+
+    async fn queued_worker_with_rollback(
+        config: NodeConfig,
+        permits: Vec<GitOpsPermit>,
+        actions: Vec<GitOpsPullAction>,
+        executor: Arc<FakeExecutor>,
+        rollback_store: Arc<MemoryLocalRollbackStore>,
+    ) -> (
+        Arc<PullPermitWorker>,
+        Arc<MemoryPermitStore>,
+        Arc<RecordingEvents>,
+        Arc<RecordingAudit>,
+    ) {
+        queued_worker_inner(config, permits, actions, executor, Some(rollback_store)).await
+    }
+
+    async fn queued_worker_inner(
+        config: NodeConfig,
+        permits: Vec<GitOpsPermit>,
+        actions: Vec<GitOpsPullAction>,
+        executor: Arc<FakeExecutor>,
+        rollback_store: Option<Arc<MemoryLocalRollbackStore>>,
+    ) -> (
+        Arc<PullPermitWorker>,
+        Arc<MemoryPermitStore>,
+        Arc<RecordingEvents>,
+        Arc<RecordingAudit>,
+    ) {
         let store = Arc::new(MemoryPermitStore::default());
         let mut state = PullPermitState::new("target-a");
         let now = now();
@@ -1032,16 +1590,18 @@ mod tests {
         }
         let events = Arc::new(RecordingEvents::default());
         let audit = Arc::new(RecordingAudit::default());
-        let ctx = Arc::new(
-            AppContext::new(
-                Arc::new(NoopEvaluator),
-                Arc::new(NoopDeployer),
-                Arc::new(NoopDeployer),
-            )
-            .with_node_config(config)
-            .with_event_sink(events.clone())
-            .with_audit_store(audit.clone()),
-        );
+        let mut ctx = AppContext::new(
+            Arc::new(NoopEvaluator),
+            Arc::new(NoopDeployer),
+            Arc::new(NoopDeployer),
+        )
+        .with_node_config(config)
+        .with_event_sink(events.clone())
+        .with_audit_store(audit.clone());
+        if let Some(rollback_store) = rollback_store {
+            ctx = ctx.with_local_rollback_state(rollback_store);
+        }
+        let ctx = Arc::new(ctx);
         let runtime = PullPermitRuntime::new(store.clone(), "target-a", actions);
         let worker = Arc::new(PullPermitWorker::new(ctx, runtime, executor));
         (worker, store, events, audit)
@@ -1369,6 +1929,7 @@ mod tests {
         assert_eq!(
             caps,
             vec![
+                builtin::EXEC_STATUS.to_string(),
                 builtin::STORE_PULL.to_string(),
                 builtin::EXEC_ROLLBACK.to_string(),
                 builtin::EXEC_HEALTH.to_string()
@@ -1428,7 +1989,13 @@ mod tests {
         .await;
         assert_eq!(worker.process_pending().await.unwrap(), 1);
         let caps = executor.capabilities();
-        assert_eq!(caps, vec![builtin::STORE_PULL.to_string()]);
+        assert_eq!(
+            caps,
+            vec![
+                builtin::EXEC_STATUS.to_string(),
+                builtin::STORE_PULL.to_string()
+            ]
+        );
         assert!(!caps
             .iter()
             .any(|cap| cap == builtin::EXEC_ROLLBACK || cap == builtin::EXEC_HEALTH));
@@ -1467,7 +2034,10 @@ mod tests {
         )
         .await;
         assert_eq!(worker.process_pending().await.unwrap(), 1);
-        assert!(executor.calls().is_empty());
+        assert_eq!(
+            executor.capabilities(),
+            vec![builtin::EXEC_STATUS.to_string()]
+        );
         let state = store.load().await.unwrap().unwrap();
         assert_eq!(state.results[0].status, PullPermitExecutionStatus::Failed);
         assert_eq!(state.results[0].stage, "pull");
@@ -1685,5 +2255,592 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].operation, AuditOperation::deploy());
         assert_eq!(entries[0].outcome, "failed");
+    }
+
+    fn rollback_config(
+        trusted: &[NodeId],
+        local_rollback: bool,
+        actions: Vec<GitOpsPullAction>,
+    ) -> NodeConfig {
+        let mut config = target_config(trusted);
+        let gitops = config.gitops.as_mut().expect("gitops config");
+        gitops.pull.local_rollback = local_rollback;
+        gitops.pull.actions = actions;
+        config
+    }
+
+    async fn resume_worker(
+        stage: LocalRollbackStage,
+        health: Option<HealthVerdict>,
+        previous_closure: Option<&str>,
+        outcome: Option<LocalRollbackOutcome>,
+        current_closure: Option<&str>,
+    ) -> (
+        Arc<FakeExecutor>,
+        LocalRollbackState,
+        PullPermitExecutionRecord,
+        Arc<RecordingEvents>,
+        Arc<RecordingAudit>,
+    ) {
+        let authority = NodeKeypair::from_secret_bytes([96; 32]);
+        let publisher = NodeKeypair::from_secret_bytes([97; 32]);
+        let expected = format!("/nix/store/{}", "2".repeat(32) + "-resume-target");
+        let expected_for_state = expected.clone();
+        let executor = Arc::new(FakeExecutor::new());
+        *executor.current_closure.lock().unwrap() = current_closure.map(str::to_string);
+        let permit = permit_by(
+            &authority,
+            "p-resume",
+            GitOpsPullAction::Switch,
+            &expected,
+            vec![source(&publisher, "nod-iroh:v1:publisher")],
+            1,
+            now().timestamp() as u64 - 5,
+            now().timestamp() as u64 + 300,
+        );
+        let rollback_store = Arc::new(MemoryLocalRollbackStore::default());
+        let mut seeded = LocalRollbackState::new();
+        seeded.in_flight = Some(LocalRollbackInFlight {
+            permit_id: "p-resume".into(),
+            target_host: "target-a".into(),
+            action: GitOpsPullAction::Switch,
+            target_closure: expected_for_state.clone(),
+            previous_closure: previous_closure.map(str::to_string),
+            stage,
+            health,
+            started_at: now(),
+        });
+        if let Some(outcome) = outcome {
+            seeded.push_outcome(outcome);
+        }
+        rollback_store.seed(seeded.clone()).await;
+        let (worker, store, events, audit) = queued_worker_with_rollback(
+            rollback_config(&[publisher.node_id()], true, vec![GitOpsPullAction::Switch]),
+            vec![permit],
+            vec![GitOpsPullAction::Switch],
+            executor.clone(),
+            rollback_store,
+        )
+        .await;
+        assert_eq!(worker.process_pending().await.unwrap(), 1);
+        let record = store
+            .load()
+            .await
+            .unwrap()
+            .unwrap()
+            .results
+            .last()
+            .cloned()
+            .expect("record");
+        (executor, seeded, record, events, audit)
+    }
+
+    #[tokio::test]
+    async fn worker_local_rollback_restores_previous_closure_quarantines_and_records_evidence() {
+        let authority = NodeKeypair::from_secret_bytes([98; 32]);
+        let publisher = NodeKeypair::from_secret_bytes([99; 32]);
+        let expected = format!("/nix/store/{}", "3".repeat(32) + "-broken");
+        let previous = "/nix/store/old".to_string();
+        let executor = Arc::new(FakeExecutor::new());
+        executor.push_pull(Ok(pull_report(&expected)));
+        let degraded = HealthVerdict::Degraded {
+            problems: vec!["unit podman-web.service: inactive (failed)".into()],
+        };
+        executor.push_activate_health(degraded.clone());
+        executor.push_activate_health(HealthVerdict::Healthy);
+        let permit = permit_by(
+            &authority,
+            "p-rb",
+            GitOpsPullAction::Switch,
+            &expected,
+            vec![source(&publisher, "nod-iroh:v1:publisher")],
+            1,
+            now().timestamp() as u64 - 5,
+            now().timestamp() as u64 + 300,
+        );
+        let rollback_store = Arc::new(MemoryLocalRollbackStore::default());
+        let (worker, store, events, audit) = queued_worker_with_rollback(
+            rollback_config(&[publisher.node_id()], true, vec![GitOpsPullAction::Switch]),
+            vec![permit.clone()],
+            vec![GitOpsPullAction::Switch],
+            executor.clone(),
+            rollback_store.clone(),
+        )
+        .await;
+        assert_eq!(worker.process_pending().await.unwrap(), 1);
+
+        let activations: Vec<_> = executor
+            .calls()
+            .into_iter()
+            .filter(|request| request.capability.as_str() == builtin::EXEC_ACTIVATE)
+            .collect();
+        assert_eq!(activations.len(), 2, "one target + one rollback activation");
+        assert_eq!(activations[0].arguments["closure"], expected);
+        assert_eq!(activations[0].operation_id, "gitops-permit:p-rb:activate");
+        assert_eq!(activations[1].arguments["closure"], previous);
+        assert_eq!(activations[1].arguments["action"], "switch");
+        assert_eq!(
+            activations[1].operation_id,
+            "gitops-permit:p-rb:local-rollback"
+        );
+        assert_eq!(
+            activations[1].idempotency_key,
+            "gitops-permit:p-rb:local-rollback:request"
+        );
+        assert_eq!(
+            activations[1].plan_hash.as_deref(),
+            Some(permit.plan_hash.as_str())
+        );
+        assert_eq!(
+            activations[1].actor_chain.last().unwrap().display_id(),
+            format!("node:{}", authority.node_id())
+        );
+
+        let result = &store.load().await.unwrap().unwrap().results[0];
+        assert_eq!(result.status, PullPermitExecutionStatus::Failed);
+        assert_eq!(result.stage, "health");
+        assert_eq!(result.health, Some(degraded));
+        let rollback = result.local_rollback.as_ref().expect("rollback outcome");
+        assert_eq!(rollback.status, LocalRollbackStatus::Succeeded);
+        assert_eq!(
+            rollback.previous_closure.as_deref(),
+            Some(previous.as_str())
+        );
+        assert_eq!(rollback.reason_code, None);
+
+        let state = rollback_store.snapshot().await.expect("rollback state");
+        assert!(state.is_quarantined(&expected));
+        assert_eq!(state.outcomes.len(), 1);
+        let in_flight = state.in_flight.expect("done in-flight record");
+        assert_eq!(in_flight.stage, LocalRollbackStage::Done);
+        assert_eq!(
+            in_flight.previous_closure.as_deref(),
+            Some(previous.as_str())
+        );
+
+        {
+            let recorded = events.events.lock().unwrap();
+            assert!(recorded.iter().any(|event| matches!(
+                event,
+                Event::GitOpsPermitExecuted { verdict: Some(v), ok: false, .. } if v == "degraded"
+            )));
+            assert!(recorded.iter().any(|event| matches!(
+                event,
+                Event::PullLocalRollback { permit_id, outcome, reason_code: None, .. }
+                    if permit_id == "p-rb" && outcome == "succeeded"
+            )));
+        }
+        let entries = audit.entries.lock().unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.operation == AuditOperation::rollback()
+                && entry.outcome == "succeeded"
+                && entry
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("permit=p-rb"))));
+    }
+
+    #[tokio::test]
+    async fn worker_refuses_quarantined_closure_without_activation() {
+        let authority = NodeKeypair::from_secret_bytes([100; 32]);
+        let publisher = NodeKeypair::from_secret_bytes([101; 32]);
+        let expected = format!("/nix/store/{}", "4".repeat(32) + "-quarantined");
+        let executor = Arc::new(FakeExecutor::new());
+        let permit = permit_by(
+            &authority,
+            "p-q",
+            GitOpsPullAction::Switch,
+            &expected,
+            vec![source(&publisher, "nod-iroh:v1:publisher")],
+            1,
+            now().timestamp() as u64 - 5,
+            now().timestamp() as u64 + 300,
+        );
+        let rollback_store = Arc::new(MemoryLocalRollbackStore::default());
+        let mut state = LocalRollbackState::new();
+        state.quarantine_closure(&expected);
+        rollback_store.seed(state).await;
+        let (worker, store, _, _) = queued_worker_with_rollback(
+            rollback_config(&[publisher.node_id()], true, vec![GitOpsPullAction::Switch]),
+            vec![permit],
+            vec![GitOpsPullAction::Switch],
+            executor.clone(),
+            rollback_store,
+        )
+        .await;
+        assert_eq!(worker.process_pending().await.unwrap(), 1);
+        assert!(
+            executor.calls().is_empty(),
+            "quarantined closure must not pull or activate: {:?}",
+            executor.capabilities()
+        );
+        let result = &store.load().await.unwrap().unwrap().results[0];
+        assert_eq!(result.status, PullPermitExecutionStatus::Failed);
+        assert_eq!(result.stage, "activation");
+        assert!(result
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains(PULL_CLOSURE_QUARANTINED_CODE));
+    }
+
+    #[tokio::test]
+    async fn worker_skips_local_rollback_without_previous_closure() {
+        let authority = NodeKeypair::from_secret_bytes([102; 32]);
+        let publisher = NodeKeypair::from_secret_bytes([103; 32]);
+        let expected = format!("/nix/store/{}", "5".repeat(32) + "-first-boot");
+        let executor = Arc::new(FakeExecutor::new());
+        *executor.current_closure.lock().unwrap() = None;
+        executor.push_pull(Ok(pull_report(&expected)));
+        executor.push_activate_health(HealthVerdict::Degraded {
+            problems: vec!["podman-web.service".into()],
+        });
+        let permit = permit_by(
+            &authority,
+            "p-first",
+            GitOpsPullAction::Switch,
+            &expected,
+            vec![source(&publisher, "nod-iroh:v1:publisher")],
+            1,
+            now().timestamp() as u64 - 5,
+            now().timestamp() as u64 + 300,
+        );
+        let rollback_store = Arc::new(MemoryLocalRollbackStore::default());
+        let (worker, store, events, _) = queued_worker_with_rollback(
+            rollback_config(&[publisher.node_id()], true, vec![GitOpsPullAction::Switch]),
+            vec![permit],
+            vec![GitOpsPullAction::Switch],
+            executor.clone(),
+            rollback_store.clone(),
+        )
+        .await;
+        assert_eq!(worker.process_pending().await.unwrap(), 1);
+        assert_eq!(
+            executor
+                .capabilities()
+                .iter()
+                .filter(|cap| *cap == builtin::EXEC_ACTIVATE)
+                .count(),
+            1,
+            "no previous closure means no rollback activation"
+        );
+        let result = &store.load().await.unwrap().unwrap().results[0];
+        let rollback = result.local_rollback.as_ref().expect("skipped outcome");
+        assert_eq!(rollback.status, LocalRollbackStatus::Skipped);
+        assert_eq!(
+            rollback.reason_code.as_deref(),
+            Some(REASON_NO_PREVIOUS_CLOSURE)
+        );
+        assert!(rollback.previous_closure.is_none());
+        assert!(events.events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            Event::PullLocalRollback { outcome, reason_code: Some(reason), .. }
+                if outcome == "skipped" && reason == REASON_NO_PREVIOUS_CLOSURE
+        )));
+        assert!(rollback_store
+            .snapshot()
+            .await
+            .unwrap()
+            .is_quarantined(&expected));
+    }
+
+    #[tokio::test]
+    async fn worker_records_rollback_unhealthy_without_looping() {
+        let authority = NodeKeypair::from_secret_bytes([104; 32]);
+        let publisher = NodeKeypair::from_secret_bytes([105; 32]);
+        let expected = format!("/nix/store/{}", "6".repeat(32) + "-still-broken");
+        let executor = Arc::new(FakeExecutor::new());
+        executor.push_pull(Ok(pull_report(&expected)));
+        let degraded = HealthVerdict::Degraded {
+            problems: vec!["podman-web.service".into()],
+        };
+        executor.push_activate_health(degraded.clone());
+        executor.push_activate_health(degraded);
+        let permit = permit_by(
+            &authority,
+            "p-unhealthy",
+            GitOpsPullAction::Switch,
+            &expected,
+            vec![source(&publisher, "nod-iroh:v1:publisher")],
+            1,
+            now().timestamp() as u64 - 5,
+            now().timestamp() as u64 + 300,
+        );
+        let (worker, store, _, _) = queued_worker(
+            rollback_config(&[publisher.node_id()], true, vec![GitOpsPullAction::Switch]),
+            vec![permit],
+            vec![GitOpsPullAction::Switch],
+            executor.clone(),
+        )
+        .await;
+        assert_eq!(worker.process_pending().await.unwrap(), 1);
+        assert_eq!(
+            executor
+                .capabilities()
+                .iter()
+                .filter(|cap| *cap == builtin::EXEC_ACTIVATE)
+                .count(),
+            2,
+            "rollback must be attempted once"
+        );
+        let result = &store.load().await.unwrap().unwrap().results[0];
+        let rollback = result.local_rollback.as_ref().expect("outcome");
+        assert_eq!(rollback.status, LocalRollbackStatus::RollbackUnhealthy);
+        assert_eq!(
+            rollback.reason_code.as_deref(),
+            Some(REASON_ROLLBACK_UNHEALTHY)
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_never_rolls_back_for_non_degraded_or_non_switch_test() {
+        let authority = NodeKeypair::from_secret_bytes([106; 32]);
+        let publisher = NodeKeypair::from_secret_bytes([107; 32]);
+        let expected = format!("/nix/store/{}", "7".repeat(32) + "-no-rollback");
+        let cases = [
+            (
+                HealthVerdict::DegradedPreExisting {
+                    problems: vec!["x".into()],
+                },
+                GitOpsPullAction::Switch,
+                true,
+                None,
+            ),
+            (
+                HealthVerdict::Unverified {
+                    reason: "probe".into(),
+                },
+                GitOpsPullAction::Switch,
+                true,
+                None,
+            ),
+            (
+                HealthVerdict::PendingReboot,
+                GitOpsPullAction::Switch,
+                true,
+                None,
+            ),
+            (
+                HealthVerdict::Degraded {
+                    problems: vec!["x".into()],
+                },
+                GitOpsPullAction::Switch,
+                false,
+                None,
+            ),
+            (
+                HealthVerdict::Degraded {
+                    problems: vec!["x".into()],
+                },
+                GitOpsPullAction::Boot,
+                true,
+                None,
+            ),
+        ];
+        for (index, (verdict, action, rollback_enabled, activate_error)) in
+            cases.into_iter().enumerate()
+        {
+            let executor = Arc::new(FakeExecutor::new());
+            executor.push_pull(Ok(pull_report(&expected)));
+            executor.push_activate_health(verdict.clone());
+            if let Some(error) = activate_error {
+                *executor.activate_error.lock().unwrap() = Some(error);
+            }
+            let permit = permit_by(
+                &authority,
+                &format!("p-case-{index}"),
+                action,
+                &expected,
+                vec![source(&publisher, "nod-iroh:v1:publisher")],
+                1,
+                now().timestamp() as u64 - 5,
+                now().timestamp() as u64 + 300,
+            );
+            let (worker, store, _, _) = queued_worker(
+                rollback_config(
+                    &[publisher.node_id()],
+                    rollback_enabled,
+                    vec![GitOpsPullAction::Switch, GitOpsPullAction::Boot],
+                ),
+                vec![permit],
+                vec![GitOpsPullAction::Switch, GitOpsPullAction::Boot],
+                executor.clone(),
+            )
+            .await;
+            assert_eq!(worker.process_pending().await.unwrap(), 1);
+            let activations = executor
+                .capabilities()
+                .iter()
+                .filter(|cap| *cap == builtin::EXEC_ACTIVATE)
+                .count();
+            assert!(activations <= 1, "case {index} must not roll back");
+            let result = &store.load().await.unwrap().unwrap().results[0];
+            assert!(
+                result.local_rollback.is_none(),
+                "case {index} must not record a rollback outcome"
+            );
+        }
+
+        // Activation command failure (pre-health) never triggers rollback either.
+        let executor = Arc::new(FakeExecutor::new());
+        executor.push_pull(Ok(pull_report(&expected)));
+        *executor.activate_error.lock().unwrap() = Some(NodError::local_activate("switch failed"));
+        let permit = permit_by(
+            &authority,
+            "p-activate-error",
+            GitOpsPullAction::Switch,
+            &expected,
+            vec![source(&publisher, "nod-iroh:v1:publisher")],
+            1,
+            now().timestamp() as u64 - 5,
+            now().timestamp() as u64 + 300,
+        );
+        let (worker, store, _, _) = queued_worker(
+            rollback_config(&[publisher.node_id()], true, vec![GitOpsPullAction::Switch]),
+            vec![permit],
+            vec![GitOpsPullAction::Switch],
+            executor.clone(),
+        )
+        .await;
+        assert_eq!(worker.process_pending().await.unwrap(), 1);
+        let result = &store.load().await.unwrap().unwrap().results[0];
+        assert_eq!(result.stage, "activation");
+        assert!(result.local_rollback.is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_rollback_permit_for_running_closure_is_a_noop() {
+        let authority = NodeKeypair::from_secret_bytes([108; 32]);
+        let expected = format!("/nix/store/{}", "8".repeat(32) + "-already-running");
+        let executor = Arc::new(FakeExecutor::new());
+        *executor.current_closure.lock().unwrap() = Some(expected.clone());
+        let permit = permit_by(
+            &authority,
+            "p-noop",
+            GitOpsPullAction::Rollback,
+            &expected,
+            Vec::new(),
+            1,
+            now().timestamp() as u64 - 5,
+            now().timestamp() as u64 + 300,
+        );
+        let (worker, store, _, _) = queued_worker(
+            target_config(&[]),
+            vec![permit],
+            vec![GitOpsPullAction::Rollback],
+            executor.clone(),
+        )
+        .await;
+        assert_eq!(worker.process_pending().await.unwrap(), 1);
+        assert_eq!(
+            executor.capabilities(),
+            vec![builtin::EXEC_STATUS.to_string()],
+            "rollback for an already-running closure must not activate"
+        );
+        let result = &store.load().await.unwrap().unwrap().results[0];
+        assert_eq!(result.status, PullPermitExecutionStatus::Succeeded);
+        assert_eq!(result.stage, "completed");
+    }
+
+    #[tokio::test]
+    async fn worker_resumes_crash_at_each_inflight_stage() {
+        let expected = format!("/nix/store/{}", "2".repeat(32) + "-resume-target");
+        let previous = "/nix/store/old";
+
+        // activating + already active: observe health, do not re-activate.
+        let (executor, _, record, _, _) = resume_worker(
+            LocalRollbackStage::Activating,
+            None,
+            Some(previous),
+            None,
+            Some(&expected),
+        )
+        .await;
+        assert_eq!(record.status, PullPermitExecutionStatus::Succeeded);
+        assert!(!executor
+            .capabilities()
+            .iter()
+            .any(|cap| cap == builtin::EXEC_ACTIVATE));
+        assert!(executor
+            .capabilities()
+            .iter()
+            .any(|cap| cap == builtin::EXEC_HEALTH));
+
+        // observing with a stored Degraded verdict: roll back without activating target.
+        let (executor, _, record, _, _) = resume_worker(
+            LocalRollbackStage::Observing,
+            Some(HealthVerdict::Degraded {
+                problems: vec!["podman-web.service".into()],
+            }),
+            Some(previous),
+            None,
+            Some(&expected),
+        )
+        .await;
+        let activations: Vec<_> = executor
+            .calls()
+            .into_iter()
+            .filter(|request| request.capability.as_str() == builtin::EXEC_ACTIVATE)
+            .collect();
+        assert_eq!(activations.len(), 1);
+        assert_eq!(activations[0].arguments["closure"], previous);
+        assert_eq!(
+            activations[0].operation_id,
+            "gitops-permit:p-resume:local-rollback"
+        );
+        assert_eq!(
+            record.local_rollback.as_ref().unwrap().status,
+            LocalRollbackStatus::Succeeded
+        );
+
+        // rolling_back: completes the rollback activation once.
+        let (executor, _, record, _, _) = resume_worker(
+            LocalRollbackStage::RollingBack,
+            Some(HealthVerdict::Degraded {
+                problems: vec!["podman-web.service".into()],
+            }),
+            Some(previous),
+            None,
+            Some(&expected),
+        )
+        .await;
+        let activations: Vec<_> = executor
+            .calls()
+            .into_iter()
+            .filter(|request| request.capability.as_str() == builtin::EXEC_ACTIVATE)
+            .collect();
+        assert_eq!(activations.len(), 1);
+        assert_eq!(activations[0].arguments["closure"], previous);
+        assert_eq!(
+            record.local_rollback.as_ref().unwrap().status,
+            LocalRollbackStatus::Succeeded
+        );
+
+        // done: report the recorded outcome without any activation or rollback.
+        let stored = LocalRollbackOutcome {
+            permit_id: "p-resume".into(),
+            status: LocalRollbackStatus::RollbackUnhealthy,
+            previous_closure: Some(previous.into()),
+            reason_code: Some(REASON_ROLLBACK_UNHEALTHY.into()),
+            detail: Some("restored closure is still degraded".into()),
+            finished_at: now(),
+        };
+        let (executor, _, record, _, _) = resume_worker(
+            LocalRollbackStage::Done,
+            Some(HealthVerdict::Degraded {
+                problems: vec!["podman-web.service".into()],
+            }),
+            Some(previous),
+            Some(stored.clone()),
+            Some(&expected),
+        )
+        .await;
+        assert!(!executor
+            .capabilities()
+            .iter()
+            .any(|cap| cap == builtin::EXEC_ACTIVATE));
+        assert_eq!(record.local_rollback, Some(stored));
+        assert_eq!(record.stage, "health");
     }
 }

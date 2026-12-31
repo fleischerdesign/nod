@@ -3735,6 +3735,7 @@ mod tests {
                     detail,
                     health,
                     findings: Vec::new(),
+                    local_rollback: None,
                     finished_at: nod_domain::time::now(),
                     duration_ms: Some(1),
                 }
@@ -3769,6 +3770,7 @@ mod tests {
                         pending,
                         latest_result: None,
                         executed_count: 0,
+                        local_rollback: Default::default(),
                         updated_at: None,
                     },
                     PullBehavior::Success | PullBehavior::DuplicateAckThenSuccess => {
@@ -3786,6 +3788,7 @@ mod tests {
                                 Some(HealthVerdict::Healthy),
                             )),
                             executed_count: 1,
+                            local_rollback: Default::default(),
                             updated_at: None,
                         }
                     }
@@ -3803,6 +3806,7 @@ mod tests {
                             None,
                         )),
                         executed_count: 1,
+                        local_rollback: Default::default(),
                         updated_at: None,
                     },
                     PullBehavior::ActivationFailureThenRollback => {
@@ -3821,6 +3825,7 @@ mod tests {
                                     Some(HealthVerdict::Healthy),
                                 )),
                                 executed_count: 1,
+                                local_rollback: Default::default(),
                                 updated_at: None,
                             }
                         } else {
@@ -3838,6 +3843,7 @@ mod tests {
                                     None,
                                 )),
                                 executed_count: 1,
+                                local_rollback: Default::default(),
                                 updated_at: None,
                             }
                         }
@@ -3944,6 +3950,7 @@ mod tests {
                 pull: GitOpsPullConfig {
                     enabled: true,
                     actions: vec![GitOpsPullAction::Switch, GitOpsPullAction::Rollback],
+                    local_rollback: false,
                 },
                 ..Default::default()
             });

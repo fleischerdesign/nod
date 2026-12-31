@@ -125,10 +125,50 @@ fn render_pull(status: &PullPermitStatus) {
             for finding in &result.findings {
                 println!("      finding   {}", finding.summary);
             }
+            if let Some(rollback) = &result.local_rollback {
+                println!(
+                    "      rollback  {} previous={}",
+                    rollback.status.as_str(),
+                    rollback.previous_closure.as_deref().unwrap_or("none")
+                );
+                if let Some(reason) = &rollback.reason_code {
+                    println!("      reason    {reason}");
+                }
+            }
         }
         None => println!("  last      {}", "none".dimmed()),
     }
     println!("  executed  {}", status.executed_count);
+    println!(
+        "  local rollback {}",
+        if status.local_rollback.enabled {
+            "enabled".green().to_string()
+        } else {
+            "disabled".yellow().to_string()
+        }
+    );
+    if let Some(in_flight) = &status.local_rollback.in_flight {
+        println!(
+            "    in-flight permit={} stage={} target={}",
+            in_flight.permit_id,
+            in_flight.stage.as_str(),
+            in_flight.target_closure
+        );
+    }
+    if let Some(outcome) = status.local_rollback.outcomes.last() {
+        println!(
+            "    last      {} previous={} reason={}",
+            outcome.status.as_str(),
+            outcome.previous_closure.as_deref().unwrap_or("none"),
+            outcome.reason_code.as_deref().unwrap_or("none")
+        );
+    }
+    if !status.local_rollback.quarantine.is_empty() {
+        println!(
+            "    quarantined {} closure(s)",
+            status.local_rollback.quarantine.len()
+        );
+    }
 }
 
 fn render(status: &SyncStatus) {

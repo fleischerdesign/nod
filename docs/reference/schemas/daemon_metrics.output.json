@@ -267,6 +267,40 @@
       },
       "type": "object"
     },
+    "PullLocalRollbackMetrics": {
+      "description": "Device-local rollback outcomes counted without host/closure labels.",
+      "properties": {
+        "failed": {
+          "default": 0,
+          "description": "Failed rollbacks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rollback_unhealthy": {
+          "default": 0,
+          "description": "Restored system was still degraded.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skipped": {
+          "default": 0,
+          "description": "Skipped rollbacks (for example no previous closure).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "succeeded": {
+          "default": 0,
+          "description": "Successful rollbacks.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "RuntimeMetrics": {
       "description": "Runtime counters updated from daemon events and activities.",
       "properties": {
@@ -595,6 +629,16 @@
             "unverified": 0
           },
           "description": "Post-activation health verdicts by label (ADR-098)."
+        },
+        "pull_local_rollbacks": {
+          "$ref": "#/$defs/PullLocalRollbackMetrics",
+          "default": {
+            "failed": 0,
+            "rollback_unhealthy": 0,
+            "skipped": 0,
+            "succeeded": 0
+          },
+          "description": "Device-local rollback outcomes by label (ADR-098)."
         },
         "rollout_resets": {
           "default": 0,

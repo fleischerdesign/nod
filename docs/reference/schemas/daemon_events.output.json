@@ -2972,6 +2972,50 @@
           "type": "object"
         },
         {
+          "description": "A target assessed or performed a device-local rollback after a\npost-activation `Degraded` verdict (ADR-098).",
+          "properties": {
+            "data": {
+              "properties": {
+                "outcome": {
+                  "description": "Outcome label (`succeeded`, `failed`, `skipped`,\n`rollback_unhealthy`).",
+                  "type": "string"
+                },
+                "permit_id": {
+                  "description": "Permit id.",
+                  "type": "string"
+                },
+                "reason_code": {
+                  "default": null,
+                  "description": "Stable reason code, when not a plain success.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "target": {
+                  "description": "Target host.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "permit_id",
+                "target",
+                "outcome"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "pull_local_rollback",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
           "description": "An interrupted GitOps rollout resumed from persisted state.",
           "properties": {
             "data": {

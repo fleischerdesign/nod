@@ -1084,6 +1084,23 @@ fn metrics_prometheus(metrics: &RuntimeMetrics) -> String {
         out.push_str(&format!("{name} {value}\n"));
     }
     out.push_str(
+        "# HELP nod_pull_local_rollbacks_total Device-local rollback outcomes by outcome.\n",
+    );
+    out.push_str("# TYPE nod_pull_local_rollbacks_total counter\n");
+    for (outcome, value) in [
+        ("succeeded", metrics.pull_local_rollbacks.succeeded),
+        ("failed", metrics.pull_local_rollbacks.failed),
+        ("skipped", metrics.pull_local_rollbacks.skipped),
+        (
+            "rollback_unhealthy",
+            metrics.pull_local_rollbacks.rollback_unhealthy,
+        ),
+    ] {
+        out.push_str(&format!(
+            "nod_pull_local_rollbacks_total{{outcome=\"{outcome}\"}} {value}\n"
+        ));
+    }
+    out.push_str(
         "# HELP nod_pull_health_verdicts_total Post-activation health verdicts by verdict.\n",
     );
     out.push_str("# TYPE nod_pull_health_verdicts_total counter\n");
@@ -1206,6 +1223,7 @@ mod metrics_tests {
             "nod_build_verification_failures_total 18",
             "nod_build_bytes_in_total 19",
             "nod_build_bytes_out_total 20",
+            "nod_pull_local_rollbacks_total{outcome=\"succeeded\"} 0",
             "nod_pull_health_verdicts_total{verdict=\"healthy\"} 0",
             "# TYPE nod_build_active_leases gauge\nnod_build_active_leases 21",
             "# TYPE nod_build_active_steps gauge\nnod_build_active_steps 22",

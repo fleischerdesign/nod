@@ -42,6 +42,7 @@ use nod_domain::ports::integration_runtime::{
     IntegrationDeclarationPort, IntegrationStatePort, ProviderFactoryPort,
 };
 use nod_domain::ports::iso_builder::IsoBuilderPort;
+use nod_domain::ports::local_rollback::LocalRollbackStatePort;
 use nod_domain::ports::process::ProcessRunnerPort;
 use nod_domain::ports::pull_permit::PullPermitStatePort;
 use nod_domain::ports::secret::SecretPort;
@@ -71,6 +72,7 @@ pub struct AppContext {
     sync_state: Option<Arc<dyn SyncStatePort>>,
     gitops_rollout: Option<Arc<dyn GitOpsRolloutStatePort>>,
     pull_permit_state: Option<Arc<dyn PullPermitStatePort>>,
+    local_rollback_state: Option<Arc<dyn LocalRollbackStatePort>>,
     event_sink: Option<Arc<dyn EventSink>>,
     closure_diff: Option<Arc<dyn ClosureDiffPort>>,
     sync_lock: Option<Arc<dyn SyncLockPort>>,
@@ -134,6 +136,7 @@ impl AppContext {
             sync_state: None,
             gitops_rollout: None,
             pull_permit_state: None,
+            local_rollback_state: None,
             event_sink: None,
             closure_diff: None,
             sync_lock: None,
@@ -601,6 +604,17 @@ impl AppContext {
     /// The target-private pull permit state store, when bound.
     pub fn pull_permit_state(&self) -> Option<Arc<dyn PullPermitStatePort>> {
         self.pull_permit_state.clone()
+    }
+
+    /// Registers the target-private local rollback state store.
+    pub fn with_local_rollback_state(mut self, value: Arc<dyn LocalRollbackStatePort>) -> Self {
+        self.local_rollback_state = Some(value);
+        self
+    }
+
+    /// The target-private local rollback state store, when bound.
+    pub fn local_rollback_state(&self) -> Option<Arc<dyn LocalRollbackStatePort>> {
+        self.local_rollback_state.clone()
     }
 
     /// Registers a flake port.
