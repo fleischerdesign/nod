@@ -1563,22 +1563,37 @@ plumbing edits only, decision files untouched; logs under
   budget (p95 ≤ 10 s warm for ≤5 systems, ≤2 GB RSS) for levels 1–3(I2) on
   this repo/host.** Full toplevel `drvPath` (level 4/I3) remains 12–29 s per
   host warm (`nixfiles`), with the cold/IFD bootstrap case noted above; `nod
-  plan` comparison and other-repo p95 are not yet measured, so R4 is **partial**.
-- **R6 metadata measurement (`nixfiles`, `cld-ops-01`, pinned nixpkgs):**
-  options tree walk counted **17,670 option leaves** in 1 s warm. Type
-  distribution includes bool 4,777; str 2,525; package 1,485; listOf 1,409;
-  submodule 1,044; attrsOf 829; nullOr 2,061; enum 317; int 235; either 147;
-  strMatching ~13; freeform/opaque types are small: `attrs` 77, `anything` 1,
-  `raw` 1, `functionTo` 17, `lazyAttrsOf` 5. Structured/intent-editable
-  coverage is therefore high on this host; per-repo share, `valueMeta`
-  availability across nixpkgs versions and full-tree RSS remain to measure.
-- **R9 partial evidence:** on `nixfiles` `cld-ops-01`, the repository feature
+  plan` comparison in scratch is blocked by the missing node identity key
+  (`/var/lib/nod/private/node.key`), and other-repo full-scope p95 is not
+  measured, so R4 is **partial**.
+- **R4 cross-repo query check:** warm `marker + system.stateVersion` query on
+  one NixOS host per repo: Misterio77 0.71–0.72 s/237 MB; Mic92 0.72 s/215 MB;
+  mightyiam 1.08–1.13 s/211 MB (CppNix + pipe-operators); hlissner
+  0.76–0.77 s/272 MB; mitchellh 0.61–0.63 s/227 MB; NixOS/infra 0.64–0.65
+  s/210 MB; ryan4yin 0.67 s/214 MB; nixfiles 0.71–0.88 s/239 MB. A 5-system
+  paired sequential query would be roughly 6–11 s depending on repo; only
+  nixfiles was measured end-to-end (7.26–7.28 s).
+- **R6 metadata measurement (8 repos, one NixOS host each):** total option
+  leaves and warm walk: nixfiles 17,670 / 0.83 s / 293 MB; Misterio77 17,109 /
+  1.14 s / 310 MB; Mic92 17,398 / 1.06 s / 272 MB; mightyiam 17,370 / 1.08 s
+  / 211 MB (1,021 `unspecified` type leaves); hlissner 17,521 / 1.03 s / 329 MB;
+  mitchellh 16,292 / 1.02 s / 309 MB; NixOS/infra 17,316 / 0.98 s / 267 MB;
+  ryan4yin 17,343 / 0.91 s / 271 MB. All far below the 8 GB subtree-query
+  threshold. Nixfiles type distribution: bool 4,777; str 2,525; package 1,485;
+  listOf 1,409; submodule 1,044; attrsOf 829; nullOr 2,061; enum 317; int 235;
+  either 147; strMatching ~13; freeform/opaque small (`attrs` 77, `anything` 1,
+  `raw` 1, `functionTo` 17, `lazyAttrsOf` 5). jakehamilton hidden systems and
+  per-nixpkgs-version `valueMeta` availability remain to measure.
+- **R9 evidence:** on `nixfiles` `cld-ops-01`, the repository feature
   `my.features.services.postgresql.enable` false→true yields
   `services.postgresql.enable` true and `services.postgresqlBackup.enable`
   true (both false in base), while the intent and hand ground truth share the
-  same `drvPath`; evaluation diff derives the "brings" PostgreSQL + backup.
-  Resolution/ranking implementation and fallback comparison to upstream-only
-  option are still pending.
+  same `drvPath`; evaluation diff derives the "brings" PostgreSQL + backup
+  (and monitoring/scrape config cross-host, per the R2 finding). Upstream-only
+  `services.postgresql.enable=true` gives PostgreSQL true but
+  `services.postgresqlBackup.enable=false` and repository feature false, so
+  the repository abstraction is distinguishable and preferred. Resolution and
+  ranking implementation remain future code.
 - **R7 partial:** darwin anchors/markers worked on `Mic92` (`evo`), `mitchellh`
   (3 darwin systems evaluated), `NixOS/infra` (15 darwin), `ryan4yin` (2
   darwin), `jakehamilton` (`halite`); hidden systems via project expression
