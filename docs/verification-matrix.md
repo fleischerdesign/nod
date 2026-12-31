@@ -22,6 +22,7 @@ root in the Nix dev shell unless noted.
 | Cache object storage + scrub/repair + hardening (I10c-2) | Optional S3-compatible object backend behind the cache storage port: strict `[cache.storage]`/`[cache.storage.s3]` config with 0600 credential-file or env-var reference pairs (no inline secrets), shared local+S3 storage conformance, conditional PUT `If-None-Match: *`, ETag/size verification, retries/backoff on 408/429/5xx and transport/timeout, multipart upload with part retry/abort, bounded read-your-writes HEAD checks, typed auth/not-found/timeout/ETag/truncation/error mapping, deterministic offline S3 test server and integration push/verify/narinfo/variant/rebuild-index/fetch/HTTP serve; non-destructive `cache scrub` and destructive approval-gated `cache repair` (dry-run, manifest object rewrite from embedded index, corrupt variant removal, corrupt/manifest chunk quarantine, isolated orphan cleanup, unavailable-path delete/tombstone, metrics/events/usage/audit), periodic opt-in daemon scrub, strict `[cache.scrub]` config/NixOS module mirror; failure injection (write failure/no orphans, GC commit-before-delete failure, crash-before-commit TTL cleanup, disk-full/truncated NAR fail-closed, key-state save rollback), property/model/fuzz harness (FastCDC, manifest canonical sign/tamper, narinfo edges, NAR verify/scan/variant parity, index rebuild, upload/GC/pin state machines, key parsing, seeded parser/HTTP fuzz) | `crates/nod-domain/src/cache/{storage,scrub,config,model,event,capability}.rs`, `crates/nod-domain/src/ports/cache.rs`, `crates/nod-application/src/{cache.rs,operations/cache.rs,catalog.rs}`, `crates/nod-infrastructure/src/cache/{object_backend,s3_backend,storage,index,runtime,http}.rs`, `crates/nod-testkit/src/{s3_server,storage_conformance}.rs`, `crates/nod-testkit/tests/{storage_conformance,s3_cache_integration}.rs`, `crates/nod-infrastructure/tests/{cache_engine_integration,cache_failure_injection,cache_properties,cache_fuzz_harness}.rs`, `src/commands/{cache,cli_policy}.rs`, `modules/nixos/default.nix`, `flake.nix` |
 | Multi-node cache fleet VM (I10c-2) | Four offline VMs over real `/nix/store` and Iroh: trusted builder (`exec.build` + `store.serve`), Tier 2 cache node (policy-gated build-through, prefetch, opt-in stock Nix HTTP, pins + closure-aware GC, scrub), target node and local self-hosted TLS relay; deterministic prefetch before rollout, build-through miss to trusted builder, pins/GC keeping pinned closures and removing unpinned build output, stock Nix `nix copy --from` with cache signature verification, direct reconnect fetch and offline cache fallback to Tier 0 builder, relay-only fetch with loopback-bound endpoints, bounded cleanup, no public relays/SSH | `tests/nixos/vm-cache-fleet.nix`, `flake.nix` |
 | Source bundle verification | Git bundle import with correct/wrong expected commit and dirty destination refusal; local repository snapshot checks | `crates/nod-infrastructure/tests/property_source_bundle.rs`, `crates/nod-infrastructure/src/source.rs` tests |
+| Day-0 ISO/image format handling (`nod iso --format`) | Strict lowercase format mapping (`iso` → `config.system.build.isoImage`, `raw-efi` → `config.system.build.raw`, `qcow2` → `config.system.build.qcow`), typed configuration refusal listing supported formats before Nix evaluation/build, CLI-to-builder option forwarding, and no `nix` process invoked for an unsupported format | `crates/nod-domain/src/provision.rs` tests, `crates/nod-infrastructure/src/provision/iso_builder.rs` tests, `src/commands/iso.rs` tests, `tests/cli_contract.rs` |
 | Transport conformance | Identical suite over in-process, UDS, Iroh direct loopback, Iroh local self-hosted relay and TLS fallback; Iroh reconnect/limits/idle/relay outage/failover | `crates/nod-testkit/tests/transport_conformance.rs`, `iroh_transport.rs`, `tls_fallback_conformance.rs` |
 | 2–3 nodes + coordinator over Iroh | Direct topology presence/heartbeat/desired-state offline queue/reconnect/fleet routing/lease conflict/stale epoch/revocation/default-deny/tenant isolation/audit; customer-gateway `coordinate.apply` topology; TLS fallback path; artifact/secret test ports | `crates/nod-coordinator/tests/coordinator_iroh.rs` |
 | Reconnect / relay outage / failover | Iroh reconnect after close, idle timeout, local relay outage events/fail-closed, local relay failover; coordinator offline queue restart with new endpoint | `crates/nod-testkit/tests/iroh_transport.rs`, `crates/nod-coordinator/tests/coordinator_iroh.rs` |
@@ -111,6 +112,33 @@ nix develop -c cargo test --release -p nod-infrastructure \
   The optional >8 GiB `vm-store-path-heavy` check is exposed under
   `legacyPackages.<system>.vm-store-path-heavy` and is not built by the
   default `nix flake check` gate.
+- **M1.1 `nod iso --format` fix (2026-12-31, unreleased local `develop`
+  commit, run on `mob-nb-01`)**:
+  - `nix develop --offline -c cargo fmt --all -- --check` passed.
+  - `nix develop --offline -c cargo clippy --workspace --all-targets --offline -- -D warnings` passed.
+  - Targeted tests passed: `cargo test --offline -p nod-domain provision::tests`
+    (4 passed), `cargo test --offline -p nod-infrastructure provision::iso_builder`
+    (4 passed), `cargo test --offline --lib commands::iso::tests` (3 passed).
+  - `cargo test --offline --test schema_snapshots` and
+    `cargo test --offline -p nod-protocol --test schema_snapshots` passed with
+    no schema diff (DTOs unchanged).
+  - Full workspace tests isolated in a private user/mount namespace masking
+    `/etc/nod` and `/var/lib/nod` with newline `NIX_CONFIG`
+    (`build-users-group =` / `require-drop-supplementary-groups = false`), and
+    `--skip health_lock_treats_a_missing_unwritable_lock_file_as_unlocked`
+    (required inside the user namespace; passed separately outside it):
+    `CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=4 cargo test --workspace --offline
+    --no-fail-fast -- --skip health_lock_treats_a_missing_unwritable_lock_file_as_unlocked`
+    exited 0 with **1863 passed, 0 failed, 14 ignored** across 76 test-result
+    sections, including `cli_contract` 22/22 with
+    `iso_rejects_unsupported_format_without_invoking_nix` (the CLI command
+    test needs the isolated `/etc/nod` because the host system policy denies
+    `cli_iso`). The skipped
+    `deployment::host_lock::tests::health_lock_treats_a_missing_unwritable_lock_file_as_unlocked`
+    passed separately outside the namespace.
+  - `git diff --check` passed.
+  - No VM/boot check was run (no NixOS image fixture in this change); version
+    and release notes remain unreleased (no version bump).
 - **Slice 9 full 15-check gate (2026-12-27, code commit `db4dca0`; see follow-up targeted/full verification below)**:
   `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets
   --offline -- -D warnings` passed. `cargo test --workspace --no-fail-fast

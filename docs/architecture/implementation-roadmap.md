@@ -95,7 +95,7 @@ section's notes; it is never implied to be implemented.
 |---|---|
 | Now / in flight | `REL-1` done (`307f514` + re-review SHIP); `REL-2`/`REL-3` in progress (7.2.1 release/rollout); `DOC-1` done/recent |
 | Decision blockers | `DEC-1`–`DEC-4`, `DEC-6`; `DEC-5` resolved by CFG-0 (2026-12-31) |
-| Next sequence | `M1.1`; `M1.2`/`M1.3` blocked on `DEC-1`/`DEC-2` |
+| Next sequence | `M1.1` done/recent (unreleased local commit); `M1.2`/`M1.3` blocked on `DEC-1`/`DEC-2` |
 | Committed sequence | `M2` → `M3` → `M4` → `M5` (all `Later`; gated by decisions and earlier milestones) |
 | Parallel planning track | `CFG-0` done (ADR-095 revision 2 + spec rewrite); `CFG-1` spike executed across 9 repos + R1–R9 evidence, recommendation GO with conditions (spec §11.4); maintainer acceptance of ADR-095/CFG-2 pending; `CFG-2`–`CFG-7` parked |
 | Parked / limits | `AUG-1`–`AUG-19`, `LIM-1`–`LIM-9` (not active work) |
@@ -353,13 +353,13 @@ specification work. The scope of the 7.2.1 gate and review notes is tracked in
 ## 3. Next — M1 Foundations
 
 M1 comes from the [product plan § Sequence](product-plan.md#sequence). `M1.1`
-is the next code fix; `M1.2`/`M1.3` may start with review/decisions in parallel
-with `M1.1`, but the decisions are prerequisites to claiming implementation
-under the graduation rule.
+is implemented (unreleased local commit); `M1.2`/`M1.3` may start with
+review/decisions in parallel with `M1.1`, but the decisions are prerequisites
+to claiming implementation under the graduation rule.
 
 | ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
 |---|---|---|---|---|---|---|
-| `M1.1` | `Next` | Fix `nod iso --format`: `LocalIsoBuilder` ignores `--format`, so `raw-efi` and `qcow2` also build `isoImage`; the requested device image format works | None | Unit tests prove format handling (and typed refusal for unsupported formats); VM/boot check where appropriate; CLI/reference docs and CHANGELOG/verification matrix updated | [device images spec](../spec/device-images-and-profiles.spec.md); [day-0 spec](../spec/day0-provisioning-and-scaffolding.spec.md) AC2 | core nod |
+| `M1.1` | `Done/recent` | Fix `nod iso --format`: `LocalIsoBuilder` now honours the requested format (`iso`, `raw-efi`, `qcow2`) instead of always building `isoImage`, and refuses unsupported formats typed | None | Unit tests prove format handling (and typed refusal for unsupported formats); VM/boot check where appropriate; CLI/reference docs and CHANGELOG/verification matrix updated | [device images spec](../spec/device-images-and-profiles.spec.md); [day-0 spec](../spec/day0-provisioning-and-scaffolding.spec.md) AC2 | core nod |
 | `M1.2` | `Blocked on decision` | ADR-091 review → accepted/revised; implementation specification completed (contracts, signing flow, trust boundary, local signer, hosted limits, negative tests); gates `M3`/`M4` | `DEC-1` | Accepted/revised ADR; complete normative spec with schemas/state/errors/config/module/CLI/catalog/MCP and negative-test plan for every remote path | [ADR-091](../adr/091-customer-held-deployment-authorization.md); [customer-held spec](../spec/customer-held-deployment-authority.spec.md) | core nod (+ separate service repo for signing app UX) |
 | `M1.3` | `Blocked on decision` | ADR-092 review → accepted/revised; implementation specification completed (token issuance, enrollment protocol handler, coordinator registration, identity/trust, device UX/security); gates `M2.2` | `DEC-2` | Accepted/revised ADR; complete normative spec with schemas/state/errors/config/module/CLI/catalog/MCP and negative/VM test plan | [ADR-092](../adr/092-remote-device-enrollment.md); [remote enrollment spec](../spec/remote-enrollment.spec.md) | core nod |
 
@@ -368,6 +368,16 @@ honour the requested format end to end (`raw-efi`, `qcow2`, ISO), returning a
 typed error for a format the builder cannot produce rather than silently
 building `isoImage`. Keep the existing day-0 contract and update tests/docs
 honestly. This is a prerequisite for `M2.1`.
+
+`M1.1` resolution (2026-12-31, unreleased local commit on `develop`): the
+shared pure `iso_build_attr` helper maps strict lowercase `iso`, `raw-efi` and
+`qcow2` to `config.system.build.isoImage`, `.raw` and `.qcow`; the CLI validates
+before host discovery/Nix evaluation and `LocalIsoBuilder` validates before
+spawning `nix`, returning a typed `NodError::Config` listing supported formats.
+Unit and CLI tests plus recorded gate results are in the
+[verification matrix](../verification-matrix.md); day-0/device-images specs,
+CLI help, product plan and CHANGELOG `Unreleased` updated. No VM/boot check was
+run (no NixOS image fixture in this change); no version bump (unreleased).
 
 ## 4. M2 — Device path (first end-to-end demo; depends on M1)
 

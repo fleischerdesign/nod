@@ -311,6 +311,68 @@ fn audit_json_reads_the_versioned_store() {
 }
 
 #[test]
+fn iso_rejects_unsupported_format_without_invoking_nix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let nix = bin.join("nix");
+    std::fs::write(
+        &nix,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NOD_TEST_NIX_LOG\"\nexit 0\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&nix).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&nix, permissions).unwrap();
+
+    let log = dir.path().join("nix.log");
+    let state_dir = dir.path().join("state");
+    let flake = dir.path().join("flake");
+    std::fs::create_dir_all(&flake).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = nod()
+        .args([
+            "--json",
+            "iso",
+            "--format",
+            "vmdk",
+            "--flake",
+            flake.to_str().unwrap(),
+        ])
+        .env("PATH", path)
+        .env("NOD_STATE_DIR", &state_dir)
+        .env("NOD_DAEMON_SOCKET", dir.path().join("missing.sock"))
+        .env("NOD_TEST_NIX_LOG", &log)
+        .env_remove("NOD_POLICY")
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value = stdout_json(&output);
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["operation"], "iso");
+    assert_eq!(value["error"]["kind"], "config");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains("unsupported iso format `vmdk`"));
+    assert!(message.contains("supported: iso, raw-efi, qcow2"));
+    assert!(
+        !log.exists(),
+        "nix must not be invoked for an unsupported format"
+    );
+}
+
+#[test]
 fn offline_sync_status_flag_parses() {
     let output = run(&["sync", "status", "--offline", "--help"]);
     assert!(output.status.success());

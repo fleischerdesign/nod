@@ -1,6 +1,7 @@
 # nod — Device Images and Profiles Specification (Proposed)
 
-> **Status:** Proposed — planning only; no implementation claimed.
+> **Status:** Proposed — planning only; no implementation claimed (delivery
+> phase 1, the `nod iso --format` fix, is implemented in M1.1, unreleased).
 > **Date:** 2026-12-30
 > **Related:** [product plan](../architecture/product-plan.md),
 > [roadmap](../architecture/roadmap.md),
@@ -16,14 +17,17 @@
 A user who knows containers but not Nix should be able to turn a container
 image and a few settings into a managed device. In 7.1.1:
 
-- `nod iso` builds a host's `isoImage`, but `LocalIsoBuilder` ignores
-  `--format`: `raw-efi` and `qcow2` also build `isoImage`, contrary to AC2 of
-  the [day-0 spec](day0-provisioning-and-scaffolding.spec.md);
+- `nod iso` builds a host's `isoImage`, but `LocalIsoBuilder` ignored
+  `--format`: `raw-efi` and `qcow2` also built `isoImage`, contrary to AC2 of
+  the [day-0 spec](day0-provisioning-and-scaffolding.spec.md); this defect is
+  fixed in M1.1 (unreleased), where `iso`, `raw-efi` and `qcow2` select
+  `config.system.build.isoImage`, `.raw` and `.qcow` and unsupported formats
+  fail with a typed configuration error before Nix runs;
 - there is no generic device image that installs itself to disk;
 - there is no module that maps a container image to a complete system.
 
-The ignored format is a defect against an existing spec. It can be fixed
-independently of this proposal.
+The format defect was independent of this proposal and is fixed; the
+remaining phases below are still proposed.
 
 ## Relationship to existing capabilities and specifications
 
@@ -78,7 +82,8 @@ detail but is not the primary message.
 
 ## Delivery phases and proof strategy
 
-1. **Format fix:** honour `--format` or return a typed error; unit tests.
+1. **Format fix (done in M1.1, unreleased):** honour `--format` or return a
+   typed error; unit tests.
 2. **Profile:** container module and health mapping; VM test with a working and
    a broken image, including automatic rollback.
 3. **Self-installing image:** VM test from blank disk to enrolled node.

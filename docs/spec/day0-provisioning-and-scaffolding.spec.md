@@ -30,6 +30,12 @@ node is not a nod transport.
 - `nod iso [TARGET] [--format iso|raw-efi|qcow2] [--flake PATH]` evaluates
   the target host's installer image configuration locally through the ISO
   builder port and builds the bootable image.
+- `--format` is matched strictly (lowercase) and maps to the host's NixOS
+  build attribute: `iso` builds `config.system.build.isoImage`, `raw-efi`
+  builds `config.system.build.raw` and `qcow2` builds
+  `config.system.build.qcow` (the `nixos-generators` conventions). An
+  unsupported format fails with a typed configuration error listing the
+  supported formats before `nix` is invoked, not as a generic build failure.
 - When `--json` is provided, it outputs the result envelope with the built
   image/store path information; it is a CLI-only leaf (not a catalog
   operation, not MCP-exposed) and policy-classified as `cli_iso`.

@@ -10,7 +10,7 @@ use crate::application::use_cases::generate_iso::GenerateIsoUseCase;
 use crate::commands::output::OutputOptions;
 use crate::domain::errors::NodError;
 use crate::domain::host::HostEntity;
-use crate::domain::provision::IsoOptions;
+use crate::domain::provision::{iso_build_attr, IsoOptions};
 
 pub async fn execute(
     ctx: AppContext,
@@ -20,6 +20,9 @@ pub async fn execute(
     verbose: bool,
     output: &OutputOptions,
 ) -> Result<(), ApiError> {
+    // Refuse unsupported formats before host discovery invokes Nix evaluation.
+    iso_build_attr(&options.target_format)?;
+
     let evaluator = ctx.evaluator();
     let hosts = evaluator.discover_hosts(flake_path, verbose).await?;
 
@@ -132,7 +135,8 @@ mod tests {
             .returning(|_, _| Ok(vec![HostEntity::new("installer", "127.0.0.1", true)]));
 
         let mut prov = MockFakeIsoBuilderPort::new();
-        prov.expect_build_iso().returning(|host, _, _| {
+        prov.expect_build_iso().returning(|host, _, options| {
+            assert_eq!(options.target_format, "iso");
             Ok(IsoReport {
                 host_name: host.name.clone(),
                 out_path: PathBuf::from("/nix/store/iso-output.iso"),
@@ -158,5 +162,74 @@ mod tests {
         )
         .await;
         assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn iso_command_passes_requested_format_to_builder() {
+        let mut eval = MockFakeEvaluator::new();
+        eval.expect_discover_hosts()
+            .returning(|_, _| Ok(vec![HostEntity::new("installer", "127.0.0.1", true)]));
+
+        let mut prov = MockFakeIsoBuilderPort::new();
+        prov.expect_build_iso().returning(|host, _, options| {
+            assert_eq!(options.target_format, "qcow2");
+            Ok(IsoReport {
+                host_name: host.name.clone(),
+                out_path: PathBuf::from("/nix/store/disk.qcow2"),
+                ok: true,
+                error: None,
+            })
+        });
+
+        let ctx = AppContext::new(
+            Arc::new(eval),
+            Arc::new(MockFakeDeployer::new()),
+            Arc::new(MockFakeDeployer::new()),
+        )
+        .with_iso_builder(Arc::new(prov));
+
+        let res = execute(
+            ctx,
+            Path::new("."),
+            Some("installer"),
+            IsoOptions {
+                target_format: "qcow2".to_string(),
+            },
+            false,
+            &OutputOptions::human(),
+        )
+        .await;
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn iso_command_rejects_unsupported_format_before_nix_evaluation() {
+        // No evaluator expectations: a panic here would prove Nix discovery
+        // ran for an unsupported format.
+        let ctx = AppContext::new(
+            Arc::new(MockFakeEvaluator::new()),
+            Arc::new(MockFakeDeployer::new()),
+            Arc::new(MockFakeDeployer::new()),
+        )
+        .with_iso_builder(Arc::new(MockFakeIsoBuilderPort::new()));
+
+        let err = execute(
+            ctx,
+            Path::new("."),
+            Some("installer"),
+            IsoOptions {
+                target_format: "vmdk".to_string(),
+            },
+            false,
+            &OutputOptions::human(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.body.kind,
+            crate::application::contract::ErrorKind::Config
+        );
+        assert!(err.body.message.contains("unsupported iso format `vmdk`"));
+        assert!(err.body.message.contains("supported: iso, raw-efi, qcow2"));
     }
 }

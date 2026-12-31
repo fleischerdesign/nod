@@ -39,10 +39,39 @@ pub struct InitOptions {
     pub flake_name: String,
 }
 
+/// Supported image formats for `nod iso --format`.
+///
+/// Formats use strict lowercase spelling and map to the NixOS image build
+/// attributes implemented by `nixos-generators`:
+///
+/// | Format | NixOS build attribute |
+/// |---|---|
+/// | `iso` | `config.system.build.isoImage` |
+/// | `raw-efi` | `config.system.build.raw` |
+/// | `qcow2` | `config.system.build.qcow` |
+pub const SUPPORTED_ISO_FORMATS: &[&str] = &["iso", "raw-efi", "qcow2"];
+
+/// Maps a requested `nod iso --format` value to the NixOS build attribute
+/// that produces that image.
+///
+/// Formats are matched strictly (lowercase, no trimming); unsupported values
+/// return a typed configuration error listing the supported formats.
+pub fn iso_build_attr(target_format: &str) -> Result<&'static str, NodError> {
+    match target_format {
+        "iso" => Ok("config.system.build.isoImage"),
+        "raw-efi" => Ok("config.system.build.raw"),
+        "qcow2" => Ok("config.system.build.qcow"),
+        other => Err(NodError::config(format!(
+            "unsupported iso format `{other}` (supported: {})",
+            SUPPORTED_ISO_FORMATS.join(", ")
+        ))),
+    }
+}
+
 /// Options controlling installation media generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsoOptions {
-    /// Output format (e.g. `iso`, `raw-efi`, `qcow2`).
+    /// Output format (`iso`, `raw-efi` or `qcow2`; see [`SUPPORTED_ISO_FORMATS`]).
     pub target_format: String,
 }
 
@@ -70,6 +99,37 @@ pub struct IsoReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iso_build_attr_maps_supported_formats() {
+        assert_eq!(
+            iso_build_attr("iso").unwrap(),
+            "config.system.build.isoImage"
+        );
+        assert_eq!(
+            iso_build_attr("raw-efi").unwrap(),
+            "config.system.build.raw"
+        );
+        assert_eq!(iso_build_attr("qcow2").unwrap(), "config.system.build.qcow");
+    }
+
+    #[test]
+    fn iso_build_attr_rejects_unsupported_format_with_supported_list() {
+        let err = iso_build_attr("vmdk").unwrap_err();
+        assert!(matches!(err, NodError::Config { .. }));
+        let message = err.to_string();
+        assert!(message.contains("unsupported iso format `vmdk`"));
+        assert!(message.contains("supported: iso, raw-efi, qcow2"));
+    }
+
+    #[test]
+    fn iso_build_attr_is_strict_about_case_and_whitespace() {
+        for value in ["ISO", "Raw-EFI", "QCOW2", " iso", "qcow2 "] {
+            let err = iso_build_attr(value).unwrap_err();
+            assert!(matches!(err, NodError::Config { .. }), "value: {value:?}");
+            assert!(err.to_string().contains("supported: iso, raw-efi, qcow2"));
+        }
+    }
 
     #[test]
     fn iso_report_serializes_and_deserializes() {

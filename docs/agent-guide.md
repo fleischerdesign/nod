@@ -81,6 +81,11 @@ Open taxonomies are data or validated ids, not closed lists:
   `approval`, `store`, `cache`, `cli`, `command`, `policy`, `identity`, `authority`,
   `audit`); plugins may record any validated id.
 
+`nod iso --format` is a closed format list: strict lowercase `iso`, `raw-efi`
+and `qcow2` map to `config.system.build.isoImage`, `config.system.build.raw`
+and `config.system.build.qcow` respectively; unsupported values fail with a
+typed configuration error listing the supported formats before Nix runs.
+
 Configuration is strict; unknown fields, aliases and legacy names are
 rejected:
 

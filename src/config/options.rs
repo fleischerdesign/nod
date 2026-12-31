@@ -846,7 +846,7 @@ pub enum Commands {
         #[arg(long, default_value = ".")]
         flake: String,
 
-        /// Output format (e.g. iso, raw-efi, qcow2)
+        /// Output format: 'iso', 'raw-efi', or 'qcow2'
         #[arg(long, default_value = "iso")]
         format: String,
     },

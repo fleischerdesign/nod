@@ -9,6 +9,19 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 > 29 read-only tools and 17 streaming operations). Counts cited in older
 > release sections below are historical for those releases.
 
+## Unreleased
+
+- **`nod iso --format` image building**: `LocalIsoBuilder` now honours the
+  requested format instead of always building `isoImage`: strict lowercase
+  `iso` builds `config.system.build.isoImage`, `raw-efi` builds
+  `config.system.build.raw` and `qcow2` builds `config.system.build.qcow`
+  (the `nixos-generators` attribute mapping). Unsupported `--format` values
+  are rejected before Nix evaluation or build with a typed configuration
+  error listing the supported formats (`iso`, `raw-efi`, `qcow2`), rather
+  than reported as a generic build failure. CLI help and the day-0 spec
+  document the mapping; unit and CLI tests cover each format mapping and the
+  typed refusal. No configuration schema or machine-contract change.
+
 ## 7.2.1 — 2026-12-30
 
 Patch release correcting the Iroh connection cache and adding real-Iroh

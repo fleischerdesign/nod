@@ -162,7 +162,7 @@ augmentation direction the flow does not need.
 
 | Step | Available today | Missing |
 |---|---|---|
-| Image | `nod iso` builds a host's `isoImage` | `LocalIsoBuilder` ignores `--format`: `raw-efi` and `qcow2` also build `isoImage`. No generic device image that installs itself to disk |
+| Image | `nod iso` builds the host's requested format (`isoImage`, `raw` or `qcow`); the 7.1.1 `--format` defect is fixed in M1.1 (unreleased) | No generic device image that installs itself to disk |
 | Enrollment | Signed one-time tokens, local token-file enrollment in the daemon, enrollment wire messages | No operator command to issue tokens, and no runtime handler for the enrollment messages: a device cannot yet register itself with a coordinator |
 | Connectivity | Outbound Iroh with relays and TLS fallback | Operated relay; soak tests behind real NAT/CGNAT |
 | Container | Any NixOS configuration can be deployed | Device-profile module mapping an image reference and settings to a system; image digest pinning |
@@ -235,8 +235,8 @@ it is needed and limits the damage of a mistake.
 
 ## Sequence
 
-1. **M1 — Foundations:** fix `nod iso --format`; review ADR-091 and
-   ADR-092; complete their specs.
+1. **M1 — Foundations:** `nod iso --format` fixed (M1.1, unreleased); review
+   ADR-091 and ADR-092; complete their specs.
 2. **M2 — Device path:** self-installing image, enrollment end to end,
    device-profile module, container health and rollback in a VM test.
 3. **M3 — Demo:** minimal web UI in the service repository, physical hardware,
