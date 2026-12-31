@@ -1,20 +1,22 @@
-# nod — Nix Configuration Layer Specification (CFG-0, Proposed)
+# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete)
 
-> **Status:** Proposed — planning only; no implementation claimed.
+> **Status:** Accepted — ADR-095 revision 2 accepted with conditions
+> (2026-12-31); CFG-1 spike complete with outcome **GO with conditions**
+> (§11.3/§11.4). **No implementation has started yet:** CFG-2 (read-only
+> `check`/`explain`) requires the implementation contract and its slice tests
+> next; no production code exists for this layer.
 > **Date:** 2026-12-31
-> **Revision:** CFG-0 deep-design revision 2. This document and
-> [ADR-095](../adr/095-intent-compiled-configuration-overlays.md) replace the
-> earlier intent-compiled overlay draft (generated Nix modules committed next
-> to intents, side wrapper flake, `unset` of base values). The check/explain
-> direction, the evidence from nine repositories and the worked cases remain
-> input. The in-place writing model of
+> **Revision:** CFG-0 deep-design revision 2 + CFG-1 spike results. This
+> document and [ADR-095](../adr/095-intent-compiled-configuration-overlays.md)
+> replace the earlier intent-compiled overlay draft (generated Nix modules
+> committed next to intents, side wrapper flake, `unset` of base values). The
+> check/explain direction, the evidence from nine repositories and the worked
+> cases remain input. The in-place writing model of
 > [ADR-094](../adr/094-intent-based-configuration-layer.md) stays superseded.
-> **No spike has run yet.** Everything that depends on live evaluation beyond
-> the facts recorded in [Verified environment facts](#verified-environment-facts)
-> is explicitly marked unverified. The CFG-1 spike must pass its kill gates
-> before any implementation starts.
+> Live-verified facts and spike findings are recorded in §4, §11.3 and §11.4;
+> items outside those results remain explicitly unverified until implemented.
 > **Related:** [ADR-095](../adr/095-intent-compiled-configuration-overlays.md)
-> (Proposed, revision 2), [ADR-094](../adr/094-intent-based-configuration-layer.md)
+> (Accepted, revision 2), [ADR-094](../adr/094-intent-based-configuration-layer.md)
 > (writing model superseded), [ADR-016](../adr/016-developer-and-inspection-tools.md),
 > [ADR-018](../adr/018-pluggable-secrets-management.md),
 > [ADR-042](../adr/042-configuration-surface.md),

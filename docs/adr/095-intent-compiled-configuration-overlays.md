@@ -1,8 +1,10 @@
 # ADR-095: Intent-Driven Configuration Layer with Evaluation Proof
 
-- **Status:** Proposed — planning only, not implemented; revision 2 after the
-  CFG-0 deep design review (`DEC-5`). CFG-1 Phase 0 spike and maintainer
-  acceptance still decide accept/change/reject.
+- **Status:** Accepted — revision 2 with CFG-1 conditions (see
+  [specification §11.4](../spec/nix-configuration-layer.spec.md#114-cfg-1-outcome-summary-and-gochangereject-recommendation)).
+  Planning/spike complete; implementation has not started and proceeds slice by
+  slice under the conditions and acceptance gates. Accepted 2026-12-31 by
+  maintainer direction after CFG-1 outcome "GO with conditions".
 - **Date:** 2026-12-31 (revision 2; original 2026-12-30)
 - **Deciders:** maintainers
 - **Supersedes (writing model):** [ADR-094](094-intent-based-configuration-layer.md)
