@@ -1084,6 +1084,27 @@ fn metrics_prometheus(metrics: &RuntimeMetrics) -> String {
         out.push_str(&format!("{name} {value}\n"));
     }
     out.push_str(
+        "# HELP nod_pull_health_verdicts_total Post-activation health verdicts by verdict.\n",
+    );
+    out.push_str("# TYPE nod_pull_health_verdicts_total counter\n");
+    for (verdict, value) in [
+        ("healthy", metrics.pull_health_verdicts.healthy),
+        ("degraded", metrics.pull_health_verdicts.degraded),
+        (
+            "degraded-pre-existing",
+            metrics.pull_health_verdicts.degraded_pre_existing,
+        ),
+        (
+            "pending-reboot",
+            metrics.pull_health_verdicts.pending_reboot,
+        ),
+        ("unverified", metrics.pull_health_verdicts.unverified),
+    ] {
+        out.push_str(&format!(
+            "nod_pull_health_verdicts_total{{verdict=\"{verdict}\"}} {value}\n"
+        ));
+    }
+    out.push_str(
         "# HELP nod_last_cycle_duration_ms Duration of the last completed cycle in milliseconds.\n",
     );
     out.push_str("# TYPE nod_last_cycle_duration_ms gauge\n");
@@ -1185,6 +1206,7 @@ mod metrics_tests {
             "nod_build_verification_failures_total 18",
             "nod_build_bytes_in_total 19",
             "nod_build_bytes_out_total 20",
+            "nod_pull_health_verdicts_total{verdict=\"healthy\"} 0",
             "# TYPE nod_build_active_leases gauge\nnod_build_active_leases 21",
             "# TYPE nod_build_active_steps gauge\nnod_build_active_steps 22",
             "# TYPE nod_build_queue_depth gauge\nnod_build_queue_depth 23",

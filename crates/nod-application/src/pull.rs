@@ -18,7 +18,7 @@ use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::capability::{builtin, NodeCapabilityId};
 use nod_domain::errors::NodError;
 use nod_domain::event::Event;
-use nod_domain::health::HealthVerdict;
+use nod_domain::health::{HealthFinding, HealthVerdict};
 use nod_domain::node_config::GitOpsPullAction;
 use nod_domain::permit::{
     GitOpsPermit, PullPermitExecutionRecord, PullPermitExecutionStatus, PullPermitState,
@@ -223,6 +223,7 @@ impl PullPermitWorker {
         let now_ts = now();
         let mut failure: Option<PullFailure> = None;
         let mut health: Option<HealthVerdict> = None;
+        let mut findings: Vec<HealthFinding> = Vec::new();
         let mut stage = "authorization".to_string();
 
         if !self.runtime.action_allowed(permit.action) {
@@ -252,16 +253,16 @@ impl PullPermitWorker {
                     .await
                 {
                     Ok(_) => match self.observe_health(permit).await {
-                        Ok(verdict) => {
+                        Ok((verdict, observed_findings)) => {
+                            findings = observed_findings;
+                            health = Some(verdict.clone());
                             if verdict.is_failure() {
                                 failure = Some(PullFailure {
                                     stage: "health",
                                     code: "gitops.pull_health_failed".into(),
                                     detail: format!("health after rollback: {:?}", verdict),
                                 });
-                                health = Some(verdict);
                             } else {
-                                health = Some(verdict);
                                 stage = "completed".into();
                             }
                         }
@@ -285,6 +286,20 @@ impl PullPermitWorker {
                 };
                 if already_active {
                     stage = "verification".into();
+                    match self.observe_health(permit).await {
+                        Ok((verdict, observed_findings)) => {
+                            findings = observed_findings;
+                            health = Some(verdict.clone());
+                            if verdict.is_failure() {
+                                failure = Some(PullFailure {
+                                    stage: "health",
+                                    code: "gitops.pull_health_failed".into(),
+                                    detail: format!("health after activation: {:?}", verdict),
+                                });
+                            }
+                        }
+                        Err(error) => failure = Some(PullFailure::from_error("health", error)),
+                    }
                 } else {
                     match self
                         .execute_handler(
@@ -300,23 +315,30 @@ impl PullPermitWorker {
                         )
                         .await
                     {
-                        Ok(_) => stage = "verification".into(),
-                        Err(error) => failure = Some(PullFailure::from_error("activation", error)),
-                    }
-                }
-                if failure.is_none() {
-                    match self.observe_health(permit).await {
-                        Ok(verdict) => {
-                            if verdict.is_failure() {
-                                failure = Some(PullFailure {
-                                    stage: "health",
-                                    code: "gitops.pull_health_failed".into(),
-                                    detail: format!("health after activation: {:?}", verdict),
-                                });
+                        Ok(result) => {
+                            findings = parse_findings(&result);
+                            match parse_health_verdict(&result, "exec.activate") {
+                                Ok(verdict) => {
+                                    health = Some(verdict.clone());
+                                    if verdict.is_failure() {
+                                        failure = Some(PullFailure {
+                                            stage: "health",
+                                            code: "gitops.pull_health_failed".into(),
+                                            detail: format!(
+                                                "health after activation: {:?}",
+                                                verdict
+                                            ),
+                                        });
+                                    } else {
+                                        stage = "verification".into();
+                                    }
+                                }
+                                Err(error) => {
+                                    failure = Some(PullFailure::from_error("health", error))
+                                }
                             }
-                            health = Some(verdict);
                         }
-                        Err(error) => failure = Some(PullFailure::from_error("health", error)),
+                        Err(error) => failure = Some(PullFailure::from_error("activation", error)),
                     }
                 }
             }
@@ -350,6 +372,7 @@ impl PullPermitWorker {
             stage: final_stage,
             detail,
             health,
+            findings,
             finished_at: now(),
             duration_ms: Some(elapsed_ms(started)),
         }
@@ -520,7 +543,10 @@ impl PullPermitWorker {
             .map(str::to_string)
     }
 
-    async fn observe_health(&self, permit: &GitOpsPermit) -> Result<HealthVerdict, NodError> {
+    async fn observe_health(
+        &self,
+        permit: &GitOpsPermit,
+    ) -> Result<(HealthVerdict, Vec<HealthFinding>), NodError> {
         let result = self
             .execute_handler(
                 builtin::EXEC_HEALTH,
@@ -529,18 +555,8 @@ impl PullPermitWorker {
                 "health",
             )
             .await?;
-        let health = result.get("health").cloned().ok_or_else(|| {
-            NodError::capability(
-                "capability.precondition",
-                "exec.health returned no health verdict",
-            )
-        })?;
-        serde_json::from_value::<HealthVerdict>(health).map_err(|error| {
-            NodError::capability(
-                "capability.precondition",
-                format!("exec.health returned an invalid verdict: {error}"),
-            )
-        })
+        let verdict = parse_health_verdict(&result, "exec.health")?;
+        Ok((verdict, parse_findings(&result)))
     }
 
     async fn execute_handler(
@@ -593,6 +609,10 @@ impl PullPermitWorker {
                     .detail
                     .clone()
                     .or_else(|| (record.stage != "completed").then(|| record.stage.clone())),
+                verdict: record
+                    .health
+                    .as_ref()
+                    .map(|verdict| verdict.label().to_string()),
             });
         }
     }
@@ -630,6 +650,32 @@ impl PullPermitWorker {
             tracing::warn!(%error, "failed to record pull permit audit entry");
         }
     }
+}
+
+fn parse_findings(result: &serde_json::Value) -> Vec<HealthFinding> {
+    result
+        .get("findings")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<Vec<HealthFinding>>(value).ok())
+        .unwrap_or_default()
+}
+
+fn parse_health_verdict(
+    result: &serde_json::Value,
+    source: &str,
+) -> Result<HealthVerdict, NodError> {
+    let health = result.get("health").cloned().ok_or_else(|| {
+        NodError::capability(
+            "capability.precondition",
+            format!("{source} returned no health verdict"),
+        )
+    })?;
+    serde_json::from_value::<HealthVerdict>(health).map_err(|error| {
+        NodError::capability(
+            "capability.precondition",
+            format!("{source} returned an invalid verdict: {error}"),
+        )
+    })
 }
 
 fn store_pull_arguments(
@@ -867,10 +913,10 @@ mod tests {
                     if let Some(error) = self.activate_error.lock().unwrap().clone() {
                         return Err(error);
                     }
-                    json!({ "health": self.health.lock().unwrap().clone() })
+                    json!({ "health": self.health.lock().unwrap().clone(), "findings": [] })
                 }
                 builtin::EXEC_HEALTH => {
-                    json!({ "health": self.health.lock().unwrap().clone() })
+                    json!({ "health": self.health.lock().unwrap().clone(), "findings": [] })
                 }
                 builtin::EXEC_ROLLBACK => {
                     if let Some(error) = self.rollback_error.lock().unwrap().clone() {
@@ -1058,7 +1104,10 @@ mod tests {
             caps.contains(&builtin::EXEC_ACTIVATE.to_string()),
             "{caps:?}"
         );
-        assert!(caps.contains(&builtin::EXEC_HEALTH.to_string()), "{caps:?}");
+        assert!(
+            !caps.contains(&builtin::EXEC_HEALTH.to_string()),
+            "activation verdict must be used instead of a second health call: {caps:?}"
+        );
         let pull = calls
             .iter()
             .find(|request| request.capability.as_str() == builtin::STORE_PULL)

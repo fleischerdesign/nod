@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::artifact::ArtifactHash;
 use crate::canonical::canonical_json_without_fields;
 use crate::errors::NodError;
-use crate::health::HealthVerdict;
+use crate::health::{HealthFinding, HealthVerdict};
 use crate::identity::{NodeId, NodeKeypair, Nonce, Signature};
 use crate::node_config::GitOpsPullAction;
 use crate::store_path::validate_nix_store_path;
@@ -369,6 +369,9 @@ pub struct PullPermitExecutionRecord {
     /// Health verdict observed during execution, when available.
     #[serde(default)]
     pub health: Option<HealthVerdict>,
+    /// Readable findings derived from the health verdict and origin map.
+    #[serde(default)]
+    pub findings: Vec<HealthFinding>,
     /// Finish time.
     pub finished_at: Timestamp,
     /// Wall-clock duration in milliseconds, when measured.
@@ -796,6 +799,48 @@ mod tests {
         rollback.expected_closure_digest.clear();
         rollback.store_sources.clear();
         rollback.validate_fields().unwrap();
+    }
+
+    #[test]
+    fn pull_state_v2_documents_without_new_optional_fields_stay_readable() {
+        assert_eq!(PULL_PERMIT_STATE_SCHEMA_VERSION, 2);
+        let state: PullPermitState = serde_json::from_str(
+            r#"{
+              "schema_version": 2,
+              "target_host": "target-a",
+              "authority_epoch": 1,
+              "last_sequence": 1,
+              "pending": [],
+              "executed_permit_ids": ["p-1"],
+              "results": [{
+                "permit_id": "p-1",
+                "sequence": 1,
+                "action": "switch",
+                "authority_epoch": 1,
+                "plan_hash": "sha256:plan",
+                "target_host": "target-a",
+                "expected_closure": "/nix/store/old",
+                "status": "failed",
+                "stage": "health",
+                "health": {"verdict": "degraded", "problems": ["podman-web.service"]},
+                "finished_at": "2026-12-31T00:00:00Z",
+                "duration_ms": 5
+              }],
+              "updated_at": "2026-12-31T00:00:00Z"
+            }"#,
+        )
+        .expect("v2 state without ADR-098 optional fields deserializes");
+        state.validate().unwrap();
+        let record = &state.results[0];
+        assert!(record.findings.is_empty());
+        assert_eq!(
+            record.health,
+            Some(HealthVerdict::Degraded {
+                problems: vec!["podman-web.service".into()]
+            })
+        );
+        let status = state.status(true);
+        assert!(status.latest_result.is_some());
     }
 
     #[test]

@@ -414,13 +414,16 @@ impl EventBus {
                 snapshot.metrics.permits_rejected =
                     snapshot.metrics.permits_rejected.saturating_add(1);
             }
-            Event::GitOpsPermitExecuted { ok, .. } => {
+            Event::GitOpsPermitExecuted { ok, verdict, .. } => {
                 if *ok {
                     snapshot.metrics.permits_executed =
                         snapshot.metrics.permits_executed.saturating_add(1);
                 } else {
                     snapshot.metrics.permits_failed =
                         snapshot.metrics.permits_failed.saturating_add(1);
+                }
+                if let Some(verdict) = verdict {
+                    snapshot.metrics.pull_health_verdicts.record(verdict);
                 }
             }
             Event::RolloutResumed { .. } => {
@@ -1016,6 +1019,7 @@ mod tests {
             plan_hash: "sha256:plan".into(),
             ok: true,
             detail: None,
+            verdict: Some("healthy".into()),
         });
         bus.emit(Event::GitOpsPermitExecuted {
             permit_id: "p-3".into(),
@@ -1026,6 +1030,7 @@ mod tests {
             plan_hash: "sha256:plan".into(),
             ok: false,
             detail: Some("failed".into()),
+            verdict: Some("degraded".into()),
         });
         bus.emit(Event::RolloutResumed {
             revision: "abc".into(),
@@ -1049,6 +1054,8 @@ mod tests {
         assert_eq!(metrics.permits_rejected, 1);
         assert_eq!(metrics.permits_executed, 1);
         assert_eq!(metrics.permits_failed, 1);
+        assert_eq!(metrics.pull_health_verdicts.healthy, 1);
+        assert_eq!(metrics.pull_health_verdicts.degraded, 1);
         assert_eq!(metrics.rollout_resumes, 1);
         assert_eq!(metrics.rollout_resets, 1);
         assert_eq!(metrics.events_emitted, 7);

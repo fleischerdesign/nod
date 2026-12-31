@@ -122,6 +122,9 @@ fn render_pull(status: &PullPermitStatus) {
             if let Some(detail) = &result.detail {
                 println!("      {}", detail.dimmed());
             }
+            for finding in &result.findings {
+                println!("      finding   {}", finding.summary);
+            }
         }
         None => println!("  last      {}", "none".dimmed()),
     }

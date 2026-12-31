@@ -276,7 +276,9 @@ async fn verify_local_health(
     probe_path: Option<&std::ffi::OsStr>,
 ) -> Result<HealthVerdict, NodError> {
     use crate::health::probe;
-    use nod_domain::health::verdict_against;
+    use nod_domain::health::{
+        baseline_with_post_switch_counters, settle_early_failure, settle_verdict,
+    };
 
     // Hold the deployment lock for the whole observation so a deployment
     // cannot start between probes and turn a partial sample into a verdict.
@@ -294,6 +296,59 @@ async fn verify_local_health(
             )));
         }
     };
+
+    // Sample taken right after the switch: restart counters for the units the
+    // switch touched are compared against this sample, not the pre-activation
+    // baseline (ADR-098).
+    let post_switch = probe_local_snapshot(host, touched, probe_path).await?;
+    let comparison_baseline = baseline_with_post_switch_counters(baseline, &post_switch, touched);
+    let required = probe::required_units(host);
+    let allowed = probe::max_restarts(host);
+    let window = probe::settle_secs(host);
+
+    if window == 0 {
+        let final_sample = probe_local_snapshot(host, touched, probe_path).await?;
+        return Ok(settle_verdict(
+            &comparison_baseline,
+            &[final_sample],
+            allowed,
+            &required,
+        ));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(window);
+    let mut samples = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(std::cmp::min(probe::SETTLE_SAMPLE_INTERVAL, remaining)).await;
+        let sample = probe_local_snapshot(host, touched, probe_path).await?;
+        let early = settle_early_failure(&comparison_baseline, &sample, allowed, &required);
+        samples.push(sample);
+        if early {
+            break;
+        }
+    }
+    if samples.is_empty() {
+        samples.push(probe_local_snapshot(host, touched, probe_path).await?);
+    }
+    Ok(settle_verdict(
+        &comparison_baseline,
+        &samples,
+        allowed,
+        &required,
+    ))
+}
+
+/// Runs the local probe commands and builds one snapshot for `touched` units.
+async fn probe_local_snapshot(
+    host: &HostEntity,
+    touched: &[String],
+    probe_path: Option<&std::ffi::OsStr>,
+) -> Result<HealthSnapshot, NodError> {
+    use crate::health::probe;
 
     let failed = run_local_probe(
         host,
@@ -313,13 +368,7 @@ async fn verify_local_health(
         Some(command) => run_local_probe(host, "sh", &["-c", &command], probe_path).await?,
         None => String::new(),
     };
-    let current = probe::snapshot(host, &failed, &restarting, &extra);
-
-    Ok(verdict_against(
-        baseline,
-        &current,
-        probe::max_restarts(host),
-    ))
+    Ok(probe::snapshot(host, &failed, &restarting, &extra))
 }
 
 /// Observes the local host's health inputs, tolerating probe failures.
@@ -335,31 +384,7 @@ async fn snapshot_local(
     if !probe::enabled(host) {
         return Some(HealthSnapshot::clean());
     }
-
-    let failed = run_local_probe(
-        host,
-        "systemctl",
-        &["--failed", "--no-legend", "--plain"],
-        probe_path,
-    )
-    .await
-    .ok()?;
-    let restarting = run_local_probe(
-        host,
-        "sh",
-        &["-c", probe::RESTARTING_UNITS_COMMAND],
-        probe_path,
-    )
-    .await
-    .ok()?;
-    let extra = match probe::extra_probe_command(host, &[]) {
-        Some(command) => run_local_probe(host, "sh", &["-c", &command], probe_path)
-            .await
-            .ok()?,
-        None => String::new(),
-    };
-
-    Some(probe::snapshot(host, &failed, &restarting, &extra))
+    probe_local_snapshot(host, &[], probe_path).await.ok()
 }
 
 /// Runs one local probe command under the host's timeout, returning its stdout.

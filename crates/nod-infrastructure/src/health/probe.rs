@@ -8,7 +8,11 @@
 use std::time::Duration;
 
 use nod_domain::errors::NodError;
+use nod_domain::health::{findings_for_verdict, HealthFinding, HealthVerdict};
 use nod_domain::host::HostEntity;
+
+/// Interval between samples while a settle window is active (ADR-098).
+pub const SETTLE_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Command that lists failed units without a legend or colour.
 pub const FAILED_UNITS_COMMAND: &str = "systemctl --failed --no-legend --plain";
@@ -177,7 +181,10 @@ pub fn extra_probe_command(host: &HostEntity, touched: &[String]) -> Option<Stri
         let pairs = judged
             .iter()
             .map(|unit| {
-                let counter = u8::from(declared.contains(unit));
+                // Restart counters are tracked for declared units and for units
+                // the activation touched; touched units are compared against
+                // the post-switch sample (ADR-098).
+                let counter = u8::from(declared.contains(unit) || touched.contains(unit));
                 shell_quote(&format!("{unit} {counter}"))
             })
             .collect::<Vec<_>>()
@@ -208,7 +215,7 @@ pub fn extra_probe_command(host: &HostEntity, touched: &[String]) -> Option<Stri
             let expected = probe.expected_status.unwrap_or(200);
             let timeout = probe.timeout_secs.unwrap_or(5);
             probes.push_str(&format!(
-                "  code=$(curl -s -o /dev/null -w '%{{http_code}}' --max-time {timeout} {url} 2>/dev/null)\n  [ \"$code\" = \"{expected}\" ] || echo \"http {url}: expected {expected}, got ${{code:-none}}\"\n",
+                "  nod_probe_url={url}\n  code=$(curl -s -o /dev/null -w '%{{http_code}}' --max-time {timeout} \"$nod_probe_url\" 2>/dev/null)\n  [ \"$code\" = \"{expected}\" ] || printf 'http %s: expected {expected}, got %s\\n' \"$nod_probe_url\" \"${{code:-none}}\"\n",
                 url = shell_quote(url),
                 expected = expected,
                 timeout = timeout
@@ -300,6 +307,28 @@ pub fn max_restarts(host: &HostEntity) -> u32 {
         .systemd
         .max_restarts
         .unwrap_or(0)
+}
+
+/// Settle window for `host` in seconds (ADR-098); 0 is the immediate verdict.
+pub fn settle_secs(host: &HostEntity) -> u64 {
+    u64::from(host.nod_config.health_checks.settle_secs.unwrap_or(0))
+}
+
+/// Required systemd units honored by `host`'s configuration.
+pub fn required_units(host: &HostEntity) -> Vec<String> {
+    if !enabled(host) {
+        return Vec::new();
+    }
+    let systemd = &host.nod_config.health_checks.systemd;
+    if !systemd.check_running.unwrap_or(true) {
+        return Vec::new();
+    }
+    systemd.required_units.clone().unwrap_or_default()
+}
+
+/// Readable findings for a verdict using the host's origin map (ADR-098).
+pub fn findings(host: &HostEntity, verdict: &HealthVerdict) -> Vec<HealthFinding> {
+    findings_for_verdict(verdict, &host.nod_config.health_checks.origins)
 }
 
 /// Turns the two probes into a health verdict.
@@ -466,12 +495,12 @@ mod tests {
     }
 
     #[test]
-    fn touched_units_are_judged_without_a_restart_counter() {
+    fn touched_units_track_a_restart_counter_for_the_post_switch_baseline() {
         let host = host();
         let command = extra_probe_command(&host, &["app.socket".to_string()])
             .expect("a touched unit needs a probe");
 
-        assert!(command.contains("'app.socket 0'"));
+        assert!(command.contains("'app.socket 1'"));
         assert!(command.contains("LoadState"));
     }
 
@@ -571,7 +600,7 @@ esac
             lines.contains(&"unit app.socket: failed (failed)"),
             "got: {stdout}"
         );
-        assert!(!stdout.contains("restart app.socket"), "got: {stdout}");
+        assert!(lines.contains(&"restart app.socket 0"), "got: {stdout}");
         assert!(!stdout.contains("unit web.service"), "got: {stdout}");
     }
 
@@ -634,6 +663,10 @@ esac
         assert!(command.contains("curl"));
         assert!(command.contains("https://example.org/health"));
         assert!(command.contains("204"));
+        assert!(
+            command.contains("printf 'http %s: expected 204, got %s\\n'"),
+            "got: {command}"
+        );
     }
 
     #[test]

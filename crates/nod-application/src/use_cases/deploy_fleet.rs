@@ -3734,6 +3734,7 @@ mod tests {
                     stage: stage.into(),
                     detail,
                     health,
+                    findings: Vec::new(),
                     finished_at: nod_domain::time::now(),
                     duration_ms: Some(1),
                 }

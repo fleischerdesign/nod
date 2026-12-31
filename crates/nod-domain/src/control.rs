@@ -339,6 +339,42 @@ pub struct StoreDistributionMetrics {
     pub active_exports: u64,
 }
 
+/// Post-activation health verdicts counted without host/closure labels.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PullHealthVerdictMetrics {
+    /// Healthy verdicts.
+    #[serde(default)]
+    pub healthy: u64,
+    /// Degraded verdicts.
+    #[serde(default)]
+    pub degraded: u64,
+    /// Degraded but pre-existing verdicts.
+    #[serde(default)]
+    pub degraded_pre_existing: u64,
+    /// Pending-reboot verdicts.
+    #[serde(default)]
+    pub pending_reboot: u64,
+    /// Unverified verdicts.
+    #[serde(default)]
+    pub unverified: u64,
+}
+
+impl PullHealthVerdictMetrics {
+    /// Counts one kebab-case verdict label.
+    pub fn record(&mut self, verdict: &str) {
+        match verdict {
+            "healthy" => self.healthy = self.healthy.saturating_add(1),
+            "degraded" => self.degraded = self.degraded.saturating_add(1),
+            "degraded-pre-existing" => {
+                self.degraded_pre_existing = self.degraded_pre_existing.saturating_add(1)
+            }
+            "pending-reboot" => self.pending_reboot = self.pending_reboot.saturating_add(1),
+            "unverified" => self.unverified = self.unverified.saturating_add(1),
+            _ => {}
+        }
+    }
+}
+
 /// Runtime counters updated from daemon events and activities.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RuntimeMetrics {
@@ -396,6 +432,9 @@ pub struct RuntimeMetrics {
     /// Pull permits that failed execution on this daemon as a target.
     #[serde(default)]
     pub permits_failed: u64,
+    /// Post-activation health verdicts by label (ADR-098).
+    #[serde(default)]
+    pub pull_health_verdicts: PullHealthVerdictMetrics,
     /// Interrupted rollouts resumed from persisted state.
     #[serde(default)]
     pub rollout_resumes: u64,

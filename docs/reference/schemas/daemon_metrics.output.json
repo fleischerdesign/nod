@@ -226,6 +226,47 @@
         }
       ]
     },
+    "PullHealthVerdictMetrics": {
+      "description": "Post-activation health verdicts counted without host/closure labels.",
+      "properties": {
+        "degraded": {
+          "default": 0,
+          "description": "Degraded verdicts.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "degraded_pre_existing": {
+          "default": 0,
+          "description": "Degraded but pre-existing verdicts.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "healthy": {
+          "default": 0,
+          "description": "Healthy verdicts.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pending_reboot": {
+          "default": 0,
+          "description": "Pending-reboot verdicts.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unverified": {
+          "default": 0,
+          "description": "Unverified verdicts.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "RuntimeMetrics": {
       "description": "Runtime counters updated from daemon events and activities.",
       "properties": {
@@ -543,6 +584,17 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "pull_health_verdicts": {
+          "$ref": "#/$defs/PullHealthVerdictMetrics",
+          "default": {
+            "degraded": 0,
+            "degraded_pre_existing": 0,
+            "healthy": 0,
+            "pending_reboot": 0,
+            "unverified": 0
+          },
+          "description": "Post-activation health verdicts by label (ADR-098)."
         },
         "rollout_resets": {
           "default": 0,

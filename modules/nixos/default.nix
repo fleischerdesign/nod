@@ -508,6 +508,17 @@ let
 
   nodeConfigFile = (pkgs.formats.toml { }).generate "nod-node.toml" (stripNulls nodeConfigAttrs);
 
+  # Device-local health contract read by a target daemon (ADR-098). Written
+  # only for pull-enabled hosts; the origins map stays out of healthChecks and
+  # is carried at top level.
+  healthContractFile = pkgs.writeText "nod-health.json" (
+    builtins.toJSON {
+      schema = "nod-health/v1";
+      healthChecks = lib.filterAttrs (name: _: name != "origins") config.nod.healthChecks;
+      origins = config.nod.healthChecks.origins;
+    }
+  );
+
   # systemd's StateDirectory entries are relative to /var/lib.
   stateDirectory =
     if lib.hasPrefix "/var/lib/" cfg.stateDir then
@@ -764,6 +775,25 @@ in
               Global health-check timeout in seconds.
             '';
           };
+          settleSecs = lib.mkOption {
+            type = lib.types.ints.unsigned;
+            default = 0;
+            description = ''
+              Settle window in seconds after activation; 0 keeps the immediate
+              post-switch verdict. During the window the target samples every
+              2 seconds and fails early on a failed required unit or a restart
+              counter increase (ADR-098).
+            '';
+          };
+          origins = lib.mkOption {
+            type = lib.types.attrsOf lib.types.str;
+            default = { };
+            description = ''
+              Internal problem-label to setting-name map used to render
+              readable health findings (ADR-098). Filled by profile modules
+              and written into `/etc/nod/health.json`; not for `.nod.toml`.
+            '';
+          };
           systemd = lib.mkOption {
             type = lib.types.submodule {
               options = {
@@ -902,6 +932,8 @@ in
       default = {
         enable = true;
         timeoutSecs = 30;
+        settleSecs = 0;
+        origins = { };
         tcpPorts = [];
         httpProbes = [];
         customProbes = [];
@@ -3523,6 +3555,14 @@ in
     # NodeConfig; no secrets: enrollment tokens are file paths only).
     environment.etc."nod/node.toml" = lib.mkIf cfg.enable {
       source = nodeConfigFile;
+      mode = "0644";
+    };
+
+    # Device-local health contract for pull-enabled targets (ADR-098).
+    environment.etc."nod/health.json" = lib.mkIf (
+      cfg.enable && node.gitops != null && node.gitops.pull.enabled
+    ) {
+      source = healthContractFile;
       mode = "0644";
     };
 

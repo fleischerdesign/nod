@@ -666,6 +666,10 @@ pub enum Event {
         /// Safe failure detail, when failed.
         #[serde(default)]
         detail: Option<String>,
+        /// Health verdict label observed, when available (ADR-098 metric
+        /// source; no host or closure labels).
+        #[serde(default)]
+        verdict: Option<String>,
     },
     /// An interrupted GitOps rollout resumed from persisted state.
     RolloutResumed {

@@ -2939,6 +2939,14 @@
                 "target": {
                   "description": "Target host.",
                   "type": "string"
+                },
+                "verdict": {
+                  "default": null,
+                  "description": "Health verdict label observed, when available (ADR-098 metric\nsource; no host or closure labels).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [

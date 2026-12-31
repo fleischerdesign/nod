@@ -36,6 +36,7 @@ use nod_domain::closure::ClosureRequest;
 use nod_domain::errors::NodError;
 use nod_domain::event::EventCursor;
 use nod_domain::governance::PolicySet;
+use nod_domain::health::HealthContract;
 use nod_domain::host::HostEntity;
 use nod_domain::idempotency::{JournalOutcome, JournalState};
 use nod_domain::node_config::NodeConfig;
@@ -648,6 +649,19 @@ impl LocalCapabilityHandler {
     }
 
     fn local_host(&self, args: &Value, target: &str) -> Result<HostEntity, NodError> {
+        self.local_host_with_closure(args, target, None)
+    }
+
+    /// Resolves the local host for a capability call. When only a name (or no
+    /// host field) is given, the device-local health contract is loaded from
+    /// the activation closure (`closure`) or the running system (ADR-098).
+    /// A missing contract file keeps the existing default checks.
+    fn local_host_with_closure(
+        &self,
+        args: &Value,
+        target: &str,
+        closure: Option<&Path>,
+    ) -> Result<HostEntity, NodError> {
         if let Some(host_value) = args.get("host") {
             if let Ok(mut host) = serde_json::from_value::<HostEntity>(host_value.clone()) {
                 host.is_self = true;
@@ -658,12 +672,44 @@ impl LocalCapabilityHandler {
             if let Some(name) = host_value.as_str() {
                 let mut host = HostEntity::new(name, "local", true);
                 host.roles = vec!["server".to_string()];
+                self.apply_local_health_contract(&mut host, closure)?;
                 return Ok(host);
             }
         }
         let mut host = HostEntity::new(target, "local", true);
         host.roles = vec!["server".to_string()];
+        self.apply_local_health_contract(&mut host, closure)?;
         Ok(host)
+    }
+
+    fn apply_local_health_contract(
+        &self,
+        host: &mut HostEntity,
+        closure: Option<&Path>,
+    ) -> Result<(), NodError> {
+        let root = closure
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/run/current-system"));
+        let path = root.join("etc/nod/health.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(NodError::config(format!(
+                    "cannot read health contract {}: {error}",
+                    path.display()
+                )))
+            }
+        };
+        let contract: HealthContract = serde_json::from_slice(&bytes).map_err(|error| {
+            NodError::config(format!(
+                "invalid health contract {}: {error}",
+                path.display()
+            ))
+        })?;
+        contract.validate()?;
+        host.nod_config.health_checks = contract.into_health_config();
+        Ok(())
     }
 
     async fn exec_activate(
@@ -673,7 +719,6 @@ impl LocalCapabilityHandler {
         request: &CapabilityRequest,
     ) -> Result<Value, NodError> {
         self.authorize_request(request, builtin::EXEC_ACTIVATE)?;
-        let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -682,8 +727,9 @@ impl LocalCapabilityHandler {
             .get("verbose")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let deployer = self.ctx.local_deployer();
         if action == "reboot" {
+            let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
+            let deployer = self.ctx.local_deployer();
             deployer.reboot(&host).await?;
             return Ok(json!({ "rebooted": true, "action": action }));
         }
@@ -691,6 +737,12 @@ impl LocalCapabilityHandler {
             .get("closure")
             .and_then(Value::as_str)
             .ok_or_else(|| NodError::config("exec.activate requires `closure`"))?;
+        let host = self.local_host_with_closure(
+            args,
+            &self.node_config.state.root.display().to_string(),
+            Some(Path::new(closure)),
+        )?;
+        let deployer = self.ctx.local_deployer();
         if let Some(callback) = &progress {
             callback(
                 "activate",
@@ -701,6 +753,7 @@ impl LocalCapabilityHandler {
         let report = deployer
             .deploy_and_activate(&host, Path::new(closure), action, verbose)
             .await?;
+        let findings = crate::health::probe::findings(&host, &report.health);
         if let Some(callback) = &progress {
             callback("health", Some("recording health verdict"), None);
         }
@@ -709,6 +762,7 @@ impl LocalCapabilityHandler {
             "closure": closure,
             "action": action,
             "health": report.health,
+            "findings": findings,
         }))
     }
 
@@ -731,7 +785,8 @@ impl LocalCapabilityHandler {
         self.authorize_request(request, builtin::EXEC_HEALTH)?;
         let host = self.local_host(args, &self.node_config.state.root.display().to_string())?;
         let health = self.ctx.local_deployer().observe_health(&host).await?;
-        Ok(json!({ "host": host.name, "health": health }))
+        let findings = crate::health::probe::findings(&host, &health);
+        Ok(json!({ "host": host.name, "health": health, "findings": findings }))
     }
 
     async fn exec_status(

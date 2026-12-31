@@ -119,10 +119,18 @@ pub struct CustomProbeConfig {
 pub struct HealthCheckConfig {
     pub enable: Option<bool>,
     pub timeout_secs: Option<u32>,
+    /// Settle window in seconds; 0 keeps the immediate post-switch verdict
+    /// (ADR-098).
+    #[serde(default)]
+    pub settle_secs: Option<u32>,
     pub systemd: SystemdHealthConfig,
     pub tcp_ports: Option<Vec<u16>>,
     pub http_probes: Option<Vec<HttpProbeConfig>>,
     pub custom_probes: Option<Vec<CustomProbeConfig>>,
+    /// Internal problem-label → setting map used for readable health findings
+    /// (ADR-098). Filled by profile modules, not by `.nod.toml`.
+    #[serde(default)]
+    pub origins: BTreeMap<String, String>,
 }
 
 /// Switch lifecycle hooks (1:1 with `options.nod.hooks`).

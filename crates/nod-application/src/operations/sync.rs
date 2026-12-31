@@ -1120,6 +1120,7 @@ mod operation_tests {
             stage: "completed".into(),
             detail: None,
             health: Some(HealthVerdict::Healthy),
+            findings: Vec::new(),
             finished_at: stamp,
             duration_ms: Some(5),
         });

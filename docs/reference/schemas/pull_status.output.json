@@ -197,6 +197,24 @@
         }
       ]
     },
+    "HealthFinding": {
+      "description": "One readable health finding derived from a raw problem label and origins.",
+      "properties": {
+        "problem": {
+          "description": "Raw problem label from the probe/verdict (kept for detail).",
+          "type": "string"
+        },
+        "summary": {
+          "description": "Human-readable summary naming the setting when known.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "problem",
+        "summary"
+      ],
+      "type": "object"
+    },
     "HealthVerdict": {
       "description": "What a deployment concludes about one host.",
       "oneOf": [
@@ -323,6 +341,14 @@
           "default": "",
           "description": "Expected closure path (empty for rollback).",
           "type": "string"
+        },
+        "findings": {
+          "default": [],
+          "description": "Readable findings derived from the health verdict and origin map.",
+          "items": {
+            "$ref": "#/$defs/HealthFinding"
+          },
+          "type": "array"
         },
         "finished_at": {
           "description": "Finish time.",

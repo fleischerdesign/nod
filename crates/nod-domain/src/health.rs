@@ -8,8 +8,224 @@
 //! `probe` turns command output into a snapshot, the deployers run the
 //! commands, and this module decides what the difference means.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use crate::config::HealthCheckConfig;
+
+/// Schema identifier of `/etc/nod/health.json` (`nod-health/v1`, ADR-098).
+pub const HEALTH_CONTRACT_SCHEMA: &str = "nod-health/v1";
+
+/// Device-local health contract written into a NixOS closure at
+/// `/etc/nod/health.json` (ADR-098).
+///
+/// This is a strict mirror of the generated file: unknown fields and an
+/// unsupported schema are rejected instead of silently falling back to
+/// defaults. A missing file keeps the existing default checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HealthContract {
+    /// Schema identifier, must be [`HEALTH_CONTRACT_SCHEMA`].
+    pub schema: String,
+    /// Same camelCase health values as `options.nod.healthChecks`.
+    pub health_checks: HealthCheckConfig,
+    /// Problem label (exact or prefix) → setting name for readable findings.
+    #[serde(default)]
+    pub origins: BTreeMap<String, String>,
+}
+
+impl HealthContract {
+    /// Validates the schema identifier and origin entries.
+    pub fn validate(&self) -> Result<(), crate::errors::NodError> {
+        if self.schema != HEALTH_CONTRACT_SCHEMA {
+            return Err(crate::errors::NodError::config(format!(
+                "unsupported health contract schema `{}` (expected `{HEALTH_CONTRACT_SCHEMA}`)",
+                self.schema
+            )));
+        }
+        for (problem, setting) in &self.origins {
+            if problem.trim().is_empty() || setting.trim() != setting || setting.is_empty() {
+                return Err(crate::errors::NodError::config(
+                    "health contract origins must map non-empty problem labels to non-empty setting names",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the contract as a host health configuration with origins merged
+    /// into the `origins` field.
+    pub fn into_health_config(self) -> HealthCheckConfig {
+        let mut checks = self.health_checks;
+        checks.origins = self.origins;
+        checks
+    }
+}
+
+/// One readable health finding derived from a raw problem label and origins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthFinding {
+    /// Raw problem label from the probe/verdict (kept for detail).
+    pub problem: String,
+    /// Setting path that caused the problem, when the origin map names one.
+    #[serde(default)]
+    pub setting: Option<String>,
+    /// Human-readable summary naming the setting when known.
+    pub summary: String,
+}
+
+/// Finds the setting for `problem` using exact, unit-normalized and
+/// longest-prefix matching against `origins`.
+pub fn origin_for_problem<'a>(
+    problem: &str,
+    origins: &'a BTreeMap<String, String>,
+) -> Option<&'a str> {
+    if let Some(setting) = origins.get(problem) {
+        return Some(setting.as_str());
+    }
+    if let Some(rest) = problem.strip_prefix("unit ") {
+        if let Some((unit, _)) = rest.split_once(':') {
+            if let Some(setting) = origins.get(unit.trim()) {
+                return Some(setting.as_str());
+            }
+        }
+    }
+    let mut best: Option<(&str, &str)> = None;
+    for (label, setting) in origins {
+        if let Some(rest) = problem.strip_prefix(label.as_str()) {
+            let boundary = rest.is_empty()
+                || rest.starts_with(':')
+                || rest.starts_with(' ')
+                || rest.starts_with('.');
+            if boundary && best.is_none_or(|(current, _)| label.len() > current.len()) {
+                best = Some((label.as_str(), setting.as_str()));
+            }
+        }
+    }
+    best.map(|(_, setting)| setting)
+}
+
+/// Builds a readable finding for one raw problem label.
+pub fn finding_for_problem(problem: &str, origins: &BTreeMap<String, String>) -> HealthFinding {
+    let setting = origin_for_problem(problem, origins).map(str::to_string);
+    let summary = match &setting {
+        Some(setting) => {
+            let trimmed = problem.trim();
+            let unit_like = trimmed.ends_with(".service") || trimmed.starts_with("unit ");
+            if trimmed.starts_with("http ") {
+                format!("`{problem}` from setting `{setting}` failed the readiness check")
+            } else if trimmed.starts_with("tcp port ") {
+                format!("`{problem}` from setting `{setting}` is not listening")
+            } else if unit_like && trimmed.contains("failed") {
+                format!("`{problem}` from setting `{setting}` failed")
+            } else if unit_like {
+                format!("`{problem}` from setting `{setting}` keeps restarting")
+            } else {
+                format!("`{problem}` from setting `{setting}` is unhealthy")
+            }
+        }
+        None => problem.to_string(),
+    };
+    HealthFinding {
+        problem: problem.to_string(),
+        setting,
+        summary,
+    }
+}
+
+/// Builds findings for every problem named by `verdict`, bounded to the
+/// verdict's own problem list (Healthy/PendingReboot/Unverified have none).
+pub fn findings_for_verdict(
+    verdict: &HealthVerdict,
+    origins: &BTreeMap<String, String>,
+) -> Vec<HealthFinding> {
+    verdict
+        .problems()
+        .iter()
+        .map(|problem| finding_for_problem(problem, origins))
+        .collect()
+}
+
+/// Builds a comparison baseline for a settled assertion: the pre-activation
+/// problems stay, while restart counters for units the switch touched come
+/// from the sample taken right after the switch (ADR-098).
+pub fn baseline_with_post_switch_counters(
+    pre_baseline: Option<&HealthSnapshot>,
+    post_switch: &HealthSnapshot,
+    touched: &[String],
+) -> HealthSnapshot {
+    let mut baseline = pre_baseline.cloned().unwrap_or_default();
+    for unit in touched {
+        if let Some(count) = post_switch.counters.get(unit).copied() {
+            baseline.counters.insert(unit.clone(), count);
+        }
+    }
+    baseline
+}
+
+/// Whether a required unit is reported failed in `snapshot`.
+pub fn required_unit_failed(snapshot: &HealthSnapshot, required_units: &[String]) -> bool {
+    snapshot.problems.iter().any(|problem| {
+        required_units.iter().any(|unit| {
+            problem == unit
+                || (problem.starts_with(&format!("unit {unit}:"))
+                    && problem.to_ascii_lowercase().contains("fail"))
+        })
+    })
+}
+
+/// Whether any observed restart counter rose beyond the allowance relative to
+/// `baseline`.
+pub fn restart_counter_rose(
+    baseline: &HealthSnapshot,
+    current: &HealthSnapshot,
+    allowed_increase: u32,
+) -> bool {
+    current.counters.iter().any(|(item, count)| {
+        let before = baseline.counters.get(item).copied().unwrap_or(0);
+        *count > before.saturating_add(allowed_increase)
+    })
+}
+
+/// Early-failure predicate for a settle sample (ADR-098): a required unit
+/// failed or a tracked restart counter rose beyond the allowance.
+pub fn settle_early_failure(
+    baseline: &HealthSnapshot,
+    current: &HealthSnapshot,
+    allowed_increase: u32,
+    required_units: &[String],
+) -> bool {
+    required_unit_failed(current, required_units)
+        || restart_counter_rose(baseline, current, allowed_increase)
+}
+
+/// Pure settle-window verdict: samples are judged in order; the first sample
+/// that trips the early-failure predicate decides the verdict, otherwise the
+/// final sample is judged against the baseline. An empty sample list judges
+/// the baseline itself.
+pub fn settle_verdict(
+    baseline: &HealthSnapshot,
+    samples: &[HealthSnapshot],
+    allowed_increase: u32,
+    required_units: &[String],
+) -> HealthVerdict {
+    if samples.is_empty() {
+        return verdict_against(Some(baseline), baseline, allowed_increase);
+    }
+    for sample in samples {
+        if settle_early_failure(baseline, sample, allowed_increase, required_units) {
+            return verdict_against(Some(baseline), sample, allowed_increase);
+        }
+    }
+    verdict_against(
+        Some(baseline),
+        samples.last().expect("samples is non-empty"),
+        allowed_increase,
+    )
+}
 
 /// What the health probes observed at one moment.
 ///
@@ -79,6 +295,17 @@ pub enum HealthVerdict {
 }
 
 impl HealthVerdict {
+    /// Stable kebab-case verdict label used in events and metrics.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded { .. } => "degraded",
+            Self::DegradedPreExisting { .. } => "degraded-pre-existing",
+            Self::Unverified { .. } => "unverified",
+            Self::PendingReboot => "pending-reboot",
+        }
+    }
+
     /// Whether the deployment caused the degradation.
     ///
     /// `DegradedPreExisting` deliberately does not count: rolling back a
@@ -347,5 +574,167 @@ mod tests {
         current.counters.insert("web.service".to_string(), 1);
 
         assert!(verdict_against(None, &current, 0).is_failure());
+    }
+
+    #[test]
+    fn health_contract_parses_strictly_and_merges_origins() {
+        let contract: HealthContract = serde_json::from_str(
+            r#"{
+              "schema": "nod-health/v1",
+              "healthChecks": {
+                "enable": true,
+                "timeoutSecs": 30,
+                "settleSecs": 12,
+                "systemd": {"requiredUnits": ["podman-web.service"]},
+                "tcpPorts": [8080],
+                "httpProbes": [{"url": "http://127.0.0.1:8080/", "expectedStatus": 200}],
+                "customProbes": [],
+                "origins": {}
+              },
+              "origins": {"podman-web.service": "nod.deviceProfile.containers.web"}
+            }"#,
+        )
+        .unwrap();
+        contract.validate().unwrap();
+        let checks = contract.into_health_config();
+        assert_eq!(checks.settle_secs, Some(12));
+        assert_eq!(
+            checks.origins.get("podman-web.service").map(String::as_str),
+            Some("nod.deviceProfile.containers.web")
+        );
+        assert_eq!(
+            checks.systemd.required_units.as_deref(),
+            Some(&["podman-web.service".to_string()][..])
+        );
+
+        let wrong = serde_json::from_str::<HealthContract>(
+            r#"{"schema":"nod-health/v2","healthChecks":{"systemd":{}},"origins":{}}"#,
+        )
+        .unwrap();
+        assert!(wrong.validate().is_err());
+        assert!(serde_json::from_str::<HealthContract>(
+            r#"{"schema":"nod-health/v1","healthChecks":{"systemd":{}},"origins":{},"extra":1}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn findings_name_the_setting_and_keep_the_raw_problem() {
+        let mut origins = BTreeMap::new();
+        origins.insert(
+            "podman-web.service".to_string(),
+            "nod.deviceProfile.containers.web".to_string(),
+        );
+        origins.insert(
+            "http http://127.0.0.1:8080/".to_string(),
+            "nod.deviceProfile.containers.web.health.http".to_string(),
+        );
+        origins.insert(
+            "tcp port 8080".to_string(),
+            "nod.deviceProfile.containers.web.health.tcpPort".to_string(),
+        );
+
+        let unit = finding_for_problem("podman-web.service", &origins);
+        assert_eq!(
+            unit.setting.as_deref(),
+            Some("nod.deviceProfile.containers.web")
+        );
+        assert!(
+            unit.summary.contains("keeps restarting"),
+            "{}",
+            unit.summary
+        );
+        assert!(unit.summary.contains("nod.deviceProfile.containers.web"));
+
+        let http = finding_for_problem(
+            "http http://127.0.0.1:8080/: expected 200, got 500",
+            &origins,
+        );
+        assert_eq!(
+            http.setting.as_deref(),
+            Some("nod.deviceProfile.containers.web.health.http")
+        );
+        assert!(http.summary.contains("readiness"), "{}", http.summary);
+
+        let port = finding_for_problem("tcp port 8080: not listening", &origins);
+        assert_eq!(
+            port.setting.as_deref(),
+            Some("nod.deviceProfile.containers.web.health.tcpPort")
+        );
+        let unit_problem =
+            finding_for_problem("unit podman-web.service: failed (failed)", &origins);
+        assert_eq!(
+            unit_problem.setting.as_deref(),
+            Some("nod.deviceProfile.containers.web")
+        );
+        let unknown = finding_for_problem("something else", &origins);
+        assert_eq!(unknown.setting, None);
+        assert_eq!(unknown.summary, "something else");
+    }
+
+    #[test]
+    fn post_switch_counters_replace_pre_activation_touched_counters() {
+        let mut pre = snapshot(&[], &[]);
+        pre.counters.insert("podman-web.service".into(), 8);
+        pre.counters.insert("other.service".into(), 3);
+        let mut post = snapshot(&[], &[]);
+        post.counters.insert("podman-web.service".into(), 0);
+        post.counters.insert("other.service".into(), 9);
+
+        let merged =
+            baseline_with_post_switch_counters(Some(&pre), &post, &["podman-web.service".into()]);
+        assert_eq!(merged.counters.get("podman-web.service"), Some(&0));
+        assert_eq!(merged.counters.get("other.service"), Some(&3));
+
+        let mut current = snapshot(&[], &[]);
+        current.counters.insert("podman-web.service".into(), 0);
+        current.counters.insert("other.service".into(), 3);
+        assert_eq!(
+            verdict_against(Some(&merged), &current, 0),
+            HealthVerdict::Healthy
+        );
+    }
+
+    #[test]
+    fn settle_verdict_fails_early_on_failed_required_unit_or_counter_rise() {
+        let mut baseline = snapshot(&[], &[]);
+        baseline.counters.insert("web.service".into(), 0);
+        let required = vec!["web.service".to_string()];
+
+        let transient = snapshot(&["readiness"], &[]);
+        let mut ready = snapshot(&[], &[]);
+        ready.counters.insert("web.service".into(), 0);
+        // A readiness failure that resolves by the final sample is healthy.
+        assert_eq!(
+            settle_verdict(&baseline, &[transient, ready.clone()], 0, &required),
+            HealthVerdict::Healthy
+        );
+
+        let mut failed = snapshot(&[], &[]);
+        failed
+            .problems
+            .push("unit web.service: failed (failed)".into());
+        // Early failure returns before a later healthy sample.
+        assert!(settle_verdict(&baseline, &[failed, ready], 0, &required).is_failure());
+
+        let mut looping = snapshot(&[], &[]);
+        looping.counters.insert("web.service".into(), 1);
+        let verdict = settle_verdict(&baseline, &[looping, snapshot(&[], &[])], 0, &required);
+        assert!(verdict.is_failure());
+    }
+
+    #[test]
+    fn settle_verdict_judges_the_final_readiness_sample() {
+        let baseline = snapshot(&[], &[]);
+        let required = vec!["web.service".to_string()];
+        let mut ready = snapshot(&[], &[]);
+        ready.problems.clear();
+        let not_ready = snapshot(&["http http://127.0.0.1:8080/: expected 200, got 503"], &[]);
+        let verdict = settle_verdict(&baseline, &[ready, not_ready.clone()], 0, &required);
+        assert!(verdict.is_failure());
+        assert!(verdict
+            .problems()
+            .iter()
+            .any(|problem| problem.contains("got 503")));
     }
 }
