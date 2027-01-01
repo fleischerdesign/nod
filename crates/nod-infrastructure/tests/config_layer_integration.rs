@@ -14,6 +14,7 @@ use nod_domain::ports::config_layer::{EvaluationPort, SurfaceAdapterPort};
 use nod_infrastructure::config_layer::{
     GitSourceFetch, InMemoryEvalCache, NixCliEvaluation, NixOsSurfaceAdapter,
 };
+use serde_json::Value;
 
 fn write_script(dir: &Path, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -52,6 +53,7 @@ fn request(source: &SourceState, query: SurfaceQuery, raw: bool) -> EvalRequest 
         query,
         env: EvalEnvironment::default(),
         raw,
+        base_view: false,
     }
 }
 
@@ -188,7 +190,7 @@ async fn fake_nix_discovery_marker_inventory_and_value() {
     assert_eq!(systems.len(), 1);
     assert_eq!(systems[0].name, "alpha");
     assert_eq!(adapter.surface_id(), "nixos");
-    assert!(!adapter.capabilities().base_view);
+    assert!(adapter.capabilities().base_view);
     assert!(adapter.capabilities().structural_marker);
     assert!(adapter
         .unsupported_surfaces()
@@ -636,3 +638,323 @@ async fn real_nix_config_check_and_explain_paired_fixture() {
 }
 
 use nod_domain::config_layer::DerivedState;
+
+#[allow(clippy::too_many_arguments)]
+async fn cfg3_admit(
+    adapter: &NixOsSurfaceAdapter,
+    source: &SourceState,
+    system: &nod_domain::config_layer::SystemRef,
+    env: &EvalEnvironment,
+    path: Vec<&str>,
+    op: nod_domain::config_intent::IntentOp,
+    value: Value,
+) -> Result<Observation, NodError> {
+    let query = SurfaceQuery::Admissibility {
+        path: OptionPath::new(path.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap(),
+        op,
+        value,
+    };
+    adapter
+        .query_base_view(source, system, &query, env, false)
+        .await
+}
+
+const CFG3_FLAKE: &str = r#"{
+  inputs.nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  outputs = { self, nixpkgs-unstable }:
+    let
+      lib = nixpkgs-unstable.lib;
+      loader = import ./nod/loader.nix;
+      baseModule = { lib, ... }: {
+        options.optBool = lib.mkOption { type = lib.types.bool; default = false; };
+        options.optScalar = lib.mkOption { type = lib.types.str; default = "default"; };
+        options.optList = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
+        options.optAttrs = lib.mkOption { type = lib.types.attrsOf lib.types.str; default = { }; };
+        options.optApply = lib.mkOption { type = lib.types.int; default = 0; apply = x: x * 2; };
+        options.optRecord = lib.mkOption {
+          type = lib.types.submodule {
+            options.name = lib.mkOption { type = lib.types.str; default = "none"; };
+          };
+          default = { };
+        };
+        options.system.build.toplevel = lib.mkOption {
+          type = lib.types.unspecified;
+          default = builtins.derivation {
+            name = "cfg3-fake-device";
+            system = "x86_64-linux";
+            builder = "/bin/sh";
+            args = [ "-c" "touch $out" ];
+          };
+        };
+        config.optScalar = "hand";
+        config.optList = [ "base" ];
+        config.optAttrs = { base = "0"; };
+      };
+    in {
+      nixosConfigurations.device = lib.evalModules {
+        modules = [
+          baseModule
+          (loader { system = "device"; })
+        ];
+      };
+    };
+}
+"#;
+
+const CFG3_SET_BOOL: &str = r#"{"actor":"user:test","id":"set-bool","op":"set","path":["optBool"],"reason":"test intent set-bool","schema_version":1,"scope":{"systems":["device"]},"surface":"nixos","value":{"data":true,"kind":"literal"}}"#;
+const CFG3_OVERRIDE_SCALAR: &str = r#"{"actor":"user:test","id":"override-scalar","op":"override","path":["optScalar"],"reason":"test intent override-scalar","schema_version":1,"scope":{"systems":["device"]},"surface":"nixos","value":{"data":"intent","kind":"literal"}}"#;
+const CFG3_ADD_LIST: &str = r#"{"actor":"user:test","id":"add-list","op":"add","order":1500,"path":["optList"],"reason":"test intent add-list","schema_version":1,"scope":{"systems":["device"]},"surface":"nixos","value":{"data":["alpha"],"kind":"literal"}}"#;
+const CFG3_SET_APPLY: &str = r#"{"actor":"user:test","id":"set-apply","op":"set","path":["optApply"],"reason":"test intent set-apply","schema_version":1,"scope":{"systems":["device"]},"surface":"nixos","value":{"data":5,"kind":"literal"}}"#;
+
+#[tokio::test]
+#[ignore = "requires a working Nix installation"]
+async fn real_nix_cfg3_loader_admissibility_closure_and_base_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q"]);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::copy(root.join("flake.lock"), repo.join("flake.lock")).unwrap();
+    std::fs::write(repo.join("flake.nix"), CFG3_FLAKE).unwrap();
+    std::fs::create_dir_all(repo.join("nod/intents")).unwrap();
+    std::fs::copy(
+        root.join("nix/intent-loader/v1.nix"),
+        repo.join("nod/loader.nix"),
+    )
+    .unwrap();
+    std::fs::write(repo.join("nod/intents/set-bool.json"), CFG3_SET_BOOL).unwrap();
+    std::fs::write(
+        repo.join("nod/intents/override-scalar.json"),
+        CFG3_OVERRIDE_SCALAR,
+    )
+    .unwrap();
+    std::fs::write(repo.join("nod/intents/add-list.json"), CFG3_ADD_LIST).unwrap();
+    std::fs::write(repo.join("nod/intents/set-apply.json"), CFG3_SET_APPLY).unwrap();
+    std::fs::write(repo.join("nod/intents/.gitkeep"), "").unwrap();
+    git(repo, &["add", "flake.nix", "flake.lock", "nod"]);
+    git(repo, &["commit", "-qm", "cfg3 fixture"]);
+
+    let source = SourceState {
+        snapshot: SourceSnapshot {
+            revision: "HEAD".into(),
+            source_path: repo.to_path_buf(),
+            digest: None,
+            pinned: false,
+        },
+        dirty: false,
+        untracked_count: 0,
+        untracked_included: false,
+        tree: None,
+    };
+    let evaluation = Arc::new(
+        NixCliEvaluation::new(
+            EvalLimits::default(),
+            Some(RedactionRules::default()),
+            "nod/intents",
+        )
+        .with_binary("nix"),
+    );
+    let adapter = NixOsSurfaceAdapter::new(evaluation.clone());
+    let env = adapter.eval_environment(&source).await.unwrap();
+    let systems = adapter.discover_systems(&source, &env).await.unwrap();
+    assert_eq!(systems.len(), 1);
+    let system = &systems[0];
+    assert_eq!(system.name, "device");
+
+    let Observation::Marker(marker) = adapter
+        .query(&source, system, &SurfaceQuery::Marker, &env, false)
+        .await
+        .unwrap()
+    else {
+        panic!("expected marker");
+    };
+    assert!(marker.present);
+    assert_eq!(
+        marker.ids,
+        vec!["add-list", "override-scalar", "set-apply", "set-bool"]
+    );
+
+    let Observation::LoaderInfo(loader) = adapter
+        .query(&source, system, &SurfaceQuery::LoaderInfo, &env, false)
+        .await
+        .unwrap()
+    else {
+        panic!("expected loader info");
+    };
+    assert!(loader.present);
+    assert_eq!(loader.version.as_deref(), Some("1"));
+    assert_eq!(loader.system.as_deref(), Some("device"));
+    assert_eq!(loader.enabled, Some(true));
+    assert!(loader.digest_matches);
+    assert_eq!(
+        loader.digest.as_deref(),
+        Some(nod_infrastructure::config_layer::loader::CANONICAL_LOADER_V1_DIGEST)
+    );
+    assert_eq!(adapter.loader_file_detection(&source), {
+        nod_domain::config_layer::LoaderFileDetection::Canonical {
+            digest: nod_infrastructure::config_layer::loader::CANONICAL_LOADER_V1_DIGEST
+                .to_string(),
+        }
+    });
+
+    // Base view: loader disabled, marker empty, system/version preserved.
+    let Observation::LoaderInfo(base_loader) = adapter
+        .query_base_view(&source, system, &SurfaceQuery::LoaderInfo, &env, false)
+        .await
+        .unwrap()
+    else {
+        panic!("expected base loader info");
+    };
+    assert!(base_loader.present);
+    assert_eq!(base_loader.enabled, Some(false));
+    assert!(base_loader.applied.is_empty());
+    assert_eq!(base_loader.system.as_deref(), Some("device"));
+    let Observation::Marker(base_marker) = adapter
+        .query_base_view(&source, system, &SurfaceQuery::Marker, &env, false)
+        .await
+        .unwrap()
+    else {
+        panic!("expected base marker");
+    };
+    assert!(base_marker.present);
+    assert!(base_marker.ids.is_empty());
+
+    // Option values (set/override/add/apply) through the loader.
+    let path_bool = OptionPath::new(vec!["optBool".into()]).unwrap();
+    let Observation::Option { observation, .. } = adapter
+        .query(
+            &source,
+            system,
+            &SurfaceQuery::Option {
+                path: path_bool.clone(),
+                include_descriptor: true,
+                include_definitions: true,
+            },
+            &env,
+            false,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected option");
+    };
+    assert_eq!(observation.value, ValueRepr::json(serde_json::json!(true)));
+    assert_eq!(observation.effective_priority, Some(100));
+
+    let path_apply = OptionPath::new(vec!["optApply".into()]).unwrap();
+    let Observation::Option { observation, .. } = adapter
+        .query(
+            &source,
+            system,
+            &SurfaceQuery::Option {
+                path: path_apply,
+                include_descriptor: true,
+                include_definitions: true,
+            },
+            &env,
+            false,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected option");
+    };
+    assert_eq!(observation.value, ValueRepr::json(serde_json::json!(10)));
+    assert_eq!(
+        observation.definitions[0].value,
+        Some(ValueRepr::json(serde_json::json!(5)))
+    );
+
+    // Admissibility on the base view.
+    macro_rules! admit {
+        ($path:expr, $op:expr, $value:expr $(,)?) => {
+            cfg3_admit(&adapter, &source, system, &env, $path, $op, $value).await
+        };
+    }
+    let Observation::Admissibility(obs) = admit!(
+        vec!["optBool"],
+        nod_domain::config_intent::IntentOp::Set,
+        serde_json::json!(true),
+    )
+    .unwrap() else {
+        panic!("expected admissibility");
+    };
+    assert!(obs.declared && obs.type_accepts);
+    assert_eq!(obs.collection, nod_domain::config_intent::Collection::None);
+
+    let Observation::Admissibility(obs) = admit!(
+        vec!["optList"],
+        nod_domain::config_intent::IntentOp::Set,
+        serde_json::json!([]),
+    )
+    .unwrap() else {
+        panic!("expected admissibility");
+    };
+    assert_eq!(obs.collection, nod_domain::config_intent::Collection::List);
+    assert!(obs.type_accepts);
+
+    let Observation::Admissibility(obs) = admit!(
+        vec!["optAttrs", "one"],
+        nod_domain::config_intent::IntentOp::Set,
+        serde_json::json!("1"),
+    )
+    .unwrap() else {
+        panic!("expected admissibility");
+    };
+    assert!(obs.declared && obs.type_accepts);
+    assert_eq!(obs.collection, nod_domain::config_intent::Collection::None);
+
+    let Observation::Admissibility(obs) = admit!(
+        vec!["optRecord", "name"],
+        nod_domain::config_intent::IntentOp::Set,
+        serde_json::json!("x"),
+    )
+    .unwrap() else {
+        panic!("expected admissibility");
+    };
+    assert!(obs.declared && obs.type_accepts);
+
+    let Observation::Admissibility(obs) = admit!(
+        vec!["optBool"],
+        nod_domain::config_intent::IntentOp::Set,
+        serde_json::json!("not-bool"),
+    )
+    .unwrap() else {
+        panic!("expected admissibility");
+    };
+    assert!(!obs.type_accepts);
+
+    let Observation::Admissibility(obs) = admit!(
+        vec!["missing", "path"],
+        nod_domain::config_intent::IntentOp::Set,
+        serde_json::json!(true),
+    )
+    .unwrap() else {
+        panic!("expected admissibility");
+    };
+    assert!(!obs.declared);
+
+    // Closure query (toplevel drvPath, assertions, warnings).
+    let Observation::Closure(closure) = adapter
+        .query(
+            &source,
+            system,
+            &SurfaceQuery::SystemClosure {
+                include_assertions: true,
+            },
+            &env,
+            false,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected closure");
+    };
+    assert!(closure.present);
+    assert!(closure
+        .drv_path
+        .as_deref()
+        .is_some_and(|path| path.ends_with(".drv")));
+    assert!(closure.failed_assertions.is_empty());
+    assert!(closure.warnings.is_empty());
+    assert!(!closure.evaluation_failed);
+}

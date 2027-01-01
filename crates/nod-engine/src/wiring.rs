@@ -51,7 +51,7 @@ use nod_infrastructure::config::policy::FilePolicyLoader;
 pub use nod_infrastructure::config::runtime::default_state_dir;
 use nod_infrastructure::config::toml_config::TomlConfigStore;
 use nod_infrastructure::config_layer::{
-    GitSourceFetch, InMemoryEvalCache, NixCliEvaluation, NixOsSurfaceAdapter,
+    GitIntentRepo, GitSourceFetch, InMemoryEvalCache, NixCliEvaluation, NixOsSurfaceAdapter,
 };
 use nod_infrastructure::control::{agent_token_from_env, local_daemon_socket, DaemonClient};
 use nod_infrastructure::crypto::generate_node_keypair;
@@ -548,9 +548,10 @@ fn production_with_config(
     ctx = ctx.with_features(features);
     if config_layer_settings.enabled {
         let limits = EvalLimits::default();
+        let redaction = RedactionRules::new(secret_globs);
         let evaluation = Arc::new(NixCliEvaluation::new(
             limits.clone(),
-            Some(RedactionRules::new(secret_globs)),
+            Some(redaction.clone()),
             config_layer_settings.intents_dir.clone(),
         ));
         let cache = Arc::new(InMemoryEvalCache::new());
@@ -559,12 +560,19 @@ fn production_with_config(
         let source_fetch = Arc::new(GitSourceFetch::new(
             config_layer_settings.intents_dir.clone(),
         ));
-        let service = Arc::new(ConfigLayerService::new(
-            source_fetch,
-            vec![surface],
+        let intent_repo = Arc::new(GitIntentRepo::new(
             config_layer_settings.intents_dir.clone(),
-            limits,
         ));
+        let service = Arc::new(
+            ConfigLayerService::new(
+                source_fetch,
+                vec![surface],
+                config_layer_settings.intents_dir.clone(),
+                limits,
+            )
+            .with_intent_repo(intent_repo)
+            .with_redaction_rules(redaction),
+        );
         ctx = ctx.with_config_layer(service);
     }
     Ok(ctx)

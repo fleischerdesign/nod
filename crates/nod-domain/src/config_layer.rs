@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::canonical::canonical_json;
+use crate::config_intent::{AdmissibilityObservation, IntentOp};
 use crate::errors::NodError;
 use crate::gitops::SourceSnapshot;
 
@@ -80,6 +81,28 @@ pub mod reason {
     pub const REDACTION_UNAVAILABLE: &str = "redaction_unavailable";
     /// A paired base is required for a state in candidate-only explain.
     pub const BASE_REQUIRED: &str = "base_required";
+    /// Vendored loader file differs from the embedded loader v1 digest.
+    pub const LOADER_MODIFIED: &str = "loader_modified";
+    /// Anchor system name differs from the discovered system name.
+    pub const ANCHOR_SYSTEM_MISMATCH: &str = "anchor_system_mismatch";
+    /// Loader is present but its version/options are unrecognized.
+    pub const LOADER_UNRECOGNIZED: &str = "loader_unrecognized";
+    /// An add intent dropped base list elements or attr keys.
+    pub const ADD_DROPPED_BASE_ELEMENTS: &str = "add_dropped_base_elements";
+    /// An out-of-scope system applied a non-empty marker.
+    pub const OUT_OF_SCOPE_INTENT_EFFECT: &str = "out_of_scope_intent_effect";
+    /// No discovered systems are out of scope for I2/I3.
+    pub const NO_OUT_OF_SCOPE_SYSTEMS: &str = "no_out_of_scope_systems";
+    /// A NixOS/system assertion failed at level 4.
+    pub const ASSERTION_FAILED: &str = "assertion_failed";
+    /// Toplevel/closure evaluation failed.
+    pub const CLOSURE_EVALUATION_FAILED: &str = "closure_evaluation_failed";
+    /// In-scope option diff/effects listing is deferred (CFG-3 A18).
+    pub const OPTION_DIFF_DEFERRED: &str = "option_diff_deferred";
+    /// I3 attribution: candidate differs from base but equals the control.
+    pub const SOURCE_COUPLING: &str = "source_coupling";
+    /// I3 attribution: out-of-scope change without source coupling.
+    pub const CROSS_SYSTEM_REFERENCE: &str = "cross_system_reference";
 }
 
 /// Validated non-empty option path (segments).
@@ -1020,6 +1043,22 @@ pub enum SurfaceQuery {
         /// Include definition metadata.
         include_definitions: bool,
     },
+    /// Loader/marker detection query for one system.
+    LoaderInfo,
+    /// Pre-write admissibility query for an intent on the base view.
+    Admissibility {
+        /// Target option path.
+        path: OptionPath,
+        /// Requested operation.
+        op: IntentOp,
+        /// Literal JSON data.
+        value: Value,
+    },
+    /// Toplevel closure query (drvPath, assertions, warnings).
+    SystemClosure {
+        /// Whether failed assertions and warnings are requested.
+        include_assertions: bool,
+    },
 }
 
 /// Structural marker observation.
@@ -1058,6 +1097,67 @@ impl RawDetail {
     }
 }
 
+/// Loader file detection on an evaluated source snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoaderFileDetection {
+    /// Detection is not available for this surface/adapter.
+    Unknown,
+    /// `nod/loader.nix` is missing.
+    Missing,
+    /// `nod/loader.nix` matches the embedded canonical loader v1 bytes.
+    Canonical {
+        /// SHA-256 hex digest of the loader file.
+        digest: String,
+    },
+    /// `nod/loader.nix` differs from the embedded canonical bytes.
+    Modified {
+        /// SHA-256 hex digest of the loader file.
+        digest: String,
+    },
+}
+
+/// Evaluated loader marker/version observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LoaderInfoObservation {
+    /// Whether the anchor marker option exists on the system.
+    pub present: bool,
+    /// Loader version marker (for example `1`).
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Static system name exposed by the loader.
+    #[serde(default)]
+    pub system: Option<String>,
+    /// Whether the loader applies intents.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Applied marker ids (sorted as evaluated).
+    #[serde(default)]
+    pub applied: Vec<String>,
+    /// SHA-256 digest of the repository loader file when present.
+    #[serde(default)]
+    pub digest: Option<String>,
+    /// Whether the repository loader file matches embedded loader v1.
+    pub digest_matches: bool,
+}
+
+/// Toplevel closure observation for I3 and level 4.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SystemClosureObservation {
+    /// Whether `config.system.build.toplevel` exists.
+    pub present: bool,
+    /// Toplevel derivation path when evaluation succeeded.
+    #[serde(default)]
+    pub drv_path: Option<String>,
+    /// Failed assertion messages when requested.
+    #[serde(default)]
+    pub failed_assertions: Vec<String>,
+    /// Warning strings when requested.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// Whether evaluating the toplevel failed.
+    pub evaluation_failed: bool,
+}
+
 /// Result of a typed surface query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1094,6 +1194,12 @@ pub enum Observation {
         #[serde(default)]
         raw: Option<RawDetail>,
     },
+    /// Loader marker/version observation.
+    LoaderInfo(LoaderInfoObservation),
+    /// Pre-write admissibility observation.
+    Admissibility(AdmissibilityObservation),
+    /// Toplevel closure observation.
+    Closure(SystemClosureObservation),
 }
 
 /// Typed evaluation request for [`crate::ports::config_layer::EvaluationPort`].
@@ -1111,6 +1217,8 @@ pub struct EvalRequest {
     pub env: EvalEnvironment,
     /// Whether raw detail is requested.
     pub raw: bool,
+    /// Whether the loader-disabled base view is requested.
+    pub base_view: bool,
 }
 
 /// Reference to one discovered system.
@@ -1800,6 +1908,7 @@ impl RedactionRules {
             || trimmed.contains("ASIA")
             || trimmed.contains("sk-")
             || lower.contains("bearer ")
+            || looks_like_jwt(trimmed)
         {
             return true;
         }
@@ -1849,6 +1958,21 @@ impl RedactionRules {
             }
         }
         false
+    }
+
+    /// Whether any string **value** nested in a JSON value looks secret
+    /// (object keys are not scanned; CFG-3 A20 value mode).
+    pub fn value_contains_secret_in_values(&self, value: &Value) -> bool {
+        match value {
+            Value::String(text) => self.string_looks_secret(text),
+            Value::Array(items) => items
+                .iter()
+                .any(|item| self.value_contains_secret_in_values(item)),
+            Value::Object(map) => map
+                .values()
+                .any(|item| self.value_contains_secret_in_values(item)),
+            _ => false,
+        }
     }
 
     /// Whether any string nested in a JSON value looks secret.
@@ -1924,6 +2048,21 @@ fn sensitive_key(key: &str) -> bool {
     ]
     .iter()
     .any(|keyword| lower.contains(keyword))
+}
+
+fn looks_like_jwt(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('.').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    parts[0].len() >= 8
+        && parts[0].starts_with("eyJ")
+        && parts[1].len() >= 8
+        && parts[2].len() >= 8
+        && parts.iter().all(|part| {
+            part.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        })
 }
 
 fn has_url_userinfo(value: &str) -> bool {
@@ -2327,6 +2466,30 @@ mod tests {
             "a": ["ok", "password=secret"]
         })));
         assert!(!rules.value_contains_secret(&serde_json::json!({"a": [1, 2, true]})));
+    }
+
+    #[test]
+    fn value_mode_secret_scan_ignores_key_names_and_accepts_runtime_paths() {
+        let rules = RedactionRules::new(vec!["secrets/*.age".into()]);
+        // Runtime path strings such as passwordFile values are allowed.
+        assert!(!rules.value_contains_secret_in_values(&serde_json::json!({
+            "passwordFile": "/run/secrets/registry-password",
+            "tokenFile": "/run/secrets/token",
+            "environment": { "APP_MODE": "production" }
+        })));
+        // Value patterns are still refused.
+        for secret in [
+            "password=hunter2",
+            "ghp_0123456789abcdef0123456789abcdef",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij",
+            "https://user:pass@example.com/x",
+            "-----BEGIN PRIVATE KEY-----",
+        ] {
+            assert!(
+                rules.value_contains_secret_in_values(&serde_json::json!({ "v": secret })),
+                "secret not detected: {secret}"
+            );
+        }
     }
 
     #[test]

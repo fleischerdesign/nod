@@ -14,11 +14,13 @@ use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
+use nod_domain::config_intent::{AdmissibilityObservation, Collection, IntentOp};
 use nod_domain::config_layer::{
     reason, Definition, DefinitionOwner, EvalEnvironment, EvalLimits, EvalRequest,
-    MarkerObservation, Observation, ObservationSummary, OptionDescriptor, OptionPath, OriginStatus,
-    RawDetail, RedactionRules, SurfaceCapabilities, SurfaceQuery, SystemRef, ValuePath, ValueRepr,
-    CONFIG_LAYER_QUERY_PROTOCOL_VERSION, CONFIG_LAYER_SCHEMA_VERSION,
+    LoaderInfoObservation, MarkerObservation, Observation, ObservationSummary, OptionDescriptor,
+    OptionPath, OriginStatus, RawDetail, RedactionRules, SurfaceCapabilities, SurfaceQuery,
+    SystemClosureObservation, SystemRef, ValuePath, ValueRepr, CONFIG_LAYER_QUERY_PROTOCOL_VERSION,
+    CONFIG_LAYER_SCHEMA_VERSION,
 };
 use nod_domain::errors::NodError;
 
@@ -348,6 +350,153 @@ pub fn parse_flake_show(value: Value) -> Result<(Vec<SystemRef>, Vec<String>), N
     Ok((systems, unsupported))
 }
 
+fn with_base_view(lambda: String, base_view: bool) -> String {
+    if base_view {
+        format!(
+            r#"cfg: let
+  hasLoaderOption =
+    cfg ? options && builtins.isAttrs cfg.options
+    && cfg.options ? nod && builtins.isAttrs cfg.options.nod
+    && cfg.options.nod ? intents && builtins.isAttrs cfg.options.nod.intents
+    && cfg.options.nod.intents ? enable;
+  base = if hasLoaderOption && cfg ? extendModules
+    then cfg.extendModules {{ modules = [ ({{ lib, ... }}: {{ nod.intents.enable = lib.mkForce false; }}) ]; }}
+    else cfg;
+in ({lambda}) base"#
+        )
+    } else {
+        lambda
+    }
+}
+
+fn loader_info_lambda() -> String {
+    format!(
+        r#"cfg: let
+{LOOKUP_HELPER}
+  appliedOpt = lookup (cfg.options or {{}}) [ "nod" "intents" "applied" ];
+  present = appliedOpt.found && isOption appliedOpt.value;
+  enabledR = lookup (cfg.config or {{}}) [ "nod" "intents" "enable" ];
+  appliedR = lookup (cfg.config or {{}}) [ "nod" "intents" "applied" ];
+  versionR = lookup (cfg.config or {{}}) [ "nod" "intents" "loaderVersion" ];
+  systemR = lookup (cfg.config or {{}}) [ "nod" "intents" "system" ];
+  enabled = if enabledR.found && builtins.isBool enabledR.value then enabledR.value else null;
+  appliedValid = appliedR.found && builtins.isList appliedR.value && builtins.all builtins.isString appliedR.value;
+  applied = if appliedValid then appliedR.value else [ ];
+  version = if versionR.found && builtins.isString versionR.value then versionR.value else null;
+  system = if systemR.found && builtins.isString systemR.value then systemR.value else null;
+in {{
+  present = present;
+  valid = present && enabled != null && version != null && system != null && appliedValid;
+  enabled = enabled;
+  applied = applied;
+  version = version;
+  system = system;
+}}"#
+    )
+}
+
+fn admissibility_lambda(path: &OptionPath, op: IntentOp, value: &Value) -> String {
+    let path_segments = nix_path_list(path.segments());
+    let op_literal = quote_nix_string(op.as_str());
+    let value_json = quote_nix_string(&value.to_string());
+    format!(
+        r#"cfg: let
+{LOOKUP_HELPER}
+  path = {path_segments};
+  op = {op_literal};
+  data = builtins.fromJSON {value_json};
+  optionsSet = cfg.options or {{}};
+  typeNameOf = t: if builtins.isAttrs t && t ? name && builtins.isString t.name then t.name else "unknown";
+  valuePathsAllowedOption = v: valuePathsAllowedFor (typeNameOf (v.type or null));
+  resolveOption = opts: p:
+    if !builtins.isAttrs opts || p == [ ] then {{ found = false; kind = "none"; type = null; option = null; }}
+    else
+      let head = builtins.head p; tail = builtins.tail p; in
+      if !(builtins.hasAttr head opts) then {{ found = false; kind = "none"; type = null; option = null; }}
+      else let v = builtins.getAttr head opts; in
+        if isOption v then
+          if tail == [ ] then {{ found = true; kind = "option"; type = v.type or null; option = v; }}
+          else if valuePathsAllowedOption v || (builtins.isAttrs (v.type or null) && (v.type or null) ? getSubOptions) then
+            let r = resolveType (v.type or null) tail; in
+              if r.found && r.type != null then r
+              else {{ found = true; kind = "value"; type = null; option = v; }}
+          else {{ found = false; kind = "none"; type = null; option = null; }}
+        else if builtins.isAttrs v then resolveOption v tail
+        else {{ found = false; kind = "none"; type = null; option = null; }};
+  resolveType = t: p:
+    if p == [ ] then {{ found = true; kind = "type"; type = t; option = null; }}
+    else if t != null && builtins.isAttrs t && t ? nestedTypes && builtins.isAttrs t.nestedTypes && t.nestedTypes ? elemType then
+      resolveType t.nestedTypes.elemType (builtins.tail p)
+    else if t != null && builtins.isAttrs t && t ? getSubOptions then
+      resolveOption (t.getSubOptions [ ]) p
+    else {{ found = false; kind = "none"; type = null; option = null; }};
+  resolved = resolveOption optionsSet path;
+  collectionOf = t:
+    if t == null then "record"
+    else let n = typeNameOf t; in
+      if builtins.match ".*listOf.*" n != null then "list"
+      else if builtins.match ".*(attrsOf|freeform).*" n != null then "attrs"
+      else if builtins.match ".*submodule.*" n != null then "record"
+      else "none";
+  collection =
+    if !resolved.found then "none"
+    else if resolved.kind == "value" then "none"
+    else collectionOf resolved.type;
+  typeCheck =
+    if !resolved.found then false
+    else if resolved.type == null then true
+    else if builtins.isAttrs resolved.type && resolved.type ? check then
+      let r = builtins.tryEval (resolved.type.check data); in r.success && r.value == true
+    else true;
+  highest =
+    if resolved.option != null && resolved.option ? highestPrio && builtins.isInt resolved.option.highestPrio
+    then resolved.option.highestPrio
+    else null;
+  defs =
+    if resolved.option != null && resolved.option ? definitionsWithLocations
+    then resolved.option.definitionsWithLocations
+    else [ ];
+  rawFiles = builtins.concatMap (d: if builtins.isAttrs d && d ? file && builtins.isString d.file then [ d.file ] else [ ]) defs;
+  files = builtins.attrNames (builtins.listToAttrs (map (file: {{ name = file; value = true; }}) rawFiles));
+in {{
+  declared = resolved.found;
+  collection = collection;
+  typeAccepts = if !resolved.found then false else typeCheck;
+  highestPrio = highest;
+  files = files;
+}}"#
+    )
+}
+
+fn closure_lambda(include_assertions: bool) -> String {
+    let include = if include_assertions { "true" } else { "false" };
+    format!(
+        r#"cfg: let
+  cfgConfig = cfg.config or {{}};
+  sys = cfgConfig.system or {{}};
+  build = sys.build or {{}};
+  present = builtins.isAttrs build && build ? toplevel;
+  drvEval = if present then builtins.tryEval (build.toplevel.drvPath) else {{ success = false; value = null; }};
+  assertionsList = if cfgConfig ? assertions && builtins.isList cfgConfig.assertions then cfgConfig.assertions else [ ];
+  assertionEval = builtins.tryEval (builtins.deepSeq assertionsList (builtins.concatMap (a:
+    if builtins.isAttrs a && a ? assertion && a.assertion == false
+    then [ (if a ? message && builtins.isString a.message then a.message else "assertion failed") ]
+    else [ ]) assertionsList));
+  failed = if assertionEval.success then assertionEval.value else [ ];
+  warningsList = if cfgConfig ? warnings && builtins.isList cfgConfig.warnings then cfgConfig.warnings else [ ];
+  warningsEval = builtins.tryEval (builtins.deepSeq warningsList (map (w: if builtins.isString w then w else builtins.toJSON w) warningsList));
+  warnings = if warningsEval.success then warningsEval.value else [ ];
+  includeAssertions = {include};
+in {{
+  present = present;
+  drvPath = if drvEval.success then drvEval.value else null;
+  failedAssertions = if includeAssertions then failed else [ ];
+  warnings = if includeAssertions then warnings else [ ];
+  evaluationFailed = present && !drvEval.success;
+}}"#
+    )
+}
+
 #[async_trait]
 impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
     async fn probe_environment(&self, request: &EvalRequest) -> Result<EvalEnvironment, NodError> {
@@ -429,7 +578,7 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
         let source_path = &request.source.snapshot.source_path;
         match &request.query {
             SurfaceQuery::Marker => {
-                let lambda = marker_lambda();
+                let lambda = with_base_view(marker_lambda(), request.base_view);
                 let (value, _stdout) = self.eval_json(source_path, system, &lambda).await?;
                 let present = value
                     .get("present")
@@ -463,7 +612,7 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                 include_descriptor,
                 include_definitions,
             } => {
-                let lambda = option_lambda(path, None, false);
+                let lambda = with_base_view(option_lambda(path, None, false), request.base_view);
                 let (value, stdout) = self.eval_json(source_path, system, &lambda).await?;
                 let observation = self.parse_observation(
                     &value,
@@ -496,7 +645,10 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                 path,
                 include_definitions,
             } => {
-                let lambda = option_lambda(&path.option, Some(path), true);
+                let lambda = with_base_view(
+                    option_lambda(&path.option, Some(path), true),
+                    request.base_view,
+                );
                 let (value, stdout) = self.eval_json(source_path, system, &lambda).await?;
                 let observation = self.parse_observation(
                     &value,
@@ -513,7 +665,7 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                 Ok(Observation::Value { observation, raw })
             }
             SurfaceQuery::OptionInventory { under, .. } => {
-                let lambda = inventory_lambda(under.as_ref());
+                let lambda = with_base_view(inventory_lambda(under.as_ref()), request.base_view);
                 let (value, stdout) = self.eval_json(source_path, system, &lambda).await?;
                 let entries = value
                     .as_array()
@@ -553,6 +705,147 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                     descriptors,
                     raw,
                 })
+            }
+            SurfaceQuery::LoaderInfo => {
+                let lambda = with_base_view(loader_info_lambda(), request.base_view);
+                let (value, _stdout) = self.eval_json(source_path, system, &lambda).await?;
+                let present = value
+                    .get("present")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| malformed("loader info observation"))?;
+                let valid = value
+                    .get("valid")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| malformed("loader info validity"))?;
+                if present && !valid {
+                    return Err(NodError::config_layer(
+                        "config.invalid_result",
+                        "anchor loader marker options are malformed",
+                    ));
+                }
+                let version = value
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let system_name = value
+                    .get("system")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let enabled = value.get("enabled").and_then(Value::as_bool);
+                let applied = value
+                    .get("applied")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let (digest, digest_matches) = match super::loader::detect_loader_file(source_path)
+                {
+                    super::loader::LoaderFileState::Canonical { digest } => (Some(digest), true),
+                    super::loader::LoaderFileState::Modified { digest } => (Some(digest), false),
+                    super::loader::LoaderFileState::Missing => (None, false),
+                };
+                Ok(Observation::LoaderInfo(LoaderInfoObservation {
+                    present,
+                    version,
+                    system: system_name,
+                    enabled,
+                    applied,
+                    digest,
+                    digest_matches,
+                }))
+            }
+            SurfaceQuery::Admissibility { path, op, value } => {
+                let lambda =
+                    with_base_view(admissibility_lambda(path, *op, value), request.base_view);
+                let (value, _stdout) = self.eval_json(source_path, system, &lambda).await?;
+                let declared = value
+                    .get("declared")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| malformed("admissibility observation"))?;
+                let collection = match value.get("collection").and_then(Value::as_str) {
+                    Some("list") => Collection::List,
+                    Some("attrs") => Collection::Attrs,
+                    Some("record") => Collection::Record,
+                    Some("none") | None => Collection::None,
+                    Some(other) => {
+                        return Err(malformed(&format!(
+                            "admissibility collection token `{other}`"
+                        )))
+                    }
+                };
+                let type_accepts = value
+                    .get("typeAccepts")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let base_priority = value.get("highestPrio").and_then(Value::as_i64);
+                let blocking_files = value
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Ok(Observation::Admissibility(AdmissibilityObservation {
+                    declared,
+                    collection,
+                    type_accepts,
+                    base_priority,
+                    blocking_files,
+                }))
+            }
+            SurfaceQuery::SystemClosure { include_assertions } => {
+                let lambda = with_base_view(closure_lambda(*include_assertions), request.base_view);
+                let (value, _stdout) = self.eval_json(source_path, system, &lambda).await?;
+                let present = value
+                    .get("present")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| malformed("closure observation"))?;
+                let drv_path = value
+                    .get("drvPath")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let failed_assertions = value
+                    .get("failedAssertions")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let warnings = value
+                    .get("warnings")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let evaluation_failed = value
+                    .get("evaluationFailed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Ok(Observation::Closure(SystemClosureObservation {
+                    present,
+                    drv_path,
+                    failed_assertions,
+                    warnings,
+                    evaluation_failed,
+                }))
             }
         }
     }
@@ -932,7 +1225,7 @@ in
 /// Internal helper used by tests to obtain capability metadata.
 pub fn nixos_capabilities() -> SurfaceCapabilities {
     SurfaceCapabilities {
-        base_view: false,
+        base_view: true,
         structural_marker: true,
         per_instance_origin: false,
         structured_types: true,
@@ -1010,11 +1303,20 @@ mod tests {
         assert!(lambda.contains("--") || true);
         assert!(lambda.contains("definitionsWithLocations"));
         assert!(lambda.contains("highestPrio"));
-        let value = ValuePath::new(path, vec!["k".to_string()]).unwrap();
+        let value = ValuePath::new(path.clone(), vec!["k".to_string()]).unwrap();
         let lambda = option_lambda(&value.option, Some(&value), true);
         assert!(lambda.contains("\"a\\\"b\" \"c\" \"k\""));
         let inventory = inventory_lambda(Some(&value.option));
         assert!(inventory.contains("builtins.concatMap"));
+        assert!(loader_info_lambda().contains("nod"));
+        assert!(
+            admissibility_lambda(&path, IntentOp::Set, &serde_json::json!(true))
+                .contains("highestPrio")
+        );
+        assert!(closure_lambda(true).contains("failedAssertions"));
+        assert!(with_base_view("cfg: { }".into(), true).contains("extendModules"));
+        assert_eq!(with_base_view("cfg: { }".into(), false), "cfg: { }");
+        assert!(nixos_capabilities().base_view);
     }
 
     #[test]

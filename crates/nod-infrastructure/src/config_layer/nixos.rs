@@ -5,14 +5,17 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
+use nod_domain::config_intent::IntentSet;
 use nod_domain::config_layer::{
-    EvalCacheKey, EvalEnvironment, EvalLimits, EvalRequest, Observation, SourceState,
-    SurfaceCapabilities, SurfaceQuery, SystemRef,
+    EvalCacheKey, EvalEnvironment, EvalLimits, EvalRequest, LoaderFileDetection, Observation,
+    SourceState, SurfaceCapabilities, SurfaceQuery, SystemRef,
 };
 use nod_domain::errors::NodError;
 use nod_domain::ports::config_layer::{EvalCachePort, EvaluationPort, SurfaceAdapterPort};
 
 use super::evaluation::{nixos_capabilities, NixCliEvaluation};
+use super::loader::{detect_loader_file, LoaderFileState};
+use super::render::render_intent_set;
 
 /// NixOS flake surface adapter backed by the typed Nix CLI evaluator.
 pub struct NixOsSurfaceAdapter {
@@ -101,6 +104,7 @@ impl SurfaceAdapterPort for NixOsSurfaceAdapter {
             query: SurfaceQuery::Marker,
             env: EvalEnvironment::default(),
             raw: false,
+            base_view: false,
         };
         self.evaluation.probe_environment(&request).await
     }
@@ -137,6 +141,7 @@ impl SurfaceAdapterPort for NixOsSurfaceAdapter {
             query: query.clone(),
             env: env.clone(),
             raw,
+            base_view: false,
         };
         if raw {
             return self.evaluation.execute(request).await;
@@ -158,6 +163,42 @@ impl SurfaceAdapterPort for NixOsSurfaceAdapter {
             return Ok(observation);
         }
         self.evaluation.execute(request).await
+    }
+
+    async fn query_base_view(
+        &self,
+        source: &SourceState,
+        system: &SystemRef,
+        query: &SurfaceQuery,
+        env: &EvalEnvironment,
+        raw: bool,
+    ) -> Result<Observation, NodError> {
+        let request = EvalRequest {
+            source: source.clone(),
+            surface_id: self.surface_id().to_string(),
+            system: Some(system.clone()),
+            query: query.clone(),
+            env: env.clone(),
+            raw,
+            base_view: true,
+        };
+        self.evaluation.execute(request).await
+    }
+
+    fn render(&self, intent_set: &IntentSet, system: &str) -> String {
+        render_intent_set(intent_set, system)
+    }
+
+    fn reserved_prefixes(&self) -> Vec<Vec<String>> {
+        vec![vec!["nod".to_string(), "intents".to_string()]]
+    }
+
+    fn loader_file_detection(&self, source: &SourceState) -> LoaderFileDetection {
+        match detect_loader_file(&source.snapshot.source_path) {
+            LoaderFileState::Missing => LoaderFileDetection::Missing,
+            LoaderFileState::Canonical { digest } => LoaderFileDetection::Canonical { digest },
+            LoaderFileState::Modified { digest } => LoaderFileDetection::Modified { digest },
+        }
     }
 
     fn discovered_via(&self) -> String {

@@ -173,6 +173,11 @@ fn query_key(system: &str, query: &SurfaceQuery) -> String {
             path.option.display_dotted(),
             path.below.join(".")
         ),
+        SurfaceQuery::LoaderInfo => "loader".to_string(),
+        SurfaceQuery::Admissibility { path, .. } => {
+            format!("admissibility:{}", path.display_dotted())
+        }
+        SurfaceQuery::SystemClosure { .. } => "closure".to_string(),
     };
     format!("{system}|{suffix}")
 }

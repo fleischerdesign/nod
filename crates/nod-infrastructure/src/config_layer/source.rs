@@ -243,6 +243,14 @@ impl SourceFetchPort for GitSourceFetch {
         })
     }
 
+    async fn lock_digest(&self, source: &SourceState) -> Result<String, NodError> {
+        let path = source.snapshot.source_path.join("flake.lock");
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(super::loader::sha256_hex(&bytes)),
+            Err(_) => Ok("none".to_string()),
+        }
+    }
+
     async fn scan_intents(&self, repo: &Path) -> Result<Option<IntentScan>, NodError> {
         let dir: PathBuf = repo.join(self.intents_dir.trim_matches('/'));
         let entries = match std::fs::read_dir(&dir) {

@@ -2,12 +2,16 @@
 
 use std::sync::Arc;
 
-use nod_domain::config_layer::EvalLimits;
+use nod_domain::config_layer::{EvalLimits, RedactionRules};
 use nod_domain::errors::NodError;
-use nod_domain::ports::config_layer::{SourceFetchPort, SurfaceAdapterPort};
+use nod_domain::ports::config_layer::{IntentRepoPort, SourceFetchPort, SurfaceAdapterPort};
 
-/// Feature token for the read-only configuration layer.
+/// Feature token for the configuration layer.
 pub const CONFIG_LAYER_FEATURE: &str = "config_layer";
+/// Fixed greenfield layout v1 intents directory (CFG-3 A4).
+pub const LAYOUT_V1_INTENTS_DIR: &str = "nod/intents";
+/// Total proposal timeout in seconds (CFG-3).
+pub const PROPOSE_TOTAL_TIMEOUT_SECS: u64 = 900;
 
 /// Enabled feature set carried by [`crate::context::AppContext`] and
 /// [`crate::operations::OperationsContext`].
@@ -52,12 +56,16 @@ impl FeatureSet {
 pub struct ConfigLayerService {
     /// Read-only source resolution.
     pub source_fetch: Arc<dyn SourceFetchPort>,
-    /// Registered surface adapters (one in CFG-2).
+    /// Registered surface adapters (one in CFG-3).
     pub surfaces: Vec<Arc<dyn SurfaceAdapterPort>>,
     /// Configured relative intents-directory prefix.
     pub intents_dir: String,
     /// Evaluation bounds.
     pub limits: EvalLimits,
+    /// Optional Git intent repository adapter (CFG-3 writes).
+    pub intent_repo: Option<Arc<dyn IntentRepoPort>>,
+    /// Fail-closed redaction/secret-scan rules for reports and intents.
+    pub redaction: RedactionRules,
 }
 
 impl ConfigLayerService {
@@ -73,7 +81,31 @@ impl ConfigLayerService {
             surfaces,
             intents_dir: intents_dir.into(),
             limits,
+            intent_repo: None,
+            redaction: RedactionRules::default(),
         }
+    }
+
+    /// Binds the Git intent repository adapter.
+    pub fn with_intent_repo(mut self, intent_repo: Arc<dyn IntentRepoPort>) -> Self {
+        self.intent_repo = Some(intent_repo);
+        self
+    }
+
+    /// Binds redaction/secret-scan rules.
+    pub fn with_redaction_rules(mut self, redaction: RedactionRules) -> Self {
+        self.redaction = redaction;
+        self
+    }
+
+    /// The bound intent repository adapter, when configured.
+    pub fn intent_repo(&self) -> Option<Arc<dyn IntentRepoPort>> {
+        self.intent_repo.clone()
+    }
+
+    /// Redaction/secret-scan rules.
+    pub fn redaction_rules(&self) -> &RedactionRules {
+        &self.redaction
     }
 
     /// Selects the requested surface id, or the single registered adapter when

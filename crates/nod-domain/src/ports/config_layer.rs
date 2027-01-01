@@ -4,12 +4,14 @@
 //! evaluator-specific snippets live in infrastructure adapters.
 
 use std::path::Path;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
+use crate::config_intent::{IntentSet, IntentWrite, RestoreReport, WriteReceipt};
 use crate::config_layer::{
-    EvalCacheKey, EvalEnvironment, EvalRequest, Observation, SourceState, SurfaceCapabilities,
-    SurfaceQuery, SystemRef,
+    EvalCacheKey, EvalEnvironment, EvalRequest, LoaderFileDetection, Observation, SourceState,
+    SurfaceCapabilities, SurfaceQuery, SystemRef,
 };
 use crate::errors::NodError;
 use crate::gitops::SourceSnapshot;
@@ -111,6 +113,21 @@ pub trait SurfaceAdapterPort: Send + Sync {
     fn unsupported_surfaces(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Renders a readable Nix preview of the applicable intents for a system.
+    fn render(&self, _intent_set: &IntentSet, _system: &str) -> String {
+        String::new()
+    }
+
+    /// Option path prefixes reserved by this surface's own loader/options.
+    fn reserved_prefixes(&self) -> Vec<Vec<String>> {
+        Vec::new()
+    }
+
+    /// Detects the vendored loader file on an evaluated source snapshot.
+    fn loader_file_detection(&self, _source: &SourceState) -> LoaderFileDetection {
+        LoaderFileDetection::Unknown
+    }
 }
 
 /// Typed evaluation engine used by surface adapters.
@@ -161,6 +178,42 @@ pub trait SourceFetchPort: Send + Sync {
     async fn scan_intents(&self, _repo: &Path) -> Result<Option<IntentScan>, NodError> {
         Ok(None)
     }
+
+    /// SHA-256 hex digest of `flake.lock` bytes for the proposal digest.
+    async fn lock_digest(&self, _source: &SourceState) -> Result<String, NodError> {
+        Ok("none".to_string())
+    }
+}
+
+/// Marker trait for an acquired workspace lock guard.
+pub trait IntentLockGuard: Send + Sync {}
+
+/// Git working-tree intent repository port (CFG-3 A13).
+#[async_trait]
+pub trait IntentRepoPort: Send + Sync {
+    /// Takes the cross-process config workspace lock (`<git-common-dir>/nod-config.lock`).
+    async fn lock(
+        &self,
+        repo: &Path,
+        timeout: Duration,
+    ) -> Result<Box<dyn IntentLockGuard>, NodError>;
+
+    /// Reads and validates the intent set from an evaluated source snapshot.
+    async fn read_intents(&self, source: &SourceState) -> Result<IntentSet, NodError>;
+
+    /// Refuses unstaged/ignored/unsafe target paths before writing.
+    async fn preflight(&self, repo: &Path, paths: &[String]) -> Result<(), NodError>;
+
+    /// Writes atomically, stages touched paths and returns a restore receipt.
+    async fn write(&self, repo: &Path, writes: &[IntentWrite]) -> Result<WriteReceipt, NodError>;
+
+    /// Restores touched paths byte- and index-exact from a receipt.
+    async fn restore(&self, repo: &Path, receipt: &WriteReceipt)
+        -> Result<RestoreReport, NodError>;
+
+    /// Fingerprints repository status excluding the touched intent paths.
+    async fn status_fingerprint(&self, repo: &Path, exclude: &[String])
+        -> Result<String, NodError>;
 }
 
 /// Convenience alias for a source snapshot returned by source resolution.
