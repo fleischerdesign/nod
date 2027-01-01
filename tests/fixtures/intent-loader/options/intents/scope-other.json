@@ -1,0 +1,20 @@
+{
+  "actor": "user:test",
+  "id": "scope-other",
+  "op": "set",
+  "path": [
+    "optOther"
+  ],
+  "reason": "test intent scope-other",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "other"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": "other-only",
+    "kind": "literal"
+  }
+}

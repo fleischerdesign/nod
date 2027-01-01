@@ -1,0 +1,22 @@
+{
+  "actor": "user:test",
+  "id": "set-device-enable",
+  "op": "set",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "enable"
+  ],
+  "reason": "test intent set-device-enable",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": true,
+    "kind": "literal"
+  }
+}

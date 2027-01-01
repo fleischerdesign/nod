@@ -1,0 +1,24 @@
+{
+  "actor": "user:test",
+  "id": "add-environment",
+  "op": "add",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "environment"
+  ],
+  "reason": "test intent add-environment",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": {
+      "MODE": "test"
+    },
+    "kind": "literal"
+  }
+}

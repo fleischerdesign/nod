@@ -1,0 +1,23 @@
+{
+  "actor": "user:test",
+  "id": "set-device-image-digest",
+  "op": "set",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "image",
+    "digest"
+  ],
+  "reason": "test intent set-device-image-digest",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "kind": "literal"
+  }
+}

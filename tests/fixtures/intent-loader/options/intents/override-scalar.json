@@ -1,0 +1,20 @@
+{
+  "actor": "user:test",
+  "id": "override-scalar",
+  "op": "override",
+  "path": [
+    "optScalar"
+  ],
+  "reason": "test intent override-scalar",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": "intent",
+    "kind": "literal"
+  }
+}

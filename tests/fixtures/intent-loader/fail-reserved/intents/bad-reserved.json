@@ -1,0 +1,22 @@
+{
+  "actor": "user:test",
+  "id": "bad-reserved",
+  "op": "set",
+  "path": [
+    "nod",
+    "intents",
+    "enable"
+  ],
+  "reason": "test intent bad-reserved",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": false,
+    "kind": "literal"
+  }
+}

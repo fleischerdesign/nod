@@ -1,0 +1,22 @@
+{
+  "actor": "user:test",
+  "id": "add-weak",
+  "op": "add",
+  "path": [
+    "optWeakList"
+  ],
+  "reason": "test intent add-weak",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": [
+      "b"
+    ],
+    "kind": "literal"
+  }
+}

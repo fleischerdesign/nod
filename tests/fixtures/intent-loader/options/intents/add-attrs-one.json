@@ -1,0 +1,22 @@
+{
+  "actor": "user:test",
+  "id": "add-attrs-one",
+  "op": "add",
+  "path": [
+    "optAttrs"
+  ],
+  "reason": "test intent add-attrs-one",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": {
+      "one": "1"
+    },
+    "kind": "literal"
+  }
+}

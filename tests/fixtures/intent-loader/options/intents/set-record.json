@@ -1,0 +1,21 @@
+{
+  "actor": "user:test",
+  "id": "set-record",
+  "op": "set",
+  "path": [
+    "optRecord",
+    "name"
+  ],
+  "reason": "test intent set-record",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": "record",
+    "kind": "literal"
+  }
+}

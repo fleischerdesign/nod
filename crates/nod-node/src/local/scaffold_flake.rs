@@ -38,6 +38,9 @@ impl ScaffoldFlakeUseCase {
 
         validate_template_selector(&options.template)?;
         let template = options.template.as_str();
+        if template == "device-container" {
+            return self.write_device_container_template(dir);
+        }
         if !matches!(template, "minimal" | "fleet" | "server") {
             return self.copy_template(template, dir);
         }
@@ -171,12 +174,38 @@ timeout_secs = 60
         Ok(())
     }
 
+    /// Writes the built-in `device-container` template from embedded files.
+    ///
+    /// The embedded template data mirrors `templates/device-container/`: the
+    /// flake anchor, vendored loader v1, intent directory, host, `.nod.toml`
+    /// with `[config_layer] enabled = true` and README.
+    fn write_device_container_template(&self, dir: &Path) -> Result<(), NodError> {
+        for (relative, content) in DEVICE_CONTAINER_FILES {
+            let path = dir.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    NodError::config(format!(
+                        "failed to create template directory {}: {error}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            fs::write(&path, content).map_err(|error| {
+                NodError::config(format!(
+                    "failed to write template file {}: {error}",
+                    path.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
     fn copy_template(&self, selector: &str, target: &Path) -> Result<(), NodError> {
         let source = self
             .resolve_template_dir(selector)
             .ok_or_else(|| {
                 NodError::config(format!(
-                    "unknown init template '{selector}': expected minimal, fleet, server, an existing template directory, or a template under $NOD_TEMPLATE_DIR"
+                    "unknown init template '{selector}': expected minimal, fleet, server, device-container, an existing template directory, or a template under $NOD_TEMPLATE_DIR"
                 ))
             })?;
         if !source.join("flake.nix").is_file() {
@@ -213,6 +242,33 @@ timeout_secs = 60
             .find(|candidate| candidate.is_dir())
     }
 }
+
+const DEVICE_CONTAINER_FILES: &[(&str, &str)] = &[
+    (
+        "flake.nix",
+        include_str!("../../../../templates/device-container/flake.nix"),
+    ),
+    (
+        "hosts/device.nix",
+        include_str!("../../../../templates/device-container/hosts/device.nix"),
+    ),
+    (
+        "nod/loader.nix",
+        include_str!("../../../../templates/device-container/nod/loader.nix"),
+    ),
+    (
+        "nod/intents/.gitkeep",
+        include_str!("../../../../templates/device-container/nod/intents/.gitkeep"),
+    ),
+    (
+        ".nod.toml",
+        include_str!("../../../../templates/device-container/.nod.toml"),
+    ),
+    (
+        "README.md",
+        include_str!("../../../../templates/device-container/README.md"),
+    ),
+];
 
 fn copy_directory(source: &Path, target: &Path) -> Result<(), NodError> {
     fs::create_dir_all(target)
@@ -278,6 +334,29 @@ mod tests {
         assert!(flake.contains("roles = ["));
         assert!(!flake.contains("role = \"server\""));
         assert!(!flake.contains("openssh"));
+    }
+
+    #[test]
+    fn device_container_template_is_embedded_and_writes_expected_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("container-device");
+        let opts = InitOptions {
+            target_dir: target.clone(),
+            template: "device-container".to_string(),
+            flake_name: "Device".to_string(),
+        };
+        ScaffoldFlakeUseCase::new().execute(&opts).unwrap();
+        let flake = fs::read_to_string(target.join("flake.nix")).unwrap();
+        assert!(flake.contains("(import ./nod/loader.nix { system = \"device\"; })"));
+        assert!(flake.contains("nod.nixosModules.default"));
+        let toml = fs::read_to_string(target.join(".nod.toml")).unwrap();
+        assert!(toml.contains("[config_layer]"));
+        assert!(toml.contains("enabled = true"));
+        let loader = fs::read_to_string(target.join("nod/loader.nix")).unwrap();
+        assert_eq!(loader, include_str!("../../../../nix/intent-loader/v1.nix"));
+        assert!(target.join("nod/intents/.gitkeep").is_file());
+        assert!(target.join("hosts/device.nix").is_file());
+        assert!(target.join("README.md").is_file());
     }
 
     #[test]

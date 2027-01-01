@@ -1,0 +1,23 @@
+{
+  "actor": "user:test",
+  "id": "add-list-b",
+  "op": "add",
+  "order": 1500,
+  "path": [
+    "optList"
+  ],
+  "reason": "test intent add-list-b",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": [
+      "beta"
+    ],
+    "kind": "literal"
+  }
+}

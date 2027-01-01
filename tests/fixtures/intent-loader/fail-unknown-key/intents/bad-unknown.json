@@ -1,0 +1,21 @@
+{
+  "actor": "user:test",
+  "extra": 1,
+  "id": "bad-unknown",
+  "op": "set",
+  "path": [
+    "optBool"
+  ],
+  "reason": "test intent bad-unknown",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": true,
+    "kind": "literal"
+  }
+}

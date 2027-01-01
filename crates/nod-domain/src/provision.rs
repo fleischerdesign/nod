@@ -6,6 +6,9 @@ use std::path::PathBuf;
 use crate::errors::NodError;
 
 /// Validates an open template id or template directory path.
+///
+/// Built-in selectors include `minimal`, `fleet`, `server` and
+/// `device-container`; the validator itself keeps the id space open.
 pub fn validate_template_selector(value: &str) -> Result<(), NodError> {
     if value.is_empty() {
         return Err(NodError::config("init template must not be empty"));
@@ -129,6 +132,11 @@ mod tests {
             assert!(matches!(err, NodError::Config { .. }), "value: {value:?}");
             assert!(err.to_string().contains("supported: iso, raw-efi, qcow2"));
         }
+    }
+
+    #[test]
+    fn device_container_template_selector_is_valid() {
+        validate_template_selector("device-container").unwrap();
     }
 
     #[test]

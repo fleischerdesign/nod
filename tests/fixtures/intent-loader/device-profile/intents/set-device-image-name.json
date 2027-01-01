@@ -1,0 +1,23 @@
+{
+  "actor": "user:test",
+  "id": "set-device-image-name",
+  "op": "set",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "image",
+    "name"
+  ],
+  "reason": "test intent set-device-image-name",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": "registry:5000/fixture/app",
+    "kind": "literal"
+  }
+}

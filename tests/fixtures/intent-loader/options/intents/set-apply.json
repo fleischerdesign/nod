@@ -1,0 +1,20 @@
+{
+  "actor": "user:test",
+  "id": "set-apply",
+  "op": "set",
+  "path": [
+    "optApply"
+  ],
+  "reason": "test intent set-apply",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": 5,
+    "kind": "literal"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "actor": "user:test",
+  "id": "bad-missing",
+  "op": "set",
+  "path": [
+    "optBool"
+  ],
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": true,
+    "kind": "literal"
+  }
+}

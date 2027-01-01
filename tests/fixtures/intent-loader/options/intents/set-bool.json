@@ -1,0 +1,20 @@
+{
+  "actor": "user:test",
+  "id": "set-bool",
+  "op": "set",
+  "path": [
+    "optBool"
+  ],
+  "reason": "test intent set-bool",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": true,
+    "kind": "literal"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "actor": "user:test",
+  "id": "bad-scope",
+  "op": "set",
+  "path": [
+    "optBool"
+  ],
+  "reason": "test intent bad-scope",
+  "schema_version": 1,
+  "scope": {
+    "systems": []
+  },
+  "surface": "nixos",
+  "value": {
+    "data": true,
+    "kind": "literal"
+  }
+}

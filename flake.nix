@@ -1693,6 +1693,11 @@
 
       lib.nod = import ./lib/nod.nix { lib = nixpkgs-unstable.lib; };
 
+      templates.device-container = {
+        path = ./templates/device-container;
+        description = "NixOS container device with nod intent loader v1";
+      };
+
       packages.${system} = {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "nod";
@@ -1809,6 +1814,11 @@
         '';
 
         module-eval = moduleCheck;
+
+        intent-loader = import ./tests/intent-loader-check.nix {
+          inherit pkgs lib;
+          nodModule = self.nixosModules.default;
+        };
 
         device-image-plan = pkgs.runCommand "nod-device-image-plan" {
           nativeBuildInputs = [

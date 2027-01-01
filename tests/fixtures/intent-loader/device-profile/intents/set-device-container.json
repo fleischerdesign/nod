@@ -1,0 +1,30 @@
+{
+  "actor": "user:test",
+  "id": "set-device-container",
+  "op": "set",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "containers",
+    "app"
+  ],
+  "reason": "test intent set-device-container",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": {
+      "ports": [
+        {
+          "container": 8080
+        }
+      ],
+      "restart": "always"
+    },
+    "kind": "literal"
+  }
+}
