@@ -1,6 +1,6 @@
 # ADR-091: Customer-Held Deployment Authorization
 
-- **Status:** Accepted — implementation not started
+- **Status:** Accepted — implementation in progress (unreleased)
 - **Date:** 2026-12-31 (proposed 2026-12-30)
 - **Accepted:** 2026-12-31 by maintainer direction; implementation not started
 - **Deciders:** maintainers
@@ -190,9 +190,14 @@ specification.
 - Existing self-hosted and other non-customer-held deployments are unchanged by
   default; customer-held mode requires explicit configuration and key
   provisioning.
-- Implementation has not started. The normative contracts, schemas, state
-  versions, error codes, operations, migration notes and proof plan live in the
+- Implementation is in progress; completion is claimed only once the proof
+  plan passes. The normative contracts, schemas, state versions, error codes,
+  operations, migration notes and proof plan live in the
   [specification](../spec/customer-held-deployment-authority.spec.md).
+  Implementation alignment: `pull-permits.json` stays schema v2 with
+  authorization documents stored in `release-authorizations.json`; local
+  rollback state stays in `pull-local-rollback.json`; the coordinator loads
+  customer authorizations from `[gitops] release_authorizations_dir`.
 
 ## Rejected alternatives
 

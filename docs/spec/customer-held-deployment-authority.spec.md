@@ -1,7 +1,8 @@
 # nod — Customer-Held Deployment Authority Specification
 
 > **Status:** Normative implementation specification for ADR-091 — accepted
-> 2026-12-31; implementation not started (no implementation is claimed).
+> 2026-12-31; implementation in progress (unreleased; no completion is claimed
+> until the proof plan passes).
 > **Date:** 2026-12-31 (ADR-091 proposed 2026-12-30, accepted 2026-12-31)
 > **Related:** [product plan](../architecture/product-plan.md),
 > [implementation roadmap](../architecture/implementation-roadmap.md),
@@ -183,10 +184,19 @@ Field contract:
 | `authority.kind` | enum (`platform`, `coordinator`, `local_gitops`, new `customer_held`) | required | `customer_held` is off unless selected; other kinds reject customer-held fields |
 | `authority.coordinator_node_id` | 64 lowercase hex Ed25519 public key | required in `customer_held` | scheduling/delivery peer only; MUST be valid NodeId hex and MUST NOT be an authorization key, trust anchor, configured peer node id, local node identity or enrollment trust anchor |
 | `authority.authorization_keys` | list of 64 lowercase hex public keys | none/empty outside mode | non-empty and **2..=16** distinct keys in mode; each valid Ed25519 public key; separate namespace from node identity keys; MUST NOT overlap local node id, coordinator, trust anchors, configured peers or enrollment anchors |
-| `authority.max_validity_days` | integer | 30 | 1..=365; local policy cap; a document with `expires_at - issued_at` exceeding this is rejected |
+| `authority.max_validity_days` | integer or null | effective 30 | 1..=365; stored as `Option<u32>` (`None` means default 30); local policy cap; a document with `expires_at - issued_at` exceeding the effective cap is rejected |
 | `gitops.pull.enabled` | boolean | false | MUST be true in customer-held mode |
 | `gitops.pull.actions` | list | `["switch"]` | MUST be a non-empty unique subset of `switch`, `test`, `boot`; `rollback` is rejected in customer-held mode |
-| `gitops.pull.local_rollback` | boolean | true in customer-held mode (otherwise derived from `nod.deviceProfile.enable`; false for existing pull targets) | local rollback on failing `Degraded` health verdict; single setting owned by ADR-098, supersedes `authority.local_rollback` |
+| `gitops.pull.local_rollback` | boolean or null | effective `true` in customer-held mode, otherwise derived from `nod.deviceProfile.enable` (false for existing pull targets) | local rollback on failing `Degraded` health verdict; single setting owned by ADR-098, supersedes `authority.local_rollback`; stored as `Option<bool>` so the Rust validator owns the customer-held default and an explicit `null` from discovery parses |
+
+`authority.authorization_keys` and `authority.max_validity_days` are optional
+fields (`None`/empty) outside customer-held mode and serialized/emitted only for
+`kind = "customer_held"`. `[gitops] release_authorizations_dir` is a new
+optional absolute path used only by a coordinator-scope node to load customer
+authorization documents from a local directory (at most 256 files, each at most
+1 MiB); it is rejected on a pull-only node without a coordinator scope. The
+coordinator attaches the whole authorization document to each target's permit;
+a target reads only its own entry.
 
 Strict cross-field validation fails (typed `NodError::Config`) when:
 
@@ -202,36 +212,72 @@ Strict cross-field validation fails (typed `NodError::Config`) when:
 3. Any authorization key overlaps the local node identity, coordinator,
    trust anchors, configured peer node ids or enrollment pins, or appears in
    `trust.trust_anchors` after a signed trust update (updates introducing such
-   overlap are refused).
+   overlap are refused). Policy update, trust update and revocation list
+   verification in customer-held mode uses the configured authorization keys as
+   the signer set; a trust update whose resulting anchors overlap the
+   coordinator, an authorization key or the local node id is refused with
+   `authorization.invalid`.
 4. `gitops` declares a local coordinator scope (`targets`, `all`, `tag` or
    `role`) or `gitops.pull.enabled` is false; `integrations.reconcile = true`;
    the node is a builder (`build.execute`, `build.pull_mode` or builder role) or
    enables remote store serving (`store.serve` / `[store.serve].enabled`).
    These would expose a remote path outside ADR-091 section 4 or act on a
-   repository outside the authorization check.
+   repository outside the authorization check. `gitops.release_authorizations_dir`
+   requires a coordinator scope (`release_authorizations_dir` on a pull-only
+   node is rejected).
 5. `customer_held` fields (`authorization_keys` non-empty, `max_validity_days`
-   explicitly set) are present with another `authority.kind`.
+   explicitly set as `Some(_)`) are present with another `authority.kind`.
 6. Required pull-executor preconditions from ADR-079 are missing: node identity,
    `[transport.iroh] enabled = true`, `desired.gitops`, `store.pull`,
    `exec.health`, `exec.status`, and `exec.activate`; `exec.rollback` is also
-   required when `gitops.pull.local_rollback = true` (local capability
-   invocation, not a remote grant).
+   required when the effective `gitops.pull.local_rollback = true` (local
+   capability invocation, not a remote grant).
 7. Unknown fields anywhere under `[authority]`, `[gitops.pull]` or protocol
    documents are rejected by strict parsing.
+8. `policy.trust_anchors` is non-empty in customer-held mode (one policy
+   signer source: the configured authorization keys; platform policy anchors
+   are rejected).
+
+The NixOS module applies the same assertions. `max_validity_days` stays unset
+by default (`null`) in the generated TOML so discovery cannot see an injected
+30 and trip rule 5; Rust owns the effective default of 30. `local_rollback`
+likewise remains unset (`null`) unless explicitly configured (or derived true
+by a device profile), and Rust owns the customer-held default. Customer-held
+fields are emitted only when `kind = "customer_held"`.
+
+When `node.toml` is generated for discovery, `x.nod` includes these options in
+camelCase (`authorizationKeys`, `maxValidityDays`, `localRollback`,
+`releaseAuthorizationsDir`); `None`/`null` values must deserialize cleanly.
+
+Key-set changes take effect only on new config activation (a deployed system or
+local root change); a key removed from `authorization_keys` makes queued or
+future authorizations signed by it fail `authorization.signer_unauthorized` at
+worker re-check. Switching the mode off and on again keeps the persisted
+release floor on disk (`release-authorizations.json` is not reset).
 
 ### Delivery peer boundary
 
 In customer-held mode `authority.coordinator_node_id` is accepted as a
 **delivery/scheduling peer** for handshake and the closed message set without
-being stored in `TrustState.anchors` or treated as a trust anchor
-*(proposed delivery-peer acceptance path; today peer handshake acceptance uses
-`IdentityState::trust.accepts_node` and configured peers/coordinator/enrollment
-pins feed `NodeConfig::peer_trust_anchors`)*. The delivery peer is still subject
-to revocation/identity lifecycle, tenant/trust-domain binding, transport
-authentication and the closed list; it receives no trust-anchor privileges
-(no policy/trust/revocation signing, no authorization signing). A peer that
-would be accepted only because of the delivery peer is refused for every path
-outside the closed list before policy evaluation.
+being stored in `TrustState.anchors` or treated as a trust anchor. Handshake
+admission returns `PeerAdmission::DeliveryPeer` for exactly the configured
+coordinator id when it is not revoked and tenant/trust-domain matches; a
+limited enrollment-only session is refused for that id, and the delivery peer
+is never accepted for enrollment, policy, trust, revocation, key rotation,
+build, store-serving, config or other closed paths. For read-only operation
+requests only, `SignedRequest::verify_claims` accepts the anchor set union the
+delivery peer after the closed gate classifies the capability read-only, and
+the existing explicit policy grant is still required. `NodeConfig::peer_trust_anchors()`
+excludes the customer-held coordinator id so it does not leak into anchor
+privileges; `check_authority_signer` in customer-held mode requires the
+coordinator (not revoked, not a trust anchor) for scheduling/delivery
+authority and the configured authorization keys for policy/trust/revocation.
+The delivery peer is still subject to revocation/identity lifecycle,
+tenant/trust-domain binding, transport authentication and the closed list; it
+receives no trust-anchor privileges (no policy/trust/revocation signing, no
+authorization signing). A peer that would be accepted only because of the
+delivery peer is refused for every path outside the closed list before policy
+evaluation.
 
 ### NixOS module options
 
@@ -242,17 +288,21 @@ option extension; names follow existing camelCase module style)*:
 |---|---|---|
 | `nod.node.authority.kind` | enum adds `"customer_held"` | `authority.kind` |
 | `nod.node.authority.authorizationKeys` | list of node-id-hex strings, default `[]` | `authority.authorization_keys` |
-| `nod.node.authority.maxValidityDays` | int 1..=365, default 30 | `authority.max_validity_days` |
-| `nod.node.gitops.pull.localRollback` | bool or null; explicit value maps to `gitops.pull.local_rollback`; module derives default true in customer-held mode and from `config.nod.deviceProfile.enable` otherwise (ADR-098) | `gitops.pull.local_rollback` |
+| `nod.node.authority.maxValidityDays` | `nullOr (ints.between 1 365)`, default `null` | `authority.max_validity_days` (effective 30 in Rust) |
+| `nod.node.gitops.releaseAuthorizationsDir` | absolute path or null, default `null` | `gitops.release_authorizations_dir` |
+| `nod.node.gitops.pull.localRollback` | bool or null, default `null`; explicit value maps to `gitops.pull.local_rollback`; null is emitted so Rust owns the customer-held default true and the device-profile derivation remains true when `nod.deviceProfile.enable` (ADR-098) | `gitops.pull.local_rollback` |
 | `nod.node.gitops.pull.actions` | existing enum list; module assertion rejects `rollback` when kind is `customer_held` | `gitops.pull.actions` |
 
 Module evaluation MUST assert the same preconditions as the Rust validator
 (non-empty/at least-two keys in customer-held mode, no rollback action, required
-`store.pull`/`exec.health`/`exec.status`/`exec.activate`/`exec.rollback`,
-`gitops.pull.enabled = true`, no coordinator scope, no integrations
-reconciliation, no builder/remote-serving configuration, no overlap with trust
-anchors/peers/coordinator). The generated TOML MUST omit customer-held fields
-when another kind is selected and MUST omit `null` values as today.
+`store.pull`/`exec.health`/`exec.status`/`exec.activate` and `exec.rollback`
+when effective local rollback is true, `gitops.pull.enabled = true`, no
+coordinator scope, no integrations reconciliation, no builder/remote-serving
+configuration, no overlap with trust anchors/peers/coordinator/local identity,
+no policy trust anchors in customer-held mode, `enrollment.coordinatorNodeId`
+equal to the authority coordinator when set). The generated TOML MUST omit
+customer-held fields when another kind is selected, omit `null` values as
+today, and emit `release_authorizations_dir` only when configured.
 
 Existing setups with other `authority.kind` values, or no `[authority]`, are
 byte-for-byte behaviour-compatible: no protocol feature is required, no new
@@ -262,11 +312,14 @@ state is written, and no validation is added beyond the existing contract.
 
 ### Optional protocol feature
 
-Add optional `nod-node/1` feature **`release-authorization-v1`** *(proposed
-name)* alongside existing optional `store-path-v1`, `gitops-permit-v2` and
+Add optional `nod-node/1` feature **`release-authorization-v1`**
+(`RELEASE_AUTHORIZATION_FEATURE` in `nod-protocol`, advertised by every node)
+alongside existing optional `store-path-v1`, `gitops-permit-v2` and
 `build-graph-v2`; `capabilities-v1` remains required. Peers without the feature
 remain handshake-compatible for existing non-customer-held traffic but MUST NOT
-send or receive customer-held authorization documents.
+send or receive customer-held authorization documents. A document of up to
+4,096 entries (about 800 KiB) MUST fit the 8 MiB protocol frame limit; the
+limit is enforced by the codec, and the authorization bounds stay below it.
 
 - `GitOpsPermit` gains optional field `release_authorization:
   Option<ReleaseAuthorization>` *(proposed field)*. When absent the field is
@@ -342,10 +395,23 @@ object:
 | `signatures` | non-empty list; in v1 MUST contain exactly one entry, with `signer` a valid Ed25519 public key 64 lowercase hex, `algorithm = "ed25519"`, `signature` 128 lowercase hex; signer MUST be in configured `authorization_keys` |
 | unknown fields | MUST be rejected at every level; fail closed, no forward-compatible ignoring |
 
+Document parsing for files and catalog input is two-stage: parse untyped JSON
+first and check `schema_version` so an unsupported version maps to
+`authorization.unsupported_version`; then strict typed parsing maps structural
+and unknown-field errors to `authorization.invalid`. The signature entry stores
+`algorithm` as a string during parsing and validates it afterwards as its own
+code (`authorization.unsupported_algorithm`). A protocol message carrying an
+unknown nested field fails codec decoding (`protocol.invalid`) and closes the
+stream with no side effect.
+
 All fields are part of the canonical document: unset optional bindings
 (`tenant`, `trust_domain`) are encoded as JSON `null`, and an omitted optional
 field deserializes to `null` and is signed as `null` so signer and target
-derive identical bytes.
+derive identical bytes. Timestamps are canonicalized to whole seconds in UTC
+(`YYYY-MM-DDTHH:MM:SSZ`); a timestamp with sub-second precision is rejected as
+`authorization.invalid`, and re-serialization always uses the UTC whole-second
+form. Arrays are signed in the order given; binding comparisons treat `actions`
+as a sorted set.
 
 **Canonical encoding and domain separation:** signing bytes are the existing
 canonical JSON profile (UTF-8, sorted object keys, no insignificant whitespace,
@@ -489,12 +555,15 @@ any queue persist, event or activation, failing with the listed stable code:
     return `GitOpsPermitAck::accepted` with echoed epoch/sequence. Rejections
     never enter the private queue and emit rejection event/audit.
 
-The worker repeats authorization verification before activation (feature,
-signature, signer membership, binding, entry/host/closure/digest/action,
-expiry, release order and permit checks) under the private pull runtime lock;
-`exec.status`/health read-only paths remain allowed. If authorization expires
-or is no longer valid while queued, the worker fails at stage `authorization`
-with the code and does not activate.
+The worker re-attaches the queued authorization, then repeats authorization
+verification before activation (feature, signature, signer membership against
+the current key set, binding, entry/host/closure/digest/action, expiry, release
+order and permit checks) under the private pull runtime lock; the re-check
+runs after `permit.verify()` and before the quarantine check. A queued permit
+whose release was superseded by a higher accepted release fails
+`authorization.release_downgrade`. `exec.status`/health read-only paths remain
+allowed. If authorization expires or is no longer valid while queued, the
+worker fails at stage `authorization` with the code and does not activate.
 
 ### Release ordering, replay and downgrade
 
@@ -582,14 +651,11 @@ mode `0600` in `0700` private dir:
     "expires_at": "...",
     "accepted_at": "..."
   },
-  "local_rollbacks": [
+  "queued": [
     {
       "permit_id": "...",
-      "release": 5,
-      "status": "succeeded|failed|skipped",
-      "previous_closure": "/nix/store/...",
-      "detail": null,
-      "finished_at": "..."
+      "authorization_digest": "<64 lowercase hex>",
+      "authorization": { "...": "ReleaseAuthorization document" }
     }
   ],
   "updated_at": "..."
@@ -600,8 +666,12 @@ mode `0600` in `0700` private dir:
   rejects non-monotonic/incoherent fields, duplicate target entries, wrong
   schema version, missing/corrupt required fields, or target-host mismatch with
   `authorization.state_invalid`.
-- `local_rollbacks` is bounded (for example 64 recent records; proposed) and
-  contains no secrets; it is informational/audit, not authority for activation.
+- `queued` holds at most 64 authorizations keyed by `permit_id`; the queue
+  document `pull-permits.json` stores permits with `release_authorization`
+  removed, and the worker re-attaches the exact authorization bytes before
+  `permit.verify()`. A queued entry without a corresponding pending permit is
+  pruned on load. No local rollback outcomes live here: status reads them from
+  `pull-local-rollback.json` (ADR-098 owns that state).
 - Persistence MUST be atomic and crash-safe: write to a unique temp file in the
   private dir, `fsync` file, rename over the target, `fsync` directory; mode
   `0600`. Before replacement, keep the previous valid document as
@@ -631,21 +701,27 @@ mode `0600` in `0700` private dir:
 
 ### Pull permit state migration
 
-`PullPermitState` remains schema version `2` for non-customer-held nodes
-(`crates/nod-domain/src/permit.rs`). Proposed extension for customer-held mode:
-add optional `release_authorization` to `GitOpsPermit` and optional
-`local_rollback` to `PullPermitExecutionRecord`; bump
-`PULL_PERMIT_STATE_SCHEMA_VERSION` to `3` for persisted state written by the
-extended format. To preserve existing self-hosted behaviour:
+`PullPermitState` remains schema version `2` for every mode
+(`PULL_PERMIT_STATE_SCHEMA_VERSION = 2`, as fixed by ADR-098), including
+customer-held mode. `GitOpsPermit` gains optional `release_authorization`
+(`Option<ReleaseAuthorization>`, omitted when absent so non-customer-held v2
+signing bytes are unchanged). The persisted `pull-permits.json` queue stores
+permits with `release_authorization` removed; the authorization document is
+stored in `release-authorizations.json` under `queued` keyed by `permit_id`.
+The worker re-attaches the authorization before `permit.verify()`, rebuilding
+the exact signed permit bytes. To preserve existing self-hosted behaviour:
 
-- The new binary accepts v2 state when customer-held mode is disabled, treats
-  missing optional fields as absent, and writes v3 on the next save.
-- In customer-held mode, a v2 state with pending permits is refused fail-closed
-  (`gitops.pull_state_invalid`/`authorization.state_invalid`) so legacy
-  un-authorized permits can never execute; an empty v2 queue may be upgraded to
-  v3. Operators must drain/clear old pending permits before enabling the mode.
-- Older binaries reject v3/unknown fields fail-closed; no compatibility shim
-  silently accepts an authorization-bearing permit without verification.
+- The new binary accepts existing v2 state in every mode, treats missing
+  optional fields as absent, and writes v2 on the next save.
+- In customer-held mode, a legacy pending permit without a matching queued
+  authorization (and with `release_authorization` absent) ends `failed` at
+  stage `authorization` with `authorization.missing`; it is not activated and
+  it does not refuse the whole state. Operators should drain/clear old pending
+  permits before enabling the mode.
+- An old binary reading a stripped permit verifies a different signing payload
+  and fails the signature check (`gitops.permit_signature`), so nothing
+  activates; there is no compatibility shim that accepts unsigned
+  customer-held activation. Unknown fields fail closed.
 
 ## Local rollback contract
 
@@ -653,12 +729,15 @@ In customer-held mode, local rollback is a target-local decision after
 activation:
 
 - **Trigger:** only a post-activation `HealthVerdict::Degraded` (the existing
-  `HealthVerdict::is_failure()` predicate). `DegradedPreExisting`, `Unverified`,
-  `PendingReboot` and `Healthy` do not trigger rollback. A health probe error
-  is recorded as a failed health observation, not invented as a verdict.
-- **Scope:** activation actions `switch`, `boot` and `test` that reached the
-  activation step. Pre-activation failures (`policy`, `pull`, `authorization`,
-  `activation` command failure) never trigger local rollback.
+  `HealthVerdict::is_failure()` predicate) for a `switch` or `test` activation.
+  `DegradedPreExisting`, `Unverified`, `PendingReboot` and `Healthy` do not
+  trigger rollback, and `boot` never triggers local rollback (ADR-098). A
+  health probe error is recorded as a failed health observation, not invented
+  as a verdict.
+- **Scope:** activation actions `switch` and `test` that reached the
+  activation step; `boot` is excluded and never triggers local rollback.
+  Pre-activation failures (`policy`, `pull`, `authorization`, `activation`
+  command failure) never trigger local rollback.
 - **Captured previous state:** before invoking activation, the target persists
   in private state the pre-activation closure/generation to restore (for
   `switch`/`boot` the generation/profile active before this activation; for
@@ -682,10 +761,10 @@ activation:
 - **Recording:** record result status `failed` at stage `health` with the
   `Degraded` verdict and a structured local-rollback outcome (attempted,
   succeeded/failed/skipped, previous closure, detail); emit audit
-  `rollback` and status/event detail; persist a bounded record in
-  `release-authorizations.json` and result history. A successful local rollback
-  records that the target is back on the previous closure; it does not lower
-  `highest_release` (see release floor).
+  `rollback` and status/event detail; persist the bounded record in
+  `pull-local-rollback.json` (ADR-098) and result history. A successful local
+  rollback records that the target is back on the previous closure; it does not
+  lower `highest_release` (see release floor).
 - **Failure:** if rollback fails, record the failure and stop; do not loop,
   retry indefinitely or fall back to a remote rollback permit (which is refused
   in this mode). If `gitops.pull.local_rollback = false`, record the `Degraded`
@@ -693,15 +772,23 @@ activation:
   permission.
 - **Non-customer-held modes:** unchanged in M1.2 — coordinator-signed rollback
   permits and existing behaviour remain; revisiting that default is out of
-  scope.
+  scope. A coordinator never sends a rollback permit to a customer-held target
+  (`end_host` reads the target-local rollback result instead).
 
 ## Closed remote paths (ADR-091 section 4)
 
 In customer-held mode the node protocol server enforces this closed list before
 policy evaluation; policy can deny/narrow allowed paths but cannot widen them.
-A disallowed known message/capability fails with
-`authorization.remote_path_closed` (or the existing feature error where
-applicable) and no side effect; unknown/future messages fail closed with the
+The classification is a pure domain function
+`classify_customer_held(InboundPath) -> PathDecision`. The infrastructure maps
+every `Message` variant to `InboundPath` in an exhaustive match with no wildcard
+arm, so a future message variant is a compile error until classified. The gate
+runs at the top of the main message loop and before the limited-session branch
+(an enrollment-only limited session is refused in customer-held mode). A
+disallowed path is refused with an `OperationError` carrying
+`authorization.remote_path_closed` and the stream is closed before any side
+effect; a permit is passed through to target verification, where rollback fails
+`authorization.rollback_refused`. Unknown/future messages fail closed with the
 protocol error/`authorization.remote_path_closed` and close the stream.
 
 | Path | Behaviour in customer-held mode | Stable outcome |
@@ -741,11 +828,12 @@ v1 customer-held mode uses Ed25519 only.
 
 ### Typed error codes
 
-Add a typed authorization error enum mapped to a new
-`NodError::Authorization { code, detail }` variant *(proposed; mapped in the
-catalog contract to `ErrorKind::Refused`/protocol `policy`, exit code 3)*.
-Existing codes remain unchanged and are reused where listed. All details are
-bounded, sanitized and contain no secret/key material.
+Add a typed domain error enum `AuthorizationError` (`code()` returns the
+stable string below) mapped to a new `NodError::Authorization { code, detail }`
+variant, mapped in the catalog contract to `ErrorKind::Refused` / protocol
+`policy` with exit code 3. Existing codes remain unchanged and are reused where
+listed. `PullFailure::from_error` carries the authorization code. All details
+are bounded, sanitized and contain no secret/key material.
 
 | Code | Condition |
 |---|---|
@@ -768,8 +856,8 @@ bounded, sanitized and contain no secret/key material.
 | `authorization.release_conflict` | equal release with different target binding (host/closure/digest/actions/binding) |
 | `authorization.rollback_refused` | rollback permit in customer-held mode (or rollback action requested) |
 | `authorization.remote_path_closed` | capability/message outside ADR-091 section 4 closed list |
-| `authorization.state_invalid` | corrupt/unsupported/incoherent authorization state, or invalid v2 customer-held transition |
-| `authorization.local_rollback_failed` | local rollback after `Degraded` failed (also recorded in state/audit; no remote fallback) |
+| `authorization.state_invalid` | corrupt/unsupported/incoherent authorization state, or missing/corrupt primary state document |
+| `gitops.local_rollback_failed` (existing) | local rollback after `Degraded` failed (recorded in local rollback state/audit; no remote fallback; the former proposed `authorization.local_rollback_failed` code is not added) |
 
 Reused existing codes include `capability.version_mismatch` (feature not
 negotiated), `gitops.pull_not_configured`, `gitops.permit_invalid`,
@@ -778,9 +866,10 @@ negotiated), `gitops.pull_not_configured`, `gitops.permit_invalid`,
 `gitops.permit_action_not_allowed`, `gitops.permit_duplicate`,
 `gitops.permit_stale_epoch`, `gitops.permit_stale_sequence`,
 `gitops.pull_state_invalid`, `gitops.pull_closure_unavailable`,
-`gitops.pull_health_failed`, `policy.denied`, `policy.replay`,
-`policy.approval_*`, `store.*`, `trust.*`, `authority.*`, and `auth.*`
-(existing token/credential errors; not the new authorization namespace).
+`gitops.pull_health_failed`, `gitops.local_rollback_failed`,
+`policy.denied`, `policy.replay`, `policy.approval_*`, `store.*`, `trust.*`,
+`authority.*`, and `auth.*` (existing token/credential errors; not the new
+authorization namespace).
 
 Configuration errors use `NodError::Config` with messages naming the field and
 rule (no new wire code needed); schema snapshot tests assert code stability for
@@ -792,16 +881,20 @@ new codes.
   private data), rejected authorization with code, local rollback
   (`AuditOperation::rollback()`), policy/trust/revocation updates
   (`policy`/`identity`), permit execution (`deploy`/`rollback`) and key/config
-  mode changes. Add an open audit operation id `authorization` *(proposed
-  `AuditOperation::authorization()`)* for acceptance/rejection summaries; no
+  mode changes. Add an open audit operation id `authorization`
+  (`AuditOperation::authorization()`) for acceptance/rejection summaries; no
   private key/signature material is logged beyond public key ids/signature
   metadata as existing audit permits. Existing `gitops_permit_*` events remain;
-  add proposed `release_authorization_accepted`/`release_authorization_rejected`
-  and `release_authorization_local_rollback` events with bounded fields.
-- Metrics/status may expose counters for authorizations accepted/rejected,
-  local rollbacks succeeded/failed and highest release per local node (no
-  high-cardinality target names or secrets). `pull_status` remains compatible;
-  new status operation below exposes authorization state.
+  add `ReleaseAuthorizationAccepted`/`ReleaseAuthorizationRejected` events
+  (`release_authorization_accepted`/`release_authorization_rejected`) with
+  bounded fields. Local rollback reuses the existing `PullLocalRollback` event
+  and `audit` operation `rollback` (no new `release_authorization_local_rollback`
+  event).
+- Metrics/status expose `nod_release_authorizations_total{result}` (accepted/
+  rejected) and gauge `nod_release_authorization_highest_release` without host
+  labels, target names or secrets; local rollback metrics stay
+  `nod_pull_local_rollbacks_total{outcome}`. `pull_status` remains compatible;
+  the new status operation below exposes authorization state.
 
 ## CLI, catalog and MCP
 
@@ -814,8 +907,8 @@ daemon operations. New names are proposed.
 |---|---|---|
 | Catalog/MCP/CLI read-only status | `release_authorization_status` *(proposed catalog id; CLI `nod authority status [--flake PATH] [--node-config PATH] [--json]` proposed)* | `Effect::ReadOnly`, `ScopeRequirement::None`, `Idempotency::Pure`, `open_world: false`, `long_running: false`, `streaming_events: false`, `mcp_exposed: true`, available in MCP read-only mode, `approval: unsupported`, capability `release_authorization_status`, required node capability `exec.status`. Input `{}`; output `{enabled, authority_kind, coordinator_node_id, authorization_keys: [public hex ids], max_validity_days, local_rollback, highest_release, highest_release_binding?, last_authorization?, local_rollbacks[], state_schema_version}`. Public keys only; never private key material, paths to keys or credentials. Read-only; no approval; no mutation audit (query may be policy-gated). |
 | Catalog/MCP/CLI verify | `release_authorization_verify` *(proposed)* | `Effect::ReadOnly`, `ScopeRequirement::None`, `Idempotency::Pure`, `open_world: false`, `mcp_exposed: true`, read-only MCP allowed, `approval: unsupported`, capability `release_authorization_verify`, no state mutation/side effects. Input `{document: ReleaseAuthorization, now?}`; output `{valid, release?, authorization_digest?, checks[]}` or typed `authorization.*` error. Verifies structure/signature/algorithm/binding/expiry/entry against local key set/binding/max validity and reports release order status without consuming/recording it. No secrets; document caller-supplied only. |
-| CLI offline verify/status | `nod authority status` (read-only) and `nod authority verify --document PATH [--json]` *(proposed)* | Local CLI can evaluate status/verification without daemon where possible; same read-only semantics; no approval; no audit write. |
-| CLI local signing/keygen *(proposed)* | `nod authority keygen --key-out PATH --public-key-out PATH [--label ...]`, `nod authority sign --statement PATH --key PATH --release N [--valid-days 30] [--out PATH]` | **CLI-only, offline/local workstation, not catalog/MCP**, never served by daemon or hosted service. Reads builder statement, verifies it against locally pinned builder key(s) and prints summary/targets/digests before confirmation; signs canonical authorization; default validity 30 days; writes private key files with `0600`/explicit permissions and never prints/logs private key bytes or embeds them in state/audit/MCP. Refuses non-`ed25519`/unknown fields/statement verification failure. Keygen at setup creates primary and backup key pairs per guidance. |
+| CLI offline verify/status | `nod authority status [--flake PATH] [--node-config PATH] [--json]` (over `release_authorization_status`) and `nod authority verify --document PATH [--json]` (over `release_authorization_verify`) | Local CLI evaluates the same read-only operations; no approval; no audit write. |
+| CLI local signing/keygen (CLI-only) | `nod authority keygen --key-out PATH --public-key-out PATH [--label TEXT]`, `nod authority sign --statement PATH --key PATH --builder-key HEX [--builder-key HEX]... --release N [--valid-days 30] [--expected-offline-days N] [--authorization-id ID] [--out PATH] [--yes] [--json]`, `nod authority statement-sign --draft PATH --key PATH --out PATH` | **CLI-only, offline/local workstation, not catalog/MCP**, never served by daemon or hosted service. `keygen` creates one Ed25519 key pair per call (guidance uses two calls for primary and backup): private key file JSON `{"schema":"nod-authorization-key/v1","algorithm":"ed25519","public_key":"...","secret_key":"...","label":...,"created_at":"..."}` created new with mode `0600`, refuses to overwrite, refuses to load if group/other access is readable (`mode & 0o077`); public key file is one hex line mode `0644`. `sign` requires repeatable pinned `--builder-key` values, verifies the builder statement, prints summary/targets/digests and requires confirmation (`--yes` for non-TTY); refuses validity shorter than the expected offline window and outside 1..=365 days; never prints private key bytes (redacted Debug). `statement-sign` is a test/operator helper that signs a local builder statement draft with a provided key. |
 
 MCP exposes no shell/exec/ssh/repl/dashboard or signing/keygen tools; credentials
 and private keys never cross the catalog/MCP boundary. `authority_status`/
@@ -860,18 +953,31 @@ snapshot process.
    that this CI then holds deployment authority.
 5. **Delivery and execution:** the signed authorization is delivered to the
    hosted coordinator/service (which attaches it to a coordinator-signed permit
-   and schedules it) or directly to targets via any transport. The target
-   verifies both signatures and executes as above; coordinator can withhold or
-   delay but cannot alter or forge.
+   and schedules it) or directly to targets via any transport. A coordinator
+   loads candidate documents from `[gitops] release_authorizations_dir`
+   (absolute path, coordinator scope only, at most 256 files of at most 1 MiB
+   each), selects the valid, unexpired authorization with the highest release
+   matching the target host, closure, digest and action and pre-checks the
+   target's discovered `authorization_keys` before allocating a permit
+   sequence; no matching authorization fails that host with
+   `authorization.missing` and nothing is sent. The whole document is attached
+   to each target's permit; the target reads only its own entry and verifies
+   both signatures and executes as above. The coordinator can withhold or delay
+   but cannot alter or forge. The coordinator sender checks the negotiated
+   `release-authorization-v1` feature before sending (`capability.version_mismatch`
+   otherwise).
 6. **Rotation/recovery:** rotation and lost-key recovery use a normal release
    authorization signed by a current primary or backup key and carrying the new
    public key set in the deployed config (NixOS module/`node.toml`). Keep new
    and old keys in the config during overlap until pending authorizations for
-   the old key are terminal; then remove the old key in a later release signed
-   by a remaining key. Losing the primary is recovered with the offline backup;
+   the old key are terminal; the new key set takes effect when the new config
+   activates, and removed keys fail `authorization.signer_unauthorized` at the
+   worker re-check. Then remove the old key in a later release signed by a
+   remaining key. Losing the primary is recovered with the offline backup;
    losing both requires physical re-provisioning. The hosted service has no
    recovery path. Key-set changes or turning the mode off require a release
-   authorized by a current key or local root access. Guidance for backup
+   authorized by a current key or local root access; turning the mode off and
+   on again keeps the persisted release floor on disk. Guidance for backup
    storage (offline encrypted media/paper recovery of the key file, never
    uploaded) is documented with the signing tool.
 7. **Unusual releases:** downgrades, many targets, and key-set changes are
@@ -925,11 +1031,16 @@ milestone. No emergency remote commands exist through the hosted service.
   under other kinds; NixOS module adds the options and assertions. Upgrade
   materializes keys/config only via the deployed system (or local root), never
   from coordinator push.
-- **State:** add `release-authorizations.json` schema v1; `pull-permits.json`
-  transitions to schema v3 per the migration rule above. Enabling customer-held
-  mode with legacy pending permits requires draining/clearing the queue (fail
-  closed otherwise). Corrupt/unsupported state fails typed, never silently
-  resets release floor. Backup `.bak` is not an automatic downgrade path.
+- **State:** add `release-authorizations.json` schema v1 (release acceptance
+  state plus queued authorizations); `pull-permits.json` stays schema v2 with
+  `release_authorization` stripped from queued permits. Legacy pending permits
+  in customer-held mode end `failed`/`authorization.missing` without activating
+  anything (drain/clear them before enabling the mode). Corrupt/unsupported
+  state fails typed, never silently resets release floor. Backup `.bak` is not
+  an automatic downgrade path. A coordinator permit lifetime stays 300 seconds
+  independent of the authorization's validity (default 30 days); offline
+  catch-up uses the existing ADR-090 re-issue path with the authorization
+  attached again.
 - **Schemas/catalog/CLI/MCP:** regenerate and commit protocol/catalog schema
   snapshots; new operations are additive; existing `pull_status` remains.
   `authority.kind` plan authority string `customer_held` is added to rollout
@@ -960,14 +1071,20 @@ checks pass). Required negative and adversarial cases:
    binding checks; desired state and leases recorded but never causing
    activation; build leases/build messages refused; unknown/future message,
    capability, inbound config/rotation/enrollment/store-path serving/audit
-   message refused and stream closed before side effects.
+   message refused and stream closed before side effects. The exhaustive
+   `inbound_path` match has no wildcard; the closed gate runs before the
+   limited-session branch and at the top of the main loop.
 2. **Negative document tests:** missing authorization; schema version; unknown
    top-level/nested fields; invalid bounds/duplicate target/invalid store
    path/digest/actions including `rollback` in actions; wrong algorithm id,
    zero/two+ signature entries; tampered signature/fields; signer not in key
    set/removed key; wrong tenant/trust-domain; wrong target host; wrong closure;
    wrong digest; action not authorized; expired/not-yet-valid/over-cap validity;
-   each maps to the stable code above.
+   sub-second/non-UTC-canonical timestamps; untyped version check before strict
+   parse (`authorization.unsupported_version` before `authorization.invalid`);
+   algorithm validated after parse; each maps to the stable code above.
+   Protocol decoding of an unknown nested wire field fails `protocol.invalid`
+   and closes the stream with no side effect.
 3. **Ordering/replay/downgrade:** lower release rejected even with valid
    signature; equal release same binding accepted for retry/catch-up, equal
    release different closure/digest/actions/binding rejected; higher release

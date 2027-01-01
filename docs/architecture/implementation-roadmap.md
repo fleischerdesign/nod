@@ -251,8 +251,8 @@ M1 item is the resulting specification-complete readiness item.
 
 ### DEC-1 — customer-held deployment authorization
 
-**Resolution (2026-12-31, M1.2).** ADR-091 is **Accepted — implementation not
-started**; the customer-held deployment authority specification is complete
+**Resolution (2026-12-31, M1.2).** ADR-091 is **Accepted**; implementation is
+in progress (unreleased); the customer-held deployment authority specification is complete
 and normative (1,031 lines): strict `authority.kind = "customer_held"` config
 with coordinator delivery peer, `authorization_keys` (primary + offline backup,
 2..=16), `max_validity_days` default 30 (1..=365), `local_rollback` default
@@ -261,7 +261,7 @@ true; optional feature `release-authorization-v1` with optional
 `ReleaseAuthorization` v1 with signature list and explicit algorithm ids
 (Ed25519-only v1, exactly one signature entry), release ordering/replay/
 downgrade, expiry, closed remote-path table, target verification order, state
-`private/release-authorizations.json` v1 + pull-permit state v3 migration,
+`private/release-authorizations.json` v1 (acceptance state + queued authorizations) with `pull-permits.json` kept at schema v2 (stripped permits re-attached before verification),
 local rollback contract, typed `authorization.*` errors, read-only catalog/
 MCP verification ops plus CLI-only `nod authority keygen/sign/status/verify`,
 signing workflow/key rotation/recovery, hosted limits, migration notes and
