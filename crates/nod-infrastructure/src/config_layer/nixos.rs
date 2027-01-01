@@ -15,7 +15,7 @@ use nod_domain::ports::config_layer::{EvalCachePort, EvaluationPort, SurfaceAdap
 
 use super::evaluation::{nixos_capabilities, NixCliEvaluation};
 use super::loader::{detect_loader_file, LoaderFileState};
-use super::render::render_intent_set;
+use super::render::{render_frozen_module, render_intent_set};
 
 /// NixOS flake surface adapter backed by the typed Nix CLI evaluator.
 pub struct NixOsSurfaceAdapter {
@@ -189,6 +189,19 @@ impl SurfaceAdapterPort for NixOsSurfaceAdapter {
         render_intent_set(intent_set, system)
     }
 
+    fn render_frozen(&self, intent_set: &IntentSet, systems: &[String]) -> String {
+        render_frozen_module(intent_set, systems)
+    }
+
+    fn anchor_guidance(&self, system: &SystemRef) -> String {
+        let name =
+            serde_json::to_string(&system.name).unwrap_or_else(|_| format!("\"{}\"", system.name));
+        format!(
+            "Add one anchor import per nixosSystem module list (a literal, a builder argument such as a hostname passed by a shared builder, or an attr name from genAttrs/mapAttrs; an output-level extendModules mapping also works, but a sibling reading an unwrapped let-bound config will not see intents): (import ./nod/loader.nix {{ system = {name}; }}). nod never inserts this anchor line; place it in the hand-written flake/module builder for `{}`.",
+            system.name
+        )
+    }
+
     fn reserved_prefixes(&self) -> Vec<Vec<String>> {
         vec![vec!["nod".to_string(), "intents".to_string()]]
     }
@@ -198,6 +211,7 @@ impl SurfaceAdapterPort for NixOsSurfaceAdapter {
             LoaderFileState::Missing => LoaderFileDetection::Missing,
             LoaderFileState::Canonical { digest } => LoaderFileDetection::Canonical { digest },
             LoaderFileState::Modified { digest } => LoaderFileDetection::Modified { digest },
+            LoaderFileState::Frozen { digest } => LoaderFileDetection::Frozen { digest },
         }
     }
 

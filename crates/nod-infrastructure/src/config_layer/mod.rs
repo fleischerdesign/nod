@@ -6,6 +6,7 @@
 
 pub mod cache;
 pub mod evaluation;
+pub mod evidence;
 pub mod intent_repo;
 pub mod loader;
 pub mod nixos;
@@ -14,6 +15,7 @@ pub mod source;
 
 pub use cache::InMemoryEvalCache;
 pub use evaluation::NixCliEvaluation;
+pub use evidence::GitEvidenceStore;
 pub use intent_repo::GitIntentRepo;
 pub use nixos::NixOsSurfaceAdapter;
 pub use source::{GitSourceFetch, SnapshotProvider};

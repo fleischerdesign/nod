@@ -88,7 +88,11 @@ impl GitSourceFetch {
 
     async fn git_raw(&self, repo: &Path, args: &[&str]) -> Result<std::process::Output, NodError> {
         let mut command = Command::new(&self.git_binary);
-        command.arg("-C").arg(repo).args(args);
+        command
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0");
         command.output().await.map_err(|error| {
             NodError::config_layer(
                 "config.base_unavailable",
@@ -103,6 +107,48 @@ impl GitSourceFetch {
             .is_ok_and(|output| {
                 output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true"
             })
+    }
+
+    async fn ensure_repo_root(&self, repo: &Path) -> Result<(), NodError> {
+        let output = self
+            .git_raw(repo, &["rev-parse", "--show-toplevel"])
+            .await
+            .map_err(|_| {
+                NodError::config_layer(
+                    "config.repository_unsupported",
+                    "cannot resolve the git toplevel",
+                )
+            })?;
+        if !output.status.success() {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                "cannot resolve the git toplevel",
+            ));
+        }
+        let top = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let repo_canonical = std::fs::canonicalize(repo).map_err(|error| {
+            NodError::config_layer(
+                "config.repository_unsupported",
+                format!("cannot resolve repository `{}`: {error}", repo.display()),
+            )
+        })?;
+        let top_canonical = std::fs::canonicalize(&top).map_err(|error| {
+            NodError::config_layer(
+                "config.repository_unsupported",
+                format!("cannot resolve git toplevel `{top}`: {error}"),
+            )
+        })?;
+        if repo_canonical != top_canonical {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                format!(
+                    "flake root `{}` must equal the git toplevel `{}`",
+                    repo_canonical.display(),
+                    top_canonical.display()
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -192,6 +238,7 @@ impl SourceFetchPort for GitSourceFetch {
                 tree: None,
             });
         }
+        self.ensure_repo_root(repo).await?;
         let head = self
             .git_raw(repo, &["rev-parse", "HEAD"])
             .await

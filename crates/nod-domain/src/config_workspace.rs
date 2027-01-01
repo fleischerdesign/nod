@@ -654,6 +654,18 @@ pub struct CommitSpec {
     pub target: CommitTarget,
     /// Fully rendered commit message.
     pub message: String,
+    /// Proposal digest bound to the commit.
+    pub proposal_digest: String,
+    /// Intent-set digest trailer.
+    pub intent_set_digest: String,
+    /// Operation token.
+    pub operation: String,
+    /// Reverted revisions (undo only).
+    #[serde(default)]
+    pub reverts: Vec<String>,
+    /// Touched paths (restored after the ref update).
+    #[serde(default)]
+    pub touched_paths: Vec<String>,
 }
 
 /// HEAD state returned by `IntentRepoPort::head_ref`.

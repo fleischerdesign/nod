@@ -762,6 +762,7 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                 {
                     super::loader::LoaderFileState::Canonical { digest } => (Some(digest), true),
                     super::loader::LoaderFileState::Modified { digest } => (Some(digest), false),
+                    super::loader::LoaderFileState::Frozen { digest } => (Some(digest), false),
                     super::loader::LoaderFileState::Missing => (None, false),
                 };
                 Ok(Observation::LoaderInfo(LoaderInfoObservation {

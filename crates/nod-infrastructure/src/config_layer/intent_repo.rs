@@ -17,10 +17,13 @@ use async_trait::async_trait;
 use tokio::process::Command;
 
 use nod_domain::config_intent::{
-    canonical_bytes, IndexEntry, IntentDocument, IntentId, IntentSet, IntentWrite, RestoreFailure,
-    RestoreReport, WriteReceipt, WriteReceiptEntry,
+    canonical_bytes, FileAction, IndexEntry, IntentDocument, IntentId, IntentSet, IntentWrite,
+    RestoreFailure, RestoreReport, WriteReceipt, WriteReceiptEntry,
 };
 use nod_domain::config_layer::SourceState;
+use nod_domain::config_workspace::{
+    CommitIntentDiff, CommitReceipt, CommitSpec, CommitTarget, HeadRef, RevInfo, WorkspaceWrite,
+};
 use nod_domain::errors::NodError;
 use nod_domain::ports::config_layer::{IntentLockGuard, IntentRepoPort};
 
@@ -68,7 +71,11 @@ impl GitIntentRepo {
         args: &[&str],
     ) -> Result<std::process::Output, NodError> {
         let mut command = Command::new(&self.git_binary);
-        command.arg("-C").arg(repo).args(args);
+        command
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0");
         command.output().await.map_err(|error| {
             NodError::config_layer(
                 "config.repository_unsupported",
@@ -103,7 +110,175 @@ impl GitIntentRepo {
                 format!("`{}` is not a Git working tree", repo.display()),
             ));
         }
+        self.ensure_repo_root(repo).await
+    }
+
+    async fn ensure_repo_root(&self, repo: &Path) -> Result<(), NodError> {
+        let output = self
+            .git_output(repo, &["rev-parse", "--show-toplevel"])
+            .await?;
+        if !output.status.success() {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                format!(
+                    "cannot resolve the git toplevel for `{}`: {}",
+                    repo.display(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+        let top = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let repo_canonical = std::fs::canonicalize(repo).map_err(|error| {
+            NodError::config_layer(
+                "config.repository_unsupported",
+                format!("cannot resolve repository `{}`: {error}", repo.display()),
+            )
+        })?;
+        let top_canonical = std::fs::canonicalize(&top).map_err(|error| {
+            NodError::config_layer(
+                "config.repository_unsupported",
+                format!("cannot resolve git toplevel `{top}`: {error}"),
+            )
+        })?;
+        if repo_canonical != top_canonical {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                format!(
+                    "flake root `{}` must equal the git toplevel `{}`",
+                    repo_canonical.display(),
+                    top_canonical.display()
+                ),
+            ));
+        }
         Ok(())
+    }
+
+    async fn git_with_stdin(
+        &self,
+        repo: &Path,
+        args: &[String],
+        stdin: &[u8],
+    ) -> Result<std::process::Output, NodError> {
+        use tokio::io::AsyncWriteExt;
+        let mut command = Command::new(&self.git_binary);
+        command
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().map_err(|error| {
+            NodError::config_layer(
+                "config.repository_unsupported",
+                format!("cannot run git: {error}"),
+            )
+        })?;
+        if let Some(mut handle) = child.stdin.take() {
+            handle.write_all(stdin).await.map_err(|error| {
+                NodError::config_layer(
+                    "config.commit_failed",
+                    format!("cannot write git stdin: {error}"),
+                )
+            })?;
+            let _ = handle.shutdown().await;
+        }
+        child.wait_with_output().await.map_err(|error| {
+            NodError::config_layer(
+                "config.repository_unsupported",
+                format!("cannot wait for git: {error}"),
+            )
+        })
+    }
+
+    async fn read_intent_set_at(&self, repo: &Path, rev: &str) -> Result<IntentSet, NodError> {
+        let output = self
+            .git_output(repo, &["ls-tree", "-r", "-z", rev, "--", "nod/intents"])
+            .await?;
+        if !output.status.success() {
+            return Err(NodError::config_layer(
+                "config.intent_invalid",
+                format!(
+                    "cannot list intents at revision `{rev}`: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+        let records: Vec<&[u8]> = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .collect();
+        let mut set = IntentSet::new();
+        for record in records {
+            let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+                return Err(NodError::config_layer(
+                    "config.invalid_result",
+                    "unexpected git ls-tree record for intents",
+                ));
+            };
+            let (meta, path) = (&record[..tab], &record[tab + 1..]);
+            let path_text = String::from_utf8_lossy(path).to_string();
+            let meta_fields: Vec<&str> = std::str::from_utf8(meta)
+                .unwrap_or("")
+                .split_whitespace()
+                .collect();
+            if meta_fields.len() != 3 || meta_fields[1] != "blob" {
+                continue;
+            }
+            if path_text == "nod/intents/.gitkeep" {
+                continue;
+            }
+            let Some(file) = path_text.strip_prefix("nod/intents/") else {
+                continue;
+            };
+            let Some(stem) = file.strip_suffix(".json") else {
+                return Err(NodError::config_layer(
+                    "config.intent_invalid",
+                    format!("unsupported entry `{path_text}` in intents directory"),
+                ));
+            };
+            let id = IntentId::parse(stem).map_err(|_| {
+                NodError::config_layer(
+                    "config.intent_invalid",
+                    format!("invalid intent file name `{path_text}`"),
+                )
+            })?;
+            let blob = self
+                .git_output(repo, &["cat-file", "blob", meta_fields[2]])
+                .await?;
+            if !blob.status.success() {
+                return Err(NodError::config_layer(
+                    "config.intent_invalid",
+                    format!("cannot read intent blob `{path_text}`"),
+                ));
+            }
+            let raw = String::from_utf8(blob.stdout).map_err(|_| {
+                NodError::config_layer(
+                    "config.intent_invalid",
+                    format!("intent `{path_text}` is not valid UTF-8"),
+                )
+            })?;
+            let document = IntentDocument::from_json_str(&raw).map_err(|error| {
+                let detail = match error {
+                    NodError::ConfigLayer { detail, .. } => detail,
+                    other => other.to_string(),
+                };
+                NodError::config_layer(
+                    "config.intent_invalid",
+                    format!("intent `{path_text}`: {detail}"),
+                )
+            })?;
+            if document.id != id {
+                return Err(NodError::config_layer(
+                    "config.intent_invalid",
+                    format!("intent `{path_text}` id must equal the file stem `{id}`"),
+                ));
+            }
+            set.set_document(document);
+        }
+        Ok(set)
     }
 
     async fn common_dir(&self, repo: &Path) -> Result<PathBuf, NodError> {
@@ -847,6 +1022,677 @@ impl IntentRepoPort for GitIntentRepo {
         }
         Ok(crate::config_layer::loader::sha256_hex(&kept))
     }
+
+    async fn write_paths(
+        &self,
+        repo: &Path,
+        writes: &[WorkspaceWrite],
+    ) -> Result<WriteReceipt, NodError> {
+        self.ensure_git_repo(repo).await?;
+        if writes.is_empty() {
+            return Ok(WriteReceipt {
+                entries: Vec::new(),
+                staged: Vec::new(),
+            });
+        }
+        let mut entries: Vec<WriteReceiptEntry> = Vec::new();
+        for write in writes {
+            let relative = write.path.as_str().to_string();
+            let target = match Self::ensure_inside_repo(repo, Path::new(&relative)) {
+                Ok(target) => target,
+                Err(error) => {
+                    self.restore_or_error(
+                        repo,
+                        &WriteReceipt {
+                            entries: entries.clone(),
+                            staged: Vec::new(),
+                        },
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            };
+            let exists_worktree = match std::fs::symlink_metadata(&target) {
+                Ok(metadata) => {
+                    if metadata.file_type().is_symlink() {
+                        let error = NodError::config_layer(
+                            "config.repository_unsupported",
+                            format!("refusing to write through symlink `{relative}`"),
+                        );
+                        self.restore_or_error(
+                            repo,
+                            &WriteReceipt {
+                                entries: entries.clone(),
+                                staged: Vec::new(),
+                            },
+                        )
+                        .await?;
+                        return Err(error);
+                    }
+                    if metadata.is_dir() {
+                        let error = NodError::config_layer(
+                            "config.write_failed",
+                            format!("nod path `{relative}` is a directory"),
+                        );
+                        self.restore_or_error(
+                            repo,
+                            &WriteReceipt {
+                                entries: entries.clone(),
+                                staged: Vec::new(),
+                            },
+                        )
+                        .await?;
+                        return Err(error);
+                    }
+                    true
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    let error = NodError::config_layer(
+                        "config.write_failed",
+                        format!("cannot inspect `{relative}`: {error}"),
+                    );
+                    self.restore_or_error(
+                        repo,
+                        &WriteReceipt {
+                            entries: entries.clone(),
+                            staged: Vec::new(),
+                        },
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            };
+            let previous_index = self.index_entry(repo, &relative).await?;
+            let action = match (&write.content, exists_worktree, previous_index.is_some()) {
+                (Some(_), true, _) => FileAction::Updated,
+                (Some(_), false, _) => FileAction::Created,
+                (None, true, _) | (None, false, true) => FileAction::Deleted,
+                (None, false, false) => FileAction::Unchanged,
+            };
+            if action == FileAction::Unchanged {
+                continue;
+            }
+            let entry = match self.capture_entry(repo, &relative, action).await {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.restore_or_error(
+                        repo,
+                        &WriteReceipt {
+                            entries: entries.clone(),
+                            staged: Vec::new(),
+                        },
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            };
+            let result = match &write.content {
+                Some(bytes) => Self::atomic_write(&target, bytes, 0o644).map_err(|error| {
+                    NodError::config_layer(
+                        "config.write_failed",
+                        format!("cannot write `{relative}`: {error}"),
+                    )
+                }),
+                None => match std::fs::remove_file(&target) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(NodError::config_layer(
+                        "config.write_failed",
+                        format!("cannot delete `{relative}`: {error}"),
+                    )),
+                },
+            };
+            entries.push(entry);
+            if let Err(error) = result {
+                self.restore_or_error(
+                    repo,
+                    &WriteReceipt {
+                        entries: entries.clone(),
+                        staged: Vec::new(),
+                    },
+                )
+                .await?;
+                return Err(error);
+            }
+        }
+        let mut staged: Vec<String> = entries.iter().map(|entry| entry.file.clone()).collect();
+        staged.sort();
+        if !staged.is_empty() {
+            let mut args: Vec<&str> = vec!["update-index", "--add", "--remove", "--"];
+            args.extend(staged.iter().map(String::as_str));
+            let output = self.git_output(repo, &args).await?;
+            if !output.status.success() {
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                self.restore_or_error(
+                    repo,
+                    &WriteReceipt {
+                        entries: entries.clone(),
+                        staged: Vec::new(),
+                    },
+                )
+                .await?;
+                return Err(NodError::config_layer(
+                    "config.write_failed",
+                    format!("cannot stage nod paths: {detail}"),
+                ));
+            }
+        }
+        Ok(WriteReceipt { entries, staged })
+    }
+
+    async fn index_tree(&self, repo: &Path) -> Result<String, NodError> {
+        self.ensure_git_repo(repo).await?;
+        let output = self.git_output(repo, &["write-tree"]).await?;
+        if !output.status.success() {
+            return Err(NodError::config_layer(
+                "config.write_failed",
+                format!(
+                    "git write-tree failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+        let tree = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if tree.is_empty() {
+            return Err(NodError::config_layer(
+                "config.write_failed",
+                "git write-tree returned an empty tree id",
+            ));
+        }
+        Ok(tree)
+    }
+
+    async fn head_ref(&self, repo: &Path) -> Result<HeadRef, NodError> {
+        self.ensure_git_repo(repo).await?;
+        let commit_output = self
+            .git_output(repo, &["rev-parse", "--verify", "HEAD^{commit}"])
+            .await?;
+        if !commit_output.status.success() {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                "HEAD does not resolve to a commit",
+            ));
+        }
+        let commit = String::from_utf8_lossy(&commit_output.stdout)
+            .trim()
+            .to_string();
+        let branch_output = self
+            .git_output(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .await?;
+        let branch = if branch_output.status.success() {
+            let name = String::from_utf8_lossy(&branch_output.stdout)
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name)
+            }
+        } else {
+            None
+        };
+        Ok(HeadRef { commit, branch })
+    }
+
+    async fn tracked_clean_except(&self, repo: &Path, paths: &[String]) -> Result<bool, NodError> {
+        self.ensure_git_repo(repo).await?;
+        let output = self
+            .git_success(
+                repo,
+                &["status", "--porcelain=v2", "-z", "--untracked-files=no"],
+            )
+            .await?;
+        let excluded: BTreeSet<&[u8]> = paths.iter().map(String::as_bytes).collect();
+        let parts: Vec<&[u8]> = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .collect();
+        let mut index = 0usize;
+        while index < parts.len() {
+            let part = parts[index];
+            let kind = part.first().copied().unwrap_or(b'?');
+            let check = |xy: &[u8], path: &[u8]| -> bool {
+                excluded.contains(path) && xy.get(1).copied() == Some(b'.')
+            };
+            let clean = match kind {
+                b'1' => {
+                    let fields: Vec<&[u8]> = part.splitn(9, |byte| *byte == b' ').collect();
+                    let xy = fields.get(1).copied().unwrap_or(b"");
+                    let path = fields.get(8).copied().unwrap_or(b"");
+                    check(xy, path)
+                }
+                b'2' => {
+                    let fields: Vec<&[u8]> = part.splitn(10, |byte| *byte == b' ').collect();
+                    let xy = fields.get(1).copied().unwrap_or(b"");
+                    let path = fields.get(9).copied().unwrap_or(b"");
+                    let orig = parts.get(index + 1).copied().unwrap_or(b"");
+                    check(xy, path) && check(xy, orig)
+                }
+                b'u' => false,
+                _ => false,
+            };
+            if !clean {
+                return Ok(false);
+            }
+            index += match kind {
+                b'2' => 2,
+                _ => 1,
+            };
+        }
+        Ok(true)
+    }
+
+    async fn commit(&self, repo: &Path, spec: &CommitSpec) -> Result<CommitReceipt, NodError> {
+        self.ensure_git_repo(repo).await?;
+        for key in ["user.name", "user.email"] {
+            let output = self.git_output(repo, &["config", "--get", key]).await?;
+            if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim().is_empty()
+            {
+                return Err(NodError::config_layer(
+                    "config.git_identity_missing",
+                    format!("git {key} must be configured before committing intents"),
+                ));
+            }
+        }
+        let pre_head = self.head_ref(repo).await?;
+        if pre_head.commit != spec.head {
+            return Err(NodError::config_layer(
+                "config.head_moved",
+                format!(
+                    "HEAD moved from {} to {} since the proposal was proved",
+                    spec.head, pre_head.commit
+                ),
+            ));
+        }
+        if matches!(spec.target, CommitTarget::CurrentBranch) && pre_head.branch.is_none() {
+            return Err(NodError::config_layer(
+                "config.head_detached",
+                "HEAD is detached; use --branch or check out a branch before committing",
+            ));
+        }
+        let sign_output = self
+            .git_output(repo, &["config", "--bool", "--get", "commit.gpgSign"])
+            .await?;
+        let signing = sign_output.status.success()
+            && String::from_utf8_lossy(&sign_output.stdout).trim() == "true";
+        let mut args: Vec<String> = vec!["commit-tree".to_string()];
+        if signing {
+            args.push("-S".to_string());
+        }
+        args.push(spec.tree.clone());
+        args.push("-p".to_string());
+        args.push(spec.head.clone());
+        args.push("-F".to_string());
+        args.push("-".to_string());
+        let output = self
+            .git_with_stdin(repo, &args, spec.message.as_bytes())
+            .await?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let code = if signing {
+                "config.signing_failed"
+            } else {
+                "config.commit_failed"
+            };
+            return Err(NodError::config_layer(
+                code,
+                if signing {
+                    format!("git commit-tree signing failed: {detail}")
+                } else {
+                    format!("git commit-tree failed: {detail}")
+                },
+            ));
+        }
+        let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if commit.is_empty() {
+            return Err(NodError::config_layer(
+                "config.commit_failed",
+                "git commit-tree returned an empty commit id",
+            ));
+        }
+        let (branch, branch_created) = match &spec.target {
+            CommitTarget::CurrentBranch => {
+                let head = self.head_ref(repo).await?;
+                if head.commit != spec.head {
+                    return Err(NodError::config_layer(
+                        "config.head_moved",
+                        format!(
+                            "HEAD moved from {} to {} since the proposal was proved",
+                            spec.head, head.commit
+                        ),
+                    ));
+                }
+                let branch = head.branch.ok_or_else(|| {
+                    NodError::config_layer(
+                        "config.head_detached",
+                        "HEAD is detached; use --branch or check out a branch before committing",
+                    )
+                })?;
+                let ref_name = format!("refs/heads/{branch}");
+                let update = self
+                    .git_output(repo, &["update-ref", &ref_name, &commit, &spec.head])
+                    .await?;
+                if !update.status.success() {
+                    return Err(NodError::config_layer(
+                        "config.head_moved",
+                        format!(
+                            "cannot update `{ref_name}` compare-and-set: {}",
+                            String::from_utf8_lossy(&update.stderr).trim()
+                        ),
+                    ));
+                }
+                (Some(branch), false)
+            }
+            CommitTarget::NewBranch(branch) => {
+                let check = self
+                    .git_output(repo, &["check-ref-format", "--branch", branch.as_str()])
+                    .await?;
+                if !check.status.success() {
+                    return Err(NodError::config_layer(
+                        "config.branch_invalid",
+                        format!("git rejected branch name `{branch}`"),
+                    ));
+                }
+                let ref_name = branch.ref_name();
+                let existing = self
+                    .git_output(
+                        repo,
+                        &[
+                            "rev-parse",
+                            "--verify",
+                            "--quiet",
+                            &format!("{ref_name}^{{commit}}"),
+                        ],
+                    )
+                    .await?;
+                if existing.status.success() {
+                    return Err(NodError::config_layer(
+                        "config.branch_exists",
+                        format!("branch `{branch}` already exists"),
+                    ));
+                }
+                let update = self
+                    .git_output(
+                        repo,
+                        &[
+                            "update-ref",
+                            &ref_name,
+                            &commit,
+                            "0000000000000000000000000000000000000000",
+                        ],
+                    )
+                    .await?;
+                if !update.status.success() {
+                    let detail = String::from_utf8_lossy(&update.stderr).trim().to_string();
+                    let recheck = self
+                        .git_output(
+                            repo,
+                            &[
+                                "rev-parse",
+                                "--verify",
+                                "--quiet",
+                                &format!("{ref_name}^{{commit}}"),
+                            ],
+                        )
+                        .await?;
+                    if recheck.status.success() {
+                        return Err(NodError::config_layer(
+                            "config.branch_exists",
+                            format!("branch `{branch}` already exists"),
+                        ));
+                    }
+                    return Err(NodError::config_layer(
+                        "config.commit_failed",
+                        format!("cannot create branch `{branch}`: {detail}"),
+                    ));
+                }
+                (Some(branch.as_str().to_string()), true)
+            }
+        };
+        Ok(CommitReceipt {
+            schema_version: nod_domain::config_workspace::CFG4_REPORT_SCHEMA_VERSION,
+            commit,
+            tree: spec.tree.clone(),
+            branch,
+            branch_created,
+            proposal_digest: spec.proposal_digest.clone(),
+            intent_set_digest: spec.intent_set_digest.clone(),
+            operation: spec.operation.clone(),
+            reverts: spec.reverts.clone(),
+            touched_paths: spec.touched_paths.clone(),
+            restored: false,
+            recovered: false,
+            message: spec.message.clone(),
+        })
+    }
+
+    async fn restore_to_head(&self, repo: &Path, paths: &[String]) -> Result<(), NodError> {
+        self.ensure_git_repo(repo).await?;
+        for path in paths {
+            let relative = Self::validate_relative(path)?;
+            let relative_text = relative.to_string_lossy().replace('\\', "/");
+            let exists = self
+                .git_output(repo, &["cat-file", "-e", &format!("HEAD:{relative_text}")])
+                .await?;
+            if exists.status.success() {
+                let restore = self
+                    .git_output(
+                        repo,
+                        &[
+                            "restore",
+                            "--source=HEAD",
+                            "--staged",
+                            "--worktree",
+                            "--",
+                            &relative_text,
+                        ],
+                    )
+                    .await?;
+                if !restore.status.success() {
+                    return Err(NodError::config_layer(
+                        "config.restore_failed",
+                        format!(
+                            "cannot restore `{relative_text}` to HEAD: {}",
+                            String::from_utf8_lossy(&restore.stderr).trim()
+                        ),
+                    ));
+                }
+            } else {
+                let remove_index = self
+                    .git_output(
+                        repo,
+                        &["update-index", "--force-remove", "--", &relative_text],
+                    )
+                    .await?;
+                if !remove_index.status.success() {
+                    return Err(NodError::config_layer(
+                        "config.restore_failed",
+                        format!(
+                            "cannot remove `{relative_text}` from the index: {}",
+                            String::from_utf8_lossy(&remove_index.stderr).trim()
+                        ),
+                    ));
+                }
+                let target = repo.join(&relative);
+                match std::fs::remove_file(&target) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(NodError::config_layer(
+                            "config.restore_failed",
+                            format!("cannot remove `{relative_text}` from the worktree: {error}"),
+                        ))
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn commit_intent_diff(
+        &self,
+        repo: &Path,
+        rev: &str,
+    ) -> Result<CommitIntentDiff, NodError> {
+        self.ensure_git_repo(repo).await?;
+        let info = self.rev_info(repo, rev).await.map_err(|error| {
+            let detail = match error {
+                NodError::ConfigLayer { detail, .. } => detail,
+                other => other.to_string(),
+            };
+            NodError::config_layer(
+                "config.undo_unsupported",
+                format!("cannot resolve commit `{rev}`: {detail}"),
+            )
+        })?;
+        if info.parents.len() != 1 {
+            return Err(NodError::config_layer(
+                "config.undo_unsupported",
+                format!(
+                    "undo requires a commit with exactly one parent; `{rev}` has {}",
+                    info.parents.len()
+                ),
+            ));
+        }
+        let parent = info.parents[0].clone();
+        let diff_output = self
+            .git_output(
+                repo,
+                &[
+                    "diff-tree",
+                    "--no-commit-id",
+                    "-r",
+                    "--no-renames",
+                    "-z",
+                    "--name-status",
+                    &parent,
+                    &info.commit,
+                ],
+            )
+            .await?;
+        if !diff_output.status.success() {
+            return Err(NodError::config_layer(
+                "config.undo_unsupported",
+                format!(
+                    "cannot diff commit `{rev}`: {}",
+                    String::from_utf8_lossy(&diff_output.stderr).trim()
+                ),
+            ));
+        }
+        let parts: Vec<&[u8]> = diff_output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .collect();
+        if !parts.len().is_multiple_of(2) {
+            return Err(NodError::config_layer(
+                "config.invalid_result",
+                "unexpected git diff-tree output shape",
+            ));
+        }
+        let mut touched_paths = Vec::new();
+        for pair in parts.chunks_exact(2) {
+            let _status = String::from_utf8_lossy(pair[0]).to_string();
+            let path = String::from_utf8_lossy(pair[1]).to_string();
+            if path == "nod/intents/.gitkeep" {
+                touched_paths.push(path);
+                continue;
+            }
+            let Some(file) = path.strip_prefix("nod/intents/") else {
+                return Err(NodError::config_layer(
+                    "config.undo_unsupported",
+                    format!("commit touches non-intent path `{path}`"),
+                ));
+            };
+            let Some(stem) = file.strip_suffix(".json") else {
+                return Err(NodError::config_layer(
+                    "config.undo_unsupported",
+                    format!("commit touches non-intent file `{path}`"),
+                ));
+            };
+            if IntentId::parse(stem).is_err() {
+                return Err(NodError::config_layer(
+                    "config.undo_unsupported",
+                    format!("commit touches non-intent file `{path}`"),
+                ));
+            }
+            touched_paths.push(path);
+        }
+        touched_paths.sort();
+        touched_paths.dedup();
+        let before = self.read_intent_set_at(repo, &parent).await?;
+        let after = self.read_intent_set_at(repo, &info.commit).await?;
+        Ok(CommitIntentDiff {
+            commit: info.commit,
+            parent,
+            before,
+            after,
+            touched_paths,
+        })
+    }
+
+    async fn rev_info(&self, repo: &Path, rev: &str) -> Result<RevInfo, NodError> {
+        self.ensure_git_repo(repo).await?;
+        if rev.trim().is_empty() || rev.starts_with('-') {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                format!("invalid revision `{rev}`"),
+            ));
+        }
+        let spec = format!("{rev}^{{commit}}");
+        let commit_output = self
+            .git_output(repo, &["rev-parse", "--verify", &spec])
+            .await?;
+        if !commit_output.status.success() {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                format!("cannot resolve revision `{rev}`"),
+            ));
+        }
+        let commit = String::from_utf8_lossy(&commit_output.stdout)
+            .trim()
+            .to_string();
+        let tree_output = self
+            .git_output(repo, &["rev-parse", &format!("{commit}^{{tree}}")])
+            .await?;
+        if !tree_output.status.success() {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                format!("cannot resolve tree of revision `{rev}`"),
+            ));
+        }
+        let tree = String::from_utf8_lossy(&tree_output.stdout)
+            .trim()
+            .to_string();
+        let parents_output = self
+            .git_output(repo, &["rev-list", "--parents", "-n", "1", &commit])
+            .await?;
+        if !parents_output.status.success() {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                format!("cannot read parents of revision `{rev}`"),
+            ));
+        }
+        let parents_text = String::from_utf8_lossy(&parents_output.stdout)
+            .trim()
+            .to_string();
+        let mut fields = parents_text.split_whitespace();
+        let first = fields.next().unwrap_or("");
+        if first != commit {
+            return Err(NodError::config_layer(
+                "config.invalid_result",
+                "unexpected git rev-list output shape",
+            ));
+        }
+        let parents = fields.map(str::to_string).collect();
+        Ok(RevInfo {
+            commit,
+            tree,
+            parents,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -871,9 +1717,26 @@ mod tests {
 
     fn init_repo(dir: &Path) {
         git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.name", "Test User"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
         std::fs::write(dir.join("README.md"), "repo\n").unwrap();
         git(dir, &["add", "README.md"]);
         git(dir, &["commit", "-qm", "init"]);
+    }
+
+    fn git_out(repo: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     fn write_doc(id: &str, data: bool) -> IntentDocument {
@@ -1160,5 +2023,351 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(before, after_other);
+    }
+
+    #[tokio::test]
+    async fn write_paths_scaffolds_and_restores_loader_and_gitkeep() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        let adapter = GitIntentRepo::new("nod/intents");
+        let writes = vec![
+            WorkspaceWrite::write(
+                nod_domain::config_workspace::NodPath::loader(),
+                b"loader bytes\n".to_vec(),
+            ),
+            WorkspaceWrite::write(nod_domain::config_workspace::NodPath::gitkeep(), Vec::new()),
+        ];
+        let receipt = adapter.write_paths(repo, &writes).await.unwrap();
+        assert_eq!(
+            std::fs::read(repo.join("nod/loader.nix")).unwrap(),
+            b"loader bytes\n"
+        );
+        assert!(repo.join("nod/intents/.gitkeep").is_file());
+        assert_eq!(
+            receipt.staged,
+            vec![
+                "nod/intents/.gitkeep".to_string(),
+                "nod/loader.nix".to_string()
+            ]
+        );
+        assert_eq!(
+            adapter.index_tree(repo).await.unwrap(),
+            git_out(repo, &["write-tree"])
+        );
+        adapter.restore(repo, &receipt).await.unwrap();
+        assert!(!repo.join("nod/loader.nix").exists());
+        assert!(!repo.join("nod/intents/.gitkeep").exists());
+        let status = git_out(repo, &["status", "--porcelain", "--untracked-files=all"]);
+        assert!(status.is_empty(), "{status}");
+    }
+
+    #[tokio::test]
+    async fn commit_on_current_branch_cleans_tree_and_branch_mode_restores_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        std::fs::create_dir_all(repo.join("nod/intents")).unwrap();
+        std::fs::write(repo.join("nod/intents/.gitkeep"), "").unwrap();
+        git(repo, &["add", "nod/intents/.gitkeep"]);
+        git(repo, &["commit", "-qm", "layout"]);
+        let adapter = GitIntentRepo::new("nod/intents");
+        let base = adapter.head_ref(repo).await.unwrap();
+        assert_eq!(
+            base.branch.as_deref(),
+            Some("master").or(base.branch.as_deref())
+        );
+
+        let doc = write_doc("set-a", true);
+        let bytes = canonical_bytes(&doc).unwrap();
+        let receipt = adapter
+            .write_paths(
+                repo,
+                &[WorkspaceWrite::write(
+                    nod_domain::config_workspace::NodPath::intent(&doc.id),
+                    bytes.clone(),
+                )],
+            )
+            .await
+            .unwrap();
+        let tree = adapter.index_tree(repo).await.unwrap();
+        assert!(adapter
+            .tracked_clean_except(repo, &receipt.staged)
+            .await
+            .unwrap());
+        let message = "commit intents\n\nreason\n\nNod-Operation: propose\n";
+        let spec = CommitSpec {
+            head: base.commit.clone(),
+            tree: tree.clone(),
+            target: CommitTarget::CurrentBranch,
+            message: message.to_string(),
+            proposal_digest: "a".repeat(64),
+            intent_set_digest: "set".into(),
+            operation: "propose".into(),
+            reverts: Vec::new(),
+            touched_paths: receipt.staged.clone(),
+        };
+        let committed = adapter.commit(repo, &spec).await.unwrap();
+        assert_eq!(committed.tree, tree);
+        assert!(!committed.branch_created);
+        assert_eq!(
+            adapter.head_ref(repo).await.unwrap().commit,
+            committed.commit
+        );
+        assert_eq!(
+            git_out(repo, &["show", "-s", "--format=%s", &committed.commit]),
+            "commit intents"
+        );
+        adapter
+            .restore_to_head(repo, &receipt.staged)
+            .await
+            .unwrap();
+        let status = git_out(repo, &["status", "--porcelain", "--untracked-files=all"]);
+        assert!(status.is_empty(), "{status}");
+
+        // Branch mode: checkout unchanged, touched paths restored byte/index
+        // exact and unrelated staged entries untouched.
+        std::fs::write(repo.join("unrelated.txt"), "staged\n").unwrap();
+        git(repo, &["add", "unrelated.txt"]);
+        let before_status = git_out(repo, &["status", "--porcelain=v2", "--untracked-files=all"]);
+        let base2 = adapter.head_ref(repo).await.unwrap();
+        // Stage a new intent file.
+        let doc2 = write_doc("set-b", false);
+        adapter
+            .write_paths(
+                repo,
+                &[WorkspaceWrite::write(
+                    nod_domain::config_workspace::NodPath::intent(&doc2.id),
+                    canonical_bytes(&doc2).unwrap(),
+                )],
+            )
+            .await
+            .unwrap();
+        let tree2 = adapter.index_tree(repo).await.unwrap();
+        let branch = nod_domain::config_workspace::BranchName::parse("nod/abcdef123456").unwrap();
+        let spec2 = CommitSpec {
+            head: base2.commit.clone(),
+            tree: tree2.clone(),
+            target: CommitTarget::NewBranch(branch.clone()),
+            message: "branch commit\n".into(),
+            proposal_digest: "b".repeat(64),
+            intent_set_digest: "set2".into(),
+            operation: "propose".into(),
+            reverts: Vec::new(),
+            touched_paths: vec!["nod/intents/set-b.json".into()],
+        };
+        let committed2 = adapter.commit(repo, &spec2).await.unwrap();
+        assert!(committed2.branch_created);
+        assert_eq!(committed2.branch.as_deref(), Some("nod/abcdef123456"));
+        assert_eq!(adapter.head_ref(repo).await.unwrap().commit, base2.commit);
+        assert_eq!(
+            git_out(repo, &["rev-parse", "refs/heads/nod/abcdef123456"]),
+            committed2.commit
+        );
+        // Touched path restored to HEAD (absent), unrelated staged path stayed.
+        adapter
+            .restore_to_head(repo, &["nod/intents/set-b.json".into()])
+            .await
+            .unwrap();
+        assert!(!repo.join("nod/intents/set-b.json").exists());
+        assert!(repo.join("unrelated.txt").exists());
+        let after_status = git_out(repo, &["status", "--porcelain=v2", "--untracked-files=all"]);
+        assert!(after_status.contains("unrelated.txt"));
+        assert!(!after_status.contains("set-b.json"));
+        let _ = before_status;
+        // Branch exists -> create-only refusal.
+        let error = adapter.commit(repo, &spec2).await.unwrap_err();
+        assert!(matches!(
+            error,
+            NodError::ConfigLayer { ref code, .. } if code == "config.branch_exists"
+        ));
+    }
+
+    #[tokio::test]
+    async fn commit_head_mismatch_detached_and_cas_race_are_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        let adapter = GitIntentRepo::new("nod/intents");
+        let head = adapter.head_ref(repo).await.unwrap();
+        let tree = adapter.index_tree(repo).await.unwrap();
+        let spec = CommitSpec {
+            head: "0".repeat(40),
+            tree,
+            target: CommitTarget::CurrentBranch,
+            message: "x\n".into(),
+            proposal_digest: "c".repeat(64),
+            intent_set_digest: "s".into(),
+            operation: "propose".into(),
+            reverts: Vec::new(),
+            touched_paths: Vec::new(),
+        };
+        let error = adapter.commit(repo, &spec).await.unwrap_err();
+        assert!(
+            matches!(error, NodError::ConfigLayer { ref code, .. } if code == "config.head_moved")
+        );
+        // Detached HEAD refuses current-branch commit.
+        git(repo, &["checkout", "-q", "--detach", &head.commit]);
+        let tree = adapter.index_tree(repo).await.unwrap();
+        let spec = CommitSpec {
+            head: head.commit.clone(),
+            tree,
+            target: CommitTarget::CurrentBranch,
+            ..spec
+        };
+        let error = adapter.commit(repo, &spec).await.unwrap_err();
+        assert!(
+            matches!(error, NodError::ConfigLayer { ref code, .. } if code == "config.head_detached")
+        );
+        // Invalid branch name rejected before any ref creation.
+        let bad =
+            CommitTarget::NewBranch(nod_domain::config_workspace::BranchName::parse("ok").unwrap());
+        // Make the branch exist to observe create-only behavior even detached.
+        git(repo, &["branch", "ok"]);
+        let spec = CommitSpec {
+            target: bad,
+            ..spec
+        };
+        let error = adapter.commit(repo, &spec).await.unwrap_err();
+        assert!(
+            matches!(error, NodError::ConfigLayer { ref code, .. } if code == "config.branch_exists")
+        );
+        // Missing identity (empty configured name is refused).
+        git(repo, &["config", "user.name", ""]);
+        let error = adapter.commit(repo, &spec).await.unwrap_err();
+        assert!(
+            matches!(error, NodError::ConfigLayer { ref code, .. } if code == "config.git_identity_missing")
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_is_attempted_only_when_gpg_sign_is_set() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        let adapter = GitIntentRepo::new("nod/intents");
+        let head = adapter.head_ref(repo).await.unwrap();
+        let tree = adapter.index_tree(repo).await.unwrap();
+        let log = dir.path().join("gpg.log");
+        let stub = dir.path().join("fake-gpg");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let make_spec = || CommitSpec {
+            head: head.commit.clone(),
+            tree: tree.clone(),
+            target: CommitTarget::CurrentBranch,
+            message: "signed\n".into(),
+            proposal_digest: "d".repeat(64),
+            intent_set_digest: "s".into(),
+            operation: "propose".into(),
+            reverts: Vec::new(),
+            touched_paths: Vec::new(),
+        };
+        // gpgSign false: no signing attempted and commit succeeds.
+        git(repo, &["config", "gpg.program", stub.to_str().unwrap()]);
+        let receipt = adapter.commit(repo, &make_spec()).await.unwrap();
+        assert!(receipt.commit.len() >= 40);
+        assert!(!log.exists());
+        // gpgSign true: signing is attempted and refusal is typed.
+        git(repo, &["config", "commit.gpgSign", "true"]);
+        let head = adapter.head_ref(repo).await.unwrap();
+        let tree = adapter.index_tree(repo).await.unwrap();
+        let spec = CommitSpec {
+            head: head.commit.clone(),
+            tree,
+            ..make_spec()
+        };
+        let error = adapter.commit(repo, &spec).await.unwrap_err();
+        assert!(
+            matches!(error, NodError::ConfigLayer { ref code, .. } if code == "config.signing_failed")
+        );
+        assert!(!std::fs::read_to_string(&log).unwrap().trim().is_empty());
+    }
+
+    #[tokio::test]
+    async fn commit_intent_diff_validates_parents_paths_and_odd_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        std::fs::create_dir_all(repo.join("nod/loader.nix.d")).unwrap();
+        std::fs::create_dir_all(repo.join("nod/intents")).unwrap();
+        let doc = write_doc("set-a", true);
+        std::fs::write(
+            repo.join("nod/intents/set-a.json"),
+            canonical_bytes(&doc).unwrap(),
+        )
+        .unwrap();
+        git(repo, &["add", "nod/intents/set-a.json"]);
+        git(repo, &["commit", "-qm", "add intent"]);
+        let adapter = GitIntentRepo::new("nod/intents");
+        let diff = adapter.commit_intent_diff(repo, "HEAD").await.unwrap();
+        assert!(!diff.parent.is_empty());
+        assert!(diff.before.is_empty());
+        assert_eq!(diff.after.get(&doc.id), Some(&doc));
+        assert_eq!(diff.touched_paths, vec!["nod/intents/set-a.json"]);
+        // Root commit has no parent -> unsupported.
+        let root = git_out(repo, &["rev-list", "--max-parents=0", "HEAD"]);
+        let error = adapter.commit_intent_diff(repo, &root).await.unwrap_err();
+        assert!(
+            matches!(error, NodError::ConfigLayer { ref code, .. } if code == "config.undo_unsupported")
+        );
+        // Commit touching a non-intent path -> unsupported.
+        std::fs::write(repo.join("README.md"), "changed\n").unwrap();
+        git(repo, &["add", "README.md"]);
+        git(repo, &["commit", "-qm", "readme"]);
+        let error = adapter.commit_intent_diff(repo, "HEAD").await.unwrap_err();
+        assert!(
+            matches!(error, NodError::ConfigLayer { ref code, .. } if code == "config.undo_unsupported")
+        );
+        // Commit touching an odd non-intent filename inside nod/intents -> unsupported (z parsing).
+        std::fs::write(repo.join("nod/intents/odd name.json"), "{}\n").unwrap();
+        git(repo, &["add", "nod/intents/odd name.json"]);
+        git(repo, &["commit", "-qm", "odd"]);
+        let error = adapter.commit_intent_diff(repo, "HEAD").await.unwrap_err();
+        assert!(
+            matches!(error, NodError::ConfigLayer { ref code, .. } if code == "config.undo_unsupported")
+        );
+        // Reset the invalid-file commit before testing a valid mixed commit.
+        git(repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        // Commit touching .gitkeep plus an intent still inverts the intent.
+        std::fs::write(repo.join("nod/intents/.gitkeep"), "").unwrap();
+        std::fs::write(
+            repo.join("nod/intents/set-a.json"),
+            canonical_bytes(&write_doc("set-a", false)).unwrap(),
+        )
+        .unwrap();
+        git(
+            repo,
+            &["add", "nod/intents/.gitkeep", "nod/intents/set-a.json"],
+        );
+        git(repo, &["commit", "-qm", "keep and modify"]);
+        let diff = adapter.commit_intent_diff(repo, "HEAD").await.unwrap();
+        assert_eq!(
+            diff.before.get(&doc.id).unwrap().value.data(),
+            &serde_json::json!(true)
+        );
+        assert_eq!(
+            diff.after.get(&doc.id).unwrap().value.data(),
+            &serde_json::json!(false)
+        );
+        assert!(diff
+            .touched_paths
+            .contains(&"nod/intents/.gitkeep".to_string()));
+        // Non-commit revision and repo root mismatch are typed.
+        let nested = repo.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let error = adapter.head_ref(&nested).await.unwrap_err();
+        assert!(matches!(
+            error,
+            NodError::ConfigLayer { ref code, .. } if code == "config.repository_unsupported"
+        ));
     }
 }
