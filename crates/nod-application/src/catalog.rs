@@ -31,8 +31,9 @@ use crate::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOut
 use crate::operations::config::{
     ConfigCheckInput, ConfigCheckOutput, ConfigCommitInput, ConfigCommitOutput, ConfigExplainInput,
     ConfigExplainOutput, ConfigExportInput, ConfigExportOutput, ConfigFreezeInput,
-    ConfigFreezeOutput, ConfigGateInput, ConfigGateOutput, ConfigInitInput, ConfigInitOutput,
-    ConfigProposeInput, ConfigProposeOutput,
+    ConfigFreezeOutput, ConfigGateInput, ConfigGateOutput, ConfigHandoverInput,
+    ConfigHandoverOutput, ConfigInitInput, ConfigInitOutput, ConfigProposeInput,
+    ConfigProposeOutput,
 };
 use crate::operations::coordinator::{
     CoordinatorLeasesInput, CoordinatorLeasesOutput, CoordinatorNodesInput, CoordinatorNodesOutput,
@@ -1326,6 +1327,24 @@ define_catalog! {
         input_schema: || schema_of::<ConfigGateInput>(),
         output_schema: || envelope_schema::<ConfigGateOutput>(),
     }, handler: crate::operations::config::config_gate, input: ConfigGateInput, output: ConfigGateOutput;
+    ConfigHandover => "config_handover", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Release or detach hand configuration",
+        description:
+        "Apply a verified patch and move path ownership between hand Nix and intents with equivalence and ownership proof.",
+        group: CapabilityGroup::Config,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: false,
+        required_node_capabilities: &["exec.eval"],
+        feature: Some(crate::config_layer::CONFIG_LAYER_FEATURE),
+        input_schema: || schema_of::<ConfigHandoverInput>(),
+        output_schema: || envelope_schema::<ConfigHandoverOutput>(),
+    }, handler: crate::operations::config::config_handover, input: ConfigHandoverInput, output: ConfigHandoverOutput;
     EnrollmentStatus => "enrollment_status", {
         approval: ApprovalTargetPolicy::unsupported(),
         title: "Enrollment status",
@@ -2247,14 +2266,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 77);
+        assert_eq!(entries.len(), 78);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 77);
+        assert_eq!(unique.len(), 78);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -2264,8 +2283,8 @@ mod tests {
         assert_eq!(enabled_specs(&default_features).len(), 69);
         assert_eq!(enabled_descriptors(&default_features).len(), 69);
         let enabled_features = crate::config_layer::FeatureSet::with_config_layer();
-        assert_eq!(enabled_specs(&enabled_features).len(), 77);
-        assert_eq!(enabled_descriptors(&enabled_features).len(), 77);
+        assert_eq!(enabled_specs(&enabled_features).len(), 78);
+        assert_eq!(enabled_descriptors(&enabled_features).len(), 78);
         assert!(!spec(CapabilityId::ConfigInit).mcp_exposed);
         assert!(!spec(CapabilityId::ConfigCommit).mcp_exposed);
         assert!(!spec(CapabilityId::ConfigFreeze).mcp_exposed);
@@ -2366,7 +2385,8 @@ mod tests {
                     && entry.id != CapabilityId::ConfigInit
                     && entry.id != CapabilityId::ConfigCommit
                     && entry.id != CapabilityId::ConfigFreeze
-                    && entry.id != CapabilityId::ConfigGate,
+                    && entry.id != CapabilityId::ConfigGate
+                    && entry.id != CapabilityId::ConfigHandover,
                 "unexpected mcp_exposed for {}",
                 entry.id
             );

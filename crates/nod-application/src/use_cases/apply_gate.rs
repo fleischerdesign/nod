@@ -70,7 +70,7 @@ pub(crate) async fn check_plan_apply_gate(
             gate_error(
                 "config.apply_gate_missing",
                 format!(
-                    "no matching config gate record for revision `{revision}`; run `nod config gate --base <deployed>`"
+                    "no matching config gate record for revision `{revision}`; run `nod config gate --base <deployed>` (re-running `config_gate` reproduces the same digest for an unchanged proof)"
                 ),
             )
         })?;

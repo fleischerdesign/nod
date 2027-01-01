@@ -26,11 +26,12 @@ use nod_domain::config_drv_diff::SystemDerivationDiff;
 use nod_domain::config_intent::{
     apply_changes, base_digest, derive_id_v2, document_digest, environment_digest,
     expected_markers, intent_set_digest, is_reserved_path, required_schema_version,
-    snapshot_remove, validate_document, write_gate_with_extras, AdmissibilityObservation,
-    Collection, ExclusionFallout, Freeze, GateDecision, GateExtras, IndexSummary, IntentChange,
-    IntentDocument, IntentId, IntentOp, IntentScope, IntentSet, IntentValue, LoaderSummary,
-    ModuleKind, PreviewSummary, ProposalDigest, ProposalDigestInput, ProposeChangeReport,
-    ProposeOutcome, ProposeReport, Selector, SelectorResolution, WriteReceipt, INTENT_SCHEMA_V2,
+    snapshot_remove, validate_document, validate_selector, write_gate_with_extras,
+    AdmissibilityObservation, Collection, ExclusionFallout, Freeze, GateDecision, GateExtras,
+    IndexSummary, IntentChange, IntentDocument, IntentId, IntentOp, IntentScope, IntentSet,
+    IntentValue, LoaderSummary, ModuleKind, PreviewSummary, ProposalDigest, ProposalDigestInput,
+    ProposeChangeReport, ProposeOutcome, ProposeReport, Selector, SelectorResolution, WriteReceipt,
+    INTENT_SCHEMA_V2,
 };
 use nod_domain::config_layer::{
     reason, BaseViewSummary, CheckDepth, CheckReport, CheckStatus, DefinitionOwner,
@@ -795,6 +796,9 @@ pub async fn execute(
                         .into());
                     }
                     let mut scope = scope;
+                    if let Some(selector) = &scope.selector {
+                        validate_selector(selector)?;
+                    }
                     let pending_resolution = if let Some(selector) = scope.selector.clone() {
                         if loader_version.as_deref() == Some("1") {
                             return Err(loader_upgrade_required().into());
@@ -1717,6 +1721,7 @@ pub async fn execute(
                 reverts: reverts.clone(),
                 actor: request.actor.clone(),
                 created: now(),
+                patch_digest: None,
             };
             if let Err(error) = store.put(&request.repo, &record).await {
                 return Err(

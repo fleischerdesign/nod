@@ -22,6 +22,7 @@ pub mod freeze_config;
 pub mod gate_config;
 pub mod generate_iso;
 pub mod generate_plan;
+pub mod handover_config;
 pub mod health_check;
 pub mod host_discovery;
 pub mod init_config;

@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use crate::config_layer::{ConfigLayerService, PROPOSE_TOTAL_TIMEOUT_SECS};
 use crate::contract::ApiError;
 use crate::use_cases::config_support::{discover_with_env, system_names};
-use nod_domain::config_intent::intent_set_digest;
+use nod_domain::config_intent::{intent_set_digest, IntentId};
 use nod_domain::config_workspace::{ExportReport, CFG4_REPORT_SCHEMA_VERSION};
 use nod_domain::errors::NodError;
 
@@ -22,6 +22,8 @@ pub struct ExportRequest {
     pub out: Option<PathBuf>,
     /// Overwrite an existing output file.
     pub force: bool,
+    /// Optional intent id filter; empty renders all intents.
+    pub intents: Vec<IntentId>,
 }
 
 fn path_under_nod(repo: &Path, path: &Path) -> bool {
@@ -80,7 +82,23 @@ pub async fn execute(
         .source_fetch
         .working_tree_source(&request.repo)
         .await?;
-    let intent_set = service.read_intent_set(&source).await?;
+    let full_set = service.read_intent_set(&source).await?;
+    let intent_set = if request.intents.is_empty() {
+        full_set
+    } else {
+        let mut filtered = nod_domain::config_intent::IntentSet::new();
+        for id in &request.intents {
+            let Some(document) = full_set.get(id) else {
+                return Err(NodError::config_layer(
+                    "config.intent_not_found",
+                    format!("intent `{id}` does not exist"),
+                )
+                .into());
+            };
+            filtered.set_document(document.clone());
+        }
+        filtered
+    };
     let systems = match &request.system {
         Some(system) => vec![system.clone()],
         None => {

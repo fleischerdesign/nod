@@ -871,6 +871,180 @@ impl IntentRepoPort for GitIntentRepo {
         Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
     }
 
+    async fn path_tracked_regular_at_head(
+        &self,
+        repo: &Path,
+        path: &str,
+    ) -> Result<bool, NodError> {
+        self.ensure_git_repo(repo).await?;
+        let relative = Self::validate_relative(path)?;
+        let relative_text = relative.to_string_lossy().replace('\\', "/");
+        let output = self
+            .git_output(repo, &["ls-tree", "-z", "HEAD", "--", &relative_text])
+            .await?;
+        if !output.status.success() {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                format!(
+                    "git ls-tree failed for `{relative_text}`: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+        let records: Vec<&[u8]> = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .collect();
+        if records.len() != 1 {
+            return Ok(false);
+        }
+        let record = String::from_utf8_lossy(records[0]);
+        let Some((meta, found_path)) = record.split_once('\t') else {
+            return Ok(false);
+        };
+        if found_path != relative_text {
+            return Ok(false);
+        }
+        let fields: Vec<&str> = meta.split_whitespace().collect();
+        Ok(fields.len() == 3
+            && fields[1] == "blob"
+            && (fields[0] == "100644" || fields[0] == "100755"))
+    }
+
+    async fn apply_patch(
+        &self,
+        repo: &Path,
+        patch: &[u8],
+        touched_paths: &[String],
+    ) -> Result<WriteReceipt, NodError> {
+        self.ensure_git_repo(repo).await?;
+        if touched_paths.is_empty() {
+            return Err(NodError::config_layer(
+                "config.patch_invalid",
+                "verified patch has no touched paths",
+            ));
+        }
+        let mut entries = Vec::with_capacity(touched_paths.len());
+        for path in touched_paths {
+            let relative = Self::validate_relative(path)?;
+            let relative_text = relative.to_string_lossy().replace('\\', "/");
+            let entry = self
+                .capture_entry(
+                    repo,
+                    &relative_text,
+                    nod_domain::config_intent::FileAction::Updated,
+                )
+                .await?;
+            entries.push(entry);
+        }
+        let common = self.common_dir(repo).await?;
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_name = format!(".nod-patch-{}-{counter}.tmp", std::process::id());
+        let temp_path = common.join(&temp_name);
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp_path)
+                .map_err(|error| {
+                    NodError::config_layer(
+                        "config.write_failed",
+                        format!("cannot create patch temp file: {error}"),
+                    )
+                })?;
+            if let Err(error) = file.write_all(patch).and_then(|_| file.sync_all()) {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(NodError::config_layer(
+                    "config.write_failed",
+                    format!("cannot write patch temp file: {error}"),
+                ));
+            }
+        }
+        let temp_text = temp_path.to_string_lossy().to_string();
+        let check = match self
+            .git_output(
+                repo,
+                &[
+                    "apply",
+                    "--check",
+                    "--index",
+                    "-p1",
+                    "--whitespace=nowarn",
+                    "--",
+                    &temp_text,
+                ],
+            )
+            .await
+        {
+            Ok(output) => output,
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(error);
+            }
+        };
+        if !check.status.success() {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(NodError::config_layer(
+                "config.patch_does_not_apply",
+                format!(
+                    "patch does not apply cleanly: {}",
+                    String::from_utf8_lossy(&check.stderr).trim()
+                ),
+            ));
+        }
+        let applied = self
+            .git_output(
+                repo,
+                &[
+                    "apply",
+                    "--index",
+                    "-p1",
+                    "--whitespace=nowarn",
+                    "--",
+                    &temp_text,
+                ],
+            )
+            .await;
+        let _ = std::fs::remove_file(&temp_path);
+        let applied = match applied {
+            Ok(output) => output,
+            Err(error) => {
+                self.restore_or_error(
+                    repo,
+                    &WriteReceipt {
+                        entries: entries.clone(),
+                        staged: Vec::new(),
+                    },
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+        if !applied.status.success() {
+            self.restore_or_error(
+                repo,
+                &WriteReceipt {
+                    entries: entries.clone(),
+                    staged: Vec::new(),
+                },
+            )
+            .await?;
+            return Err(NodError::config_layer(
+                "config.patch_does_not_apply",
+                format!(
+                    "patch could not be applied: {}",
+                    String::from_utf8_lossy(&applied.stderr).trim()
+                ),
+            ));
+        }
+        let mut staged: Vec<String> = touched_paths.to_vec();
+        staged.sort();
+        staged.dedup();
+        Ok(WriteReceipt { entries, staged })
+    }
+
     async fn write(&self, repo: &Path, writes: &[IntentWrite]) -> Result<WriteReceipt, NodError> {
         self.ensure_git_repo(repo).await?;
         let mut entries = Vec::with_capacity(writes.len());
@@ -1556,6 +1730,26 @@ impl IntentRepoPort for GitIntentRepo {
         rev: &str,
     ) -> Result<CommitIntentDiff, NodError> {
         self.ensure_git_repo(repo).await?;
+        if let Ok(output) = self
+            .git_output(repo, &["show", "-s", "--format=%B", rev])
+            .await
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let trailer = format!("{}:", nod_domain::config_workspace::TRAILER_PATCH_DIGEST);
+                if text
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(&trailer))
+                {
+                    return Err(NodError::config_layer(
+                        "config.undo_unsupported",
+                        format!(
+                            "commit `{rev}` carries a verified patch; use `git revert` and `nod config check --full`"
+                        ),
+                    ));
+                }
+            }
+        }
         let info = self.rev_info(repo, rev).await.map_err(|error| {
             let detail = match error {
                 NodError::ConfigLayer { detail, .. } => detail,
@@ -2399,6 +2593,136 @@ mod tests {
         assert!(matches!(
             error,
             NodError::ConfigLayer { ref code, .. } if code == "config.repository_unsupported"
+        ));
+    }
+
+    fn git_raw(repo: &Path, args: &[&str]) -> Vec<u8> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+        output.stdout
+    }
+
+    #[tokio::test]
+    async fn patch_apply_is_byte_index_exact_with_crlf_and_odd_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        let adapter = GitIntentRepo::new("nod/intents");
+        let spaced = "dir with space/hand file.nix";
+        std::fs::create_dir_all(repo.join("dir with space")).unwrap();
+        let original_spaced = b"value = \"old\";\r\nother\r\n".to_vec();
+        std::fs::write(repo.join(spaced), &original_spaced).unwrap();
+        let unicode = "caf\u{e9}.nix";
+        std::fs::write(repo.join(unicode), "old\n").unwrap();
+        git(repo, &["add", "dir with space", unicode]);
+        git(repo, &["commit", "-qm", "files"]);
+        // Symlinks are not regular files at HEAD.
+        std::os::unix::fs::symlink(spaced, repo.join("link.nix")).unwrap();
+        git(repo, &["add", "link.nix"]);
+        git(repo, &["commit", "-qm", "link"]);
+        assert!(adapter
+            .path_tracked_regular_at_head(repo, spaced)
+            .await
+            .unwrap());
+        assert!(adapter
+            .path_tracked_regular_at_head(repo, unicode)
+            .await
+            .unwrap());
+        assert!(!adapter
+            .path_tracked_regular_at_head(repo, "link.nix")
+            .await
+            .unwrap());
+        assert!(!adapter
+            .path_tracked_regular_at_head(repo, "missing.nix")
+            .await
+            .unwrap());
+
+        let modified_spaced = b"value = \"new\";\r\nother\r\n".to_vec();
+        std::fs::write(repo.join(spaced), &modified_spaced).unwrap();
+        std::fs::write(repo.join(unicode), "new\n").unwrap();
+        let patch = git_raw(repo, &["diff", "--no-color", "--", spaced, unicode]);
+        assert!(!patch.is_empty());
+        git(repo, &["checkout", "--", spaced, unicode]);
+
+        let touched = vec![unicode.to_string(), spaced.to_string()];
+        let receipt = adapter.apply_patch(repo, &patch, &touched).await.unwrap();
+        assert_eq!(std::fs::read(repo.join(spaced)).unwrap(), modified_spaced);
+        assert_eq!(
+            std::fs::read(repo.join(unicode)).unwrap(),
+            b"new\n".to_vec()
+        );
+        let staged = git_raw(
+            repo,
+            &[
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--cached",
+                "--name-only",
+            ],
+        );
+        let staged = String::from_utf8_lossy(&staged);
+        assert!(staged.lines().any(|line| line == spaced), "{staged}");
+        assert!(staged.lines().any(|line| line == unicode), "{staged}");
+        // No temp patch file remains under .git.
+        let leftovers: Vec<_> = std::fs::read_dir(repo.join(".git"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".nod-patch")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let report = adapter.restore(repo, &receipt).await.unwrap();
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert_eq!(std::fs::read(repo.join(spaced)).unwrap(), original_spaced);
+        assert_eq!(
+            std::fs::read(repo.join(unicode)).unwrap(),
+            b"old\n".to_vec()
+        );
+        assert!(git_raw(repo, &["diff", "--cached", "--quiet"]).is_empty());
+        assert!(git_raw(repo, &["diff", "--quiet"]).is_empty());
+
+        // A patch that does not apply reports patch_does_not_apply and
+        // leaves worktree and index untouched.
+        let bad = b"diff --git a/nope.txt b/nope.txt\n--- a/nope.txt\n+++ b/nope.txt\n@@ -1 +1 @@\n-a\n+b\n";
+        let error = adapter
+            .apply_patch(repo, bad, &["nope.txt".to_string()])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            NodError::ConfigLayer { ref code, .. } if code == "config.patch_does_not_apply"
+        ));
+        assert!(git_raw(repo, &["diff", "--quiet"]).is_empty());
+
+        // Commits carrying Nod-Patch-Digest fail undo as unsupported.
+        git(
+            repo,
+            &[
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "release patch\n\nNod-Patch-Digest: abcdef",
+            ],
+        );
+        let error = adapter.commit_intent_diff(repo, "HEAD").await.unwrap_err();
+        assert!(matches!(
+            error,
+            NodError::ConfigLayer { ref code, .. } if code == "config.undo_unsupported"
         ));
     }
 }

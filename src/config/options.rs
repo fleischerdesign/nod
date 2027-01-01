@@ -292,6 +292,48 @@ pub enum ConfigCommands {
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
         branch: Option<String>,
     },
+    /// Release hand definitions into an intent through a verified patch (experimental, off by default)
+    Release {
+        /// Intent ids to release
+        #[arg(value_name = "ID", required = true, num_args = 1..)]
+        ids: Vec<String>,
+        /// Unified patch file modifying hand-owned tracked files
+        #[arg(long, value_name = "FILE")]
+        patch: String,
+        /// Human reason for the change (required)
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Prove and restore instead of keeping the staged change
+        #[arg(long)]
+        dry_run: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Commit the kept handover in the same invocation
+        #[arg(long)]
+        commit: bool,
+    },
+    /// Detach intents into hand Nix, optionally through a verified patch (experimental, off by default)
+    Detach {
+        /// Intent ids to detach
+        #[arg(value_name = "ID", required = true, num_args = 1..)]
+        ids: Vec<String>,
+        /// Optional unified patch file adding hand definitions
+        #[arg(long, value_name = "FILE")]
+        patch: Option<String>,
+        /// Human reason for the change (required)
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Prove and restore instead of keeping the staged change
+        #[arg(long)]
+        dry_run: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Commit the kept handover in the same invocation
+        #[arg(long)]
+        commit: bool,
+    },
     /// Propose a set intent for one option (experimental, off by default)
     Set {
         #[command(flatten)]
@@ -533,6 +575,9 @@ pub enum ConfigCommands {
         /// Render only this system
         #[arg(long, value_name = "SYSTEM")]
         system: Option<String>,
+        /// Render only these intent ids (repeatable or multiple values)
+        #[arg(long = "intent", value_name = "ID", num_args = 1.., action = clap::ArgAction::Append)]
+        intents: Vec<String>,
         /// Write rendered Nix to a file (refused under nod/)
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,

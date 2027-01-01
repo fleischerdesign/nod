@@ -270,6 +270,31 @@ pub trait IntentRepoPort: Send + Sync {
         Ok(false)
     }
 
+    /// Whether a repository-relative path is a tracked regular file at HEAD
+    /// (CFG-4c E5). The default conservatively falls back to `path_tracked`.
+    async fn path_tracked_regular_at_head(
+        &self,
+        repo: &Path,
+        path: &str,
+    ) -> Result<bool, NodError> {
+        self.path_tracked(repo, path).await
+    }
+
+    /// Applies a verified patch through `git apply --check --index` and
+    /// `git apply --index`, returning a byte/index-exact restore receipt for
+    /// the touched paths (CFG-4c E5/A13).
+    async fn apply_patch(
+        &self,
+        _repo: &Path,
+        _patch: &[u8],
+        _touched_paths: &[String],
+    ) -> Result<WriteReceipt, NodError> {
+        Err(NodError::config_layer(
+            "config.repository_unsupported",
+            "intent repository adapter does not support verified patch application",
+        ))
+    }
+
     /// Writes atomically, stages touched paths and returns a restore receipt.
     async fn write(&self, repo: &Path, writes: &[IntentWrite]) -> Result<WriteReceipt, NodError>;
 

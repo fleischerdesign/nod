@@ -803,6 +803,7 @@ mod config_gate_hash_tests {
         // Re-normalizing off keeps the original hash.
         none.config_gate = None;
         none.plan_hash.clear();
-        assert_eq!(none.with_hash().plan_hash, none.with_hash().plan_hash);
+        let first_hash = none.clone().with_hash().plan_hash;
+        assert_eq!(none.with_hash().plan_hash, first_hash);
     }
 }

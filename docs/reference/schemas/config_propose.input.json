@@ -177,6 +177,11 @@
           "const": "remove",
           "description": "Remove list elements or attrset keys from the base snapshot (CFG-4b C14).",
           "type": "string"
+        },
+        {
+          "const": "adopt",
+          "description": "Adopt a hand-owned effective value as a set intent (CFG-4c E4).",
+          "type": "string"
         }
       ]
     },

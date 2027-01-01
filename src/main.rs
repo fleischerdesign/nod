@@ -1068,6 +1068,62 @@ async fn run(
             return Ok(code);
         }
         Commands::Config {
+            command:
+                Some(ConfigCommands::Release {
+                    ids,
+                    patch,
+                    reason,
+                    dry_run,
+                    flake,
+                    commit,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let code = nod::commands::config_handover::execute(
+                ctx,
+                nod::domain::config_handover::HandoverKind::Release,
+                ids,
+                Some(patch),
+                reason,
+                dry_run,
+                commit,
+                output,
+            )
+            .await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
+                Some(ConfigCommands::Detach {
+                    ids,
+                    patch,
+                    reason,
+                    dry_run,
+                    flake,
+                    commit,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let code = nod::commands::config_handover::execute(
+                ctx,
+                nod::domain::config_handover::HandoverKind::Detach,
+                ids,
+                patch,
+                reason,
+                dry_run,
+                commit,
+                output,
+            )
+            .await?;
+            return Ok(code);
+        }
+        Commands::Config {
             command: Some(ConfigCommands::Set { args }),
             ..
         } => {
@@ -1357,6 +1413,7 @@ async fn run(
             command:
                 Some(ConfigCommands::Export {
                     system,
+                    intents,
                     out,
                     force,
                     flake,
@@ -1370,6 +1427,7 @@ async fn run(
                 system,
                 out: out.map(|path| path.display().to_string()),
                 force,
+                intents,
             };
             let code = nod::commands::config_lifecycle::execute_export(ctx, input, output).await?;
             return Ok(code);

@@ -277,6 +277,7 @@ fn evidence_record(digest: &str, head: &str, tree: &str, touched: &[&str]) -> Ev
         reverts: Vec::new(),
         actor: "user:test".into(),
         created: nod_domain::time::now(),
+        patch_digest: None,
     }
 }
 
@@ -1831,6 +1832,7 @@ async fn freeze_equivalence_gate_revert_and_export_read_only() {
             system: Some("alpha".into()),
             out: None,
             force: false,
+            intents: Vec::new(),
         },
     )
     .await
@@ -1843,6 +1845,7 @@ async fn freeze_equivalence_gate_revert_and_export_read_only() {
             system: None,
             out: Some("nod/export.nix".into()),
             force: false,
+            intents: Vec::new(),
         },
     )
     .await
@@ -1859,6 +1862,7 @@ async fn freeze_equivalence_gate_revert_and_export_read_only() {
             system: None,
             out: Some(out.display().to_string()),
             force: false,
+            intents: Vec::new(),
         },
     )
     .await
@@ -1870,6 +1874,7 @@ async fn freeze_equivalence_gate_revert_and_export_read_only() {
             system: None,
             out: Some(out.display().to_string()),
             force: true,
+            intents: Vec::new(),
         },
     )
     .await

@@ -256,6 +256,10 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
             ..
         } => already_catalog(CapabilityId::ConfigGate),
         Commands::Config {
+            command: Some(ConfigCommands::Release { .. } | ConfigCommands::Detach { .. }),
+            ..
+        } => already_catalog(CapabilityId::ConfigHandover),
+        Commands::Config {
             command: Some(ConfigCommands::Export { .. }),
             ..
         } => already_catalog(CapabilityId::ConfigExport),

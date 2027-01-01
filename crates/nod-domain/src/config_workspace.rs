@@ -45,6 +45,8 @@ pub const TRAILER_OPERATION: &str = "Nod-Operation";
 pub const TRAILER_ACTOR: &str = "Nod-Actor";
 /// Undo target trailer.
 pub const TRAILER_REVERTS: &str = "Nod-Reverts";
+/// Verified patch digest trailer (CFG-4c E8).
+pub const TRAILER_PATCH_DIGEST: &str = "Nod-Patch-Digest";
 
 /// A nod-owned repository path from the layout v1 allowlist:
 /// `nod/loader.nix`, `nod/intents/.gitkeep` or `nod/intents/<id>.json`.
@@ -697,6 +699,10 @@ pub struct EvidenceRecord {
     pub actor: String,
     /// Creation timestamp.
     pub created: Timestamp,
+    /// Exact verified patch digest when the operation carried a patch
+    /// (CFG-4c E8; additive, evidence schema_version stays 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_digest: Option<String>,
 }
 
 /// Commit creation request for `IntentRepoPort::commit` (B10).

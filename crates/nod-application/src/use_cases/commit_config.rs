@@ -22,7 +22,8 @@ use nod_domain::config_layer::{CheckDepth, LoaderFileDetection, SourceState};
 use nod_domain::config_workspace::{
     BranchName, CommitMessage, CommitReceipt, CommitSpec, CommitTarget, EvidenceRecord, NodPath,
     WorkspaceWrite, CFG4_REPORT_SCHEMA_VERSION, MAX_COMMIT_SUBJECT_CHARS, TRAILER_ACTOR,
-    TRAILER_INTENT_SET_DIGEST, TRAILER_OPERATION, TRAILER_PROPOSAL_DIGEST, TRAILER_REVERTS,
+    TRAILER_INTENT_SET_DIGEST, TRAILER_OPERATION, TRAILER_PATCH_DIGEST, TRAILER_PROPOSAL_DIGEST,
+    TRAILER_REVERTS,
 };
 use nod_domain::errors::NodError;
 use nod_domain::ports::config_layer::{EvidenceStorePort, IntentRepoPort, SurfaceAdapterPort};
@@ -75,6 +76,7 @@ fn build_message(
     intent_set_digest: &str,
     actor: &str,
     reverts: &[String],
+    patch_digest: Option<&str>,
     touched_count: usize,
     target: &CommitTarget,
 ) -> Result<CommitMessage, ApiError> {
@@ -94,6 +96,9 @@ fn build_message(
         (TRAILER_OPERATION.to_string(), operation.to_string()),
         (TRAILER_ACTOR.to_string(), actor.to_string()),
     ];
+    if let Some(digest) = patch_digest {
+        trailers.push((TRAILER_PATCH_DIGEST.to_string(), digest.to_string()));
+    }
     if !reverts.is_empty() {
         trailers.push((TRAILER_REVERTS.to_string(), reverts.join(",")));
     }
@@ -207,6 +212,7 @@ async fn commit_with_record(
         &record.intent_set_digest,
         &record.actor,
         &record.reverts,
+        record.patch_digest.as_deref(),
         record.touched_paths.len(),
         &target,
     )?;
@@ -565,6 +571,7 @@ async fn execute_reprove(
         &intent_set_digest(&after_set),
         &request.actor,
         &[],
+        None,
         touched_paths.len(),
         &target,
     )?;

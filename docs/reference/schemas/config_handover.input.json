@@ -1,0 +1,63 @@
+{
+  "$defs": {
+    "HandoverKind": {
+      "description": "Handover operation kind.",
+      "oneOf": [
+        {
+          "const": "release",
+          "description": "Release hand definitions into an intent after patch proof.",
+          "type": "string"
+        },
+        {
+          "const": "detach",
+          "description": "Detach intents into hand Nix (with an optional patch).",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `config_handover`.",
+  "properties": {
+    "commit": {
+      "default": false,
+      "description": "Commit the kept handover in the same operation.",
+      "type": "boolean"
+    },
+    "dry_run": {
+      "default": false,
+      "description": "Prove and restore instead of keeping the staged change.",
+      "type": "boolean"
+    },
+    "intents": {
+      "description": "Named intent ids.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "kind": {
+      "$ref": "#/$defs/HandoverKind",
+      "description": "`release` or `detach`."
+    },
+    "patch": {
+      "description": "Exact unified patch text (required for release, optional for detach).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason": {
+      "description": "Human reason (1..500 bytes).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "kind",
+    "intents",
+    "reason"
+  ],
+  "title": "ConfigHandoverInput",
+  "type": "object"
+}

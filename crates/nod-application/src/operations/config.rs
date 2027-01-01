@@ -9,10 +9,11 @@ use crate::contract::ApiError;
 use crate::operations::OperationsContext;
 use crate::use_cases::{
     check_config, commit_config, explain_config, export_config, freeze_config, gate_config,
-    init_config,
+    handover_config, init_config,
     propose_config::{self, ProposeChange, RemoveChange},
 };
 use nod_domain::config_gate::GateReport;
+use nod_domain::config_handover::{HandoverKind, HandoverReport};
 use nod_domain::config_intent::{
     derive_id_v2, required_schema_version, validate_document, IntentDocument, IntentId, IntentOp,
     IntentScope, IntentValue, ModuleRef, ProposeReport, Selector, INTENT_SCHEMA_V2,
@@ -624,6 +625,9 @@ pub struct ConfigExportInput {
     /// Overwrite an existing output file.
     #[serde(default)]
     pub force: bool,
+    /// Optional intent id filter (`--intent`); empty renders the full set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intents: Vec<String>,
 }
 
 /// Output for `config_export`.
@@ -729,6 +733,11 @@ pub async fn config_export(
             return Err(proposal_input_error("system must be a non-empty name"));
         }
     }
+    let intents = input
+        .intents
+        .iter()
+        .map(|id| IntentId::parse(id))
+        .collect::<Result<Vec<_>, _>>()?;
     let report = export_config::execute(
         &service,
         export_config::ExportRequest {
@@ -736,6 +745,7 @@ pub async fn config_export(
             system: input.system,
             out: input.out.map(std::path::PathBuf::from),
             force: input.force,
+            intents,
         },
     )
     .await?;
@@ -807,4 +817,104 @@ pub async fn config_gate(
     )
     .await?;
     Ok(ConfigGateOutput { report })
+}
+
+/// Input for `config_handover`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigHandoverInput {
+    /// `release` or `detach`.
+    pub kind: HandoverKind,
+    /// Named intent ids.
+    pub intents: Vec<String>,
+    /// Exact unified patch text (required for release, optional for detach).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
+    /// Human reason (1..500 bytes).
+    pub reason: String,
+    /// Prove and restore instead of keeping the staged change.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Commit the kept handover in the same operation.
+    #[serde(default)]
+    pub commit: bool,
+}
+
+/// Output for `config_handover`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigHandoverOutput {
+    /// The handover report.
+    pub report: HandoverReport,
+    /// Commit receipt when `commit` was requested and the handover was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<CommitReceipt>,
+}
+
+/// Runs `config_handover`.
+pub async fn config_handover(
+    ctx: &OperationsContext,
+    input: ConfigHandoverInput,
+) -> Result<ConfigHandoverOutput, ApiError> {
+    if !ctx.features().config_layer_enabled() {
+        return Err(feature_error());
+    }
+    authorize_config(ctx, CapabilityId::ConfigHandover.as_str())?;
+    if input.reason.trim().is_empty() || input.reason.len() > 500 {
+        return Err(proposal_input_error(
+            "reason must be 1..500 bytes and not blank",
+        ));
+    }
+    if input.intents.is_empty() {
+        return Err(proposal_input_error("at least one intent id is required"));
+    }
+    if input.commit && input.dry_run {
+        return Err(proposal_input_error(
+            "--commit cannot be combined with --dry-run",
+        ));
+    }
+    if input.kind == HandoverKind::Release && input.patch.is_none() {
+        return Err(NodError::config_layer(
+            "config.patch_invalid",
+            "release requires a verified patch",
+        )
+        .into());
+    }
+    let intents = input
+        .intents
+        .iter()
+        .map(|id| IntentId::parse(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let service = ctx.config_layer()?;
+    let actor = actor_label(ctx);
+    let report = handover_config::execute(
+        &service,
+        handover_config::HandoverRequest {
+            repo: ctx.flake_path().to_path_buf(),
+            kind: input.kind,
+            intents,
+            patch: input.patch.map(|text| text.into_bytes()),
+            reason: input.reason,
+            dry_run: input.dry_run,
+            actor,
+        },
+    )
+    .await?;
+    let mut commit_receipt = None;
+    if input.commit && report.outcome == nod_domain::config_intent::ProposeOutcome::Kept {
+        let committed = config_commit(
+            ctx,
+            ConfigCommitInput {
+                proposal_digest: report.proposal_digest.clone(),
+                branch: None,
+                message: None,
+                reprove: false,
+            },
+        )
+        .await?;
+        commit_receipt = Some(committed.report);
+    }
+    Ok(ConfigHandoverOutput {
+        report,
+        commit: commit_receipt,
+    })
 }

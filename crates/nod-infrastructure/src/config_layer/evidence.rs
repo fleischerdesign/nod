@@ -514,6 +514,7 @@ mod tests {
             reverts: Vec::new(),
             actor: "user:test".into(),
             created: now(),
+            patch_digest: None,
         }
     }
 

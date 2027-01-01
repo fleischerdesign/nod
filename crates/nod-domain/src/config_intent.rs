@@ -3273,7 +3273,7 @@ mod tests {
         let scope = vec!["device".to_string()];
         let gate = write_gate(&report, &scope);
         assert!(gate.satisfied, "gate blocking: {:?}", gate.blocking);
-        assert_eq!(gate.required.len(), 7);
+        assert_eq!(gate.required.len(), 8);
 
         // Vacuous I2 is accepted.
         let vacuous = report_with(
@@ -3709,6 +3709,7 @@ mod tests {
             &GateExtras {
                 fallout_unconfirmed: true,
                 selector_resolution_unstable: true,
+                adopt_not_equivalent: false,
             },
         );
         assert!(!blocked.satisfied);
