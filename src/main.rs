@@ -8,8 +8,8 @@ use nod::application::operations::{OperationsContext, TargetScope};
 use nod::commands::output::{resolve_color, OutputOptions};
 use nod::commands::wiring::Governance;
 use nod::config::options::{
-    Cli, Commands, ConfigCommands, DaemonCommands, IntegrationCommands, LogFormat,
-    ProviderCommands, SecretCommands, StoreCommands, SyncArgs, SyncCommand, TargetArgs,
+    AuthorityCommands, Cli, Commands, ConfigCommands, DaemonCommands, IntegrationCommands,
+    LogFormat, ProviderCommands, SecretCommands, StoreCommands, SyncArgs, SyncCommand, TargetArgs,
 };
 use nod::domain::node_config::NodeConfig;
 use nod::domain::watch::SyncOptions;
@@ -1446,6 +1446,72 @@ async fn run(
                     output,
                 )
                 .await?;
+            }
+        },
+        Commands::Authority { command } => match command {
+            AuthorityCommands::Keygen {
+                key_out,
+                public_key_out,
+                label,
+            } => {
+                nod::commands::authority::execute_keygen(&key_out, &public_key_out, label, output)?;
+            }
+            AuthorityCommands::Sign {
+                statement,
+                key,
+                builder_keys,
+                release,
+                valid_days,
+                expected_offline_days,
+                authorization_id,
+                out,
+                yes,
+            } => {
+                nod::commands::authority::execute_sign(
+                    &statement,
+                    &key,
+                    &builder_keys,
+                    release,
+                    valid_days,
+                    expected_offline_days,
+                    authorization_id,
+                    out.as_deref(),
+                    yes,
+                    output,
+                )?;
+            }
+            AuthorityCommands::StatementSign { draft, key, out } => {
+                nod::commands::authority::execute_statement_sign(&draft, &key, &out, output)?;
+            }
+            AuthorityCommands::Status { flake, node_config } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                let loaded_node_config =
+                    nod::commands::wiring::load_node_config(node_config.as_deref())?;
+                let state_dir = std::env::var_os("NOD_STATE_DIR")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| loaded_node_config.state.root.clone());
+                let ctx =
+                    governance.production_with_node_config(&flake_path, node_config.as_deref())?;
+                let ctx = nod::commands::wiring::with_sync(ctx, &state_dir)?;
+                nod::commands::authority::execute_status(ctx, output).await?;
+            }
+            AuthorityCommands::Verify {
+                document,
+                flake,
+                node_config,
+            } => {
+                let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+                let loaded_node_config =
+                    nod::commands::wiring::load_node_config(node_config.as_deref())?;
+                let state_dir = std::env::var_os("NOD_STATE_DIR")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| loaded_node_config.state.root.clone());
+                let ctx =
+                    governance.production_with_node_config(&flake_path, node_config.as_deref())?;
+                let ctx = nod::commands::wiring::with_sync(ctx, &state_dir)?;
+                nod::commands::authority::execute_verify(ctx, &document, output).await?;
             }
         },
         Commands::Graph { format, flake } => {

@@ -12,6 +12,10 @@ use serde_json::Value;
 use crate::contract::{ApiError, Envelope};
 use crate::operations::approval::ApprovalRequestInput;
 use crate::operations::audit::{AuditListInput, AuditListOutput};
+use crate::operations::authority::{
+    ReleaseAuthorizationStatusInput, ReleaseAuthorizationStatusOutput,
+    ReleaseAuthorizationVerifyInput, ReleaseAuthorizationVerifyOutput,
+};
 use crate::operations::build::{
     BuildBuildersInput, BuildBuildersOutput, BuildCancelInput, BuildCancelOutput, BuildLeasesInput,
     BuildLeasesOutput, BuildPlanPreviewInput, BuildPlanPreviewOutput, BuildQueueInput,
@@ -1333,6 +1337,42 @@ define_catalog! {
         input_schema: || schema_of::<EnrollmentDeviceRejectInput>(),
         output_schema: || envelope_schema::<EnrollmentDeviceRejectOutput>(),
     }, handler: crate::operations::enrollment::enrollment_device_reject, input: EnrollmentDeviceRejectInput, output: EnrollmentDeviceRejectOutput;
+    ReleaseAuthorizationStatus => "release_authorization_status", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Release authorization status",
+        description:
+        "Read the local customer-held authorization mode, public keys, release floor, last authorization and local rollback outcomes.",
+        group: CapabilityGroup::Sync,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
+        feature: None,
+        input_schema: || schema_of::<ReleaseAuthorizationStatusInput>(),
+        output_schema: || envelope_schema::<ReleaseAuthorizationStatusOutput>(),
+    }, handler: crate::operations::authority::release_authorization_status, input: ReleaseAuthorizationStatusInput, output: ReleaseAuthorizationStatusOutput;
+    ReleaseAuthorizationVerify => "release_authorization_verify", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Verify release authorization",
+        description:
+        "Verify a caller-supplied release authorization against local keys, binding, validity and release order without recording it.",
+        group: CapabilityGroup::Sync,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: false,
+        long_running: false,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.status"],
+        feature: None,
+        input_schema: || schema_of::<ReleaseAuthorizationVerifyInput>(),
+        output_schema: || envelope_schema::<ReleaseAuthorizationVerifyOutput>(),
+    }, handler: crate::operations::authority::release_authorization_verify, input: ReleaseAuthorizationVerifyInput, output: ReleaseAuthorizationVerifyOutput;
 }
 
 fn parse_input<T: DeserializeOwned>(id: CapabilityId, args: Value) -> Result<T, ApiError> {
@@ -1604,6 +1644,9 @@ pub mod cli_ops {
     pub const INIT: &str = "init";
     pub const ISO: &str = "iso";
     pub const WATCH: &str = "watch";
+    pub const AUTHORITY_KEYGEN: &str = "authority_keygen";
+    pub const AUTHORITY_SIGN: &str = "authority_sign";
+    pub const AUTHORITY_STATEMENT_SIGN: &str = "authority_statement_sign";
 }
 
 /// Metadata for a CLI leaf operation that is not a core catalog operation.
@@ -1976,6 +2019,33 @@ static CLI_OPERATIONS: &[CliOperationSpec] = &[
         CapabilityGroup::Cli,
         Effect::ReadOnly
     ),
+    cli_operation!(
+        cli_ops::AUTHORITY_KEYGEN,
+        "cli_authority_keygen",
+        "cli_policy",
+        "Authority keygen",
+        "Create a local customer authorization key pair (CLI-only).",
+        CapabilityGroup::Cli,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::AUTHORITY_SIGN,
+        "cli_authority_sign",
+        "cli_policy",
+        "Authority sign",
+        "Sign a verified builder statement into a release authorization (CLI-only).",
+        CapabilityGroup::Cli,
+        Effect::StateChanging
+    ),
+    cli_operation!(
+        cli_ops::AUTHORITY_STATEMENT_SIGN,
+        "cli_authority_statement_sign",
+        "cli_policy",
+        "Authority statement sign",
+        "Sign a local builder release statement draft (CLI-only test/operator helper).",
+        CapabilityGroup::Cli,
+        Effect::StateChanging
+    ),
 ];
 
 /// All CLI-only/control operation metadata in table order.
@@ -2066,25 +2136,25 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 69);
+        assert_eq!(entries.len(), 71);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 69);
+        assert_eq!(unique.len(), 71);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
         assert_eq!(first, second);
 
         let default_features = crate::config_layer::FeatureSet::none();
-        assert_eq!(enabled_specs(&default_features).len(), 67);
-        assert_eq!(enabled_descriptors(&default_features).len(), 67);
+        assert_eq!(enabled_specs(&default_features).len(), 69);
+        assert_eq!(enabled_descriptors(&default_features).len(), 69);
         let enabled_features = crate::config_layer::FeatureSet::with_config_layer();
-        assert_eq!(enabled_specs(&enabled_features).len(), 69);
-        assert_eq!(enabled_descriptors(&enabled_features).len(), 69);
+        assert_eq!(enabled_specs(&enabled_features).len(), 71);
+        assert_eq!(enabled_descriptors(&enabled_features).len(), 71);
         assert_eq!(
             spec(CapabilityId::ConfigCheck).feature,
             Some(crate::config_layer::CONFIG_LAYER_FEATURE)
@@ -2139,21 +2209,21 @@ mod tests {
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            67
+            69
         );
         assert_eq!(
             enabled_specs(&crate::config_layer::FeatureSet::none())
                 .into_iter()
                 .filter(|entry| entry.mcp_exposed)
                 .count(),
-            65
+            67
         );
         assert_eq!(
             enabled_specs(&crate::config_layer::FeatureSet::with_config_layer())
                 .into_iter()
                 .filter(|entry| entry.mcp_exposed)
                 .count(),
-            67
+            69
         );
         assert!(!spec(CapabilityId::EnrollmentTokenIssue).mcp_exposed);
         for id in [
@@ -2228,6 +2298,8 @@ mod tests {
             CapabilityId::CacheScrub,
             CapabilityId::CacheRepair,
             CapabilityId::PullStatus,
+            CapabilityId::ReleaseAuthorizationStatus,
+            CapabilityId::ReleaseAuthorizationVerify,
             CapabilityId::BuildStatus,
             CapabilityId::BuildBuilders,
             CapabilityId::BuildQueue,
@@ -2388,6 +2460,9 @@ mod tests {
             cli_ops::INIT,
             cli_ops::ISO,
             cli_ops::WATCH,
+            cli_ops::AUTHORITY_KEYGEN,
+            cli_ops::AUTHORITY_SIGN,
+            cli_ops::AUTHORITY_STATEMENT_SIGN,
         ] {
             assert!(cli_operation(operation).is_some(), "missing {operation}");
         }

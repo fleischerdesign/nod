@@ -41,7 +41,7 @@ mod tests {
         let output = capabilities_list(&OperationsContext::bare("."), CapabilitiesListInput {})
             .await
             .unwrap();
-        assert_eq!(output.operations.len(), 67);
+        assert_eq!(output.operations.len(), 69);
         assert!(!output
             .operations
             .iter()
@@ -54,7 +54,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(enabled.operations.len(), 69);
+        assert_eq!(enabled.operations.len(), 71);
         assert_eq!(enabled.operations[60].id, CapabilityId::ConfigCheck);
         assert_eq!(enabled.operations[61].id, CapabilityId::ConfigExplain);
         assert_eq!(output.operations[0].id, CapabilityId::CapabilitiesList);

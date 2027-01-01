@@ -537,6 +537,12 @@ pub enum Commands {
         flake: String,
     },
 
+    /// Customer-held authorization status, verification and local signing tools
+    Authority {
+        #[command(subcommand)]
+        command: AuthorityCommands,
+    },
+
     /// Generate package & systemd unit diff preview before switching
     ///
     /// See also: `plan` for the deployment actions, `drift` for live versus flake.
@@ -1012,6 +1018,86 @@ pub enum AgentCommands {
         /// Path to the local daemon control socket
         #[arg(long, default_value = DEFAULT_DAEMON_SOCKET)]
         socket: String,
+    },
+}
+
+/// Customer-held authorization subcommands (`nod authority ...`).
+#[derive(Subcommand, Debug)]
+pub enum AuthorityCommands {
+    /// Show local customer-held authorization status and release floor
+    Status {
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Explicit node configuration file
+        #[arg(long)]
+        node_config: Option<PathBuf>,
+    },
+    /// Verify a release authorization document without recording it
+    Verify {
+        /// Path to a release authorization JSON document
+        #[arg(long)]
+        document: PathBuf,
+        /// Custom path to flake root directory
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Explicit node configuration file
+        #[arg(long)]
+        node_config: Option<PathBuf>,
+    },
+    /// Create a customer authorization Ed25519 key pair (local, CLI-only)
+    Keygen {
+        /// Path for the private authorization key JSON file (created mode 0600)
+        #[arg(long)]
+        key_out: PathBuf,
+        /// Path for the public key file (one hex line, mode 0644)
+        #[arg(long)]
+        public_key_out: PathBuf,
+        /// Optional human label stored in the private key file
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Sign a verified builder release statement into a release authorization
+    Sign {
+        /// Path to a builder-signed release statement JSON document
+        #[arg(long)]
+        statement: PathBuf,
+        /// Path to the private authorization key JSON file
+        #[arg(long)]
+        key: PathBuf,
+        /// Locally pinned builder public key (64 lowercase hex, repeatable)
+        #[arg(long = "builder-key", required = true)]
+        builder_keys: Vec<String>,
+        /// Customer-controlled release number (strictly increasing)
+        #[arg(long)]
+        release: u64,
+        /// Authorization validity in days (1..=365, default 30)
+        #[arg(long, default_value_t = 30)]
+        valid_days: u32,
+        /// Expected offline window in days; validity shorter than this is refused
+        #[arg(long)]
+        expected_offline_days: Option<u32>,
+        /// Optional authorization id (generated when omitted)
+        #[arg(long)]
+        authorization_id: Option<String>,
+        /// Path for the signed authorization JSON document
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Confirm signing without an interactive terminal prompt
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Sign a local builder statement draft (test/operator helper, CLI-only)
+    StatementSign {
+        /// Path to an unsigned builder statement JSON draft
+        #[arg(long)]
+        draft: PathBuf,
+        /// Path to the builder private key JSON file
+        #[arg(long)]
+        key: PathBuf,
+        /// Path for the signed statement JSON document
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 

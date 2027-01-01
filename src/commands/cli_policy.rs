@@ -266,6 +266,24 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
             },
             CacheCommands::Serve { .. } => already_catalog(CapabilityId::CacheServe),
         },
+        Commands::Authority { command } => match command {
+            crate::config::options::AuthorityCommands::Status { .. } => {
+                already_catalog(CapabilityId::ReleaseAuthorizationStatus)
+            }
+            crate::config::options::AuthorityCommands::Verify { .. } => {
+                already_catalog(CapabilityId::ReleaseAuthorizationVerify)
+            }
+            crate::config::options::AuthorityCommands::Keygen { .. } => {
+                cli_op(cli_ops::AUTHORITY_KEYGEN, Some(Effect::StateChanging))
+            }
+            crate::config::options::AuthorityCommands::Sign { .. } => {
+                cli_op(cli_ops::AUTHORITY_SIGN, Some(Effect::StateChanging))
+            }
+            crate::config::options::AuthorityCommands::StatementSign { .. } => cli_op(
+                cli_ops::AUTHORITY_STATEMENT_SIGN,
+                Some(Effect::StateChanging),
+            ),
+        },
         Commands::Graph { .. } => cli_op(cli_ops::GRAPH, None),
         Commands::Export { .. } => cli_op(cli_ops::EXPORT, None),
         Commands::Init { .. } => cli_op(cli_ops::INIT, None),
@@ -792,6 +810,55 @@ mod tests {
                     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                 ],
                 enforced("cache_serve"),
+            ),
+            (
+                &["authority", "status"],
+                enforced("release_authorization_status"),
+            ),
+            (
+                &["authority", "verify", "--document", "/tmp/auth.json"],
+                enforced("release_authorization_verify"),
+            ),
+            (
+                &[
+                    "authority",
+                    "keygen",
+                    "--key-out",
+                    "/tmp/key.json",
+                    "--public-key-out",
+                    "/tmp/key.pub",
+                ],
+                cli("authority_keygen", Effect::StateChanging),
+            ),
+            (
+                &[
+                    "authority",
+                    "sign",
+                    "--statement",
+                    "/tmp/statement.json",
+                    "--key",
+                    "/tmp/key.json",
+                    "--builder-key",
+                    "1111111111111111111111111111111111111111111111111111111111111111",
+                    "--release",
+                    "1",
+                    "--out",
+                    "/tmp/auth.json",
+                ],
+                cli("authority_sign", Effect::StateChanging),
+            ),
+            (
+                &[
+                    "authority",
+                    "statement-sign",
+                    "--draft",
+                    "/tmp/draft.json",
+                    "--key",
+                    "/tmp/key.json",
+                    "--out",
+                    "/tmp/statement.json",
+                ],
+                cli("authority_statement_sign", Effect::StateChanging),
             ),
             (&["graph"], cli("cli_graph", Effect::ReadOnly)),
             (&["export", "json"], cli("cli_export", Effect::ReadOnly)),

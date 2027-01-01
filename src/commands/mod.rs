@@ -2,6 +2,7 @@ pub mod agent;
 pub mod approve;
 pub mod artifacts;
 pub mod audit;
+pub mod authority;
 pub mod boot;
 pub mod build;
 pub mod cache;

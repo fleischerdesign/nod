@@ -277,7 +277,9 @@
         "enrollment_token_issue",
         "enrollment_token_revoke",
         "enrollment_device_accept",
-        "enrollment_device_reject"
+        "enrollment_device_reject",
+        "release_authorization_status",
+        "release_authorization_verify"
       ],
       "type": "string"
     },

@@ -630,7 +630,7 @@ fn capabilities_catalog_counts_follow_config_layer_gate() {
     );
     let value = stdout_json(&output);
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 69);
+    assert_eq!(operations.len(), 71);
     assert_eq!(operations[60]["id"], "config_check");
     assert_eq!(operations[61]["id"], "config_explain");
     assert_eq!(operations[60]["group"], "config");

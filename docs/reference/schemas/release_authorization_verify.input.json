@@ -1,0 +1,193 @@
+{
+  "$defs": {
+    "AuthorizationEntry": {
+      "additionalProperties": false,
+      "description": "One target entry in a release authorization.",
+      "properties": {
+        "closure": {
+          "description": "Verified closure store path.",
+          "type": "string"
+        },
+        "closure_digest": {
+          "description": "BLAKE3 closure digest (64 lowercase hex).",
+          "type": "string"
+        },
+        "target_host": {
+          "description": "Target host name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "target_host",
+        "closure",
+        "closure_digest"
+      ],
+      "type": "object"
+    },
+    "GitOpsPullAction": {
+      "description": "Actions a pull executor may perform from a signed permit.",
+      "oneOf": [
+        {
+          "const": "switch",
+          "description": "Activate the new generation.",
+          "type": "string"
+        },
+        {
+          "const": "test",
+          "description": "Run `switch-to-configuration test`.",
+          "type": "string"
+        },
+        {
+          "const": "boot",
+          "description": "Set the default boot generation.",
+          "type": "string"
+        },
+        {
+          "const": "rollback",
+          "description": "Roll back to the previous generation.",
+          "type": "string"
+        }
+      ]
+    },
+    "ReleaseAuthorization": {
+      "additionalProperties": false,
+      "description": "Customer-signed release authorization (`schema_version = 1`).",
+      "properties": {
+        "actions": {
+          "description": "Allowed activation actions (non-empty unique subset of switch/test/boot).",
+          "items": {
+            "$ref": "#/$defs/GitOpsPullAction"
+          },
+          "type": "array"
+        },
+        "authorization_id": {
+          "description": "Unique authorization id for logs/status/audit.",
+          "type": "string"
+        },
+        "entries": {
+          "description": "Target entries.",
+          "items": {
+            "$ref": "#/$defs/AuthorizationEntry"
+          },
+          "type": "array"
+        },
+        "expires_at": {
+          "description": "Expiry time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "nonce": {
+          "description": "Fresh signing nonce.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "release": {
+          "description": "Customer-controlled release counter (strictly increasing).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "description": "Informational source revision.",
+          "type": "string"
+        },
+        "schema_version": {
+          "description": "Document schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signatures": {
+          "description": "Signature entries.",
+          "items": {
+            "$ref": "#/$defs/SignatureEntry"
+          },
+          "type": "array"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Optional tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Optional trust-domain binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "authorization_id",
+        "nonce",
+        "release",
+        "revision",
+        "entries",
+        "actions",
+        "issued_at",
+        "expires_at",
+        "signatures"
+      ],
+      "type": "object"
+    },
+    "SignatureEntry": {
+      "additionalProperties": false,
+      "description": "One signature entry over the canonical document.",
+      "properties": {
+        "algorithm": {
+          "description": "Algorithm identifier; version 1 accepts only `ed25519`.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Ed25519 signature bytes.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "signer": {
+          "description": "Signing public key.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "signer",
+        "algorithm",
+        "signature"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `release_authorization_verify`.",
+  "properties": {
+    "document": {
+      "$ref": "#/$defs/ReleaseAuthorization",
+      "description": "Release authorization document (parsed with strict two-stage rules)."
+    },
+    "now": {
+      "default": null,
+      "description": "Verification time (defaults to now; never mutates state).",
+      "format": "date-time",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "document"
+  ],
+  "title": "ReleaseAuthorizationVerifyInput",
+  "type": "object"
+}

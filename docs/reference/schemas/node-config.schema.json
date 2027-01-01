@@ -145,9 +145,16 @@
       "additionalProperties": false,
       "description": "Desired-state authority configuration.",
       "properties": {
+        "authorization_keys": {
+          "description": "Customer authorization public keys (`customer_held` only, 2..=16).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "coordinator_node_id": {
           "default": null,
-          "description": "Coordinator node id when `kind = coordinator`.",
+          "description": "Coordinator node id when `kind = coordinator` or `customer_held`.",
           "type": [
             "string",
             "null"
@@ -156,6 +163,15 @@
         "kind": {
           "$ref": "#/$defs/AuthorityKind",
           "description": "Authority kind."
+        },
+        "max_validity_days": {
+          "description": "Local validity cap in days (`customer_held` only; `None` means 30).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "tenant": {
           "default": null,
@@ -187,6 +203,11 @@
         {
           "const": "local_gitops",
           "description": "Local GitOps is the authority.",
+          "type": "string"
+        },
+        {
+          "const": "customer_held",
+          "description": "Customer-held deployment authorization (ADR-091): the coordinator only\nschedules and delivers; the customer signs what may run.",
           "type": "string"
         }
       ]
@@ -2222,10 +2243,16 @@
             "actions": [
               "switch"
             ],
-            "enabled": false,
-            "local_rollback": false
+            "enabled": false
           },
           "description": "Target-side pull permit worker configuration."
+        },
+        "release_authorizations_dir": {
+          "description": "Coordinator-side directory of customer release authorization documents\n(`customer_held` targets; coordinator scope only).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "remote": {
           "default": "origin",
@@ -2319,9 +2346,11 @@
           "type": "boolean"
         },
         "local_rollback": {
-          "default": false,
-          "description": "Roll back to the captured running closure after a `Degraded`\npost-activation verdict (ADR-098). Defaults false; the NixOS module\nderives true when `nod.deviceProfile.enable` is set.",
-          "type": "boolean"
+          "description": "Roll back to the captured running closure after a `Degraded`\npost-activation verdict (ADR-098). `None` resolves through\n[`NodeConfig::local_rollback_effective`]: true in customer-held mode,\notherwise false unless the NixOS module materialized the device-profile\ndefault.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "type": "object"

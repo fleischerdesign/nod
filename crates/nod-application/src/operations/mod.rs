@@ -29,6 +29,7 @@ use nod_domain::watch::SyncOptions;
 
 pub mod approval;
 pub mod audit;
+pub mod authority;
 pub mod build;
 pub mod cache;
 pub mod capabilities;

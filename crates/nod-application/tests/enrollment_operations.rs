@@ -335,7 +335,7 @@ async fn policy_deny_and_required_approval_are_enforced_and_audited() {
 #[test]
 fn catalog_exposes_enrollment_operations_but_not_issue_over_mcp() {
     use nod_application::catalog::{catalog, spec};
-    assert_eq!(catalog().len(), 69);
+    assert_eq!(catalog().len(), 71);
     assert!(!spec(CapabilityId::EnrollmentTokenIssue).mcp_exposed);
     let mcp_tools = catalog()
         .iter()

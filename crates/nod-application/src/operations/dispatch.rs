@@ -31,7 +31,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(value["operations"].as_array().unwrap().len(), 67);
+        assert_eq!(value["operations"].as_array().unwrap().len(), 69);
         assert_eq!(value["operations"][0]["id"], "capabilities_list");
         let enabled = execute_capability(
             crate::catalog::CapabilityId::CapabilitiesList,
@@ -41,7 +41,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(enabled["operations"].as_array().unwrap().len(), 69);
+        assert_eq!(enabled["operations"].as_array().unwrap().len(), 71);
         assert_eq!(enabled["operations"][60]["id"], "config_check");
     }
 

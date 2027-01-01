@@ -1,0 +1,538 @@
+{
+  "$defs": {
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "raw_detail": {
+          "default": null,
+          "description": "Bounded raw Nix output (last 16 KiB) for evaluation errors, kept as\ndetail instead of the primary message (ADR-098).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        },
+        "setting": {
+          "default": null,
+          "description": "Setting path extracted from an evaluation/Nix error, when known\n(ADR-098).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "GitOpsPullAction": {
+      "description": "Actions a pull executor may perform from a signed permit.",
+      "oneOf": [
+        {
+          "const": "switch",
+          "description": "Activate the new generation.",
+          "type": "string"
+        },
+        {
+          "const": "test",
+          "description": "Run `switch-to-configuration test`.",
+          "type": "string"
+        },
+        {
+          "const": "boot",
+          "description": "Set the default boot generation.",
+          "type": "string"
+        },
+        {
+          "const": "rollback",
+          "description": "Roll back to the previous generation.",
+          "type": "string"
+        }
+      ]
+    },
+    "LastAuthorization": {
+      "additionalProperties": false,
+      "description": "Last accepted authorization metadata persisted in state.",
+      "properties": {
+        "accepted_at": {
+          "description": "Acceptance time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "algorithm": {
+          "description": "Algorithm id.",
+          "type": "string"
+        },
+        "authorization_digest": {
+          "description": "Canonical BLAKE3 digest.",
+          "type": "string"
+        },
+        "authorization_id": {
+          "description": "Authorization id.",
+          "type": "string"
+        },
+        "expires_at": {
+          "description": "Expiry time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "issued_at": {
+          "description": "Issue time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "release": {
+          "description": "Release counter.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revision": {
+          "description": "Revision.",
+          "type": "string"
+        },
+        "signer": {
+          "description": "Signer public key.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "authorization_id",
+        "authorization_digest",
+        "release",
+        "revision",
+        "signer",
+        "algorithm",
+        "issued_at",
+        "expires_at",
+        "accepted_at"
+      ],
+      "type": "object"
+    },
+    "LocalRollbackOutcome": {
+      "additionalProperties": false,
+      "description": "Recorded outcome of one local rollback attempt.",
+      "properties": {
+        "detail": {
+          "default": null,
+          "description": "Safe bounded detail (never container logs or secret material).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "finished_at": {
+          "description": "Completion time.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "permit_id": {
+          "default": "",
+          "description": "Permit the attempt belongs to.",
+          "type": "string"
+        },
+        "previous_closure": {
+          "default": null,
+          "description": "Captured previous closure, when one existed.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason_code": {
+          "default": null,
+          "description": "Stable reason code, when not a plain success.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/LocalRollbackStatus",
+          "description": "Terminal outcome status."
+        }
+      },
+      "required": [
+        "status",
+        "finished_at"
+      ],
+      "type": "object"
+    },
+    "LocalRollbackStatus": {
+      "description": "Result of one device-local rollback attempt.",
+      "oneOf": [
+        {
+          "const": "succeeded",
+          "description": "The captured previous closure was restored and judged healthy.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Rollback itself failed (activation error or no captured closure).",
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "Rollback was skipped (for example a first boot with no previous closure).",
+          "type": "string"
+        },
+        {
+          "const": "rollback_unhealthy",
+          "description": "The restored system is also `Degraded`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ReleaseAuthorizationStatusOutput": {
+      "description": "Output for `release_authorization_status`.",
+      "properties": {
+        "authority_kind": {
+          "default": null,
+          "description": "Configured authority kind label, when `[authority]` is set.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "authorization_keys": {
+          "default": [],
+          "description": "Configured customer authorization public keys (public hex only).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "coordinator_node_id": {
+          "default": null,
+          "description": "Delivery/scheduling coordinator node id (public key hex).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Whether customer-held mode is enabled in local configuration.",
+          "type": "boolean"
+        },
+        "highest_release": {
+          "description": "Highest accepted release on this target (0 when none).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "highest_release_binding": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReleaseBinding"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Binding persisted for the highest release."
+        },
+        "last_authorization": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LastAuthorization"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Last accepted authorization metadata."
+        },
+        "local_rollback": {
+          "description": "Effective local rollback setting.",
+          "type": "boolean"
+        },
+        "local_rollbacks": {
+          "default": [],
+          "description": "Recent device-local rollback outcomes (from `pull-local-rollback.json`).",
+          "items": {
+            "$ref": "#/$defs/LocalRollbackOutcome"
+          },
+          "type": "array"
+        },
+        "max_validity_days": {
+          "description": "Effective local validity cap in days.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state_schema_version": {
+          "description": "Authorization state schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "enabled",
+        "max_validity_days",
+        "local_rollback",
+        "highest_release",
+        "state_schema_version"
+      ],
+      "type": "object"
+    },
+    "ReleaseBinding": {
+      "additionalProperties": false,
+      "description": "Persisted binding for a release floor.",
+      "properties": {
+        "actions": {
+          "description": "Authorized action set (compared as a sorted set).",
+          "items": {
+            "$ref": "#/$defs/GitOpsPullAction"
+          },
+          "type": "array"
+        },
+        "closure": {
+          "description": "Authorized closure.",
+          "type": "string"
+        },
+        "closure_digest": {
+          "description": "Authorized closure digest.",
+          "type": "string"
+        },
+        "target_host": {
+          "description": "Target host binding.",
+          "type": "string"
+        },
+        "tenant": {
+          "default": null,
+          "description": "Tenant binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trust_domain": {
+          "default": null,
+          "description": "Trust-domain binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "target_host",
+        "closure",
+        "closure_digest",
+        "actions"
+      ],
+      "type": "object"
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ReleaseAuthorizationStatusOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}
