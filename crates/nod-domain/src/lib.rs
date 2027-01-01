@@ -17,6 +17,7 @@ pub mod canonical;
 pub mod capability;
 pub mod closure;
 pub mod config;
+pub mod config_drv_diff;
 pub mod config_intent;
 pub mod config_layer;
 pub mod config_workspace;

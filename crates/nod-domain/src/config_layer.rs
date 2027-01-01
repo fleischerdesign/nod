@@ -139,6 +139,34 @@ pub mod reason {
     pub const LOADER_UPGRADE_AVAILABLE: &str = "loader_upgrade_available";
     /// CFG-4b: selector inventory contains hosts-only entries.
     pub const SELECTOR_INVENTORY_ONLY_HOSTS: &str = "selector_inventory_only_hosts";
+    /// CFG-4c: derivation graph could not be read from the local store.
+    pub const DERIVATION_UNAVAILABLE: &str = "derivation_unavailable";
+    /// CFG-4c: derivation traversal or reporting exceeded a bound.
+    pub const DERIVATION_DIFF_BOUND_EXCEEDED: &str = "derivation_diff_bound_exceeded";
+    /// CFG-4c: closure difference attributed to source-path coupling only.
+    pub const SOURCE_COUPLING_ATTRIBUTED: &str = "source_coupling_attributed";
+    /// CFG-4c: closure difference attributed to hand-written content.
+    pub const HAND_CHANGE: &str = "hand_change";
+    /// CFG-4c: closure difference attributed to an unintended intent effect.
+    pub const UNINTENDED_EFFECT: &str = "unintended_effect";
+    /// CFG-4c: cross-system reference was not accepted by the operator.
+    pub const CROSS_SYSTEM_UNACCEPTED: &str = "cross_system_unaccepted";
+    /// CFG-4c: drift findings were not accepted by the operator.
+    pub const DRIFT_UNACCEPTED: &str = "drift_unaccepted";
+    /// CFG-4c: adopt equivalence gate failed or was not provable.
+    pub const ADOPT_NOT_EQUIVALENT: &str = "adopt_not_equivalent";
+    /// CFG-4c: release equivalence gate failed.
+    pub const RELEASE_NOT_EQUIVALENT: &str = "release_not_equivalent";
+    /// CFG-4c: release ownership did not move to the intent.
+    pub const RELEASE_OWNERSHIP_NOT_MOVED: &str = "release_ownership_not_moved";
+    /// CFG-4c: release patch changed unclaimed systems.
+    pub const RELEASE_AFFECTS_UNCLAIMED_SYSTEMS: &str = "release_affects_unclaimed_systems";
+    /// CFG-4c: detach equivalence gate failed.
+    pub const DETACH_NOT_EQUIVALENT: &str = "detach_not_equivalent";
+    /// CFG-4c: detach ownership did not move to hand Nix.
+    pub const DETACH_OWNERSHIP_NOT_MOVED: &str = "detach_ownership_not_moved";
+    /// CFG-4c: no rollout baseline existed to verify the gate base against.
+    pub const BASE_UNVERIFIED: &str = "base_unverified";
 }
 
 /// Validated non-empty option path (segments).
