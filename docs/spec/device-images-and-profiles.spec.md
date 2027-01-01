@@ -20,6 +20,7 @@
 > [ADR-096](../adr/096-self-installing-device-image.md),
 > [ADR-097](../adr/097-device-profile-module.md),
 > [ADR-098](../adr/098-device-local-health-rollback-and-readable-errors.md),
+> [ADR-099](../adr/099-device-base-and-runtime-update-path.md),
 > [day-0 provisioning](day0-provisioning-and-scaffolding.spec.md),
 > [health verdicts](health-verdicts.spec.md),
 > [remote enrollment](remote-enrollment.spec.md).
@@ -41,8 +42,8 @@ image and a few settings into a managed device. In 7.1.1:
 The format defect was independent of this proposal and is fixed; the
 device-profile module (phase 2a, M2.3), phase 2b (health, rollback, readable
 errors and offline catch-up, M2.4), the self-installing image (phase 3a, M2.1)
-and phase 3b (M2.2) are implemented and documented below as normative
-contracts. Later phases remain proposed.
+phase 3b (M2.2) and Phase 4 (base/runtime update path, DEC-4) are implemented
+and documented below as normative contracts. Later phases remain proposed.
 
 ## Relationship to existing capabilities and specifications
 
@@ -578,6 +579,199 @@ script also exposes a pure `--validate-seed FILE --enrollment-pin PIN
 [--now EPOCH]` check used by `device-image-plan` tests; `node.install.json`
 carries `enrollmentPin`.
 
+## Phase 4 — Base/runtime updates (DEC-4, ADR-099)
+
+This section is normative for the DEC-4 implementation (ADR-099). A device has
+exactly one update unit: the customer-signed NixOS system closure, covering
+`nod.daemon.package`, nixpkgs, kernel, initrd, systemd and systemd-boot. Every
+change uses the existing GitOps pull permit, authorized release, local deployer
+activation, ADR-098 health verdict and local rollback. There is no separate
+nod self-updater, no A/B partitions, no reflash-only update and no channel
+server in core; a nod-only update is a release whose closure differs only in
+the nod package.
+
+### Compatibility promise
+
+Before pilots and field devices the following contract is binding:
+
+1. Devices are supported with a coordinator and signer at release N and N-1;
+   the coordinator is upgraded first. Protocol changes stay additive through
+   feature negotiation, and `NODE_PROTOCOL_VERSION` changes only on a major
+   release with an overlap release that speaks both versions.
+2. **Rollback-safe state:** release N never writes state that N-1 cannot read.
+   Existing `private/*.json` documents reject unknown fields and schema
+   versions, so within N → N-1 existing state files gain no new fields, enum
+   values or schema versions; new data goes into new files older releases
+   ignore. A schema bump takes two releases (N reads v1 and v2 and writes v1;
+   N+1 writes v2). Downgrading beyond N-1 is unsupported and refuses to start
+   on unreadable state. `tests/state_compat.rs` and committed 7.2.1 fixtures
+   check the current schema set against the previous release.
+3. NixOS option renames use `mkRenamedOptionModule` for at least one minor
+   release.
+4. Supported nixpkgs: the pinned tree plus every nixpkgs with
+   `boot.loader.systemd-boot.bootCounting` and `preferred` support
+   (systemd-boot ≥ 260; NixOS 26.11+). `nod.bootAssessment` asserts this.
+5. Layout v1 devices update in place for life. A release whose closure changes
+   the disk layout, signatures, or filesystem labels is refused before
+   activation with `gitops.pull_layout_incompatible`; the target closure's
+   `/etc/nod/device-layout.json` (`layoutVersion`, `espLabel`, `rootLabel`) is
+   compared with the mounted labels. A future layout v2 is installed only on
+   new devices; a v1 device moves to v2 by reflash.
+
+### Boot-level recovery (`nod.bootAssessment`)
+
+`modules/nixos/boot-assessment.nix` is imported by `modules/nixos/default.nix`.
+Its options and defaults:
+
+| Option | Type / default | Contract |
+|---|---|---|
+| `enable` | bool, `config.nod.deviceImage.enable` | Enabled by default on device images; opt-in for other hosts. |
+| `tries` | int 1..10, `3` | Sets `boot.loader.systemd-boot.bootCounting = { enable = true; tries; }`. |
+| `requiredUnits` | list of strings, `optional nod.daemon.enable "nod-daemon.service"` | Units that must stay active. |
+| `settleSecs` | int 1..600, `30` | Time each unit stays active with unchanged `NRestarts`. |
+| `timeoutSecs` | int 30..3600, `300` | Upper bound on the whole check. |
+| `panicRebootSecs` | int 1..300, `10` | Adds `panic=<n>` and `boot.panic_on_fail` to kernel parameters. |
+| `rebootOnFailure` | bool, `true` | Reboot when the check fails and tries remain. |
+| `watchdog.runtimeSecs` | null or int, `null` | `systemd.settings.Manager.RuntimeWatchdogSec`. |
+| `rebootAfterBootChange` | bool, `false` | Opt-in automatic reboot after a healthy boot-relevant switch. |
+
+Assertions (when enabled) require `boot.loader.systemd-boot.enable = true`,
+`boot.loader.grub.enable = false` and that the selected nixpkgs defines
+`boot.loader.systemd-boot.bootCounting`; the missing-option message is exactly
+`nod.bootAssessment requires nixpkgs with systemd-boot bootCounting`. Disabled
+hosts have a toplevel drv path equal to a configuration with the module
+disabled via `disabledModules`.
+
+For pull-enabled daemon hosts the module writes
+`/etc/nod/boot-assessment.json` (mode 0644), schema
+`nod-boot-assessment/v1`:
+
+```json
+{
+  "schema": "nod-boot-assessment/v1",
+  "enabled": true,
+  "tries": 3,
+  "requiredUnits": ["nod-daemon.service"],
+  "settleSecs": 30,
+  "rebootAfterBootChange": false
+}
+```
+
+The daemon reads the contract from the closure like `/etc/nod/health.json`; no
+`NodeConfig` field is added and the coordinator-first rule is untouched.
+`nod.deviceImage` additionally writes `/etc/nod/device-layout.json`:
+`{ "layoutVersion": 1, "espLabel": "<label>", "rootLabel": "<label>" }`.
+
+Two systemd units implement boot assessment:
+
+- `nod-boot-check.service` is a oneshot (`RemainAfterExit=yes`), required by and
+  ordered before `boot-complete.target`, after the required units and
+  `multi-user.target`. It waits until every required unit is `active` with an
+  unchanged `NRestarts` value for `settleSecs`, bounded by `timeoutSecs`. It
+  reads `LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f`. On success
+  it exits 0 and upstream `systemd-bless-boot.service` removes the boot counter
+  from the entry. On failure with tries left it logs
+  `nod-boot: result=failed reason=<unit> tries_left=<n>` to console and journal,
+  then `systemctl reboot` when `rebootOnFailure` is true. On failure with no
+  counter left or an already blessed entry it logs `result=exhausted` and exits
+  1 without rebooting. Unit failure while the entry still has tries triggers
+  fallback on the next boot.
+- `nod-boot-recover.service` is `OnFailure=` of `nod-daemon` and reboots only
+  when the profile default entry still has a counter with tries left. It covers
+  a live switch to a broken nod binary.
+
+"Boot good" means kernel, initrd, root and stage-2 come up and the required
+units (by default `nod-daemon.service`) stay up without restarting. Network,
+coordinator reachability and application health are excluded (offline devices
+must boot; application failures stay ADR-098). Failure paths: kernel panic
+→ `panic=<n>`; initrd failure → `boot.panic_on_fail`; stage-2/nod failure →
+check fails and reboots while tries remain; hangs without panic → optional
+hardware watchdog (M3.2). Recovery ladder: automatic boot fallback →
+systemd-boot menu → reflash.
+
+### Bootspec, reconciler and status
+
+Kernel, initrd and kernel-parameter changes activated by `switch` take effect
+only at the next boot. nod compares the bootspec (`boot.json`) kernel, initrd
+and kernel parameters of `/run/booted-system` with
+`/nix/var/nix/profiles/system` and reports `boot_change_pending`; the existing
+`PendingReboot` verdict and `/run/reboot-required` marker are unchanged.
+`rebootAfterBootChange = true` records `awaiting_reboot` after a healthy switch
+with a boot-relevant change, reboots through the deployer `reboot` port, then
+records `boot_verified` (or takes the fallback path) after boot and observes
+health again so a `Degraded` result follows the normal ADR-098 rollback path.
+
+Pure domain (`nod_domain::boot_assessment`) parses loader entry names
+`nixos-<hash>(+L(-D)?)?.conf`, compares bootspecs, and classifies
+`Consistent`, `PendingBless`, `Fallback { target, booted }` or `Unknown`.
+`BootLoaderPort` in infrastructure reads `/run/booted-system`,
+`/nix/var/nix/profiles/system`, `/boot/loader/entries` (entries matched to
+their `init=` option) and the `LoaderBootCountPath` EFI variable.
+`BootAssessmentState` schema v1 is stored in the new private file
+`<state>/private/boot-assessment.json` (strict `deny_unknown_fields`, at most
+32 outcomes, optional `awaiting_reboot`), written with fsync, atomic rename and
+a `.bak` sibling.
+
+On daemon start, when the closure contract is enabled, the application
+reconciler runs under the deployment lock. When classification is `Fallback`
+(`target` is the profile closure that failed to boot, `booted` is the running
+older closure) it:
+
+1. adds `target` to the existing `LocalRollbackState.quarantine` (no new fields,
+   so release N-1 still reads `pull-local-rollback.json`);
+2. records a `boot_fallback` outcome in `private/boot-assessment.json`;
+3. emits a `boot_fallback` event, a `rollback` audit entry with reason
+   `boot_fallback`, and increments metric `nod_boot_fallback_total`;
+4. runs `exec.activate` with `action = "boot"` on `booted`, moving the profile
+   back and writing a new loader entry.
+
+Pull status (`PullPermitStatus`) gains the additive field
+`boot_assessment { state, boot_change_pending, last_outcome }`. Errors
+`gitops.boot_assessment_state_invalid` and `gitops.pull_layout_incompatible`
+are typed; `boot_fallback` and `boot_verified` are outcomes, not errors. No
+new catalog operation and no catalog count change are added.
+
+### Image lifecycle and residual risks
+
+The image is a day-0 installer only. After installation the device updates in
+place and catches up to the current head through the existing pull path
+(ADR-090). Rebuild images when the base moves; reflashing is last-resort
+recovery and wipes state and identity (new enrollment token needed). Installer
+behaviour is unchanged. Residual risks: a broken systemd-boot binary update is
+not covered by boot assessment; power loss during an ESP vfat write; if all
+generations are bad the device cannot self-recover.
+
+Owners: core nod owns module options/check units, daemon reconciliation/state,
+status/events/audit, layout pre-check, state-compat fixtures, VM proof,
+ADR/spec/docs and the per-release CHANGELOG compatibility section.
+Operators/nixfiles own pinning, cadence, canary groups, hardware watchdog and
+signing. The separate service repository owns UI for fallback and pending
+reboots; channels are Git branches/tags, not a core server.
+
+### Phase 4 proof and limits
+
+- `module-eval`: disabled toplevel equality, enabled boot counting/tries/kernel
+  parameters/unit wiring/contract JSON, and one negative fixture per assertion.
+- Pure flake check `boot-check-script`: fake `systemctl`/efivar inputs prove
+  tries left → reboot, tries used → no reboot, blessed → no reboot and a
+  restarting unit → failure.
+- Rust tests: entry parser, bootspec compare, classification matrix, state v1
+  round trip/strictness/limits, reconciler crash resume, layout refusal and
+  boot-change reporting; `tests/state_compat.rs` with committed 7.2.1
+  fixtures for every `private/*.json`.
+- `tests/nixos/vm-base-update.nix` (flake check `vm-base-update`): two VMs
+  (coordinator from the `vm-device-health-rollback` harness; device with
+  `useBootLoader`, `useEFIBoot`, `canTouchEfiVariables = false`, tries=2,
+  `panicRebootSecs=5`) prove P1 first boot/bless, P2 v2 release with changed
+  kernel parameters/base/nod package and `boot_change_pending` then manual
+  reboot, P3 early failure/panic fallback with quarantine/event/status/profile
+  moved back, P4 broken nod binary live switch recovery, and P5 opt-in
+  automatic reboot.
+- Limits: real firmware/fallback quirks, hardware watchdog, real kernel bugs
+  (only injected panic), hangs without watchdog, power loss during ESP write
+  and broken systemd-boot updates are not proven (M3.2/documented); real N-1
+  binary skew is covered by state fixtures, not by booting an old nod binary.
+
 ## Delivery phases and proof strategy
 
 1. **Format fix (done in M1.1, unreleased):** honour `--format` or return a
@@ -601,7 +795,12 @@ carries `enrollmentPin`.
    `device-container` template and intent compiler land off by default (loader
    v1, `config_propose`, `config_check --full`, `vm-config-intents`), while
    the full UI/generated-forms demo follows in M3/CFG-5.
-4. **Hardware:** the full demo on the reference device; no reference hardware
+4. **Base/runtime updates (DEC-4, phase 4 done):** ADR-099 implements the
+   single-closure update unit, boot counting/assessment/fallback, bootspec
+   change reporting, opt-in reboot after boot change, layout pre-check and
+   compatibility promise with `vm-base-update` and state fixtures; see
+   Phase 4 above.
+5. **Hardware:** the full demo on the reference device; no reference hardware
    is selected by phase 2a (it is validated in QEMU on `x86_64-linux`).
 
 ## Trust, security, policy, approvals and audit

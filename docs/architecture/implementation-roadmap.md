@@ -94,7 +94,7 @@ section's notes; it is never implied to be implemented.
 | Area | Current state |
 |---|---|
 | Now / in flight | `REL-1` done (`307f514` + re-review SHIP); `REL-2` done/recent (v7.2.1 released `ef2a0d2`); `REL-3` done/recent (rollout epoch 41 at `5b0c5761`; all 5 hosts verified incl. `hom-wrk-01`; sync status all healthy/not drifted); `DOC-1` done/recent |
-| Decision blockers | `DEC-1`/`DEC-2` resolved 2026-12-31 (ADR-091/092 accepted, specs complete); `DEC-6` screenless row resolved 2026-12-31 (M2.2) and profile spec-level questions resolved 2026-12-31 (M2.3, ADR-097; other rows remain open); `DEC-3`, `DEC-4` open; `DEC-5` resolved by CFG-0 |
+| Decision blockers | `DEC-1`/`DEC-2` resolved 2026-12-31 (ADR-091/092 accepted, specs complete); `DEC-6` screenless row resolved 2026-12-31 (M2.2) and profile spec-level questions resolved 2026-12-31 (M2.3, ADR-097; other rows remain open); `DEC-3` open; `DEC-4` resolved 2027-01-01 (ADR-099); `DEC-5` resolved by CFG-0 |
 | Next sequence | `M1.1`/`M1.2`/`M1.3`/`M2.1`/`M2.2`/`M2.3`/`M2.4` done/recent; `M3` next in the product sequence (UI/hosted demo, physical hardware, validation) |
 | Committed sequence | `M2.1`/`M2.2`/`M2.3`/`M2.4` done/recent; `M3` → `M4` → `M5` (`Later`; gated by decisions and earlier milestones) |
 | Parallel planning track | `CFG-0` done; `CFG-1` done/recent (spike + GO with conditions); ADR-095 revision 2 **accepted with conditions 2026-12-31**; `CFG-2` done/recent (read-only `config_check`/`config_explain` implemented off by default with tests/docs); `CFG-3` done/recent (greenfield intent compiler: loader v1, `device-container` template, `config_propose`, `config_check --full`, VM, tests/docs); `CFG-4`–`CFG-7` parked |
@@ -245,7 +245,7 @@ M1 item is the resulting specification-complete readiness item.
 | `DEC-1` | `Done/recent` | Review, accept or change ADR-091 and complete the customer-held deployment authority specification; settle the signing experience and local signing software; the hosting service must not be able to deploy unsigned work | Resolved 2026-12-31 by maintainer direction | ADR-091 **Accepted** 2026-12-31; customer-held spec complete normative (config/wire/state/local rollback/closed remote paths/errors/CLI-catalog-MCP/signing/negative tests); decisions: local rollback default in customer-held mode, coordinator loss not unhealthy, 30-day default validity, Ed25519-only v1 with algorithm id, signature list v1 one signer, CLI/desktop local signer first, primary+offline backup keys; DEC-3 stays open | [ADR-091](../adr/091-customer-held-deployment-authorization.md); [customer-held spec](../spec/customer-held-deployment-authority.spec.md) | core nod + separate service repo |
 | `DEC-2` | `Done/recent` | Review, accept or change ADR-092 and complete the remote-enrollment specification; unblock device onboarding | Resolved 2026-12-31 by maintainer direction | ADR-092 **Accepted** 2026-12-31; remote-enrollment spec complete normative (token model/coordinator registry/wire/limited session/display code/pending TTL 24 h default/retry/re-enrollment/config/catalog-CLI-MCP/policy-audit/errors/migration/negative+VM test plan); operator assigns existing host config/profile; issue not MCP-exposed | [ADR-092](../adr/092-remote-device-enrollment.md); [remote enrollment spec](../spec/remote-enrollment.spec.md) | core nod |
 | `DEC-3` | `Blocked on decision` | Decide where builds run for customers without their own builder, aligned with customer-held signing, untrusted-code isolation, operated builders, quotas and provenance | Product/maintainer decision | Documented decision and updated architecture/spec; builder isolation, trust and quota model accepted | [product plan § Open questions](product-plan.md#open-questions); [customer-held spec](../spec/customer-held-deployment-authority.spec.md); [ADR-095 § 9](../adr/095-intent-compiled-configuration-overlays.md) | product + separate service repo / core nod |
-| `DEC-4` | `Blocked on decision` | Decide how the nod runtime and base system are kept up to date | Product/maintainer decision | Documented update mechanism, compatibility and rollout strategy; tests/docs for base/runtime update path | [product plan § Open questions](product-plan.md#open-questions) | maintainers + core nod / nixfiles |
+| `DEC-4` | `Done/recent` | Decide how the nod runtime and base system are kept up to date | Resolved 2027-01-01 (ADR-099, unreleased on `develop`) | Documented single-closure update unit, boot counting/boot assessment fallback, bootspec change reporting, opt-in reboot, layout pre-check and binding compatibility promise; implementation, tests, module-eval, state fixtures, `vm-base-update` and docs | [ADR-099](../adr/099-device-base-and-runtime-update-path.md); [device images spec](../spec/device-images-and-profiles.spec.md#phase-4--baseruntime-updates-dec-4-adr-099); [product plan § Open questions](product-plan.md#open-questions) | maintainers + core nod / nixfiles |
 | `DEC-5` | `Done/recent` | Deep design review of ADR-095 / "Never write Nix" before any spec rewrite, Phase 0 spike or implementation; decide ADR-095 status (accept/change/reject) | None; resolved 2026-12-31 by CFG-0/CFG-1 | Reviewed design and use-case/edge-case catalogue; ADR-095 revision 2 accepted with CFG-1 conditions (2026-12-31); spec rewritten and CFG-1 spike complete (spec §11.3/§11.4); D1–D8 and R1–R9 recorded | [ADR-095](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md) | core nod |
 | `DEC-6` | `Blocked on decision` | Resolve product/spec open questions before the milestones and claims that depend on them (see mapping below) | Milestone-dependent | Each question mapped below has a recorded answer or an explicit deferral before the named milestone/public claim | [product plan](product-plan.md); [user journeys](user-journeys.md); specs below | maintainers + product / core nod / separate service repo |
 
@@ -317,9 +317,62 @@ hosted authority), and affects `M3.1`/`M4.3` operated cache/build readiness.
 
 ### DEC-4 — keeping nod runtime and base system current
 
-The product plan's open question must be answered before pilots and field
-devices. It affects the self-installing image/base-system update path (`M2.1`,
-`M4.3`) and the upgrade/compatibility promise (`M4.3`).
+**Resolution (2027-01-01, unreleased on `develop`).** ADR-099 is **Accepted**
+and the [device-images specification](../spec/device-images-and-profiles.spec.md)
+Phase 4 is normative. Decisions:
+
+- **One update unit:** the customer-signed NixOS system closure is the only
+  way anything on a device changes, covering `nod.daemon.package`, nixpkgs,
+  kernel, initrd, systemd and systemd-boot. Every change uses the existing
+  GitOps pull permit and ADR-098 health/local rollback. There is no separate
+  nod self-updater, no A/B partitions, no reflash-only update and no channel
+  server in core; a nod-only update is a release whose closure differs only in
+  the nod package.
+- **Two rollback layers:** runtime ADR-098 rollback stays; boot-level rollback
+  uses upstream `boot.loader.systemd-boot.bootCounting` (tries) plus
+  `nod.bootAssessment` (`nod-boot-check.service` ordered before
+  `boot-complete.target`, `nod-boot-recover.service` `OnFailure=` of
+  `nod-daemon`), `panic=<n>`/`boot.panic_on_fail`, and optional hardware
+  watchdog (M3.2). "Boot good" means kernel/initrd/root/stage-2 and required
+  units stay up; network/coordinator/application health stay ADR-098.
+- **Boot-relevant changes:** kernel/initrd/parameter changes after live switch
+  report `boot_change_pending` from bootspec comparison; existing
+  `PendingReboot` and `/run/reboot-required` are unchanged; opt-in
+  `rebootAfterBootChange` (default false) records `awaiting_reboot`, reboots
+  and records `boot_verified`/fallback with fresh health observation.
+- **Compatibility promise (binding before pilots):** coordinator/signer N and
+  N-1 with coordinator first and additive protocol changes (major version only
+  with overlap release); rollback-safe state (release N never writes state N-1
+  cannot read; existing files gain no fields/enum values/schema versions; new
+  data in new files; two-release schema bumps; N-1 downgrade only, refuse
+  unreadable state) checked by committed 7.2.1 fixtures and
+  `tests/state_compat.rs`; option renames via `mkRenamedOptionModule` for ≥1
+  minor release; supported nixpkgs includes pinned and every tree with
+  `boot.loader.systemd-boot.bootCounting`/`preferred` (systemd-boot ≥260,
+  asserted); layout v1 updateable in place for life with early
+  `gitops.pull_layout_incompatible` refusal when `/etc/nod/device-layout.json`
+  labels/version change, v2 only for new installs.
+- **Image lifecycle:** image is a day-0 installer only, then in-place updates
+  and catch-up to head (ADR-090); reflash is last-resort recovery (wipes
+  state/identity, new enrollment token); installer unchanged. Documented
+  residual risks: broken systemd-boot binary update, ESP vfat write power loss,
+  all generations bad.
+- **Ownership:** core nod owns module options/units, daemon reconciliation and
+  state, status/events/audit, layout pre-check, state fixtures, VM proof,
+  docs/ADR and per-release compatibility CHANGELOG section; operators/nixfiles
+  own pinning/cadence/canary/watchdog/signing; the separate service repo owns
+  UI for fallback/pending reboots (channels are branches/tags).
+- **Proof:** pure check `boot-check-script`, `module-eval` fixtures/assertions,
+  domain/application/infrastructure tests, `tests/state_compat.rs`, and
+  `vm-base-update` (two VMs; boot counting with `canTouchEfiVariables=false`,
+  v2 boot change/manual reboot, early-panic fallback/quarantine/profile moved
+  back, broken nod live switch recovery, opt-in auto reboot). Limits: QEMU
+  `x86_64-linux` only, injected panic not real kernel bugs, hardware
+  watchdog/firmware quirks/ESP power loss/broken systemd-boot not proven
+  (M3.2/documented); N-1 binary skew covered by state fixtures, not a VM.
+- Affects `M2.1` (image now installs a boot-assessed base), `M4.3` (upgrade
+  path/compatibility promise now specified and implemented) and `M3.2`
+  (physical hardware/hardware watchdog validation remains).
 
 ### DEC-5 — deep design review for the Nix configuration layer / "Never write Nix"
 
@@ -616,6 +669,23 @@ application data, boot/kernel failures and boot counting remain M3+/DEC-4,
 physical hardware M3.2, hosted UI/config generation M3.1; the broken-build
 nod-binary replacement case is covered by crash-resume unit tests, not the
 VM.
+
+`DEC-4` / base/runtime update path resolution (2027-01-01, ADR-099,
+unreleased local commits on `develop`): one update unit (customer-signed NixOS
+closure) with boot-level fallback via `nod.bootAssessment` (systemd-boot
+bootCounting, `nod-boot-check.service` on `boot-complete.target`,
+`nod-boot-recover.service` on failure of `nod-daemon`, initrd panic params,
+optional watchdog setting), bootspec `boot_change_pending` reporting and
+opt-in `rebootAfterBootChange`, daemon startup boot-assessment reconciler
+(`private/boot-assessment.json` v1, fallback quarantine in existing
+`pull-local-rollback.json`, event `boot_fallback`, audit `rollback` reason
+`boot_fallback`, metric `nod_boot_fallback_total`, `exec.activate action=boot`
+on the booted closure), pre-activation layout check
+(`gitops.pull_layout_incompatible`), additive pull-status `boot_assessment`,
+binding compatibility promise with committed 7.2.1 state fixtures and the
+`vm-base-update` proof. Limits: QEMU `x86_64-linux`, injected panic, no
+hardware watchdog/firmware/ESP power-loss/broken systemd-boot proof (M3.2),
+N-1 binary skew by state fixtures not VM.
 
 **M2 exit criteria (from the product plan).** The first demo has five steps:
 boot a prepared image on a real device; the device enrolls and appears in a

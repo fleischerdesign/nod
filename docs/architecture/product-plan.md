@@ -187,12 +187,15 @@ claim implementation:
    proof; DEC-3 trusted-builder operator and signing GUI/hosted UI remain
    open.**
 3. [Device images and profiles](../spec/device-images-and-profiles.spec.md) —
-   self-installing images and container-based device systems. **Phase 2a
-   device-profile module (M2.3) implemented per
+   self-installing images, container-based device systems and the base/runtime
+   update path. **Phase 2a device-profile module (M2.3) implemented per
    [ADR-097](../adr/097-device-profile-module.md); phase 3a self-installing
    image (M2.1, layout v1) implemented per
    [ADR-096](../adr/096-self-installing-device-image.md); phase 3b enrollment
-   is M2.2; phase 2b health/rollback remains proposed for M2.4.**
+   is M2.2; phase 2b health/rollback (M2.4) implemented per
+   [ADR-098](../adr/098-device-local-health-rollback-and-readable-errors.md);
+   Phase 4 base/runtime updates and compatibility promise (DEC-4) implemented
+   per [ADR-099](../adr/099-device-base-and-runtime-update-path.md).**
 4. [Nix configuration layer](../spec/nix-configuration-layer.spec.md) — change
    any typed part of a Nix configuration without writing code. **ADR-095
    revision 2 Accepted with CFG-1 conditions; CFG-1 spike complete; CFG-2
@@ -246,7 +249,7 @@ it is needed and limits the damage of a mistake.
 | Nix errors can be made understandable | Collect real failures during the demo and check each message |
 | Closure size is acceptable on slow links | Measure first install and typical update on the reference device |
 | Fast development outpaces review | External security review before customer production use; negative tests for every trust rule |
-| Frequent breaking releases deter users | State a compatibility promise and an upgrade path before pilots |
+| Frequent breaking releases deter users | Compatibility promise and upgrade path stated and implemented before pilots (DEC-4, ADR-099): one customer-signed NixOS closure update unit, boot-level fallback via systemd-boot boot counting/`nod.bootAssessment`, N and N-1 skew with rollback-safe state enforced by 7.2.1 state fixtures, additive protocol/status changes, layout v1 updateable in place with early refusal of layout changes, option renames via `mkRenamedOptionModule`, pinned/bootCounting-capable nixpkgs assertion, image as day-0 installer with reflash recovery |
 | Alternatives already serve part of the need | Compete on whole-system reproducibility, rollback, self-hosting and customer-held keys |
 
 ## Sequence
@@ -284,4 +287,11 @@ in the living [implementation roadmap](implementation-roadmap.md).
 Direction-specific questions live in the specs above. Remaining here:
 
 1. Where are builds performed for customers without their own builder?
-2. How are the nod runtime and the base system themselves kept up to date?
+2. ~~How are the nod runtime and the base system themselves kept up to date?~~
+   **Resolved 2027-01-01 (DEC-4, ADR-099):** one customer-signed NixOS system
+   closure is the only update unit (nod package, nixpkgs, kernel, initrd,
+   systemd-boot); existing GitOps pull + ADR-098 health/rollback apply; boot
+   counting and `nod.bootAssessment` add automatic boot fallback; no separate
+   self-updater/A-B partitions/reflash-only path; compatibility promise and
+   layout-v1 in-place updates are binding before pilots; image is a day-0
+   installer only with reflash as last-resort recovery.
