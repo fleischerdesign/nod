@@ -11,6 +11,57 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **Base/runtime update path and boot assessment (DEC-4, ADR-099)**: makes
+  the customer-signed NixOS system closure the single update unit for nod,
+  nixpkgs, kernel, initrd, systemd, systemd-boot and the device's contracts,
+  using the existing pull permit, deployment lock and ADR-098 health/local
+  rollback (no separate self-updater, A/B partitions, channel server or
+  reflash-only path). Adds off-by-default `nod.bootAssessment` (enabled by
+  default for `nod.deviceImage`): upstream systemd-boot boot counting
+  (`tries`), `panic=<n>`/`boot.panic_on_fail`, optional
+  `watchdog.runtimeSecs`, `rebootAfterBootChange` (default false),
+  `/etc/nod/boot-assessment.json` (`nod-boot-assessment/v1`) and assertions
+  requiring systemd-boot, GRUB disabled and nixpkgs with
+  `boot.loader.systemd-boot.bootCounting`. `nod-boot-check.service` (before
+  `boot-complete.target`) waits for required units to stay active with
+  unchanged restart counters, blesses via upstream `systemd-bless-boot` on
+  success and on failure reboots while tries remain or logs exhausted and
+  exits 1; `nod-boot-recover.service` (`OnFailure=` of `nod-daemon`) reboots
+  while tries remain or when an exhausted profile entry has a non-bad
+  fallback, without looping on a blessed/no-fallback entry.
+  `nod.deviceImage` writes `/etc/nod/device-layout.json` and pull activation
+  refuses layout changes before activation (`gitops.pull_layout_incompatible`).
+  On daemon start the reconciler classifies loader entries/booted/profile
+  state: a fallback quarantines the failed closure in the existing
+  `private/pull-local-rollback.json` (unchanged schema), appends a bounded
+  `boot_fallback` outcome to the new private `private/boot-assessment.json`
+  schema v1 (0600, fsync + `.bak`), emits event `boot_fallback`, audit
+  `rollback` reason `boot_fallback`, metric `nod_boot_fallback_total`, and
+  activates the booted closure with `exec.activate action=boot` to move the
+  profile back. Bootspec comparison reports additive pull-status
+  `boot_assessment { state, boot_change_pending, last_outcome }`;
+  `rebootAfterBootChange` records `awaiting_reboot`, reboots through the
+  deployer reboot port and records `boot_verified` or falls back; unreadable
+  state fails closed with `gitops.boot_assessment_state_invalid`. Adds the
+  binding compatibility promise (coordinator/signer N and N-1 with
+  coordinator first, additive protocol changes, rollback-safe state enforced
+  by committed 7.2.1 fixtures and `tests/state_compat.rs`, option renames via
+  `mkRenamedOptionModule` for >=1 minor, pinned/bootCounting-capable nixpkgs
+  assertion, layout v1 in place for life with layout v2 new installs only,
+  per-release compatibility record and
+  [docs/operations/upgrade-path.md](docs/operations/upgrade-path.md)). No new
+  catalog operation, catalog count or `NodeConfig` field. Proof includes
+  `boot-check-script`, module-eval fixtures/assertions, domain/application/
+  infrastructure tests, `tests/state_compat.rs` and two-VM `vm-base-update`
+  (boot counting with `canTouchEfiVariables=false`, first-boot bless, v2
+  closure update with `boot_change_pending` and manual reboot, v3 initrd
+  panic fallback with quarantine/event/audit/status/profile moved back,
+  broken-nod live-switch recovery/fallback and v5 opt-in automatic reboot
+  with `boot_verified`). Limits: QEMU `x86_64-linux` proof, injected panic,
+  hardware watchdog/firmware quirks/ESP power-loss/broken systemd-boot update
+  not proven (M3.2), N-1 binary skew covered by state fixtures rather than
+  booting an old nod binary. Exact gate results are recorded in
+  [docs/verification-matrix.md](docs/verification-matrix.md).
 - **Greenfield intent compiler (CFG-3, off by default)**: adds experimental
   CFG-3 behind `.nod.toml [config_layer] enabled = true`: the built-in
   `device-container` template (`nod init --template device-container`, flake
@@ -323,6 +374,34 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   than reported as a generic build failure. CLI help and the day-0 spec
   document the mapping; unit and CLI tests cover each format mapping and the
   typed refusal. No configuration schema or machine-contract change.
+
+### Compatibility promise (release N, DEC-4/ADR-099)
+
+This unreleased release is prepared under the binding compatibility promise:
+
+- **Skew:** devices are supported with coordinator and signer at release N and
+  N-1; upgrade the coordinator first. Protocol additions are feature-gated;
+  `NODE_PROTOCOL_VERSION` changes only on a major release with an overlap
+  release that speaks both versions.
+- **State:** release N never writes state N-1 cannot read. Existing
+  `private/*.json` schemas did not gain fields or enum values; boot assessment
+  adds a new `private/boot-assessment.json` schema v1 and reuses the existing
+  quarantine field. Schema bumps take two releases; downgrade only one release
+  at a time and fail closed on unreadable state. Committed 7.2.1 fixtures in
+  `tests/fixtures/state-7.2.1/` are checked by `cargo test --test state_compat`.
+- **Options:** NixOS option renames use `mkRenamedOptionModule` for at least
+  one minor release.
+- **nixpkgs:** supported trees provide
+  `boot.loader.systemd-boot.bootCounting` and systemd-boot `preferred`
+  (systemd-boot >= 260); the module asserts this at evaluation.
+- **Layout:** layout v1 remains updateable in place for its lifetime; a
+  closure changing layout version or ESP/root labels is refused with
+  `gitops.pull_layout_incompatible`; layout v2 is for new installs only.
+- **Image lifecycle and limits:** the image is a day-0 installer only;
+  in-place updates and catch-up are normal, reflashing (which wipes state and
+  identity) is last-resort recovery. Residual risks (broken systemd-boot
+  update, ESP vfat power loss, all generations bad, hangs without a watchdog)
+  are documented in [docs/operations/upgrade-path.md](docs/operations/upgrade-path.md).
 
 ## 7.2.1 — 2026-12-30
 

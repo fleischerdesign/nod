@@ -71,6 +71,16 @@ Value comes before any account, daemon or migration.
 
 Step 5 is the central moment: rollback is seen, not promised.
 
+The same update unit also carries the base system: a release can change the
+kernel, initrd, systemd-boot and the nod binary together with the application.
+The device gives a new generation a few boot attempts, boots the previously
+good generation automatically when it fails before or during boot, moves the
+profile back and explains the fallback. A boot-relevant change that is waiting
+for a reboot is visible in status instead of being silently applied; automatic
+reboot is an operator opt-in. The core mechanisms are implemented in ADR-099
+(see the [upgrade path guide](../operations/upgrade-path.md)); the pending-reboot
+and fallback views belong to the service/dashboard.
+
 The "show a web page" template is the first one offered, because it needs only
 an address. Technically it is a thin template over the same profile mechanism as
 containers, so starting simple does not narrow the product to kiosks.
@@ -94,6 +104,7 @@ containers, so starting simple does not narrow the product to kiosks.
 
 | Moment | What nod offers next |
 |---|---|
+| A base-system update | one signed NixOS closure brings application, nod, kernel, initrd and bootloader together; automatic boot fallback, a visible pending-reboot state and opt-in automatic reboot |
 | A second machine | groups, and a release for both |
 | A second person | roles; the approver differs from the requester |
 | A first customer site | update windows, test and production groups |

@@ -36,7 +36,11 @@
 > M2.4 device health/rollback/readable-error/offline-catch-up slice
 > (ADR-098; `/etc/nod/health.json` contract, settle window, automatic
 > device-local rollback with durable state/quarantine/findings, readable
-> setting-named errors with raw detail, VM proof; the living
+> setting-named errors with raw detail, VM proof) and the base/runtime update
+> path (DEC-4, ADR-099: one signed NixOS closure update unit,
+> `nod.bootAssessment` systemd-boot boot counting/check/recover fallback,
+> bootspec pending-reboot reporting, opt-in auto reboot, layout pre-check,
+> rollback-safe state fixtures and binding compatibility promise; the living
 > [implementation roadmap](implementation-roadmap.md) tracks open work).
 
 ## Purpose
@@ -273,7 +277,8 @@ read-only catalog operations and the CLI.
   head anchor and public key file; `nod audit --verify`; bounded forwarding
   outbox with acknowledged batches.
 - **State**: root `0750`; daemon-private `private/` `0700`/`0600` (including
-  `pull-permits.json` v2 and `build/state.json` v2); shared operational state
+  `pull-permits.json` v2, `pull-local-rollback.json` v1,
+  `boot-assessment.json` v1 with `.bak`, and `build/state.json` v2); shared operational state
   `shared/` `2770`/`0660` (including `gitops-rollout.json` v3 with host
   `current_closure_digest`/`current_store_sources` provenance and integration
   node states, `integrations/` name-keyed ownership/plan/lock/revision
@@ -303,6 +308,27 @@ read-only catalog operations and the CLI.
   are public addressing metadata, not private keys; no secrets appear in
   plans/permits/events/audit/logs, and there is no consensus/multi-writer
   claim beyond disjoint declared scopes.
+- **Device update and boot assessment (DEC-4, ADR-099)**: the customer-signed
+  NixOS closure is the only update unit; pull permits and the deployment lock
+  apply it with ADR-098 health/local rollback. `nod.bootAssessment` configures
+  upstream systemd-boot boot counting, `nod-boot-check.service` before
+  `boot-complete.target` (required units stable for `settleSecs`, panic
+  reboot parameters), `nod-boot-recover.service` on `nod-daemon` failure and
+  optional watchdog/opt-in auto reboot. On daemon start the reconciler
+  classifies booted/profile/loader entries: fallback quarantines the failed
+  closure in existing `pull-local-rollback.json`, records a bounded outcome
+  in new `private/boot-assessment.json` v1, emits `boot_fallback`/audit
+  `rollback`/`nod_boot_fallback_total` and activates the booted closure. Pull
+  status exposes additive `boot_assessment { state, boot_change_pending,
+  last_outcome }`; boot-relevant changes are reported by bootspec comparison
+  (`PendingReboot`/`/run/reboot-required` unchanged). `/etc/nod/device-layout.json`
+  changes are refused before activation (`gitops.pull_layout_incompatible`);
+  unreadable boot state fails closed with
+  `gitops.boot_assessment_state_invalid`. Compatibility promises N/N-1
+  coordinator/signer skew, rollback-safe state (7.2.1 fixtures), option
+  renames, bootCounting-capable nixpkgs and updateable layout v1; limits and
+  recovery ladder are in the
+  [upgrade guide](../operations/upgrade-path.md) and ADR-099.
 - **Distributed build trust/federation**: builder admission is local and
   authoritative (signature/peer/tenant/epoch/fencing/nonce, optional
   allowlist/policy, disk preflight, global slots, explicit
@@ -400,7 +426,8 @@ infrastructure. No vendor or SaaS product logic lives in `domain/` or
 - [Implementation roadmap](implementation-roadmap.md)
 - [Agent guide](../agent-guide.md)
 - [Configuration and contract reference](../reference/configuration.md)
-- [Device images and profiles spec](../spec/device-images-and-profiles.spec.md), [ADR-096](../adr/096-self-installing-device-image.md) (self-installing image layout v1, M2.1), [ADR-097](../adr/097-device-profile-module.md) (device-profile module, M2.3) and [ADR-098](../adr/098-device-local-health-rollback-and-readable-errors.md) (container health, local rollback, readable errors and offline catch-up, M2.4)
+- [Device images and profiles spec](../spec/device-images-and-profiles.spec.md), [ADR-096](../adr/096-self-installing-device-image.md) (self-installing image layout v1, M2.1), [ADR-097](../adr/097-device-profile-module.md) (device-profile module, M2.3), [ADR-098](../adr/098-device-local-health-rollback-and-readable-errors.md) (container health, local rollback, readable errors and offline catch-up, M2.4) and [ADR-099](../adr/099-device-base-and-runtime-update-path.md) (base/runtime update path, boot assessment, compatibility promise, DEC-4)
+- [Device base and runtime update operations guide](../operations/upgrade-path.md)
 - [Core store-path distribution operations guide](../operations/store-distribution.md) and [spec](../spec/store-path-distribution.spec.md)
 - [GitOps 2.0 model and plan spec](../spec/gitops-v2-model-and-plan.spec.md), [builder placement/distribution](../spec/gitops-builder-placement-and-distribution.spec.md), [rollout state/authority](../spec/gitops-rollout-state-and-authority.spec.md) and [pull permits](../spec/gitops-pull-permits.spec.md)
 - [Distributed build core spec](../spec/distributed-build-core.spec.md), [adapter contract](../spec/build-system-adapter-contract.spec.md), [GitOps integration](../spec/gitops-distributed-build.spec.md), [RebuildVerify](../spec/build-rebuild-verification.spec.md) and [federation/shared builders](../spec/build-federation-and-shared-builders.spec.md)

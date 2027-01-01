@@ -435,7 +435,11 @@ The actor may also be restricted with host scope rules; capability aliases
 evaluation. `nod sync pull-status` / catalog `pull_status` reads the local
 target queue/latest result and exposes `local_rollback` (enabled, in-flight,
 outcomes, quarantine) plus the latest result's `findings` and
-`local_rollback` outcome.
+`local_rollback` outcome. It also exposes the additive ADR-099
+`boot_assessment { state, boot_change_pending, last_outcome }`: `state` is
+`consistent`, `pending_bless`, `fallback` or `unknown`; `boot_change_pending`
+compares the booted and current bootspec kernel/initrd/parameters; and
+`last_outcome` is the latest durable `boot_fallback` or `boot_verified` record.
 
 ### Customer-held deployment authority (ADR-091)
 
@@ -851,7 +855,8 @@ rollback-generation anti-replay is part of this slice.
 Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
 `expectedCapabilities`, `roles`, `tags`, `availability` (`always-on` default or
 `intermittent`; ADR-090), `dependsOn`, `description`, `build`, `rollout`,
-`healthChecks`, `hooks`, `daemon`, `node`, `deviceImage`, `deviceProfile`).
+`healthChecks`, `hooks`, `daemon`, `node`, `deviceImage`, `deviceProfile`,
+`bootAssessment`).
 
 `options.nod.healthChecks` mirrors `HealthCheckConfig` plus M2.4 options:
 `settleSecs` (unsigned, default 0 = immediate verdict; during the window the
@@ -877,7 +882,9 @@ self-installing installer medium for `x86_64-linux` hosts and owns
   not `ESP`), `layout.rootLabel` (`nod-root`; not `nod-installer`/`nixos`).
 
 Enabled payload hosts get mkDefault root/boot filesystems by label (ext4 /
-vfat `umask=0077`) and systemd-boot with EFI variables untouched; assertions
+vfat `umask=0077`), systemd-boot with EFI variables untouched, and
+`/etc/nod/device-layout.json` (`layoutVersion`, `espLabel`, `rootLabel`) used
+by the boot-assessment layout pre-check; assertions
 require x86_64-linux, matching disk layout, no pinned `nodeId`, no
 secret/token/key paths in `/nix/store` and unattended overwrite allow. Output
 directories hold `<baseName>.img`/`.qcow2`, `nod-image.json` (`nod-image/v1`,
@@ -971,6 +978,53 @@ Contract and proof:
 [device-images-and-profiles.spec.md](../spec/device-images-and-profiles.spec.md),
 [ADR-097](../adr/097-device-profile-module.md) and
 [ADR-098](../adr/098-device-local-health-rollback-and-readable-errors.md).
+
+`options.nod.bootAssessment` (ADR-099, DEC-4; off unless
+`nod.deviceImage.enable` sets the default) adds the base/runtime update and
+boot-fallback path. Options:
+
+- `enable` (bool, default `config.nod.deviceImage.enable`);
+- `tries` (1..=10, default 3): `boot.loader.systemd-boot.bootCounting = {
+  enable = true; tries; }`;
+- `requiredUnits` (list of unit names, default `[ "nod-daemon.service" ]`
+  when `nod.daemon.enable` is true): units that must stay active with an
+  unchanged `NRestarts` counter;
+- `settleSecs` (1..=600, default 30), `timeoutSecs` (30..=3600, default
+  300), `panicRebootSecs` (1..=300, default 10; adds `panic=<n>` and
+  `boot.panic_on_fail`), `rebootOnFailure` (default true);
+- `watchdog.runtimeSecs` (null or positive integer, default null): optional
+  `systemd.settings.Manager.RuntimeWatchdogSec` for hardware validation;
+- `rebootAfterBootChange` (bool, default false): opt-in automatic reboot after
+  a healthy switch whose closure changes kernel, initrd or kernel parameters.
+
+Assertions require `boot.loader.systemd-boot.enable = true`, GRUB disabled and
+a nixpkgs providing `boot.loader.systemd-boot.bootCounting`/`preferred`
+(systemd-boot >= 260). The module installs `nod-boot-check.service` (required
+by and before `boot-complete.target`; logs
+`nod-boot: result=failed reason=<unit> tries_left=<n>` and reboots while tries
+remain, or `result=exhausted` and exits 1 without rebooting; upstream
+`systemd-bless-boot.service` removes the counter on success) and
+`nod-boot-recover.service` (`OnFailure=` of `nod-daemon` when the standard
+daemon module is enabled; reboots while tries remain or when the profile entry
+is exhausted and another non-bad entry exists, never for a blessed entry or an
+exhausted entry without fallback). The closure contract
+`/etc/nod/boot-assessment.json` has schema `nod-boot-assessment/v1`
+(`enabled`, `tries`, `requiredUnits`, `settleSecs`,
+`rebootAfterBootChange`). `nod.deviceImage` writes
+`/etc/nod/device-layout.json` (`layoutVersion`, `espLabel`, `rootLabel`); a
+pull permit whose target closure changes layout version or labels is refused
+before activation with `gitops.pull_layout_incompatible`. On daemon start the
+boot-assessment reconciler classifies `Consistent`, `PendingBless`, `Fallback
+{ target, booted }` or `Unknown`; a `Fallback` quarantines the target in the
+existing `private/pull-local-rollback.json`, appends a bounded outcome in the
+new `private/boot-assessment.json` schema v1 (strict, at most 32 outcomes,
+fsync + `.bak`), emits event `boot_fallback`, audit `rollback` with reason
+`boot_fallback`, increments `nod_boot_fallback_total`, and activates the booted
+closure with `exec.activate action=boot`. Unreadable boot-assessment state
+fails closed with `gitops.boot_assessment_state_invalid`. See the
+[device base and runtime update guide](../operations/upgrade-path.md); no new
+catalog operation or `NodeConfig` field is added (the closure contract carries
+the settings).
 `options.nod.node.enrollment` mirrors `[enrollment]` (`tokenFile`,
 `coordinatorNodeId`, `coordinatorAddresses`, `trustAnchor`, `remote`,
 `displayLabel`, `retryIntervalSecs`, `maxBackoffSecs`), and
@@ -1121,7 +1175,9 @@ Root `<state-dir>` (default `NOD_STATE_DIR` or `/var/lib/nod`) has mode
 `platform-policy.json`, `pull-permits.json` (schema version 2),
 `release-authorizations.json` (schema version 1, customer-held release floor/
 binding/queued authorizations; `.bak` backup), `pull-local-rollback.json`
-(schema version 1), `build/state.json` (schema version 2), coordinator
+(schema version 1), `boot-assessment.json` (schema version 1, bounded 32
+outcomes and `awaiting_reboot`; `.bak` sibling), `build/state.json` (schema
+version 2), coordinator
 `enrollment-registry.json` schema version 1 and `enrollment.lock`, device
 `enrollment-pending.json` schema version 1 and the installer/device token
 file), public `audit.pub` (`0644`) and device `<state>/enrollment-status.json`
@@ -1202,7 +1258,8 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
   `--read-only`; no shell/exec/SSH/repl/dashboard tools, no MCP Tasks, no
   HTTP/SSE transport. GitOps
   operations include `sync_status`, `pull_status` (local target pull queue/
-  latest result; CLI `nod sync pull-status`), `sync_plan`/`sync_apply`
+  latest result plus additive `local_rollback` and `boot_assessment` status;
+  CLI `nod sync pull-status`), `sync_plan`/`sync_apply`
   (return `plan_hash` + optional `gitops_plan`), `fleet_plan` (returns
   `plan_hash` + optional `gitops_plan`), `deploy_apply` (plan-bound) and
   daemon status/metrics/events/ownership/control with optional worker/rollout/

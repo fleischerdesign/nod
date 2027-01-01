@@ -18,7 +18,8 @@
 > addressing feature (ADR-093) with graceful lazy-endpoint shutdown on
 > one-shot CLI exit, and the 7.2.1 patch fixing Iroh connection caching for
 > same-node-id endpoints with relay-safe direct-only bounded auxiliary
-> endpoints plus the pull-permit range-ticket end-to-end test and proposed
+> endpoints plus the pull-permit range-ticket end-to-end test, the unreleased
+> base/runtime update path implementation (DEC-4, ADR-099) and proposed
 > configuration-layer/implementation-roadmap documentation.
 >
 > **Next:** `nod` 7.2.1 is released (2026-12-30), the patch release for the
@@ -33,8 +34,11 @@
 > `standalonePortRange = { start = 4101; end = 4109; }` with a mesh-only
 > firewall contract for those ports, and keeps `git` on the system profile;
 > `services.nod.integrations` with single-writer Authentik and
-> `nod.availability = "intermittent"` for client hosts remain in place; next
-> features (F5→F9) remain planned and not started. Nothing beyond the
+> `nod.availability = "intermittent"` for client hosts remain in place; the
+> unreleased `develop` line adds DEC-4/ADR-099 boot assessment, one-closure
+> base/runtime updates, layout pre-check, rollback-safe state fixtures and the
+> compatibility promise (see [operations/upgrade-path.md](../operations/upgrade-path.md));
+> next features (F5→F9) remain planned and not started. Nothing beyond the
 > completed capabilities below is claimed.
 >
 > **Ordered open work:** tracked in the living
@@ -315,6 +319,55 @@
   domain/infrastructure/application/CLI tests, schema snapshots and
   `vm-device-health-rollback`.
 
+### Base/runtime update path and boot assessment (DEC-4, ADR-099, unreleased)
+- The customer-signed NixOS system closure is the one update unit for the nod
+  binary, nixpkgs, kernel, initrd, systemd-boot and `/etc/nod` contracts; it
+  uses the existing GitOps pull permit, `store.pull`, deployment lock and
+  ADR-098 health/local rollback. No separate self-updater, A/B partition,
+  channel server or reflash-only update path exists.
+- Off-by-default `nod.bootAssessment` (default `nod.deviceImage.enable`)
+  configures upstream `boot.loader.systemd-boot.bootCounting` (`tries`),
+  `panic=<panicRebootSecs>`/`boot.panic_on_fail`, optional
+  `watchdog.runtimeSecs`, `rebootAfterBootChange` (default false), assertions
+  for systemd-boot/GRUB/bootCounting-capable nixpkgs, and writes
+  `/etc/nod/boot-assessment.json` (`nod-boot-assessment/v1`).
+  `nod-boot-check.service` before `boot-complete.target` waits for required
+  units to stay active with unchanged `NRestarts` for `settleSecs`; success is
+  blessed by upstream `systemd-bless-boot`, failure reboots while tries remain
+  or logs exhausted and exits 1. `nod-boot-recover.service` (`OnFailure=` of
+  `nod-daemon`) reboots while tries remain or when an exhausted profile entry
+  has a non-bad fallback, avoiding blessed/no-fallback loops.
+- `nod.deviceImage` emits `/etc/nod/device-layout.json`; activation refuses
+  layout version/label changes before activation
+  (`gitops.pull_layout_incompatible`). On daemon start the boot-assessment
+  reconciler classifies loader entries/booted/profile state; fallback
+  quarantines the target in existing `private/pull-local-rollback.json`
+  (schema unchanged), appends a bounded outcome to new
+  `private/boot-assessment.json` schema v1 (0600, fsync + `.bak`), emits
+  `boot_fallback`, audit `rollback` reason `boot_fallback`,
+  `nod_boot_fallback_total` and runs `exec.activate action=boot` on the booted
+  closure to move the profile back. Unreadable state fails closed with
+  `gitops.boot_assessment_state_invalid`.
+- Bootspec comparison reports additive pull-status `boot_assessment { state,
+  boot_change_pending, last_outcome }`; `rebootAfterBootChange` records
+  `awaiting_reboot`, reboots through the deployment reboot port and records
+  `boot_verified` or falls back; `PendingReboot`/`/run/reboot-required` are
+  unchanged. The binding compatibility promise covers coordinator/signer N and
+  N-1 (coordinator first), additive protocol changes, rollback-safe state
+  (committed 7.2.1 fixtures and `tests/state_compat.rs`), option renames via
+  `mkRenamedOptionModule`, supported bootCounting nixpkgs, layout v1 in place
+  for life / v2 new installs and per-release CHANGELOG notes.
+- Proof: `boot-check-script` flake check, module-eval fixtures/assertions,
+  domain/application/infrastructure tests, `tests/state_compat.rs` and
+  two-VM `vm-base-update` (first boot/bless with `canTouchEfiVariables=false`,
+  v2 closure update/`boot_change_pending`/manual reboot, v3 initrd panic
+  fallback/quarantine/event/audit/status/profile moved back, broken-nod
+  live-switch recover/fallback, v5 opt-in automatic reboot/`boot_verified`).
+  Limits: QEMU `x86_64-linux` proof, injected panic, no hardware
+  watchdog/firmware/ESP power-loss/broken systemd-boot update proof (M3.2),
+  N-1 binary skew by state fixtures rather than old-binary VM; details and
+  operator recovery ladder in [upgrade-path.md](../operations/upgrade-path.md).
+
 ### Node runtime, capabilities and open model
 - Unified `nod` binary / `nod daemon` runtime with systemd unit, private/shared
   state permissions, UDS control socket and peer-credential authorization;
@@ -590,6 +643,12 @@ explicit limits and uncommitted directions, not a committed sequence.
   adapter as a separate non-core adapter, and federated capacity policy beyond
   local grants/one-slot reservation (no consensus/global fair-share scheduler
   is claimed).
+- **Base/runtime update deferred items (ADR-099)**: real firmware quirks,
+  hardware watchdog validation, real kernel/initrd defects, hangs without a
+  watchdog, power loss during ESP vfat writes and broken systemd-boot updates
+  are not proven by the QEMU `x86_64-linux` check (M3.2); N-1 binary skew is
+  covered by committed state fixtures rather than booting an old nod binary;
+  UI for pending reboots/fallback status belongs to the service repository.
 - **Store-path deferred items**: CppNix not live-tested (Lix 2.95.4 tested;
   JSON shapes handled), optional >8 GiB heavy VM not in the default gate,
   no public-relay/WAN benchmark, shared per-path export cache postdates the
@@ -655,8 +714,11 @@ against 7.1.1 and the split between this repository and the hosted service:
   [ADR-098](../adr/098-device-local-health-rollback-and-readable-errors.md);
   phase 3a self-installing image layout v1 implemented in M2.1 per
   [ADR-096](../adr/096-self-installing-device-image.md); phase 3b enrollment
-  M2.2 done; no private keys/tokens, Disko, ARM/SD, ISO or reproducibility
-  claim)
+  M2.2 done; phase 4 base/runtime updates and compatibility promise
+  implemented per
+  [ADR-099](../adr/099-device-base-and-runtime-update-path.md) and
+  [upgrade-path.md](../operations/upgrade-path.md); no private keys/tokens,
+  Disko, ARM/SD, ISO or reproducibility claim)
 - [Nix configuration layer](../spec/nix-configuration-layer.spec.md)
   ([ADR-095](../adr/095-intent-compiled-configuration-overlays.md), **accepted
   revision 2 with CFG-1 conditions 2026-12-31; CFG-1 spike complete; CFG-2
