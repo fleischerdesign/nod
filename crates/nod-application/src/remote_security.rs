@@ -29,6 +29,10 @@ use nod_domain::ports::enrollment::{EnrollmentGatePort, EnrollmentProtocolHandle
 use nod_domain::ports::events::EventSink;
 use nod_domain::ports::identity::IdentityStateStorePort;
 use nod_domain::ports::policy_loader::PlatformPolicyStorePort;
+use nod_domain::release_authorization::{
+    check_permit, classify_customer_held, AuthorizationError, AuthorizationKeyId,
+    AuthorizationPolicy, InboundPath, PathDecision, VerifiedAuthorization,
+};
 use nod_domain::time::Timestamp;
 use nod_domain::trust::{
     ApprovalAssertion, ConsumedGrantSet, Principal, ReplayGuard, RequestScope, SignedRequest,
@@ -43,6 +47,7 @@ use sha2::{Digest, Sha256};
 use crate::audit::AuditService;
 use crate::governance::policy_capability_for_node;
 use crate::pull::PullPermitRuntime;
+use crate::release_authorization::strip_authorization;
 
 /// Security context shared with the node protocol server.
 pub struct NodeProtocolSecurity {
@@ -67,6 +72,8 @@ pub struct NodeProtocolSecurity {
 pub enum PeerAdmission {
     /// Normal full session (trust anchor or active registry device).
     Full,
+    /// Customer-held delivery/scheduling peer (closed gate restricts paths).
+    DeliveryPeer,
     /// One-exchange enrollment-only session.
     Limited,
     /// Refused handshake with a typed error.
@@ -93,6 +100,7 @@ pub struct RemoteSecurityService {
     policy_anchors: TrustAnchors,
     node_tags: Vec<String>,
     node_roles: Vec<String>,
+    local_node_id: Option<NodeId>,
     authority: Option<AuthorityConfig>,
     pull_permits: Option<Arc<PullPermitRuntime>>,
     enrollment_gate: RwLock<Option<Arc<dyn EnrollmentGatePort>>>,
@@ -134,6 +142,7 @@ impl RemoteSecurityService {
             policy_anchors,
             node_tags: node_config.tags.clone(),
             node_roles: node_config.roles.clone(),
+            local_node_id: node_config.pinned_node_id()?,
             authority: node_config.authority.clone(),
             pull_permits: None,
             enrollment_gate: RwLock::new(None),
@@ -164,6 +173,55 @@ impl RemoteSecurityService {
     /// The bound target pull-permit runtime, when configured.
     pub fn pull_permits(&self) -> Option<Arc<PullPermitRuntime>> {
         self.pull_permits.clone()
+    }
+
+    /// Whether this node runs in customer-held deployment authorization mode.
+    pub fn is_customer_held(&self) -> bool {
+        self.authority
+            .as_ref()
+            .is_some_and(|authority| authority.kind == AuthorityKind::CustomerHeld)
+    }
+
+    fn delivery_peer_id(&self) -> Option<NodeId> {
+        if !self.is_customer_held() {
+            return None;
+        }
+        let authority = self.authority.as_ref()?;
+        authority
+            .coordinator_node_id
+            .as_deref()
+            .and_then(|value| NodeId::parse_hex(value).ok())
+    }
+
+    fn authorization_signers(&self) -> Result<Option<TrustAnchors>, NodError> {
+        if !self.is_customer_held() {
+            return Ok(None);
+        }
+        let authority = self
+            .authority
+            .as_ref()
+            .ok_or_else(|| NodError::config("customer-held authority configuration is missing"))?;
+        let keys = authority.authorization_key_ids()?;
+        Ok(Some(TrustAnchors::new(keys)))
+    }
+
+    fn authorization_policy(&self, state: &IdentityState) -> Result<AuthorizationPolicy, NodError> {
+        let authority = self
+            .authority
+            .as_ref()
+            .filter(|authority| authority.kind == AuthorityKind::CustomerHeld)
+            .ok_or_else(|| NodError::config("customer-held authority configuration is missing"))?;
+        let (tenant, trust_domain) = self.expected_bindings(state);
+        Ok(AuthorizationPolicy {
+            keys: authority
+                .authorization_key_ids()?
+                .into_iter()
+                .map(AuthorizationKeyId::new)
+                .collect(),
+            max_validity_days: authority.max_validity_days_effective(),
+            tenant,
+            trust_domain,
+        })
     }
 
     /// Builds the protocol security context with a shared policy slot.
@@ -329,6 +387,13 @@ impl RemoteSecurityService {
             }
             _ => {}
         }
+        if self.is_customer_held()
+            && (self.delivery_peer_id() == Some(node_id) || state.trust.accepts_node(&node_id, now))
+        {
+            // The delivery peer is accepted only through the closed gate and
+            // is never a trust anchor; skip the anchor requirement here.
+            return Ok(());
+        }
         if !state.trust.accepts_node(&node_id, now) {
             return Err(NodError::auth(
                 "signer is not a configured trust anchor or accepted node",
@@ -360,6 +425,22 @@ impl RemoteSecurityService {
             .iter()
             .any(|value| value == REMOTE_ENROLLMENT_FEATURE);
         let gate_state = self.gate_state(&node_id);
+        let customer_held = self.is_customer_held();
+        if customer_held && self.delivery_peer_id() == Some(node_id) {
+            match gate_state {
+                Some(GateState::Revoked) => {
+                    return Ok(PeerAdmission::Refused(NodError::enrollment(
+                        nod_domain::enrollment::EnrollmentError::KeyRevoked,
+                    )))
+                }
+                Some(GateState::Pending) | Some(GateState::Rejected) | Some(GateState::Expired) => {
+                    return Ok(PeerAdmission::Refused(NodError::auth(
+                        "enrollment sessions are not accepted in customer-held mode",
+                    )))
+                }
+                _ => return Ok(PeerAdmission::DeliveryPeer),
+            }
+        }
         match gate_state {
             Some(GateState::Active) => return Ok(PeerAdmission::Full),
             Some(GateState::Revoked) => {
@@ -368,7 +449,7 @@ impl RemoteSecurityService {
                 )))
             }
             Some(GateState::Pending) | Some(GateState::Rejected) | Some(GateState::Expired) => {
-                if feature {
+                if feature && !customer_held {
                     return Ok(PeerAdmission::Limited);
                 }
                 return Ok(PeerAdmission::Refused(NodError::auth(
@@ -381,6 +462,11 @@ impl RemoteSecurityService {
             return Ok(PeerAdmission::Full);
         }
         if gate_state == Some(GateState::Unknown) && feature {
+            if customer_held {
+                return Ok(PeerAdmission::Refused(NodError::auth(
+                    "enrollment sessions are not accepted in customer-held mode",
+                )));
+            }
             return Ok(PeerAdmission::Limited);
         }
         Ok(PeerAdmission::Refused(NodError::auth(
@@ -552,7 +638,27 @@ impl RemoteSecurityService {
         verify_outer_signature: bool,
     ) -> Result<VerifiedRequest, NodError> {
         let state = self.identity_store.load()?;
-        let anchors = state.trust.trust_anchors()?;
+        let anchors = if self.is_customer_held() {
+            let capability = request.capability.as_str().to_string();
+            if classify_customer_held(InboundPath::Operation(capability.clone()))
+                != PathDecision::ReadOnlyOperation
+            {
+                return Err(NodError::authorization(
+                    AuthorizationError::RemotePathClosed(format!(
+                        "operation capability `{capability}` is closed in customer-held mode"
+                    )),
+                ));
+            }
+            let mut ids: Vec<NodeId> = state.trust.trust_anchors()?.iter().copied().collect();
+            if let Some(delivery) = self.delivery_peer_id() {
+                if !ids.contains(&delivery) {
+                    ids.push(delivery);
+                }
+            }
+            TrustAnchors::new(ids)
+        } else {
+            state.trust.trust_anchors()?
+        };
         let (expected_tenant, expected_domain) = self.expected_bindings(&state);
         self.check_binding(
             &state,
@@ -680,6 +786,11 @@ impl RemoteSecurityService {
                 "target pull permit executor is not configured on this node",
             )
         })?;
+        if self.is_customer_held() {
+            return self
+                .accept_customer_held_gitops_permit(runtime, permit, peer, now)
+                .await;
+        }
         if !runtime.action_allowed(permit.action) {
             return Err(NodError::gitops(
                 "gitops.permit_action_not_allowed",
@@ -752,6 +863,167 @@ impl RemoteSecurityService {
         Ok(GitOpsPermitAck::accepted(permit))
     }
 
+    async fn accept_customer_held_gitops_permit(
+        &self,
+        runtime: Arc<PullPermitRuntime>,
+        permit: &GitOpsPermit,
+        peer: Option<NodeId>,
+        now: Timestamp,
+    ) -> Result<GitOpsPermitAck, NodError> {
+        match self
+            .accept_customer_held_inner(runtime, permit, peer, now)
+            .await
+        {
+            Ok((verified, authorization_id, revision)) => {
+                let signer = Principal::node(permit.signer, permit.tenant.clone());
+                self.audit_event(
+                    AuditOperation::authorization(),
+                    Some(&signer),
+                    format!(
+                        "release authorization accepted id={} digest={} release={} signer={} revision={} permit={} target={}",
+                        authorization_id,
+                        verified.digest,
+                        verified.release,
+                        verified.signer.to_hex(),
+                        revision,
+                        permit.permit_id,
+                        permit.target_host
+                    ),
+                )
+                .await?;
+                self.audit_event(
+                    AuditOperation::pull(),
+                    Some(&signer),
+                    format!(
+                        "pull permit accepted id={} target={} action={} sequence={} epoch={} plan_hash={} release={}",
+                        permit.permit_id,
+                        permit.target_host,
+                        permit.action.as_str(),
+                        permit.sequence,
+                        permit.authority_epoch,
+                        permit.plan_hash,
+                        verified.release
+                    ),
+                )
+                .await?;
+                Ok(GitOpsPermitAck::accepted(permit))
+            }
+            Err(error) => {
+                let code = match &error {
+                    NodError::Authorization { code, .. } => code.clone(),
+                    NodError::GitOps { code, .. } => code.clone(),
+                    NodError::Capability { code, .. } => code.clone(),
+                    _ => "authorization.invalid".into(),
+                };
+                let detail = format!(
+                    "release authorization rejected permit={} target={} code={} detail={}",
+                    permit.permit_id, permit.target_host, code, error
+                );
+                let _ = self
+                    .audit_event(AuditOperation::authorization(), None, detail)
+                    .await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn accept_customer_held_inner(
+        &self,
+        runtime: Arc<PullPermitRuntime>,
+        permit: &GitOpsPermit,
+        peer: Option<NodeId>,
+        now: Timestamp,
+    ) -> Result<(VerifiedAuthorization, String, String), NodError> {
+        if permit.action == nod_domain::node_config::GitOpsPullAction::Rollback {
+            return Err(NodError::authorization(AuthorizationError::RollbackRefused));
+        }
+        let authorization = permit
+            .release_authorization
+            .as_ref()
+            .ok_or_else(|| NodError::authorization(AuthorizationError::Missing))?;
+        permit.verify(now)?;
+        if !runtime.action_allowed(permit.action) {
+            return Err(NodError::gitops(
+                "gitops.permit_action_not_allowed",
+                format!(
+                    "action `{}` is not enabled in local gitops.pull.actions",
+                    permit.action.as_str()
+                ),
+            ));
+        }
+        let state = self.identity_store.load()?;
+        let policy = self.authorization_policy(&state)?;
+        let verified = check_permit(permit, runtime.target_host(), authorization, &policy, now)
+            .map_err(NodError::authorization)?;
+        self.check_binding(
+            &state,
+            permit.tenant.as_deref(),
+            permit.trust_domain.as_deref(),
+        )
+        .map_err(|error| {
+            NodError::gitops(
+                "gitops.permit_binding",
+                format!("permit tenant/trust-domain binding failed: {error}"),
+            )
+        })?;
+        if let Some(peer) = peer {
+            if permit.signer != peer {
+                return Err(NodError::gitops(
+                    "gitops.permit_signer",
+                    "permit signer does not match the authenticated peer",
+                ));
+            }
+        }
+        self.check_authority_signer(&state, permit.signer, now)
+            .map_err(|error| {
+                NodError::gitops(
+                    "gitops.permit_signer",
+                    format!("permit signer is not authorized: {error}"),
+                )
+            })?;
+        if permit.target_host != runtime.target_host() {
+            return Err(NodError::gitops(
+                "gitops.permit_target_mismatch",
+                format!(
+                    "permit targets host `{}`, this node is `{}`",
+                    permit.target_host,
+                    runtime.target_host()
+                ),
+            ));
+        }
+        let binding = authorization
+            .binding_for(runtime.target_host())
+            .map_err(NodError::authorization)?;
+        let _guard = runtime.lock().await;
+        let mut permit_state = runtime.load_for_target().await?;
+        permit_state.check_acceptance(permit)?;
+        self.check_control_nonce(permit.nonce, permit.expires_at, now)?;
+        let service = runtime.release_authorization().ok_or_else(|| {
+            NodError::authorization(AuthorizationError::StateInvalid(
+                "release authorization service is not bound".into(),
+            ))
+        })?;
+        let mut authorization_state = service.load_state().await?;
+        authorization_state
+            .check_order(verified.release, &binding)
+            .map_err(NodError::authorization)?;
+        authorization_state.record_acceptance(authorization, &verified, binding, now);
+        authorization_state
+            .queue_authorization(&permit.permit_id, authorization, now)
+            .map_err(NodError::authorization)?;
+        // Persistence order: authorization state (release floor + queued
+        // authorization) first, then the strip-signed permit queue.
+        service.save_state(&authorization_state).await?;
+        permit_state.accept(strip_authorization(permit), now);
+        runtime.store().save(&permit_state).await?;
+        runtime.notify();
+        Ok((
+            verified,
+            authorization.authorization_id.clone(),
+            authorization.revision.clone(),
+        ))
+    }
+
     /// Applies a signed platform policy update after verifying anchor,
     /// tenant/domain, expiry and monotonic version.
     pub async fn apply_policy_update(
@@ -760,13 +1032,22 @@ impl RemoteSecurityService {
         now: Timestamp,
     ) -> Result<SignedPolicyLayer, NodError> {
         let state = self.identity_store.load()?;
-        let anchors = if self.policy_anchors.is_empty() {
-            state.trust.trust_anchors()?
-        } else {
-            self.policy_anchors.clone()
-        };
+        let anchors = self.policy_verification_anchors(&state)?;
+        if self.is_customer_held() && !anchors.contains(&layer.signer) {
+            return Err(NodError::authorization(
+                AuthorizationError::SignerUnauthorized,
+            ));
+        }
         let (tenant, trust_domain) = self.expected_bindings(&state);
-        layer.verify(&anchors, tenant.as_deref(), trust_domain.as_deref(), now)?;
+        layer
+            .verify(&anchors, tenant.as_deref(), trust_domain.as_deref(), now)
+            .map_err(|error| {
+                if self.is_customer_held() && matches!(error, TrustError::UnknownAnchor) {
+                    NodError::authorization(AuthorizationError::SignerUnauthorized)
+                } else {
+                    error.into()
+                }
+            })?;
         if let Some(existing) = self.platform_policy_store.load()? {
             if layer.version <= existing.version {
                 return Err(NodError::policy(
@@ -805,14 +1086,34 @@ impl RemoteSecurityService {
             return Ok(None);
         };
         let state = self.identity_store.load()?;
-        let anchors = if self.policy_anchors.is_empty() {
-            state.trust.trust_anchors()?
-        } else {
-            self.policy_anchors.clone()
-        };
+        let anchors = self.policy_verification_anchors(&state)?;
+        if self.is_customer_held() && !anchors.contains(&layer.signer) {
+            return Err(NodError::authorization(
+                AuthorizationError::SignerUnauthorized,
+            ));
+        }
         let (tenant, trust_domain) = self.expected_bindings(&state);
-        layer.verify(&anchors, tenant.as_deref(), trust_domain.as_deref(), now)?;
+        layer
+            .verify(&anchors, tenant.as_deref(), trust_domain.as_deref(), now)
+            .map_err(|error| {
+                if self.is_customer_held() && matches!(error, TrustError::UnknownAnchor) {
+                    NodError::authorization(AuthorizationError::SignerUnauthorized)
+                } else {
+                    error.into()
+                }
+            })?;
         Ok(Some(layer))
+    }
+
+    fn policy_verification_anchors(&self, state: &IdentityState) -> Result<TrustAnchors, NodError> {
+        if let Some(keys) = self.authorization_signers()? {
+            return Ok(keys);
+        }
+        if self.policy_anchors.is_empty() {
+            Ok(state.trust.trust_anchors()?)
+        } else {
+            Ok(self.policy_anchors.clone())
+        }
     }
 
     /// Applies a signed trust-anchor update after verifying the current
@@ -826,8 +1127,19 @@ impl RemoteSecurityService {
             .verify(now)
             .map_err(|error| NodError::auth(error.to_string()))?;
         let mut state = self.identity_store.load()?;
+        let customer_held = self.is_customer_held();
+        let authorization_keys = self.authorization_signers()?;
         let anchors = state.trust.trust_anchors()?;
-        if !anchors.contains(&update.signer) {
+        if customer_held {
+            let keys = authorization_keys
+                .as_ref()
+                .ok_or_else(|| NodError::config("customer-held authorization keys are missing"))?;
+            if !keys.contains(&update.signer) {
+                return Err(NodError::authorization(
+                    AuthorizationError::SignerUnauthorized,
+                ));
+            }
+        } else if !anchors.contains(&update.signer) {
             return Err(NodError::unauthorized(
                 "trust update signer is not a current trust anchor",
             ));
@@ -839,6 +1151,22 @@ impl RemoteSecurityService {
         )?;
         self.check_control_nonce(update.nonce, update.expires_at, now)?;
         let next_anchors = TrustAnchors::new(update.trust_anchors.iter().copied());
+        if customer_held {
+            let keys = authorization_keys.as_ref().expect("checked above");
+            let overlaps_authorization_key =
+                update.trust_anchors.iter().any(|id| keys.contains(id));
+            let overlaps_coordinator = self
+                .delivery_peer_id()
+                .is_some_and(|id| next_anchors.contains(&id));
+            let overlaps_local = self
+                .local_node_id
+                .is_some_and(|id| next_anchors.contains(&id));
+            if overlaps_authorization_key || overlaps_coordinator || overlaps_local {
+                return Err(NodError::authorization(AuthorizationError::Invalid(
+                    "customer-held trust update anchors must not include the coordinator, authorization keys or local node id".into(),
+                )));
+            }
+        }
         state.trust.apply_trust_update(
             update.version,
             &next_anchors,
@@ -894,7 +1222,18 @@ impl RemoteSecurityService {
         now: Timestamp,
     ) -> Result<(), NodError> {
         let mut state = self.identity_store.load()?;
-        state.trust.apply_revocation_list(list, now)?;
+        if let Some(keys) = self.authorization_signers()? {
+            if !keys.contains(&list.issuer) {
+                return Err(NodError::authorization(
+                    AuthorizationError::SignerUnauthorized,
+                ));
+            }
+            state
+                .trust
+                .apply_revocation_list_with_issuers(list, &keys, now)?;
+        } else {
+            state.trust.apply_revocation_list(list, now)?;
+        }
         self.identity_store.save(&state)?;
         let signer = Principal::node(list.issuer, state.trust.tenant.clone());
         self.audit_event(
@@ -916,6 +1255,20 @@ impl RemoteSecurityService {
         signer: NodeId,
         now: Timestamp,
     ) -> Result<(), NodError> {
+        if self.is_customer_held() {
+            if state.trust.is_revoked(&signer, now) {
+                return Err(NodError::auth("signer key is revoked"));
+            }
+            let expected = self
+                .delivery_peer_id()
+                .ok_or_else(|| NodError::config("authority coordinator node id missing"))?;
+            if signer != expected {
+                return Err(NodError::authorization(
+                    AuthorizationError::SignerUnauthorized,
+                ));
+            }
+            return Ok(());
+        }
         self.check_signer_lifecycle(state, signer, now)?;
         let anchors = state.trust.trust_anchors()?;
         if let Some(authority) = &self.authority {
@@ -1532,15 +1885,24 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::pull::PullPermitRuntime;
+    use crate::release_authorization::ReleaseAuthorizationService;
     use async_trait::async_trait;
     use nod_domain::authority::AuthorityState;
+    use nod_domain::capability::NodeCapabilityId;
     use nod_domain::governance::{PolicyDocument, PolicyEffect, PolicyRule, SignedPolicyLayer};
-    use nod_domain::identity::{EnrollmentRegistry, NodeKeypair, Nonce, Signature, TrustState};
+    use nod_domain::identity::{
+        EnrollmentRegistry, NodeKeypair, Nonce, RevocationEntry, RevocationList, Signature,
+        TrustState,
+    };
     use nod_domain::node_config::{AuthorityKind, GitOpsPullAction, NodeConfig};
     use nod_domain::permit::{GitOpsPermit, PullPermitState, StoreClosureSource};
     use nod_domain::ports::approval_store::ApprovalError;
     use nod_domain::ports::audit_store::{AuditAdminPort, AuditInfo, AuditVerifyResult};
     use nod_domain::ports::pull_permit::PullPermitStatePort;
+    use nod_domain::ports::release_authorization::ReleaseAuthorizationStatePort;
+    use nod_domain::release_authorization::{
+        AuthorizationEntry, ReleaseAuthorization, ReleaseAuthorizationState,
+    };
     use nod_domain::time::from_unix_secs;
     use nod_domain::trust::{DelegationGrant, Principal, RequestScope, SignedRequest};
 
@@ -1636,6 +1998,7 @@ mod tests {
     struct RecordingAudit {
         entries: Mutex<Vec<AuditEntry>>,
         seq: AtomicUsize,
+        fail_next_record: std::sync::atomic::AtomicBool,
     }
 
     impl std::fmt::Debug for RecordingAudit {
@@ -1647,6 +2010,12 @@ mod tests {
     #[async_trait]
     impl AuditAdminPort for RecordingAudit {
         async fn record_signed(&self, mut entry: AuditEntry) -> Result<AuditEntry, NodError> {
+            if self
+                .fail_next_record
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(NodError::internal("injected audit failure"));
+            }
             let seq = self.seq.fetch_add(1, Ordering::SeqCst) as u64 + 1;
             entry.seq = Some(seq);
             entry.hash = Some("a".repeat(64));
@@ -1755,6 +2124,7 @@ mod tests {
         let audit_store = Arc::new(RecordingAudit {
             entries: Mutex::new(Vec::new()),
             seq: AtomicUsize::new(0),
+            fail_next_record: std::sync::atomic::AtomicBool::new(false),
         });
         let audit = Arc::new(AuditService::new(audit_store.clone()));
         let assertions = Arc::new(MemoryAssertions::new());
@@ -2594,12 +2964,14 @@ mod tests {
 
     struct MemoryPermitStore {
         state: Mutex<Option<PullPermitState>>,
+        fail_next_save: std::sync::atomic::AtomicBool,
     }
 
     impl MemoryPermitStore {
         fn new() -> Self {
             Self {
                 state: Mutex::new(None),
+                fail_next_save: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -2610,6 +2982,43 @@ mod tests {
             Ok(self.state.lock().unwrap().clone())
         }
         async fn save(&self, state: &PullPermitState) -> Result<(), NodError> {
+            if self
+                .fail_next_save
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(NodError::internal("injected permit store failure"));
+            }
+            *self.state.lock().unwrap() = Some(state.clone());
+            Ok(())
+        }
+    }
+
+    struct MemoryAuthorizationStore {
+        state: Mutex<Option<ReleaseAuthorizationState>>,
+        fail_next_save: std::sync::atomic::AtomicBool,
+    }
+
+    impl MemoryAuthorizationStore {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(None),
+                fail_next_save: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ReleaseAuthorizationStatePort for MemoryAuthorizationStore {
+        async fn load(&self) -> Result<Option<ReleaseAuthorizationState>, NodError> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+        async fn save(&self, state: &ReleaseAuthorizationState) -> Result<(), NodError> {
+            if self
+                .fail_next_save
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(NodError::internal("injected authorization store failure"));
+            }
             *self.state.lock().unwrap() = Some(state.clone());
             Ok(())
         }
@@ -2878,6 +3287,1156 @@ mod tests {
             store.state.lock().unwrap().is_none(),
             "rejected permits never enter the queue"
         );
+    }
+
+    const CUSTOMER_CLOSURE: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-test";
+    const CUSTOMER_CLOSURE_B: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-old";
+    const CUSTOMER_DIGEST: &str =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const CUSTOMER_DIGEST_B: &str =
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    struct CustomerFixture {
+        service: RemoteSecurityService,
+        permits: Arc<MemoryPermitStore>,
+        authorizations: Arc<MemoryAuthorizationStore>,
+        audit: Arc<RecordingAudit>,
+        coordinator: NodeKeypair,
+        primary: NodeKeypair,
+        backup: NodeKeypair,
+        local: NodeKeypair,
+    }
+
+    fn customer_fixture() -> CustomerFixture {
+        let coordinator = NodeKeypair::from_secret_bytes([70; 32]);
+        let primary = NodeKeypair::from_secret_bytes([71; 32]);
+        let backup = NodeKeypair::from_secret_bytes([72; 32]);
+        let local = NodeKeypair::from_secret_bytes([73; 32]);
+        let mut config = NodeConfig::default();
+        config.trust.tenant = Some("acme".into());
+        config.trust.trust_domain = Some("default".into());
+        config.identity.node_id = Some(local.node_id().to_hex());
+        config.authority = Some(AuthorityConfig {
+            kind: AuthorityKind::CustomerHeld,
+            coordinator_node_id: Some(coordinator.node_id().to_hex()),
+            tenant: None,
+            authorization_keys: vec![primary.node_id().to_hex(), backup.node_id().to_hex()],
+            max_validity_days: Some(30),
+        });
+        let audit_store = Arc::new(RecordingAudit {
+            entries: Mutex::new(Vec::new()),
+            seq: AtomicUsize::new(0),
+            fail_next_record: std::sync::atomic::AtomicBool::new(false),
+        });
+        let audit = Arc::new(AuditService::new(audit_store.clone()));
+        let service = RemoteSecurityService::new(
+            Arc::new(MemoryIdentity::new(identity_state(&[]))),
+            Arc::new(MemoryAuthority::new()),
+            Arc::new(MemoryAssertions::new()),
+            Arc::new(MemoryPolicies::default()),
+            Some(audit),
+            &config,
+        )
+        .unwrap();
+        let permits = Arc::new(MemoryPermitStore::new());
+        let authorizations = Arc::new(MemoryAuthorizationStore::new());
+        let runtime = PullPermitRuntime::new(
+            permits.clone(),
+            "web-1",
+            vec![
+                GitOpsPullAction::Switch,
+                GitOpsPullAction::Test,
+                GitOpsPullAction::Boot,
+            ],
+        );
+        runtime.bind_release_authorization(Arc::new(ReleaseAuthorizationService::new(
+            authorizations.clone(),
+            "web-1",
+        )));
+        CustomerFixture {
+            service: service.with_pull_permits(runtime),
+            permits,
+            authorizations,
+            audit: audit_store,
+            coordinator,
+            primary,
+            backup,
+            local,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn customer_authorization(
+        signer: &NodeKeypair,
+        release: u64,
+        target_host: &str,
+        closure: &str,
+        digest: &str,
+        actions: Vec<GitOpsPullAction>,
+        issued_at: i64,
+        expires_at: i64,
+        tenant: Option<&str>,
+    ) -> ReleaseAuthorization {
+        let mut authorization = ReleaseAuthorization {
+            schema_version: 1,
+            authorization_id: format!("auth-{release}-{closure}"),
+            nonce: Nonce::from_bytes([release as u8; 32]),
+            release,
+            revision: "abc".into(),
+            tenant: tenant.map(str::to_string),
+            trust_domain: Some("default".into()),
+            entries: vec![AuthorizationEntry {
+                target_host: target_host.into(),
+                closure: closure.into(),
+                closure_digest: digest.into(),
+            }],
+            actions,
+            issued_at: from_unix_secs(issued_at as u64),
+            expires_at: from_unix_secs(expires_at as u64),
+            signatures: Vec::new(),
+        };
+        authorization.sign(signer).unwrap();
+        authorization
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn customer_permit(
+        coordinator: &NodeKeypair,
+        authorization: Option<ReleaseAuthorization>,
+        permit_id: &str,
+        sequence: u64,
+        epoch: u64,
+        nonce: u8,
+        action: GitOpsPullAction,
+        closure: &str,
+        digest: &str,
+        issued_at: i64,
+        expires_at: i64,
+    ) -> GitOpsPermit {
+        let mut permit = GitOpsPermit {
+            permit_id: permit_id.into(),
+            plan_hash: "sha256:plan".into(),
+            revision: "abc".into(),
+            target_host: "web-1".into(),
+            action,
+            expected_closure: closure.into(),
+            expected_closure_digest: digest.into(),
+            store_sources: vec![StoreClosureSource {
+                node_id: coordinator.node_id(),
+                source_ticket: "nod-iroh:v1:ticket".into(),
+            }],
+            release_authorization: authorization,
+            authority_epoch: epoch,
+            sequence,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: from_unix_secs(issued_at as u64),
+            expires_at: from_unix_secs(expires_at as u64),
+            nonce: Nonce::from_bytes([nonce; 32]),
+            signer: coordinator.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        permit.sign(coordinator).unwrap();
+        permit
+    }
+
+    fn error_code(error: &NodError) -> String {
+        match error {
+            NodError::Authorization { code, .. }
+            | NodError::GitOps { code, .. }
+            | NodError::Capability { code, .. }
+            | NodError::Policy { code, .. } => code.clone(),
+            other => format!("{other:?}"),
+        }
+    }
+
+    const CUSTOMER_BASE: i64 = 1_700_000_000;
+    const CUSTOMER_TTL: i64 = 30 * 86_400;
+
+    #[tokio::test]
+    async fn customer_held_permit_acceptance_verifies_every_step_and_maps_codes() {
+        let fixture = customer_fixture();
+        let now = from_unix_secs((CUSTOMER_BASE + 10) as u64);
+        let auth = customer_authorization(
+            &fixture.primary,
+            1,
+            "web-1",
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            vec![GitOpsPullAction::Switch],
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + CUSTOMER_TTL,
+            Some("acme"),
+        );
+
+        // Rollback refused before even a valid authorization.
+        let rollback = customer_permit(
+            &fixture.coordinator,
+            Some(auth.clone()),
+            "p-rollback",
+            1,
+            1,
+            1,
+            GitOpsPullAction::Rollback,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        let error = fixture
+            .service
+            .accept_gitops_permit(&rollback, Some(fixture.coordinator.node_id()), now)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&error), "authorization.rollback_refused");
+
+        // Missing authorization.
+        let missing = customer_permit(
+            &fixture.coordinator,
+            None,
+            "p-missing",
+            1,
+            1,
+            2,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        let error = fixture
+            .service
+            .accept_gitops_permit(&missing, Some(fixture.coordinator.node_id()), now)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&error), "authorization.missing");
+
+        // Permit signature/expiry checks.
+        let mut bad_permit = customer_permit(
+            &fixture.coordinator,
+            Some(auth.clone()),
+            "p-bad",
+            1,
+            1,
+            3,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        bad_permit.permit_id = "p-tampered".into();
+        bad_permit.sign(&fixture.coordinator).unwrap();
+        bad_permit.plan_hash = "sha256:tampered".into();
+        let error = fixture
+            .service
+            .accept_gitops_permit(&bad_permit, Some(fixture.coordinator.node_id()), now)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&error), "gitops.permit_signature");
+
+        // Authorization signature/signer/version/algorithm failures.
+        let mut tampered_auth = auth.clone();
+        tampered_auth.revision = "changed".into();
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(tampered_auth),
+            "p-auth-sig",
+            1,
+            1,
+            4,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        let error = fixture
+            .service
+            .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&error), "authorization.signature_invalid");
+
+        let other = NodeKeypair::from_secret_bytes([74; 32]);
+        let unauthorized = customer_authorization(
+            &other,
+            1,
+            "web-1",
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            vec![GitOpsPullAction::Switch],
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + CUSTOMER_TTL,
+            Some("acme"),
+        );
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(unauthorized),
+            "p-unauth",
+            1,
+            1,
+            5,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        let error = fixture
+            .service
+            .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&error), "authorization.signer_unauthorized");
+
+        let mut bad_version = auth.clone();
+        bad_version.schema_version = 2;
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(bad_version),
+            "p-version",
+            1,
+            1,
+            6,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        let error = fixture
+            .service
+            .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&error), "authorization.unsupported_version");
+
+        let mut bad_algorithm = auth.clone();
+        bad_algorithm.signatures[0].algorithm = "p256".into();
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(bad_algorithm),
+            "p-alg",
+            1,
+            1,
+            7,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        let error = fixture
+            .service
+            .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&error), "authorization.unsupported_algorithm");
+
+        // Binding/time/entry failures.
+        let wrong_binding = customer_authorization(
+            &fixture.primary,
+            1,
+            "web-1",
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            vec![GitOpsPullAction::Switch],
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + CUSTOMER_TTL,
+            Some("other"),
+        );
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(wrong_binding),
+            "p-bind",
+            1,
+            1,
+            8,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        assert_eq!(
+            error_code(
+                &fixture
+                    .service
+                    .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+                    .await
+                    .unwrap_err()
+            ),
+            "authorization.binding_mismatch"
+        );
+        let expired = customer_authorization(
+            &fixture.primary,
+            1,
+            "web-1",
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            vec![GitOpsPullAction::Switch],
+            CUSTOMER_BASE - 2 * 86_400,
+            CUSTOMER_BASE - 86_400,
+            Some("acme"),
+        );
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(expired),
+            "p-exp",
+            1,
+            1,
+            9,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        assert_eq!(
+            error_code(
+                &fixture
+                    .service
+                    .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+                    .await
+                    .unwrap_err()
+            ),
+            "authorization.expired"
+        );
+        let over_cap = customer_authorization(
+            &fixture.primary,
+            1,
+            "web-1",
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            vec![GitOpsPullAction::Switch],
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + CUSTOMER_TTL + 1,
+            Some("acme"),
+        );
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(over_cap),
+            "p-cap",
+            1,
+            1,
+            10,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        assert_eq!(
+            error_code(
+                &fixture
+                    .service
+                    .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+                    .await
+                    .unwrap_err()
+            ),
+            "authorization.validity_exceeded"
+        );
+        let wrong_target = customer_authorization(
+            &fixture.primary,
+            1,
+            "web-2",
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            vec![GitOpsPullAction::Switch],
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + CUSTOMER_TTL,
+            Some("acme"),
+        );
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(wrong_target),
+            "p-target",
+            1,
+            1,
+            11,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        assert_eq!(
+            error_code(
+                &fixture
+                    .service
+                    .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+                    .await
+                    .unwrap_err()
+            ),
+            "authorization.target_mismatch"
+        );
+        let wrong_closure = customer_authorization(
+            &fixture.primary,
+            1,
+            "web-1",
+            CUSTOMER_CLOSURE_B,
+            CUSTOMER_DIGEST,
+            vec![GitOpsPullAction::Switch],
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + CUSTOMER_TTL,
+            Some("acme"),
+        );
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(wrong_closure),
+            "p-closure",
+            1,
+            1,
+            12,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        assert_eq!(
+            error_code(
+                &fixture
+                    .service
+                    .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+                    .await
+                    .unwrap_err()
+            ),
+            "authorization.closure_mismatch"
+        );
+        let wrong_digest = customer_authorization(
+            &fixture.primary,
+            1,
+            "web-1",
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST_B,
+            vec![GitOpsPullAction::Switch],
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + CUSTOMER_TTL,
+            Some("acme"),
+        );
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(wrong_digest),
+            "p-digest",
+            1,
+            1,
+            13,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        assert_eq!(
+            error_code(
+                &fixture
+                    .service
+                    .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+                    .await
+                    .unwrap_err()
+            ),
+            "authorization.digest_mismatch"
+        );
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(auth.clone()),
+            "p-action",
+            1,
+            1,
+            14,
+            GitOpsPullAction::Test,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        assert_eq!(
+            error_code(
+                &fixture
+                    .service
+                    .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+                    .await
+                    .unwrap_err()
+            ),
+            "authorization.action_not_allowed"
+        );
+
+        // Valid acceptance: authorization state persisted before stripped permit queue.
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(auth.clone()),
+            "p-1",
+            1,
+            1,
+            20,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        let ack = fixture
+            .service
+            .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+            .await
+            .unwrap();
+        assert!(ack.accepted && ack.queued);
+        {
+            let state = fixture.permits.state.lock().unwrap().clone().unwrap();
+            assert_eq!(state.pending.len(), 1);
+            assert_eq!(state.pending[0].permit_id, "p-1");
+            assert!(state.pending[0].release_authorization.is_none());
+        }
+        {
+            let state = fixture
+                .authorizations
+                .state
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap();
+            assert_eq!(state.highest_release, 1);
+            assert_eq!(state.queued.len(), 1);
+            assert_eq!(state.queued[0].permit_id, "p-1");
+        }
+        assert!(fixture
+            .audit
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.operation == AuditOperation::authorization()));
+        assert!(fixture
+            .audit
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.operation == AuditOperation::pull()));
+
+        // Equal release same binding (new permit) is accepted; backup key works.
+        let backup_auth = customer_authorization(
+            &fixture.backup,
+            1,
+            "web-1",
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            vec![GitOpsPullAction::Switch],
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + CUSTOMER_TTL,
+            Some("acme"),
+        );
+        let equal = customer_permit(
+            &fixture.coordinator,
+            Some(backup_auth),
+            "p-2",
+            2,
+            1,
+            21,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        fixture
+            .service
+            .accept_gitops_permit(&equal, Some(fixture.coordinator.node_id()), now)
+            .await
+            .unwrap();
+
+        // Equal release conflicting binding fails.
+        let conflict = customer_authorization(
+            &fixture.primary,
+            1,
+            "web-1",
+            CUSTOMER_CLOSURE_B,
+            CUSTOMER_DIGEST,
+            vec![GitOpsPullAction::Switch],
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + CUSTOMER_TTL,
+            Some("acme"),
+        );
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(conflict),
+            "p-conflict",
+            3,
+            1,
+            22,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE_B,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        assert_eq!(
+            error_code(
+                &fixture
+                    .service
+                    .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+                    .await
+                    .unwrap_err()
+            ),
+            "authorization.release_conflict"
+        );
+
+        // Advance release 2 pointing at an older closure is accepted.
+        let release_two = customer_authorization(
+            &fixture.primary,
+            2,
+            "web-1",
+            CUSTOMER_CLOSURE_B,
+            CUSTOMER_DIGEST,
+            vec![GitOpsPullAction::Switch],
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + CUSTOMER_TTL,
+            Some("acme"),
+        );
+        let advance = customer_permit(
+            &fixture.coordinator,
+            Some(release_two),
+            "p-3",
+            4,
+            1,
+            23,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE_B,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        fixture
+            .service
+            .accept_gitops_permit(&advance, Some(fixture.coordinator.node_id()), now)
+            .await
+            .unwrap();
+
+        // Replaying release 1 after release 2 is a downgrade.
+        let downgrade = customer_permit(
+            &fixture.coordinator,
+            Some(auth),
+            "p-4",
+            5,
+            1,
+            24,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        assert_eq!(
+            error_code(
+                &fixture
+                    .service
+                    .accept_gitops_permit(&downgrade, Some(fixture.coordinator.node_id()), now)
+                    .await
+                    .unwrap_err()
+            ),
+            "authorization.release_downgrade"
+        );
+    }
+
+    #[tokio::test]
+    async fn customer_held_permit_crash_points_leave_resumable_state() {
+        // Crash after step 2 (authorization state written, permit queue save fails).
+        let fixture = customer_fixture();
+        let now = from_unix_secs((CUSTOMER_BASE + 10) as u64);
+        let auth = customer_authorization(
+            &fixture.primary,
+            1,
+            "web-1",
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            vec![GitOpsPullAction::Switch],
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + CUSTOMER_TTL,
+            Some("acme"),
+        );
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(auth.clone()),
+            "p-1",
+            1,
+            1,
+            30,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        fixture
+            .permits
+            .fail_next_save
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture
+            .service
+            .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+            .await
+            .is_err());
+        assert!(fixture.permits.state.lock().unwrap().is_none());
+        {
+            let state = fixture
+                .authorizations
+                .state
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap();
+            assert_eq!(state.highest_release, 1);
+            assert_eq!(state.queued.len(), 1);
+        }
+        // Resending with a fresh permit nonce succeeds because the permit queue
+        // was never written and the stale queued authorization is pruned.
+        let retry = customer_permit(
+            &fixture.coordinator,
+            Some(auth.clone()),
+            "p-1-retry",
+            1,
+            1,
+            32,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        fixture
+            .service
+            .accept_gitops_permit(&retry, Some(fixture.coordinator.node_id()), now)
+            .await
+            .unwrap();
+        {
+            let state = fixture.permits.state.lock().unwrap();
+            let state = state.as_ref().unwrap();
+            assert_eq!(state.pending.len(), 1);
+            assert_eq!(state.pending[0].permit_id, "p-1-retry");
+        }
+        {
+            let state = fixture.authorizations.state.lock().unwrap();
+            let state = state.as_ref().unwrap();
+            assert_eq!(state.queued.len(), 1);
+            assert_eq!(state.queued[0].permit_id, "p-1-retry");
+        }
+
+        // Crash after step 3 (both writes done, audit/ack fails).
+        let fixture = customer_fixture();
+        let permit = customer_permit(
+            &fixture.coordinator,
+            Some(auth),
+            "p-1",
+            1,
+            1,
+            31,
+            GitOpsPullAction::Switch,
+            CUSTOMER_CLOSURE,
+            CUSTOMER_DIGEST,
+            CUSTOMER_BASE,
+            CUSTOMER_BASE + 300,
+        );
+        fixture
+            .audit
+            .fail_next_record
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(fixture
+            .service
+            .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+            .await
+            .is_err());
+        assert_eq!(
+            fixture
+                .permits
+                .state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .pending
+                .len(),
+            1
+        );
+        assert_eq!(
+            fixture
+                .authorizations
+                .state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .queued
+                .len(),
+            1
+        );
+        // Same permit resend reports duplicate (queue already holds it).
+        let duplicate = fixture
+            .service
+            .accept_gitops_permit(&permit, Some(fixture.coordinator.node_id()), now)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&duplicate), "gitops.permit_duplicate");
+    }
+
+    #[tokio::test]
+    async fn customer_held_delivery_peer_read_only_and_governance_signers() {
+        let fixture = customer_fixture();
+        let now = from_unix_secs((CUSTOMER_BASE + 10) as u64);
+
+        // Delivery peer admission; enrollment-limited sessions refused.
+        assert_eq!(
+            fixture
+                .service
+                .verify_peer_handshake_admission(
+                    fixture.coordinator.node_id(),
+                    Some("acme"),
+                    Some("default"),
+                    &["capabilities-v1".into()],
+                    now,
+                )
+                .unwrap(),
+            PeerAdmission::DeliveryPeer
+        );
+        let stranger = NodeKeypair::from_secret_bytes([75; 32]);
+        let refused = fixture
+            .service
+            .verify_peer_handshake_admission(
+                stranger.node_id(),
+                Some("acme"),
+                Some("default"),
+                &["capabilities-v1".into(), REMOTE_ENROLLMENT_FEATURE.into()],
+                now,
+            )
+            .unwrap();
+        assert!(matches!(refused, PeerAdmission::Refused(_)));
+        assert_eq!(
+            fixture
+                .service
+                .verify_peer_handshake_admission(
+                    fixture.coordinator.node_id(),
+                    Some("other"),
+                    Some("default"),
+                    &[],
+                    now,
+                )
+                .is_err(),
+            true
+        );
+
+        // Read-only operation request signed by the delivery peer with an explicit policy grant.
+        let allow = policy_for(
+            &[&format!("node:{}", fixture.coordinator.node_id())],
+            "exec.status",
+            PolicyEffect::Allow,
+        );
+        let mut request = signed_request(
+            &fixture.coordinator,
+            vec![Principal::node(
+                fixture.coordinator.node_id(),
+                Some("acme".into()),
+            )],
+            "exec.status",
+            None,
+        );
+        request.issued_at = from_unix_secs(CUSTOMER_BASE as u64);
+        request.deadline = from_unix_secs((CUSTOMER_BASE + 300) as u64);
+        request.sign(&fixture.coordinator).unwrap();
+        fixture
+            .service
+            .authorize_signed_request(
+                &request,
+                Some(&allow),
+                Some(fixture.coordinator.node_id()),
+                now,
+            )
+            .await
+            .unwrap();
+        let no_policy = fixture
+            .service
+            .authorize_signed_request(
+                &request,
+                None,
+                Some(fixture.coordinator.node_id()),
+                from_unix_secs((CUSTOMER_BASE + 11) as u64),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&no_policy), "policy.denied");
+        let mut closed = request.clone();
+        closed.capability = NodeCapabilityId::parse("exec.activate").unwrap();
+        closed.nonce = Nonce::from_bytes([50; 32]);
+        closed.sign(&fixture.coordinator).unwrap();
+        let closed_error = fixture
+            .service
+            .authorize_signed_request(
+                &closed,
+                Some(&allow),
+                Some(fixture.coordinator.node_id()),
+                now,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error_code(&closed_error),
+            "authorization.remote_path_closed"
+        );
+
+        // Policy update signed by an authorization key is accepted; coordinator is refused.
+        let policy_doc =
+            PolicyDocument::from_toml_str("version = 1\ndefault = \"deny\"\n").unwrap();
+        let mut layer = SignedPolicyLayer {
+            version: 1,
+            policy: policy_doc,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: from_unix_secs(CUSTOMER_BASE as u64),
+            expires_at: from_unix_secs((CUSTOMER_BASE + 600) as u64),
+            nonce: Nonce::from_bytes([60; 32]),
+            signer: fixture.primary.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        layer.sign(&fixture.primary).unwrap();
+        fixture
+            .service
+            .apply_policy_update(&layer, now)
+            .await
+            .unwrap();
+        let mut policy_by_coordinator = layer.clone();
+        policy_by_coordinator.version = 2;
+        policy_by_coordinator.nonce = Nonce::from_bytes([61; 32]);
+        policy_by_coordinator.signer = fixture.coordinator.node_id();
+        policy_by_coordinator.sign(&fixture.coordinator).unwrap();
+        assert_eq!(
+            error_code(
+                &fixture
+                    .service
+                    .apply_policy_update(&policy_by_coordinator, now)
+                    .await
+                    .unwrap_err()
+            ),
+            "authorization.signer_unauthorized"
+        );
+
+        // Trust update signed by an authorization key is accepted; overlaps refused.
+        let anchor = NodeKeypair::from_secret_bytes([76; 32]);
+        let mut update = TrustUpdate {
+            version: 1,
+            trust_anchors: vec![anchor.node_id()],
+            revocation_list_version: None,
+            revocation_digest: None,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: from_unix_secs(CUSTOMER_BASE as u64),
+            expires_at: from_unix_secs((CUSTOMER_BASE + 600) as u64),
+            nonce: Nonce::from_bytes([62; 32]),
+            signer: fixture.primary.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        update.sign(&fixture.primary).unwrap();
+        fixture
+            .service
+            .apply_trust_update(&update, now)
+            .await
+            .unwrap();
+        for (index, forbidden) in [
+            fixture.coordinator.node_id(),
+            fixture.backup.node_id(),
+            fixture.local.node_id(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bad = update.clone();
+            bad.version = 2 + index as u64;
+            bad.trust_anchors = vec![anchor.node_id(), forbidden];
+            bad.nonce = Nonce::from_bytes([63 + index as u8; 32]);
+            bad.sign(&fixture.primary).unwrap();
+            let error = fixture
+                .service
+                .apply_trust_update(&bad, now)
+                .await
+                .unwrap_err();
+            assert_eq!(error_code(&error), "authorization.invalid");
+        }
+        let mut bad_signer = update.clone();
+        bad_signer.version = 10;
+        bad_signer.nonce = Nonce::from_bytes([70; 32]);
+        bad_signer.signer = anchor.node_id();
+        bad_signer.sign(&anchor).unwrap();
+        let error = fixture
+            .service
+            .apply_trust_update(&bad_signer, now)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&error), "authorization.signer_unauthorized");
+
+        // Revocation list issuer must be an authorization key.
+        let target = NodeKeypair::from_secret_bytes([77; 32]);
+        let mut revocation = RevocationList {
+            version: 1,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issuer: fixture.backup.node_id(),
+            issued_at: from_unix_secs(CUSTOMER_BASE as u64),
+            expires_at: from_unix_secs((CUSTOMER_BASE + 600) as u64),
+            entries: vec![RevocationEntry {
+                node_id: target.node_id(),
+                revoked_at: from_unix_secs(CUSTOMER_BASE as u64),
+                grace_until: None,
+                reason: "test".into(),
+            }],
+            signature: Signature::from_bytes([0; 64]),
+        };
+        revocation.sign(&fixture.backup).unwrap();
+        fixture
+            .service
+            .apply_revocation_list(&revocation, now)
+            .await
+            .unwrap();
+        let mut bad_revocation = revocation.clone();
+        bad_revocation.version = 2;
+        bad_revocation.issuer = anchor.node_id();
+        bad_revocation.sign(&anchor).unwrap();
+        let error = fixture
+            .service
+            .apply_revocation_list(&bad_revocation, now)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&error), "authorization.signer_unauthorized");
+
+        // Desired-state updates are recorded only from the delivery coordinator.
+        let mut desired = DesiredStateUpdate {
+            version: 1,
+            authority_epoch: 1,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            revision: "rev-1".into(),
+            desired_state: serde_json::json!({ "resources": [] }),
+            issued_at: from_unix_secs(CUSTOMER_BASE as u64),
+            expires_at: from_unix_secs((CUSTOMER_BASE + 600) as u64),
+            nonce: Nonce::from_bytes([80; 32]),
+            signer: fixture.coordinator.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        desired.sign(&fixture.coordinator).unwrap();
+        fixture
+            .service
+            .apply_desired_state(&desired, now)
+            .await
+            .unwrap();
+        let mut from_auth_key = desired.clone();
+        from_auth_key.version = 2;
+        from_auth_key.nonce = Nonce::from_bytes([81; 32]);
+        from_auth_key.signer = fixture.primary.node_id();
+        from_auth_key.sign(&fixture.primary).unwrap();
+        let error = fixture
+            .service
+            .apply_desired_state(&from_auth_key, now)
+            .await
+            .unwrap_err();
+        assert_eq!(error_code(&error), "authorization.signer_unauthorized");
     }
 
     #[tokio::test]

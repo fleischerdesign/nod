@@ -464,6 +464,15 @@ pub struct RuntimeMetrics {
     /// Pull permits that failed execution on this daemon as a target.
     #[serde(default)]
     pub permits_failed: u64,
+    /// Customer release authorizations accepted (ADR-091).
+    #[serde(default)]
+    pub release_authorizations_accepted: u64,
+    /// Customer release authorizations rejected (ADR-091).
+    #[serde(default)]
+    pub release_authorizations_rejected: u64,
+    /// Highest customer release accepted on this target (0 when none).
+    #[serde(default)]
+    pub release_authorization_highest_release: u64,
     /// Device-local rollback outcomes by label (ADR-098).
     #[serde(default)]
     pub pull_local_rollbacks: PullLocalRollbackMetrics,

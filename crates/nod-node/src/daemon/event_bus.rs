@@ -426,6 +426,21 @@ impl EventBus {
                     snapshot.metrics.pull_health_verdicts.record(verdict);
                 }
             }
+            Event::ReleaseAuthorizationAccepted { release, .. } => {
+                snapshot.metrics.release_authorizations_accepted = snapshot
+                    .metrics
+                    .release_authorizations_accepted
+                    .saturating_add(1);
+                if *release > snapshot.metrics.release_authorization_highest_release {
+                    snapshot.metrics.release_authorization_highest_release = *release;
+                }
+            }
+            Event::ReleaseAuthorizationRejected { .. } => {
+                snapshot.metrics.release_authorizations_rejected = snapshot
+                    .metrics
+                    .release_authorizations_rejected
+                    .saturating_add(1);
+            }
             Event::PullLocalRollback { outcome, .. } => {
                 snapshot.metrics.pull_local_rollbacks.record(outcome);
             }
@@ -1069,6 +1084,41 @@ mod tests {
         assert_eq!(metrics.rollout_resumes, 1);
         assert_eq!(metrics.rollout_resets, 1);
         assert_eq!(metrics.events_emitted, 8);
+    }
+
+    #[test]
+    fn release_authorization_events_update_metrics_without_host_labels() {
+        let log = Arc::new(TestLog::new());
+        let broadcast = Arc::new(TestBroadcast::new(16));
+        let snapshot_state = snapshot();
+        let bus = bus_with(log, broadcast, snapshot_state.clone());
+        bus.emit(Event::ReleaseAuthorizationAccepted {
+            authorization_id: "auth-1".into(),
+            release: 5,
+            signer: "a".repeat(64),
+            authorization_digest: "b".repeat(64),
+            permit_id: "p-1".into(),
+            target: "target-a".into(),
+        });
+        bus.emit(Event::ReleaseAuthorizationAccepted {
+            authorization_id: "auth-2".into(),
+            release: 3,
+            signer: "a".repeat(64),
+            authorization_digest: "c".repeat(64),
+            permit_id: "p-2".into(),
+            target: "target-a".into(),
+        });
+        bus.emit(Event::ReleaseAuthorizationRejected {
+            permit_id: "p-3".into(),
+            target: Some("target-a".into()),
+            code: "authorization.expired".into(),
+            detail: "expired".into(),
+        });
+        let current = snapshot_state.read().unwrap();
+        let metrics = &current.metrics;
+        assert_eq!(metrics.release_authorizations_accepted, 2);
+        assert_eq!(metrics.release_authorizations_rejected, 1);
+        assert_eq!(metrics.release_authorization_highest_release, 5);
     }
 
     #[tokio::test]

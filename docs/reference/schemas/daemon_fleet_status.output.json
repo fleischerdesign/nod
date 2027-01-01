@@ -3764,6 +3764,27 @@
           },
           "description": "Device-local rollback outcomes by label (ADR-098)."
         },
+        "release_authorization_highest_release": {
+          "default": 0,
+          "description": "Highest customer release accepted on this target (0 when none).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "release_authorizations_accepted": {
+          "default": 0,
+          "description": "Customer release authorizations accepted (ADR-091).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "release_authorizations_rejected": {
+          "default": 0,
+          "description": "Customer release authorizations rejected (ADR-091).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "rollout_resets": {
           "default": 0,
           "description": "Interrupted rollouts reset/aborted because state or plan changed.",
@@ -3952,6 +3973,9 @@
               "skipped": 0,
               "succeeded": 0
             },
+            "release_authorization_highest_release": 0,
+            "release_authorizations_accepted": 0,
+            "release_authorizations_rejected": 0,
             "rollout_resets": 0,
             "rollout_resumes": 0,
             "store_distribution": {

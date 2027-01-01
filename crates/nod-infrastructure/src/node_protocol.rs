@@ -35,6 +35,7 @@ use nod_domain::ports::enrollment::EnrollmentProtocolError;
 use nod_domain::ports::shutdown::ShutdownPort;
 use nod_domain::ports::store_path::StorePathServePort;
 use nod_domain::ports::transport::{StreamPort, TransportEndpoint, TransportPort};
+use nod_domain::release_authorization::{classify_customer_held, AuthorizationError, InboundPath};
 use nod_domain::time::now;
 use nod_domain::trust::Principal;
 use nod_protocol::codec::{decode_payload, encode_payload, NODE_PROTOCOL_VERSION};
@@ -87,6 +88,96 @@ const STORE_PATH_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Iroh `Endpoint::close` normally returns promptly once operations finish;
 /// this keeps a wedged peer from stalling process exit indefinitely.
 const CLIENT_ENDPOINT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maps every inbound `Message` variant to a customer-held inbound path.
+///
+/// Exhaustive match with no wildcard arm: adding a future message variant is
+/// a compile error until it is classified in the closed list.
+pub(crate) fn inbound_path(message: &Message) -> InboundPath {
+    match message {
+        Message::GitOpsPermit(permit) => InboundPath::GitOpsPermit(permit.action),
+        Message::OperationRequest(request) => {
+            InboundPath::Operation(request.capability.as_str().to_string())
+        }
+        Message::PolicyUpdate(_) => InboundPath::PolicyUpdate,
+        Message::TrustUpdate(_) => InboundPath::TrustUpdate,
+        Message::KeyRevocation(_) => InboundPath::KeyRevocation,
+        Message::DesiredStateUpdate(_) => InboundPath::DesiredStateUpdate,
+        Message::LeaseRenew(_) => InboundPath::LeaseRenew,
+        Message::LeaseRevoke(_) => InboundPath::LeaseRevoke,
+        Message::BuildRequest(_)
+        | Message::BuildResult(_)
+        | Message::BuildLease(_)
+        | Message::BuildLeaseAck(_)
+        | Message::BuildClaim(_)
+        | Message::BuildProgress(_)
+        | Message::BuildCancel(_)
+        | Message::BuildStepResult(_)
+        | Message::BuildStepResultAck(_) => InboundPath::Build,
+        Message::Hello(_) => InboundPath::Closed("hello"),
+        Message::HelloAck(_) => InboundPath::Closed("hello_ack"),
+        Message::HandshakeFinish(_) => InboundPath::Closed("handshake_finish"),
+        Message::CapabilitiesGet(_) => InboundPath::Closed("capabilities_get"),
+        Message::CapabilitiesUpdate(_) => InboundPath::Closed("capabilities_update"),
+        Message::Heartbeat(_) => InboundPath::Closed("heartbeat"),
+        Message::Presence(_) => InboundPath::Closed("presence"),
+        Message::ConfigUpdate(_) => InboundPath::Closed("config_update"),
+        Message::EnrollmentRequest(_) => InboundPath::Closed("enrollment_request"),
+        Message::EnrollmentResponse(_) => InboundPath::Closed("enrollment_response"),
+        Message::KeyRotation(_) => InboundPath::Closed("key_rotation"),
+        Message::OperationAccepted(_) => InboundPath::Closed("operation_accepted"),
+        Message::OperationProgress(_) => InboundPath::Closed("operation_progress"),
+        Message::OperationResult(_) => InboundPath::Closed("operation_result"),
+        Message::OperationError(_) => InboundPath::Closed("operation_error"),
+        Message::OperationCancel(_) => InboundPath::Closed("operation_cancel"),
+        Message::OperationCancelled(_) => InboundPath::Closed("operation_cancelled"),
+        Message::EventSubscribe(_) => InboundPath::Closed("event_subscribe"),
+        Message::Event(_) => InboundPath::Closed("event"),
+        Message::EventUnsubscribe(_) => InboundPath::Closed("event_unsubscribe"),
+        Message::SubscriptionAccepted(_) => InboundPath::Closed("subscription_accepted"),
+        Message::SubscriptionClosed(_) => InboundPath::Closed("subscription_closed"),
+        Message::StoreClosurePageRequest(_) => InboundPath::Closed("store_closure_page_request"),
+        Message::StoreClosurePage(_) => InboundPath::Closed("store_closure_page"),
+        Message::StorePathManifestRequest(_) => InboundPath::Closed("store_path_manifest_request"),
+        Message::StorePathManifestHeader(_) => InboundPath::Closed("store_path_manifest_header"),
+        Message::StorePathManifestChunkPage(_) => {
+            InboundPath::Closed("store_path_manifest_chunk_page")
+        }
+        Message::StorePathChunkRequest(_) => InboundPath::Closed("store_path_chunk_request"),
+        Message::StorePathChunkData(_) => InboundPath::Closed("store_path_chunk_data"),
+        Message::StorePathChunkEnd(_) => InboundPath::Closed("store_path_chunk_end"),
+        Message::AuditRecord(_) => InboundPath::Closed("audit_record"),
+        Message::AuditForward(_) => InboundPath::Closed("audit_forward"),
+        Message::AuditAck(_) => InboundPath::Closed("audit_ack"),
+        Message::DesiredStateAck(_) => InboundPath::Closed("desired_state_ack"),
+        Message::LeaseAck(_) => InboundPath::Closed("lease_ack"),
+        Message::HealthProbe(_) => InboundPath::Closed("health_probe"),
+        Message::HealthResult(_) => InboundPath::Closed("health_result"),
+        Message::GitOpsPermitAck(_) => InboundPath::Closed("gitops_permit_ack"),
+    }
+}
+
+async fn customer_held_path_gate(stream: &mut Box<dyn StreamPort>, message: &Message) -> bool {
+    let path = inbound_path(message);
+    let decision = classify_customer_held(path.clone());
+    if decision.is_allowed() {
+        return false;
+    }
+    let operation_id = match message {
+        Message::OperationRequest(request) => request.operation_id.clone(),
+        _ => "closed.path".to_string(),
+    };
+    send_operation_error(
+        stream,
+        &operation_id,
+        NodError::authorization(AuthorizationError::RemotePathClosed(format!(
+            "{path:?} is closed in customer-held mode"
+        ))),
+    )
+    .await;
+    let _ = stream.close().await;
+    true
+}
 
 pub(crate) fn node_features() -> Vec<String> {
     NODE_REQUIRED_FEATURES
@@ -610,6 +701,7 @@ async fn handle_server_stream(
         now_ts,
     ) {
         Ok(PeerAdmission::Full) => PeerAdmission::Full,
+        Ok(PeerAdmission::DeliveryPeer) => PeerAdmission::DeliveryPeer,
         Ok(PeerAdmission::Limited) => PeerAdmission::Limited,
         Ok(PeerAdmission::Refused(error)) | Err(error) => {
             let api = ApiError::from(error);
@@ -699,8 +791,16 @@ async fn handle_server_stream(
     };
 
     if admission == PeerAdmission::Limited {
-        let message = recv_message(&mut stream).await?;
-        match message {
+        let Some(message) = recv_message(&mut stream).await? else {
+            let _ = stream.close().await;
+            return Ok(());
+        };
+        if security.service.is_customer_held()
+            && customer_held_path_gate(&mut stream, &message).await
+        {
+            return Ok(());
+        }
+        match Some(message) {
             Some(Message::EnrollmentRequest(request)) => {
                 if !session
                     .features
@@ -767,6 +867,11 @@ async fn handle_server_stream(
         let Some(message) = recv_message(&mut stream).await? else {
             break;
         };
+        if security.service.is_customer_held()
+            && customer_held_path_gate(&mut stream, &message).await
+        {
+            break;
+        }
         match message {
             Message::EnrollmentRequest(request) => {
                 if !session
@@ -1016,7 +1121,7 @@ async fn handle_server_stream(
                     let _ = stream.close().await;
                     break;
                 }
-                if permit.release_authorization.is_some()
+                if (permit.release_authorization.is_some() || security.service.is_customer_held())
                     && !session
                         .features
                         .iter()
@@ -1052,6 +1157,22 @@ async fn handle_server_stream(
                                     authority_epoch: permit.authority_epoch,
                                     plan_hash: permit.plan_hash.clone(),
                                 });
+                                if let Some(authorization) = &permit.release_authorization {
+                                    sink.emit(Event::ReleaseAuthorizationAccepted {
+                                        authorization_id: authorization.authorization_id.clone(),
+                                        release: authorization.release,
+                                        signer: authorization
+                                            .signatures
+                                            .first()
+                                            .map(|entry| entry.signer.to_hex())
+                                            .unwrap_or_default(),
+                                        authorization_digest: authorization
+                                            .digest()
+                                            .unwrap_or_default(),
+                                        permit_id: permit.permit_id.clone(),
+                                        target: permit.target_host.clone(),
+                                    });
+                                }
                             } else {
                                 sink.emit(Event::GitOpsPermitRejected {
                                     permit_id: permit.permit_id.clone(),
@@ -1065,6 +1186,22 @@ async fn handle_server_stream(
                                         .clone()
                                         .unwrap_or_else(|| "permit rejected".into()),
                                 });
+                                if security.service.is_customer_held()
+                                    || permit.release_authorization.is_some()
+                                {
+                                    sink.emit(Event::ReleaseAuthorizationRejected {
+                                        permit_id: permit.permit_id.clone(),
+                                        target: Some(permit.target_host.clone()),
+                                        code: ack
+                                            .code
+                                            .clone()
+                                            .unwrap_or_else(|| "gitops.permit_rejected".into()),
+                                        detail: ack
+                                            .message
+                                            .clone()
+                                            .unwrap_or_else(|| "permit rejected".into()),
+                                    });
+                                }
                             }
                         }
                         send_message(
@@ -1088,6 +1225,16 @@ async fn handle_server_stream(
                                 code: api.body.code.clone(),
                                 detail: api.body.message.clone(),
                             });
+                            if security.service.is_customer_held()
+                                || permit.release_authorization.is_some()
+                            {
+                                sink.emit(Event::ReleaseAuthorizationRejected {
+                                    permit_id: permit.permit_id.clone(),
+                                    target: Some(permit.target_host.clone()),
+                                    code: api.body.code.clone(),
+                                    detail: api.body.message.clone(),
+                                });
+                            }
                         }
                         send_message(
                             &mut stream,
@@ -5220,5 +5367,330 @@ mod tests {
         fixture.server.shutdown().await;
         let _ = fixture.coordinator_transport.close().await;
         let _ = fixture.client_transport.close().await;
+    }
+
+    #[tokio::test]
+    async fn customer_held_server_closed_gate_admits_delivery_peer_and_refuses_closed_rows() {
+        use nod_domain::node_config::{
+            AuthorityConfig, AuthorityKind, GitOpsConfig, GitOpsPullAction, GitOpsPullConfig,
+        };
+        use nod_protocol::messages::{
+            AuditAck, BuildLeaseAck, CapabilitiesGet, DesiredStateAck, EventSubscribe, HealthProbe,
+            LeaseAck, OperationAccepted, OperationCancel, OperationProgress, OperationResult,
+            Presence, StoreClosurePageRequest, SubscriptionAccepted, SubscriptionClosed,
+        };
+
+        let server_key = Arc::new(NodeKeypair::from_secret_bytes([150; 32]));
+        let client_key = Arc::new(NodeKeypair::from_secret_bytes([151; 32]));
+        let auth_key = Arc::new(NodeKeypair::from_secret_bytes([152; 32]));
+        let backup_key = Arc::new(NodeKeypair::from_secret_bytes([153; 32]));
+        let mut server_config = iroh_config();
+        server_config.identity.node_id = Some(server_key.node_id().to_hex());
+        server_config.authority = Some(AuthorityConfig {
+            kind: AuthorityKind::CustomerHeld,
+            coordinator_node_id: Some(client_key.node_id().to_hex()),
+            tenant: None,
+            authorization_keys: vec![auth_key.node_id().to_hex(), backup_key.node_id().to_hex()],
+            max_validity_days: Some(30),
+        });
+        server_config.gitops = Some(GitOpsConfig {
+            pull: GitOpsPullConfig {
+                enabled: true,
+                actions: vec![GitOpsPullAction::Switch],
+                local_rollback: Some(true),
+            },
+            ..Default::default()
+        });
+        server_config.capabilities.enabled = vec![
+            NodeCapabilityId::parse(builtin::EXEC_STATUS).unwrap(),
+            NodeCapabilityId::parse(builtin::EXEC_HEALTH).unwrap(),
+        ];
+        let transport = IrohTransport::bind(&server_config.transport.iroh, &server_key)
+            .await
+            .unwrap();
+        let ticket = transport.ticket().unwrap().encode().unwrap();
+        let descriptor = descriptor(&server_config, &server_key);
+        let executor = Arc::new(EchoExecutor {
+            descriptor,
+            calls: Mutex::new(Vec::new()),
+        });
+        let (server, _state) = start_test_protocol_server(
+            server_key.clone(),
+            server_config,
+            transport.clone(),
+            &[],
+            &[builtin::EXEC_STATUS],
+            executor.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let mut client_config = iroh_config();
+        client_config.trust.trust_anchors = vec![server_key.node_id().to_hex()];
+        let client = IrohRemoteNodePort::new(client_config, client_key.clone());
+        let peer = NodePeer {
+            host: "target".into(),
+            node_id: Some(server_key.node_id()),
+            endpoint: Some(ticket),
+            expected_capabilities: Vec::new(),
+        };
+
+        // A read-only operation request passes the closed gate and reaches policy.
+        {
+            let (mut stream, ack) = client.open_session(&peer).await.unwrap();
+            assert!(ack
+                .features
+                .iter()
+                .any(|feature| feature == RELEASE_AUTHORIZATION_FEATURE));
+            let request = signed_operation(
+                &client_key,
+                builtin::EXEC_STATUS,
+                vec![Principal::node(client_key.node_id(), Some("acme".into()))],
+                200,
+                None,
+                None,
+            );
+            send_message(
+                &mut stream,
+                Message::OperationRequest(Box::new(request)),
+                None,
+            )
+            .await
+            .unwrap();
+            let error = recv_operation_outcome(&mut stream).await.unwrap_err();
+            assert_eq!(error.error.code, "policy.denied");
+            assert_ne!(error.error.code, "authorization.remote_path_closed");
+        }
+
+        let now_ts = now();
+        let node_id = client_key.node_id();
+        let mut closed_messages: Vec<Message> = vec![
+            Message::Heartbeat(Heartbeat {
+                node_id,
+                sequence: 1,
+                sent_at: now_ts,
+            }),
+            Message::Presence(Presence {
+                node_id,
+                online: true,
+                tenant: Some("acme".into()),
+                sent_at: now_ts,
+            }),
+            Message::CapabilitiesGet(CapabilitiesGet {
+                request_id: "caps-1".into(),
+            }),
+            Message::OperationCancel(OperationCancel {
+                operation_id: "op-1".into(),
+                requested_at: now_ts,
+                reason: None,
+            }),
+            Message::EventSubscribe(EventSubscribe {
+                subscription_id: "sub-1".into(),
+                stream: "events".into(),
+                after_cursor: None,
+                kinds: Vec::new(),
+            }),
+            Message::SubscriptionAccepted(SubscriptionAccepted {
+                subscription_id: "sub-1".into(),
+                stream: "events".into(),
+            }),
+            Message::SubscriptionClosed(SubscriptionClosed {
+                subscription_id: "sub-1".into(),
+                reason: "done".into(),
+            }),
+            Message::AuditAck(AuditAck {
+                batch_id: "batch-1".into(),
+                through_sequence: 0,
+                accepted: true,
+                error: None,
+            }),
+            Message::DesiredStateAck(DesiredStateAck {
+                version: 1,
+                authority_epoch: 1,
+                revision: "rev".into(),
+                accepted: true,
+                error: None,
+            }),
+            Message::LeaseAck(LeaseAck {
+                lease_id: "lease-1".into(),
+                authority_epoch: 1,
+                accepted: true,
+                error: None,
+            }),
+            Message::HealthProbe(HealthProbe {
+                probe_id: "probe-1".into(),
+                target: "web".into(),
+                timeout_ms: 10,
+            }),
+            Message::OperationAccepted(OperationAccepted {
+                operation_id: "op-1".into(),
+                accepted_at: now_ts,
+                deadline: now_ts + chrono::Duration::seconds(60),
+            }),
+            Message::OperationProgress(OperationProgress {
+                operation_id: "op-1".into(),
+                sequence: 1,
+                step: "s".into(),
+                host: None,
+                message: None,
+                percent: Some(1),
+            }),
+            Message::OperationResult(OperationResult {
+                operation_id: "op-1".into(),
+                idempotency_key: "key-1".into(),
+                completed_at: now_ts,
+                result: serde_json::json!({}),
+                duration_ms: None,
+            }),
+            Message::GitOpsPermitAck(GitOpsPermitAck {
+                permit_id: "p-ack".into(),
+                accepted: true,
+                queued: true,
+                authority_epoch: 1,
+                sequence: 1,
+                code: None,
+                message: None,
+            }),
+            Message::StoreClosurePageRequest(StoreClosurePageRequest {
+                request_id: "req-1".into(),
+                root: "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-root".into(),
+                closure_digest: None,
+                offset: 0,
+                limit: None,
+            }),
+        ];
+        // Build lease row.
+        {
+            use nod_domain::build::descriptor::{
+                AuthorityId, BuildRequirements, CampaignId, LeaseId, StepId, VerificationMode,
+            };
+            use nod_domain::build::lease::{BuildLease, BuildLeaseStep};
+            use nod_domain::build::model::{BuildPlanHash, GraphDigest};
+            let mut lease = BuildLease {
+                schema_version: nod_domain::build::BUILD_LEASE_SCHEMA_VERSION,
+                lease_id: LeaseId::parse("lease-closed").unwrap(),
+                campaign_id: CampaignId::parse("campaign-closed").unwrap(),
+                plan_hash: BuildPlanHash::from_hex(&"a".repeat(64)).unwrap(),
+                graph_digest: GraphDigest::from_hex(&"b".repeat(64)).unwrap(),
+                steps: vec![BuildLeaseStep {
+                    step_id: StepId::parse("leaf").unwrap(),
+                    attempt: 1,
+                    action_digest: nod_domain::artifact::ArtifactHash::of_bytes(b"action"),
+                    input_digests: Vec::new(),
+                    requirements: BuildRequirements::default(),
+                }],
+                input_refs: Vec::new(),
+                verification: VerificationMode::TrustedBuilder,
+                coordinator_node_id: node_id,
+                builder_node_id: server_key.node_id(),
+                authority_id: AuthorityId::parse("authority-1").unwrap(),
+                authority_epoch: 1,
+                authority_sequence: 1,
+                fencing_token: 1,
+                nonce: Nonce::from_bytes([2; 32]),
+                issued_at: now_ts,
+                expires_at: now_ts + chrono::Duration::seconds(60),
+                policy_constraints: Default::default(),
+                tenant: Some("acme".into()),
+                trust_domain: Some("default".into()),
+                graph_ref: None,
+                signature: None,
+            };
+            lease.sign(&client_key).unwrap();
+            closed_messages.push(Message::BuildLease(Box::new(lease)));
+        }
+        // Build response row.
+        closed_messages.push(Message::BuildLeaseAck(BuildLeaseAck {
+            schema_version: nod_domain::build::BUILD_MESSAGE_SCHEMA_VERSION,
+            campaign_id: nod_domain::build::descriptor::CampaignId::parse("c-1").unwrap(),
+            lease_id: nod_domain::build::descriptor::LeaseId::parse("l-1").unwrap(),
+            builder_node_id: server_key.node_id(),
+            fencing_token: 1,
+            authority_id: nod_domain::build::descriptor::AuthorityId::parse("a-1").unwrap(),
+            authority_epoch: 1,
+            authority_sequence: 1,
+            accepted: true,
+            queued: true,
+            reason_code: None,
+            reason: None,
+            renewed_expires_at: None,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: now_ts,
+            expires_at: now_ts + chrono::Duration::seconds(60),
+            nonce: Nonce::from_bytes([3; 32]),
+            signature: None,
+        }));
+
+        for message in closed_messages {
+            let (mut stream, _) = client.open_session(&peer).await.unwrap();
+            send_message(&mut stream, message, None).await.unwrap();
+            let reply = recv_message(&mut stream).await.unwrap().unwrap();
+            match reply {
+                Message::OperationError(error) => {
+                    assert_eq!(
+                        error.error.code, "authorization.remote_path_closed",
+                        "unexpected error: {:?}",
+                        error
+                    );
+                }
+                other => panic!("expected remote_path_closed, got {other:?}"),
+            }
+            // The stream is closed after refusal.
+            match recv_message(&mut stream).await {
+                Ok(None) | Err(_) => {}
+                Ok(Some(other)) => {
+                    panic!("stream stayed open after closed-path refusal: {other:?}")
+                }
+            }
+        }
+
+        // Closed capability request is refused before policy evaluation.
+        {
+            let (mut stream, _) = client.open_session(&peer).await.unwrap();
+            let request = signed_operation(
+                &client_key,
+                "exec.activate",
+                vec![Principal::node(node_id, Some("acme".into()))],
+                201,
+                None,
+                None,
+            );
+            send_message(
+                &mut stream,
+                Message::OperationRequest(Box::new(request)),
+                None,
+            )
+            .await
+            .unwrap();
+            let reply = recv_message(&mut stream).await.unwrap().unwrap();
+            match reply {
+                Message::OperationError(error) => {
+                    assert_eq!(error.error.code, "authorization.remote_path_closed");
+                }
+                other => panic!("expected remote_path_closed, got {other:?}"),
+            }
+        }
+
+        // Unknown/future message fails closed without invoking any capability.
+        {
+            let (mut stream, _) = client.open_session(&peer).await.unwrap();
+            let unknown = serde_json::json!({
+                "protocol_version": 1,
+                "message_id": "future-1",
+                "sent_at": now_ts,
+                "message": { "type": "future_message", "data": {} },
+            });
+            let bytes = nod_domain::canonical::canonical_json(&unknown).unwrap();
+            stream.send(&bytes).await.unwrap();
+            let reply = recv_message(&mut stream).await;
+            assert!(
+                matches!(reply, Ok(None) | Err(_)),
+                "unexpected reply: {reply:?}"
+            );
+        }
+        assert!(executor.calls.lock().await.is_empty());
+
+        server.shutdown().await;
+        let _ = transport.close().await;
     }
 }

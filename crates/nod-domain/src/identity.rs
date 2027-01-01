@@ -1497,8 +1497,19 @@ impl TrustState {
         now: Timestamp,
     ) -> Result<(), IdentityError> {
         let anchors = self.trust_anchors()?;
+        self.apply_revocation_list_with_issuers(list, &anchors, now)
+    }
+
+    /// Applies a signed revocation list whose issuer must be in `issuers`
+    /// (customer-held mode uses the configured authorization key set).
+    pub fn apply_revocation_list_with_issuers(
+        &mut self,
+        list: &RevocationList,
+        issuers: &TrustAnchors,
+        now: Timestamp,
+    ) -> Result<(), IdentityError> {
         list.verify(
-            &anchors,
+            issuers,
             self.tenant.as_deref(),
             self.trust_domain.as_deref(),
             now,

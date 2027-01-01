@@ -671,6 +671,33 @@ pub enum Event {
         #[serde(default)]
         verdict: Option<String>,
     },
+    /// A customer-held target accepted a release authorization (ADR-091).
+    ReleaseAuthorizationAccepted {
+        /// Authorization id.
+        authorization_id: String,
+        /// Customer release counter.
+        release: u64,
+        /// Signer public key hex.
+        signer: String,
+        /// Canonical authorization digest hex.
+        authorization_digest: String,
+        /// Permit id that carried the authorization.
+        permit_id: String,
+        /// Target host.
+        target: String,
+    },
+    /// A customer-held target rejected a permit or authorization (ADR-091).
+    ReleaseAuthorizationRejected {
+        /// Permit id.
+        permit_id: String,
+        /// Target host, when known.
+        #[serde(default)]
+        target: Option<String>,
+        /// Stable rejection code.
+        code: String,
+        /// Safe rejection detail.
+        detail: String,
+    },
     /// A target assessed or performed a device-local rollback after a
     /// post-activation `Degraded` verdict (ADR-098).
     PullLocalRollback {
@@ -1129,6 +1156,8 @@ impl Event {
             Event::GitOpsPermitAccepted { .. } => "gitops_permit_accepted",
             Event::GitOpsPermitRejected { .. } => "gitops_permit_rejected",
             Event::GitOpsPermitExecuted { .. } => "gitops_permit_executed",
+            Event::ReleaseAuthorizationAccepted { .. } => "release_authorization_accepted",
+            Event::ReleaseAuthorizationRejected { .. } => "release_authorization_rejected",
             Event::PullLocalRollback { .. } => "pull_local_rollback",
             Event::RolloutResumed { .. } => "rollout_resumed",
             Event::RolloutReset { .. } => "rollout_reset",

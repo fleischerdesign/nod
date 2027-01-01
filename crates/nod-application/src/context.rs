@@ -45,6 +45,9 @@ use nod_domain::ports::iso_builder::IsoBuilderPort;
 use nod_domain::ports::local_rollback::LocalRollbackStatePort;
 use nod_domain::ports::process::ProcessRunnerPort;
 use nod_domain::ports::pull_permit::PullPermitStatePort;
+use nod_domain::ports::release_authorization::{
+    ReleaseAuthorizationDirectoryPort, ReleaseAuthorizationStatePort,
+};
 use nod_domain::ports::secret::SecretPort;
 use nod_domain::ports::shutdown::ShutdownPort;
 use nod_domain::ports::store::StorePort;
@@ -72,6 +75,8 @@ pub struct AppContext {
     sync_state: Option<Arc<dyn SyncStatePort>>,
     gitops_rollout: Option<Arc<dyn GitOpsRolloutStatePort>>,
     pull_permit_state: Option<Arc<dyn PullPermitStatePort>>,
+    release_authorization_state: Option<Arc<dyn ReleaseAuthorizationStatePort>>,
+    release_authorization_directory: Option<Arc<dyn ReleaseAuthorizationDirectoryPort>>,
     local_rollback_state: Option<Arc<dyn LocalRollbackStatePort>>,
     event_sink: Option<Arc<dyn EventSink>>,
     closure_diff: Option<Arc<dyn ClosureDiffPort>>,
@@ -136,6 +141,8 @@ impl AppContext {
             sync_state: None,
             gitops_rollout: None,
             pull_permit_state: None,
+            release_authorization_state: None,
+            release_authorization_directory: None,
             local_rollback_state: None,
             event_sink: None,
             closure_diff: None,
@@ -604,6 +611,36 @@ impl AppContext {
     /// The target-private pull permit state store, when bound.
     pub fn pull_permit_state(&self) -> Option<Arc<dyn PullPermitStatePort>> {
         self.pull_permit_state.clone()
+    }
+
+    /// Registers the target-private release authorization state store.
+    pub fn with_release_authorization_state(
+        mut self,
+        value: Arc<dyn ReleaseAuthorizationStatePort>,
+    ) -> Self {
+        self.release_authorization_state = Some(value);
+        self
+    }
+
+    /// The target-private release authorization state store, when bound.
+    pub fn release_authorization_state(&self) -> Option<Arc<dyn ReleaseAuthorizationStatePort>> {
+        self.release_authorization_state.clone()
+    }
+
+    /// Registers the coordinator-side authorization directory loader.
+    pub fn with_release_authorization_directory(
+        mut self,
+        value: Arc<dyn ReleaseAuthorizationDirectoryPort>,
+    ) -> Self {
+        self.release_authorization_directory = Some(value);
+        self
+    }
+
+    /// The coordinator-side authorization directory loader, when bound.
+    pub fn release_authorization_directory(
+        &self,
+    ) -> Option<Arc<dyn ReleaseAuthorizationDirectoryPort>> {
+        self.release_authorization_directory.clone()
     }
 
     /// Registers the target-private local rollback state store.

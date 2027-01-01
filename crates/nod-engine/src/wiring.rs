@@ -73,7 +73,8 @@ use nod_infrastructure::secret::PluggableSecretStore;
 use nod_infrastructure::state::{
     DaemonApprovalStore, DaemonAuditStore, FileCoordinatorSnapshotStore, JsonGitOpsRolloutStore,
     LocalAuditStore, PrivateApprovalStore, PrivateAuthorityStore, PrivateLocalRollbackStore,
-    PrivatePlatformPolicyStore, PrivatePullPermitStore,
+    PrivatePlatformPolicyStore, PrivatePullPermitStore, PrivateReleaseAuthorizationStore,
+    ReleaseAuthorizationDirectory,
 };
 use nod_infrastructure::state::{FileRuntimeLock, FileSyncLock, JsonSyncStateStore, SyncLock};
 use nod_infrastructure::storage::integration_state::FileIntegrationState;
@@ -265,7 +266,18 @@ fn production_with_config(
         .unwrap_or_else(default_state_dir);
     let rollout_store = Arc::new(JsonGitOpsRolloutStore::new(&state_dir));
     let pull_permit_store = Arc::new(PrivatePullPermitStore::new(&state_dir));
+    let release_authorization_store = Arc::new(PrivateReleaseAuthorizationStore::new(&state_dir));
     let local_rollback_store = Arc::new(PrivateLocalRollbackStore::new(&state_dir));
+    let release_authorization_directory = node_config
+        .gitops
+        .as_ref()
+        .and_then(|gitops| gitops.release_authorizations_dir.as_ref())
+        .map(|dir| {
+            Arc::new(ReleaseAuthorizationDirectory::new(dir))
+                as Arc<
+                    dyn nod_domain::ports::release_authorization::ReleaseAuthorizationDirectoryPort,
+                >
+        });
     let coordinator_snapshot_store: Arc<
         dyn nod_domain::ports::coordinator::CoordinatorSnapshotStorePort,
     > = Arc::new(FileCoordinatorSnapshotStore::new(&state_dir));
@@ -318,8 +330,12 @@ fn production_with_config(
     .with_state_dir(state_dir.clone())
     .with_gitops_rollout(rollout_store.clone())
     .with_pull_permit_state(pull_permit_store.clone())
+    .with_release_authorization_state(release_authorization_store.clone())
     .with_local_rollback_state(local_rollback_store.clone())
     .with_coordinator_snapshot_store(Some(coordinator_snapshot_store.clone()));
+    if let Some(directory) = &release_authorization_directory {
+        inner = inner.with_release_authorization_directory(directory.clone());
+    }
     if let Some(service) = &artifact_service {
         inner = inner.with_artifact_service(service.clone());
     }
@@ -452,6 +468,7 @@ fn production_with_config(
         .with_state_dir(state_dir.clone())
         .with_gitops_rollout(rollout_store.clone())
         .with_pull_permit_state(pull_permit_store.clone())
+        .with_release_authorization_state(release_authorization_store.clone())
         .with_local_rollback_state(local_rollback_store.clone())
         .with_coordinator_snapshot_store(Some(coordinator_snapshot_store))
         .with_build_state_store(build_state_store)
@@ -471,6 +488,9 @@ fn production_with_config(
         )
         .with_node_config(node_config.clone())
         .with_shutdown(shutdown_port);
+    if let Some(directory) = release_authorization_directory {
+        ctx = ctx.with_release_authorization_directory(directory);
+    }
     if let Some(service) = artifact_service {
         ctx = ctx.with_artifact_service(service);
     }
@@ -981,6 +1001,9 @@ pub fn with_sync(ctx: AppContext, state_dir: &Path) -> Result<AppContext, NodErr
         .with_state_dir(state_dir.to_path_buf())
         .with_gitops_rollout(Arc::new(JsonGitOpsRolloutStore::new(state_dir)))
         .with_pull_permit_state(Arc::new(PrivatePullPermitStore::new(state_dir)))
+        .with_release_authorization_state(Arc::new(PrivateReleaseAuthorizationStore::new(
+            state_dir,
+        )))
         .with_local_rollback_state(Arc::new(PrivateLocalRollbackStore::new(state_dir)))
         .with_sync_state(Arc::new(JsonSyncStateStore::new(state_dir)))
         .with_build_state_store(Arc::new(JsonBuildCampaignStore::new(state_dir)))

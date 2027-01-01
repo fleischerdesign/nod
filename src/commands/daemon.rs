@@ -23,6 +23,7 @@ use crate::application::operations::daemon::{
 };
 use crate::application::operations::OperationsContext;
 use crate::application::pull::PullPermitRuntime;
+use crate::application::release_authorization::ReleaseAuthorizationService;
 use crate::application::remote_security::{AuditForwardService, RemoteSecurityService};
 use crate::application::use_cases::sync_cycle;
 use crate::commands::output::{write_json_line, OutputOptions};
@@ -44,8 +45,8 @@ use crate::infrastructure::identity_store::{FileIdentityStateStore, FileNodeKeyS
 use crate::infrastructure::state::shared::ensure_state_layout;
 use crate::infrastructure::state::{
     FileAgentCredentialStore, JsonlEventLog, PrivateApprovalStore, PrivateAuditStore,
-    PrivateAuthorityStore, PrivatePlatformPolicyStore, PrivatePullPermitStore, TokioEventBroadcast,
-    DEFAULT_BROADCAST_CAPACITY,
+    PrivateAuthorityStore, PrivatePlatformPolicyStore, PrivatePullPermitStore,
+    PrivateReleaseAuthorizationStore, TokioEventBroadcast, DEFAULT_BROADCAST_CAPACITY,
 };
 use crate::node::daemon::{DaemonConfig, DaemonRuntime, FollowItem, SERVICE_SHUTDOWN_GRACE};
 use crate::node::local_api::DaemonServer;
@@ -91,7 +92,11 @@ pub async fn execute(
     })?;
     let ctx = wiring::with_sync(ctx, &options.state_dir)?;
     let pull_permit_store = Arc::new(PrivatePullPermitStore::new(&options.state_dir));
-    let ctx = ctx.with_pull_permit_state(pull_permit_store.clone());
+    let release_authorization_store =
+        Arc::new(PrivateReleaseAuthorizationStore::new(&options.state_dir));
+    let ctx = ctx
+        .with_pull_permit_state(pull_permit_store.clone())
+        .with_release_authorization_state(release_authorization_store.clone());
     let target_hostname = hostname::get()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|_| "localhost".to_string());
@@ -106,6 +111,14 @@ pub async fn execute(
                 gitops.pull.actions.clone(),
             )
         });
+    if node_config.is_customer_held() {
+        if let Some(runtime) = &pull_runtime {
+            runtime.bind_release_authorization(Arc::new(ReleaseAuthorizationService::new(
+                release_authorization_store.clone(),
+                target_hostname.clone(),
+            )));
+        }
+    }
     let runtime_lock = ctx.runtime_lock()?.acquire(&options.state_dir)?;
     let gitops_lock = if gitops_enabled {
         Some(ctx.sync_lock()?.acquire(&options.state_dir)?)
@@ -1083,6 +1096,26 @@ fn metrics_prometheus(metrics: &RuntimeMetrics) -> String {
         out.push_str(&format!("# TYPE {name} counter\n"));
         out.push_str(&format!("{name} {value}\n"));
     }
+    out.push_str(
+        "# HELP nod_release_authorizations_total Customer release authorizations by result.\n",
+    );
+    out.push_str("# TYPE nod_release_authorizations_total counter\n");
+    out.push_str(&format!(
+        "nod_release_authorizations_total{{result=\"accepted\"}} {}\n",
+        metrics.release_authorizations_accepted
+    ));
+    out.push_str(&format!(
+        "nod_release_authorizations_total{{result=\"rejected\"}} {}\n",
+        metrics.release_authorizations_rejected
+    ));
+    out.push_str(
+        "# HELP nod_release_authorization_highest_release Highest accepted customer release on this target.\n",
+    );
+    out.push_str("# TYPE nod_release_authorization_highest_release gauge\n");
+    out.push_str(&format!(
+        "nod_release_authorization_highest_release {}\n",
+        metrics.release_authorization_highest_release
+    ));
     out.push_str(
         "# HELP nod_pull_local_rollbacks_total Device-local rollback outcomes by outcome.\n",
     );

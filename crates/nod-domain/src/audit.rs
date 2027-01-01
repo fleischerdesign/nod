@@ -92,6 +92,10 @@ impl AuditOperation {
     pub fn pull() -> Self {
         Self("pull".into())
     }
+    /// Customer-held release authorization acceptance/rejection (ADR-091).
+    pub fn authorization() -> Self {
+        Self("authorization".into())
+    }
     /// Distributed build planning, leases, execution, verification or campaign
     /// administration.
     pub fn build() -> Self {

@@ -2988,6 +2988,103 @@
           "type": "object"
         },
         {
+          "description": "A customer-held target accepted a release authorization (ADR-091).",
+          "properties": {
+            "data": {
+              "properties": {
+                "authorization_digest": {
+                  "description": "Canonical authorization digest hex.",
+                  "type": "string"
+                },
+                "authorization_id": {
+                  "description": "Authorization id.",
+                  "type": "string"
+                },
+                "permit_id": {
+                  "description": "Permit id that carried the authorization.",
+                  "type": "string"
+                },
+                "release": {
+                  "description": "Customer release counter.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "signer": {
+                  "description": "Signer public key hex.",
+                  "type": "string"
+                },
+                "target": {
+                  "description": "Target host.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "authorization_id",
+                "release",
+                "signer",
+                "authorization_digest",
+                "permit_id",
+                "target"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "release_authorization_accepted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A customer-held target rejected a permit or authorization (ADR-091).",
+          "properties": {
+            "data": {
+              "properties": {
+                "code": {
+                  "description": "Stable rejection code.",
+                  "type": "string"
+                },
+                "detail": {
+                  "description": "Safe rejection detail.",
+                  "type": "string"
+                },
+                "permit_id": {
+                  "description": "Permit id.",
+                  "type": "string"
+                },
+                "target": {
+                  "default": null,
+                  "description": "Target host, when known.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "permit_id",
+                "code",
+                "detail"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "release_authorization_rejected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
           "description": "A target assessed or performed a device-local rollback after a\npost-activation `Degraded` verdict (ADR-098).",
           "properties": {
             "data": {

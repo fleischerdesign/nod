@@ -5,6 +5,7 @@
 //! policy, approvals, artifact trust verification, activation lock and health
 //! verification use the same paths as pushed operations.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,6 +15,7 @@ use tokio::sync::{Mutex, MutexGuard, Notify};
 use crate::concurrency::elapsed_ms;
 use crate::context::AppContext;
 use crate::execution::verify_pulled_closure;
+use crate::release_authorization::ReleaseAuthorizationService;
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::capability::{builtin, NodeCapabilityId};
 use nod_domain::errors::NodError;
@@ -32,6 +34,7 @@ use nod_domain::permit::{
 use nod_domain::ports::capability_executor::{CapabilityExecutorPort, CapabilityRequest};
 use nod_domain::ports::pull_permit::PullPermitStatePort;
 use nod_domain::ports::store_path::StorePathDistributionPort;
+use nod_domain::release_authorization::{check_permit, AuthorizationError};
 use nod_domain::time::now;
 use nod_domain::trust::Principal;
 
@@ -41,6 +44,7 @@ pub struct PullPermitRuntime {
     lock: Mutex<()>,
     target_host: String,
     allowed_actions: Vec<GitOpsPullAction>,
+    release_authorization: std::sync::RwLock<Option<Arc<ReleaseAuthorizationService>>>,
     wake: Notify,
 }
 
@@ -65,8 +69,24 @@ impl PullPermitRuntime {
             lock: Mutex::new(()),
             target_host: target_host.into(),
             allowed_actions,
+            release_authorization: std::sync::RwLock::new(None),
             wake: Notify::new(),
         })
+    }
+
+    /// Binds the customer-held release authorization service to this runtime.
+    pub fn bind_release_authorization(&self, service: Arc<ReleaseAuthorizationService>) {
+        if let Ok(mut slot) = self.release_authorization.write() {
+            *slot = Some(service);
+        }
+    }
+
+    /// The bound customer-held release authorization service, if any.
+    pub fn release_authorization(&self) -> Option<Arc<ReleaseAuthorizationService>> {
+        self.release_authorization
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 
     /// Target hostname permits are bound to.
@@ -100,9 +120,20 @@ impl PullPermitRuntime {
     /// Loads the state under the runtime lock, creating an empty state when absent.
     pub(crate) async fn load_for_target(&self) -> Result<PullPermitState, NodError> {
         let Some(state) = self.store.load().await? else {
+            if let Some(service) = self.release_authorization() {
+                service.prune_queued(&BTreeSet::new()).await?;
+            }
             return Ok(PullPermitState::new(self.target_host.clone()));
         };
         self.validate_target_binding(&state)?;
+        if let Some(service) = self.release_authorization() {
+            let pending: BTreeSet<String> = state
+                .pending
+                .iter()
+                .map(|permit| permit.permit_id.clone())
+                .collect();
+            service.prune_queued(&pending).await?;
+        }
         Ok(state)
     }
 
@@ -154,6 +185,7 @@ impl PullFailure {
             | NodError::Artifact { code, .. }
             | NodError::StorePath { code, .. }
             | NodError::GitOps { code, .. } => code.clone(),
+            NodError::Authorization { code, .. } => code.clone(),
             NodError::Unauthorized { .. } => "auth.unauthorized".into(),
             NodError::Auth { .. } => "auth".into(),
             NodError::Timeout { .. } => "timeout".into(),
@@ -215,6 +247,71 @@ impl PullPermitWorker {
         }
     }
 
+    async fn customer_held_authorization_check(
+        &self,
+        permit: &GitOpsPermit,
+        now_ts: nod_domain::time::Timestamp,
+    ) -> Result<(), PullFailure> {
+        let config = self.ctx.node_config().ok_or_else(|| PullFailure {
+            stage: "authorization",
+            code: AuthorizationError::StateInvalid("node configuration is unavailable".into())
+                .code()
+                .into(),
+            detail: "customer-held worker requires node configuration".into(),
+        })?;
+        let service = self
+            .runtime
+            .release_authorization()
+            .ok_or_else(|| PullFailure {
+                stage: "authorization",
+                code: AuthorizationError::StateInvalid(
+                    "release authorization service is not bound".into(),
+                )
+                .code()
+                .into(),
+                detail: "customer-held worker requires the authorization service".into(),
+            })?;
+        let authorization = permit
+            .release_authorization
+            .as_ref()
+            .ok_or_else(|| PullFailure {
+                stage: "authorization",
+                code: AuthorizationError::Missing.code().into(),
+                detail: AuthorizationError::Missing.to_string(),
+            })?;
+        let policy = ReleaseAuthorizationService::policy_for_config(
+            &config,
+            config.trust.tenant.clone(),
+            config.trust.trust_domain.clone(),
+        )
+        .map_err(|error| PullFailure::from_error("authorization", error))?;
+        let verified = check_permit(
+            permit,
+            self.runtime.target_host(),
+            authorization,
+            &policy,
+            now_ts,
+        )
+        .map_err(|error| {
+            PullFailure::from_error("authorization", NodError::authorization(error))
+        })?;
+        let binding = authorization
+            .binding_for(self.runtime.target_host())
+            .map_err(|error| {
+                PullFailure::from_error("authorization", NodError::authorization(error))
+            })?;
+        let state = service
+            .load_state()
+            .await
+            .map_err(|error| PullFailure::from_error("authorization", error))?;
+        state
+            .check_order(verified.release, &binding)
+            .map_err(|error| {
+                PullFailure::from_error("authorization", NodError::authorization(error))
+            })?;
+        Ok(())
+    }
+
     /// Current target pull status.
     pub async fn status(&self) -> PullPermitStatus {
         let mut status = match self.runtime.status().await {
@@ -239,9 +336,12 @@ impl PullPermitWorker {
             let permit = {
                 let _state_guard = self.runtime.lock().await;
                 let state = self.runtime.load_for_target().await?;
-                let Some(permit) = state.next_pending() else {
+                let Some(mut permit) = state.next_pending() else {
                     break;
                 };
+                if let Some(service) = self.runtime.release_authorization() {
+                    permit = service.attach_authorization(&permit).await?;
+                }
                 permit
             };
             let record = self.execute_permit(&permit).await;
@@ -251,6 +351,11 @@ impl PullPermitWorker {
                 let mut state = self.runtime.load_for_target().await?;
                 state.complete(&permit, record.clone(), finished_at);
                 self.runtime.store().save(&state).await?;
+                if let Some(service) = self.runtime.release_authorization() {
+                    service
+                        .remove_queued(&permit.permit_id, finished_at)
+                        .await?;
+                }
             }
             self.emit_executed(&permit, &record);
             self.record_audit(&permit, &record).await;
@@ -270,7 +375,30 @@ impl PullPermitWorker {
         let rollback_enabled = self.local_rollback_enabled();
         let mut rollback_state: Option<LocalRollbackState> = None;
 
-        if !self.runtime.action_allowed(permit.action) {
+        let customer_held = self
+            .ctx
+            .node_config()
+            .is_some_and(|config| config.is_customer_held());
+        if customer_held {
+            if permit.action == GitOpsPullAction::Rollback {
+                failure = Some(PullFailure {
+                    stage: "authorization",
+                    code: AuthorizationError::RollbackRefused.code().into(),
+                    detail: AuthorizationError::RollbackRefused.to_string(),
+                });
+            } else if permit.release_authorization.is_none() {
+                failure = Some(PullFailure {
+                    stage: "authorization",
+                    code: AuthorizationError::Missing.code().into(),
+                    detail: AuthorizationError::Missing.to_string(),
+                });
+            } else if let Err(error) = permit.verify(now_ts) {
+                failure = Some(PullFailure::from_error("authorization", error));
+            } else if let Err(fail) = self.customer_held_authorization_check(permit, now_ts).await {
+                failure = Some(fail);
+            }
+        }
+        if failure.is_none() && !self.runtime.action_allowed(permit.action) {
             failure = Some(PullFailure {
                 stage: "policy",
                 code: "gitops.permit_action_not_allowed".into(),
@@ -279,9 +407,13 @@ impl PullPermitWorker {
                     permit.action.as_str()
                 ),
             });
-        } else if let Err(error) = permit.verify(now_ts) {
-            failure = Some(PullFailure::from_error("authorization", error));
-        } else if permit.action == GitOpsPullAction::Rollback {
+        }
+        if failure.is_none() {
+            if let Err(error) = permit.verify(now_ts) {
+                failure = Some(PullFailure::from_error("authorization", error));
+            }
+        }
+        if failure.is_none() && permit.action == GitOpsPullAction::Rollback {
             stage = "pull".into();
             let target_running = !permit.expected_closure.is_empty()
                 && self.current_closure(permit).await.as_deref()
@@ -324,7 +456,7 @@ impl PullPermitWorker {
                     Err(error) => failure = Some(PullFailure::from_error("rollback", error)),
                 }
             }
-        } else {
+        } else if failure.is_none() {
             stage = "pull".into();
             match self.load_local_rollback_state().await {
                 Ok(state) => rollback_state = Some(state),
@@ -1210,6 +1342,10 @@ mod tests {
     use nod_domain::ports::evaluator::EvaluatorPort;
     use nod_domain::ports::events::EventSink;
     use nod_domain::ports::local_rollback::LocalRollbackStatePort;
+    use nod_domain::ports::release_authorization::ReleaseAuthorizationStatePort;
+    use nod_domain::release_authorization::{
+        AuthorizationEntry, ReleaseAuthorization, ReleaseAuthorizationState,
+    };
     use nod_domain::time::from_unix_secs;
 
     #[derive(Default)]
@@ -1607,6 +1743,374 @@ mod tests {
         let runtime = PullPermitRuntime::new(store.clone(), "target-a", actions);
         let worker = Arc::new(PullPermitWorker::new(ctx, runtime, executor));
         (worker, store, events, audit)
+    }
+
+    #[derive(Default)]
+    struct MemoryReleaseAuthorizationStore {
+        state: Mutex<Option<ReleaseAuthorizationState>>,
+    }
+
+    #[async_trait]
+    impl ReleaseAuthorizationStatePort for MemoryReleaseAuthorizationStore {
+        async fn load(&self) -> Result<Option<ReleaseAuthorizationState>, NodError> {
+            Ok(self.state.lock().await.clone())
+        }
+        async fn save(&self, state: &ReleaseAuthorizationState) -> Result<(), NodError> {
+            *self.state.lock().await = Some(state.clone());
+            Ok(())
+        }
+    }
+
+    fn customer_target_config(coordinator: &NodeKeypair, keys: &[&NodeKeypair]) -> NodeConfig {
+        let mut config = NodeConfig::default();
+        config.trust.tenant = Some("vm".into());
+        config.trust.trust_domain = Some("default".into());
+        config.identity.node_id =
+            Some(NodeKeypair::from_secret_bytes([240; 32]).node_id().to_hex());
+        config.gitops = Some(GitOpsConfig {
+            pull: GitOpsPullConfig {
+                enabled: true,
+                actions: vec![GitOpsPullAction::Switch],
+                local_rollback: Some(false),
+            },
+            ..Default::default()
+        });
+        config.authority = Some(AuthorityConfig {
+            kind: AuthorityKind::CustomerHeld,
+            coordinator_node_id: Some(coordinator.node_id().to_hex()),
+            tenant: None,
+            authorization_keys: keys.iter().map(|key| key.node_id().to_hex()).collect(),
+            max_validity_days: Some(30),
+        });
+        config
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn customer_authorization(
+        signer: &NodeKeypair,
+        release: u64,
+        closure: &str,
+        issued: u64,
+        expires: u64,
+    ) -> ReleaseAuthorization {
+        let mut authorization = ReleaseAuthorization {
+            schema_version: 1,
+            authorization_id: format!("auth-{release}"),
+            nonce: Nonce::from_bytes([release as u8; 32]),
+            release,
+            revision: "abc".into(),
+            tenant: Some("vm".into()),
+            trust_domain: Some("default".into()),
+            entries: vec![AuthorizationEntry {
+                target_host: "target-a".into(),
+                closure: closure.into(),
+                closure_digest: "a".repeat(64),
+            }],
+            actions: vec![GitOpsPullAction::Switch],
+            issued_at: from_unix_secs(issued),
+            expires_at: from_unix_secs(expires),
+            signatures: Vec::new(),
+        };
+        authorization.sign(signer).unwrap();
+        authorization
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn customer_permit(
+        coordinator: &NodeKeypair,
+        publisher: &NodeKeypair,
+        permit_id: &str,
+        sequence: u64,
+        authorization: Option<ReleaseAuthorization>,
+        expected: &str,
+        issued: u64,
+        expires: u64,
+    ) -> GitOpsPermit {
+        let mut permit = GitOpsPermit {
+            permit_id: permit_id.into(),
+            plan_hash: format!("sha256:{}", "a".repeat(64)),
+            revision: "abc".into(),
+            target_host: "target-a".into(),
+            action: GitOpsPullAction::Switch,
+            expected_closure: expected.into(),
+            expected_closure_digest: "a".repeat(64),
+            store_sources: vec![source(publisher, "nod-iroh:v1:publisher")],
+            release_authorization: authorization,
+            authority_epoch: 1,
+            sequence,
+            tenant: Some("vm".into()),
+            trust_domain: Some("default".into()),
+            issued_at: from_unix_secs(issued),
+            expires_at: from_unix_secs(expires),
+            nonce: Nonce::from_bytes([sequence as u8; 32]),
+            signer: coordinator.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        permit.sign(coordinator).unwrap();
+        permit
+    }
+
+    fn record_customer_acceptance(
+        state: &mut ReleaseAuthorizationState,
+        authorization: &ReleaseAuthorization,
+        config: &NodeConfig,
+        permit_id: &str,
+        at: u64,
+    ) {
+        let policy = ReleaseAuthorizationService::policy_for_config(
+            config,
+            Some("vm".into()),
+            Some("default".into()),
+        )
+        .unwrap();
+        let verified = authorization
+            .verify_document(&policy, from_unix_secs(at))
+            .unwrap();
+        let binding = authorization.binding_for("target-a").unwrap();
+        state.record_acceptance(authorization, &verified, binding, from_unix_secs(at));
+        state
+            .queue_authorization(permit_id, authorization, from_unix_secs(at))
+            .unwrap();
+    }
+
+    async fn queued_customer_worker(
+        config: NodeConfig,
+        permits: Vec<GitOpsPermit>,
+        auth_state: ReleaseAuthorizationState,
+        executor: Arc<FakeExecutor>,
+    ) -> (
+        Arc<PullPermitWorker>,
+        Arc<MemoryPermitStore>,
+        Arc<MemoryReleaseAuthorizationStore>,
+        Arc<RecordingAudit>,
+    ) {
+        let store = Arc::new(MemoryPermitStore::default());
+        let mut state = PullPermitState::new("target-a");
+        for permit in permits {
+            state.check_acceptance(&permit).unwrap();
+            state.accept(
+                crate::release_authorization::strip_authorization(&permit),
+                now(),
+            );
+        }
+        store.save(&state).await.unwrap();
+        let authorizations = Arc::new(MemoryReleaseAuthorizationStore::default());
+        *authorizations.state.lock().await = Some(auth_state);
+        let audit = Arc::new(RecordingAudit::default());
+        let ctx = AppContext::new(
+            Arc::new(NoopEvaluator),
+            Arc::new(NoopDeployer),
+            Arc::new(NoopDeployer),
+        )
+        .with_node_config(config)
+        .with_event_sink(Arc::new(RecordingEvents::default()))
+        .with_audit_store(audit.clone());
+        let runtime =
+            PullPermitRuntime::new(store.clone(), "target-a", vec![GitOpsPullAction::Switch]);
+        runtime.bind_release_authorization(Arc::new(ReleaseAuthorizationService::new(
+            authorizations.clone(),
+            "target-a",
+        )));
+        let worker = Arc::new(PullPermitWorker::new(Arc::new(ctx), runtime, executor));
+        (worker, store, authorizations, audit)
+    }
+
+    #[tokio::test]
+    async fn customer_held_worker_rechecks_expiry_downgrade_removed_key_and_legacy_missing() {
+        let coordinator = NodeKeypair::from_secret_bytes([201; 32]);
+        let primary = NodeKeypair::from_secret_bytes([202; 32]);
+        let backup = NodeKeypair::from_secret_bytes([203; 32]);
+        let publisher = NodeKeypair::from_secret_bytes([204; 32]);
+        let expected = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target";
+        let now_secs = now().timestamp() as u64;
+
+        // Legacy pending permit without authorization fails authorization.missing.
+        {
+            let config = customer_target_config(&coordinator, &[&primary, &backup]);
+            let permit = customer_permit(
+                &coordinator,
+                &publisher,
+                "p-legacy",
+                1,
+                None,
+                expected,
+                now_secs - 5,
+                now_secs + 300,
+            );
+            let auth_state = ReleaseAuthorizationState::new("target-a", now());
+            let executor = Arc::new(FakeExecutor::new());
+            let (worker, store, _, _) =
+                queued_customer_worker(config, vec![permit], auth_state, executor.clone()).await;
+            assert_eq!(worker.process_pending().await.unwrap(), 1);
+            let state = store.load().await.unwrap().unwrap();
+            assert_eq!(state.results[0].status, PullPermitExecutionStatus::Failed);
+            assert_eq!(state.results[0].stage, "authorization");
+            assert!(state.results[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("authorization.missing"));
+            assert!(executor.calls().is_empty());
+        }
+
+        // Authorization expires while queued: worker fails before preflight.
+        {
+            let config = customer_target_config(&coordinator, &[&primary, &backup]);
+            let issued = now_secs - 2 * 86_400;
+            let expires = now_secs - 60;
+            let auth = customer_authorization(&primary, 1, expected, issued, expires);
+            let permit = customer_permit(
+                &coordinator,
+                &publisher,
+                "p-expired",
+                1,
+                Some(auth.clone()),
+                expected,
+                now_secs - 5,
+                now_secs + 300,
+            );
+            let mut auth_state = ReleaseAuthorizationState::new("target-a", now());
+            record_customer_acceptance(&mut auth_state, &auth, &config, "p-expired", issued + 10);
+            let executor = Arc::new(FakeExecutor::new());
+            let (worker, store, _, _) =
+                queued_customer_worker(config, vec![permit], auth_state, executor.clone()).await;
+            assert_eq!(worker.process_pending().await.unwrap(), 1);
+            let state = store.load().await.unwrap().unwrap();
+            assert_eq!(state.results[0].status, PullPermitExecutionStatus::Failed);
+            assert_eq!(state.results[0].stage, "authorization");
+            assert!(state.results[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("authorization.expired"));
+            assert!(executor.calls().is_empty());
+        }
+
+        // Queued lower release fails release_downgrade against the persisted floor.
+        {
+            let config = customer_target_config(&coordinator, &[&primary, &backup]);
+            let old = customer_authorization(
+                &primary,
+                1,
+                expected,
+                now_secs - 10,
+                now_secs - 10 + 30 * 86_400,
+            );
+            let newer = customer_authorization(
+                &primary,
+                2,
+                expected,
+                now_secs - 10,
+                now_secs - 10 + 30 * 86_400,
+            );
+            let permit = customer_permit(
+                &coordinator,
+                &publisher,
+                "p-old",
+                1,
+                Some(old.clone()),
+                expected,
+                now_secs - 5,
+                now_secs + 300,
+            );
+            let mut auth_state = ReleaseAuthorizationState::new("target-a", now());
+            record_customer_acceptance(&mut auth_state, &newer, &config, "p-new", now_secs);
+            auth_state
+                .queue_authorization("p-old", &old, now())
+                .unwrap();
+            let executor = Arc::new(FakeExecutor::new());
+            let (worker, store, _, _) =
+                queued_customer_worker(config, vec![permit], auth_state, executor.clone()).await;
+            assert_eq!(worker.process_pending().await.unwrap(), 1);
+            let state = store.load().await.unwrap().unwrap();
+            assert_eq!(state.results[0].status, PullPermitExecutionStatus::Failed);
+            assert_eq!(state.results[0].stage, "authorization");
+            assert!(state.results[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("authorization.release_downgrade"));
+            assert!(executor.calls().is_empty());
+        }
+
+        // A key removed from config fails signer_unauthorized at worker recheck.
+        {
+            let seed_config = customer_target_config(&coordinator, &[&primary, &backup]);
+            let worker_config = customer_target_config(&coordinator, &[&backup]);
+            let auth = customer_authorization(
+                &primary,
+                1,
+                expected,
+                now_secs - 10,
+                now_secs - 10 + 30 * 86_400,
+            );
+            let permit = customer_permit(
+                &coordinator,
+                &publisher,
+                "p-removed",
+                1,
+                Some(auth.clone()),
+                expected,
+                now_secs - 5,
+                now_secs + 300,
+            );
+            let mut auth_state = ReleaseAuthorizationState::new("target-a", now());
+            record_customer_acceptance(&mut auth_state, &auth, &seed_config, "p-removed", now_secs);
+            let executor = Arc::new(FakeExecutor::new());
+            let (worker, store, _, _) =
+                queued_customer_worker(worker_config, vec![permit], auth_state, executor.clone())
+                    .await;
+            assert_eq!(worker.process_pending().await.unwrap(), 1);
+            let state = store.load().await.unwrap().unwrap();
+            assert_eq!(state.results[0].status, PullPermitExecutionStatus::Failed);
+            assert_eq!(state.results[0].stage, "authorization");
+            assert!(state.results[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("authorization.signer_unauthorized"));
+            assert!(executor.calls().is_empty());
+        }
+
+        // Valid re-attached authorization still executes; queued entry is removed.
+        {
+            let config = customer_target_config(&coordinator, &[&primary, &backup]);
+            let auth = customer_authorization(
+                &primary,
+                1,
+                expected,
+                now_secs - 10,
+                now_secs - 10 + 30 * 86_400,
+            );
+            let permit = customer_permit(
+                &coordinator,
+                &publisher,
+                "p-valid",
+                1,
+                Some(auth.clone()),
+                expected,
+                now_secs - 5,
+                now_secs + 300,
+            );
+            let mut auth_state = ReleaseAuthorizationState::new("target-a", now());
+            record_customer_acceptance(&mut auth_state, &auth, &config, "p-valid", now_secs);
+            let executor = Arc::new(FakeExecutor::new());
+            executor.push_pull(Ok(pull_report(expected)));
+            let (worker, store, authorizations, _) =
+                queued_customer_worker(config, vec![permit], auth_state, executor.clone()).await;
+            assert_eq!(worker.process_pending().await.unwrap(), 1);
+            let state = store.load().await.unwrap().unwrap();
+            assert_eq!(
+                state.results[0].status,
+                PullPermitExecutionStatus::Succeeded
+            );
+            assert!(executor
+                .capabilities()
+                .iter()
+                .any(|cap| cap == builtin::EXEC_ACTIVATE));
+            let auth_state = authorizations.state.lock().await.clone().unwrap();
+            assert!(auth_state.queued.is_empty());
+        }
     }
 
     #[test]

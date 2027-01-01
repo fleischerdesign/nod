@@ -32,6 +32,7 @@ pub mod pipeline;
 pub mod protocol_error;
 pub mod provider_settings;
 pub mod pull;
+pub mod release_authorization;
 pub mod remote_security;
 pub mod rollout;
 pub mod selection;
