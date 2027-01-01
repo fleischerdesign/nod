@@ -52,6 +52,8 @@ pub struct PullPermitDraft {
     pub expected_closure_digest: String,
     /// Ordered store-path sources.
     pub store_sources: Vec<StoreClosureSource>,
+    /// Customer release authorization for customer-held targets.
+    pub release_authorization: Option<nod_domain::release_authorization::ReleaseAuthorization>,
     /// Rollout authority epoch.
     pub authority_epoch: u64,
     /// Monotonic per-target sequence.

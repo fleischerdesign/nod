@@ -1102,6 +1102,7 @@ impl ExecutionRouter {
             expected_closure: draft.expected_closure,
             expected_closure_digest: draft.expected_closure_digest,
             store_sources: draft.store_sources,
+            release_authorization: draft.release_authorization,
             authority_epoch: draft.authority_epoch,
             sequence: draft.sequence,
             tenant: trust.and_then(|trust| trust.tenant.clone()),

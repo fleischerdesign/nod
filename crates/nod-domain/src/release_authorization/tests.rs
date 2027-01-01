@@ -61,6 +61,7 @@ fn permit(action: GitOpsPullAction, closure: &str, digest: &str, now: Timestamp)
         expected_closure: closure.into(),
         expected_closure_digest: digest.into(),
         store_sources: Vec::new(),
+        release_authorization: None,
         authority_epoch: 1,
         sequence: 1,
         tenant: Some("acme".into()),

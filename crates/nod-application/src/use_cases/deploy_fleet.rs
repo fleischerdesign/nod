@@ -1555,6 +1555,7 @@ async fn run_pull_host(
             expected_closure: expected.clone(),
             expected_closure_digest: expected_closure_digest.clone(),
             store_sources: sources,
+            release_authorization: None,
             authority_epoch: rollout.authority_epoch,
             sequence,
         };
@@ -1999,6 +2000,7 @@ async fn rollback_pull_target(
         expected_closure,
         expected_closure_digest,
         store_sources,
+        release_authorization: None,
         authority_epoch: rollout.authority_epoch,
         sequence,
     };

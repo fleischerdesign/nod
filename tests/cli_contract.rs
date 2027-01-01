@@ -929,6 +929,7 @@ fn pull_status_json_and_human_output_read_the_target_queue() {
             node_id: authority.node_id(),
             source_ticket: "nod-iroh:v1:ticket".into(),
         }],
+        release_authorization: None,
         authority_epoch: 1,
         sequence: 1,
         tenant: None,

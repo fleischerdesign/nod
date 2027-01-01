@@ -2636,6 +2636,7 @@ mod tests {
                 node_id: authority.node_id(),
                 source_ticket: "nod-iroh:v1:ticket".into(),
             }],
+            release_authorization: None,
             authority_epoch,
             sequence,
             tenant: Some("acme".into()),

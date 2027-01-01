@@ -52,7 +52,8 @@ use nod_protocol::messages::{
     StorePathChunkEnd as ProtocolStorePathChunkEnd,
 };
 use nod_protocol::{
-    BUILD_GRAPH_FEATURE, GIT_OPS_PERMIT_FEATURE, REMOTE_ENROLLMENT_FEATURE, STORE_PATH_FEATURE,
+    BUILD_GRAPH_FEATURE, GIT_OPS_PERMIT_FEATURE, RELEASE_AUTHORIZATION_FEATURE,
+    REMOTE_ENROLLMENT_FEATURE, STORE_PATH_FEATURE,
 };
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::{JoinHandle, JoinSet};
@@ -68,6 +69,7 @@ const NODE_REQUIRED_FEATURES: &[&str] = &["capabilities-v1"];
 /// Optional features advertised by this implementation.
 const NODE_OPTIONAL_FEATURES: &[&str] = &[
     GIT_OPS_PERMIT_FEATURE,
+    RELEASE_AUTHORIZATION_FEATURE,
     BUILD_GRAPH_FEATURE,
     STORE_PATH_FEATURE,
     REMOTE_ENROLLMENT_FEATURE,
@@ -124,6 +126,24 @@ fn require_build_graph_feature(features: &[String], peer_host: &str) -> Result<(
     Err(NodError::capability(
         "capability.version_mismatch",
         format!("peer `{peer_host}` did not negotiate protocol feature `{BUILD_GRAPH_FEATURE}`"),
+    ))
+}
+
+fn require_release_authorization_feature(
+    features: &[String],
+    peer_host: &str,
+) -> Result<(), NodError> {
+    if features
+        .iter()
+        .any(|feature| feature == RELEASE_AUTHORIZATION_FEATURE)
+    {
+        return Ok(());
+    }
+    Err(NodError::capability(
+        "capability.version_mismatch",
+        format!(
+            "peer `{peer_host}` did not negotiate protocol feature `{RELEASE_AUTHORIZATION_FEATURE}`"
+        ),
     ))
 }
 
@@ -989,6 +1009,26 @@ async fn handle_server_stream(
                             "capability.version_mismatch",
                             format!(
                                 "protocol feature `{GIT_OPS_PERMIT_FEATURE}` was not negotiated"
+                            ),
+                        ),
+                    )
+                    .await;
+                    let _ = stream.close().await;
+                    break;
+                }
+                if permit.release_authorization.is_some()
+                    && !session
+                        .features
+                        .iter()
+                        .any(|feature| feature == RELEASE_AUTHORIZATION_FEATURE)
+                {
+                    send_operation_error(
+                        &mut stream,
+                        "gitops.permit",
+                        NodError::capability(
+                            "capability.version_mismatch",
+                            format!(
+                                "protocol feature `{RELEASE_AUTHORIZATION_FEATURE}` was not negotiated"
                             ),
                         ),
                     )
@@ -2210,6 +2250,12 @@ impl IrohRemoteNodePort {
         if let Err(error) = require_gitops_permit_feature(&ack.features, &peer.host) {
             let _ = stream.close().await;
             return Err(error);
+        }
+        if permit.release_authorization.is_some() {
+            if let Err(error) = require_release_authorization_feature(&ack.features, &peer.host) {
+                let _ = stream.close().await;
+                return Err(error);
+            }
         }
         send_message(
             &mut stream,
@@ -3979,6 +4025,7 @@ mod tests {
                 node_id: client_key.node_id(),
                 source_ticket: "nod-iroh:v1:ticket".into(),
             }],
+            release_authorization: None,
             authority_epoch: 1,
             sequence: 1,
             tenant: Some("acme".into()),

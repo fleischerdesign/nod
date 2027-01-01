@@ -1883,6 +1883,7 @@ mod tests {
 
         let signer = key(7);
         let mut permit = GitOpsPermit {
+            release_authorization: None,
             permit_id: "permit-1".into(),
             plan_hash: format!("sha256:{}", "a".repeat(64)),
             revision: "abc".into(),

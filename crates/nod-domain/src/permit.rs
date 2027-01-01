@@ -83,6 +83,11 @@ pub struct GitOpsPermit {
     /// Ordered store-path sources the target may pull from.
     #[serde(default)]
     pub store_sources: Vec<StoreClosureSource>,
+    /// Customer release authorization attached to a customer-held permit
+    /// (`release-authorization-v1`); omitted when absent so existing
+    /// `gitops-permit-v2` signing bytes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_authorization: Option<crate::release_authorization::ReleaseAuthorization>,
     /// Rollout authority epoch.
     pub authority_epoch: u64,
     /// Monotonic per-target permit sequence.
@@ -723,6 +728,7 @@ mod tests {
                 node_id: NodeId::parse_hex(&"1".repeat(64)).unwrap(),
                 source_ticket: "nod-iroh:v1:ticket".into(),
             }],
+            release_authorization: None,
             authority_epoch: 1,
             sequence: 1,
             tenant: Some("vm".into()),
@@ -740,6 +746,19 @@ mod tests {
             Err(NodError::GitOps { code, .. }) => Some(code),
             _ => None,
         }
+    }
+
+    #[test]
+    fn permit_without_release_authorization_keeps_v2_signing_bytes() {
+        let keypair = key(1);
+        let mut signed = permit(&keypair);
+        signed.sign(&keypair).unwrap();
+        let bytes = signed.signing_bytes().unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("release_authorization"), "{text}");
+        let json = serde_json::to_string(&signed).unwrap();
+        assert!(!json.contains("release_authorization"), "{json}");
+        signed.verify(from_unix_secs(1_700_000_010)).unwrap();
     }
 
     #[test]

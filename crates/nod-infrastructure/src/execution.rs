@@ -1880,6 +1880,7 @@ mod tests {
                 node_id: publisher.node_id(),
                 source_ticket: "nod-iroh:v1:publisher".into(),
             }],
+            release_authorization: None,
             authority_epoch: 1,
             sequence: 1,
             tenant: Some("vm".into()),

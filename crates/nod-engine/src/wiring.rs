@@ -2042,6 +2042,7 @@ effect = "allow"
                     expected_closure: root.clone(),
                     expected_closure_digest: digest.clone(),
                     store_sources: sources.clone(),
+                    release_authorization: None,
                     authority_epoch: 1,
                     sequence: 1,
                 },

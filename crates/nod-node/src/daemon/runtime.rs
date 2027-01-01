@@ -6222,6 +6222,7 @@ actions = ["switch"]
                 node_id: authority.node_id(),
                 source_ticket: "nod-iroh:v1:ticket".into(),
             }],
+            release_authorization: None,
             authority_epoch: 1,
             sequence: 1,
             tenant: None,

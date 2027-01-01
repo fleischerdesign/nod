@@ -1513,6 +1513,7 @@ mod tests {
                 "a".repeat(64)
             },
             store_sources: sources,
+            release_authorization: None,
             authority_epoch: 1,
             sequence,
             tenant: Some("vm".into()),
