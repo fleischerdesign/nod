@@ -101,6 +101,50 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   (secrets use runtime path fields and are refused in literals). Generated
   forms/UI, existing-repository overlays and selectors are deferred
   (CFG-4/CFG-5).
+- **Existing-repository intent compiler slice (CFG-4a, off by default)**: adds
+  the bounded CFG-4a slice behind the same `.nod.toml [config_layer]
+  enabled = true` gate, with layout v1 and canonical loader v1 bytes/digest
+  unchanged (spec §19 B1–B23; no ADR-100; B12 frozen-module deviation recorded
+  in ADR-095 status). `config_init` scaffolds only `nod/loader.nix` and
+  `nod/intents/.gitkeep` (A13 write model) or verifies read-only anchor
+  coverage/inert proof; evaluation-derived coverage (`anchored`/`missing`/
+  `system_mismatch`/`loader_modified`/`unevaluated`, repo
+  `unanchored`/`partial`/`complete`) is required before every non-init write;
+  anchor guidance is returned, never inserted. `config_propose` adds coverage,
+  clean-tree committability, evidence records (`<git-common-dir>/
+  nod-config/evidence/`, 0700/0600, newest 64) and `undo: {commit}` with
+  conflict/unsupported refusals. `config_commit` commits through local Git
+  compare-and-set (`git commit-tree`, optional `-S` when `commit.gpgSign`,
+  identity from Git config, no hooks/remote), optional branch creation
+  (`nod/<12 hex digest>` default, create-only), exact touched-path restore,
+  crash recovery and `--reprove` (`check --full` + write gate). `nod config
+  undo` inverts a single-parent intent-only commit; `config_freeze` writes the
+  frozen standalone module and deletes intent files only when every discovered
+  system's drvPath/assertions match; `config_export` renders the same bytes
+  read-only/redacted (`--out` refuses `nod/` and existing files without
+  `--force`); `--commit [--branch]` shortcut runs propose then commit with two
+  policy authorizations. New catalog operations (group Config, feature
+  `config_layer`): `config_init`/`config_commit`/`config_freeze` (StateChanging,
+  MCP no) and `config_export` (ReadOnly, MCP yes). Counts: default surface
+  unchanged 69 catalog/67 MCP/35 read-only; gate enabled 76 catalog/70 MCP/38
+  read-only. New schema snapshots `config_{init,commit,freeze,export}.
+  {input,output}.json`, extended `config_propose.{input,output}.json` and
+  `capabilities_list.output.json`. New `config.*` errors and proof reasons per
+  spec §19 B20/B21; policy v1 empty-host authorization before any write, no nod
+  audit record (Git trailers are the trail). Proof includes domain unit tests,
+  application fake-service coverage/evidence/commit/undo/freeze/export/refusal
+  tests, real-Git adapter tests (commit/CAS/signing gpg stub/restore/`-z`
+  diff-tree/evidence permissions), pure Nix `checks.intent-existing-repo`,
+  ignored real-Nix end-to-end (15.59 s warm: init → anchor edit → verify →
+  refusals → propose → commit → hand drvPath equality with nod absent from
+  PATH → undo+commit → freeze/export equality → unchanged `flake.lock`), CLI/
+  MCP/schema contracts; evaluated `intent-loader` and `module-eval` checks.
+  Limits: source-coupled repositories cannot freeze via nod in 4a (4/9 CFG-1
+  evidence repos); `--verify` warning does not attribute source coupling;
+  no apply gate/push/PR/forge; no audit record; crash mid-write leaves staged
+  drafts; optional nixfiles 5-host timing not measured; CFG-4b (schema/loader
+  v2), CFG-4c (hand boundary/rollout) and CFG-4d (repo-own preference/in-scope
+  diff) remain parked/on trigger.
 - **Customer-held deployment authority (ADR-091 core implementation,
   unreleased)**: adds opt-in `authority.kind = "customer_held"` separating
   coordinator scheduling from customer authorization. Strict node config and

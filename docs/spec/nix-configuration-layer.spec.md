@@ -1,4 +1,4 @@
-# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 implemented; CFG-4a in progress)
+# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 implemented; CFG-4a implemented)
 
 > **Status:** Accepted — ADR-095 revision 2 accepted with conditions
 > (2026-12-31); CFG-1 spike complete with outcome **GO with conditions**
@@ -3598,7 +3598,7 @@ definitions under an override need `nod config check --full` in CI (F3).
 
 ## 19. CFG-4a implementation contract — existing-repository intent compiler
 
-> **Status:** in progress (2027-01-01) on `develop` as the bounded CFG-4a
+> **Status:** implemented (2027-01-01) on `develop` as the bounded CFG-4a
 > slice, off by default behind `.nod.toml [config_layer] enabled = true`.
 > Trigger: **maintainer direction 2027-01-01 (own operations: existing
 > nixfiles fleet)**, recorded like CFG-2. This section is the normative
@@ -3611,7 +3611,17 @@ definitions under an override need `nod config check --full` in CI (F3).
 > path, detach, derivation-diff attribution, apply gate bound to plan hash)
 > and CFG-4d (repo-own option preference/brings R9 and in-scope option diff
 > A18) remain deferred. Overlay-repo mode, home-manager/darwin/non-flake/
-> inputs surfaces and push/PR/forge stay parked on trigger.
+> inputs surfaces and push/PR/forge stay parked on trigger. Implementation
+> notes and residuals: layout v1 and canonical loader v1 bytes/digest are
+> unchanged; `config_init` writes only `nod/loader.nix` and
+> `nod/intents/.gitkeep`; coverage validity is evaluation-derived
+> (`LoaderInfo`, version 1, digest, system name, base-view marker `[]`);
+> evidence lives under `<git-common-dir>/nod-config/evidence/` (0600 files,
+> 0700 directory, newest 64); `config_commit` uses local Git compare-and-set
+> with no hooks/remote/push; frozen modules keep the anchor call interface
+> (B12 deviation); `config_export` renders the same frozen bytes; source-
+> coupled repositories and the other stated limits below remain honest 4a
+> limits.
 
 ### 19.1 Scope, trigger and limits
 

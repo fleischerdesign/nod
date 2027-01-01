@@ -304,8 +304,9 @@
   compose), no IPv6 bind addresses or arbitrary host paths/devices/privileges,
   no image pruning, no nod-delivered credentials, no Podman native
   `--health-cmd`/container logs, rollback does not restore application data,
-  no generated forms/UI or existing-repository intent overlays (CFG-4/CFG-5;
-  the off-by-default CFG-3 `device-container` template and intent compiler
+  no generated forms/UI or existing-repository overlays beyond CFG-4a
+  (CFG-4b–CFG-4d/CFG-5; the off-by-default CFG-4a existing-repository slice
+  is implemented; the off-by-default CFG-3 `device-container` template and intent compiler
   cover greenfield hand-written `nod.deviceProfile`), no reproducibility
   claim.
 - M2.4 (ADR-098) adds the NixOS health mapping and `/etc/nod/health.json`

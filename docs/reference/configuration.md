@@ -27,8 +27,13 @@ schema. CFG-2 added committed snapshots for `config_check` and
 `config_propose.{input,output}.json`, extends `config_check` schemas
 (`depth`, per-system `attribution`/`full_system`, `closure_timeout_secs`) and
 `config_explain.output.json`; `capabilities_list.output.json` gains the
-additive `config` group and the three operation ids when the gate is enabled,
-while the other existing operation schemas stay unchanged.
+additive `config` group and the operation ids when the gate is enabled.
+CFG-4a adds `config_init.{input,output}.json`,
+`config_commit.{input,output}.json`, `config_freeze.{input,output}.json`,
+`config_export.{input,output}.json`, adds `undo` to
+`config_propose.input.json` and `evidence`/`undo_of` to
+`config_propose.output.json`, and updates `capabilities_list.output.json`;
+all other existing operation schemas stay unchanged.
 
 ## Project configuration (`.nod.toml`)
 
@@ -64,12 +69,13 @@ absence only for `intermittent` hosts; always-on offline/missing/stale hosts
 and any observed defect block verification and rollback verification (ADR-090).
 `gone_after_secs` remains only a status label and probe-memory threshold.
 
-### Configuration layer (`[config_layer]`, CFG-2 read-only and CFG-3 greenfield intents)
+### Configuration layer (`[config_layer]`, CFG-2 read-only, CFG-3 greenfield intents, CFG-4a existing-repository intents)
 
-CFG-2 adds two read-only operations, `config_check` and `config_explain`, and
+CFG-2 adds two read-only operations, `config_check` and `config_explain`,
 CFG-3 adds the state-changing `config_propose` operation and full-depth
-`config_check --full`, all gated off by default behind the strict `.nod.toml`
-section:
+`config_check --full`, and CFG-4a adds `config_init`, `config_commit`,
+`config_freeze` (state-changing) and `config_export` (read-only), all gated
+off by default behind the strict `.nod.toml` section:
 
 ```toml
 [config_layer]
@@ -81,12 +87,13 @@ intents_dir = "nod/intents"     # optional; relative, non-empty, no `..`
 against hand-written Nix; no path is hardcoded in domain or application code.
 With the flag off, `nod config check`/`explain` and the CFG-3 commands return
 `config.feature_disabled` (exit 2) before any evaluation or write, and the
-catalog/MCP surface omits the three operations (default surface is 69 catalog
-operations, 67 MCP tools and 35 read-only tools; enabling adds `config_check`
-and `config_explain` as read-only MCP tools plus `config_propose` as a
-state-changing CLI/catalog-only operation: 72 catalog operations, 69 MCP tools
-and 37 read-only tools). `nod config` bare and `nod check` (the repository
-quality gate) are unchanged. There is no CLI flag, environment variable, JSON
+catalog/MCP surface omits the configuration operations (default surface is 69
+catalog operations, 67 MCP tools and 35 read-only tools; enabling adds
+`config_check`, `config_explain` and `config_export` as read-only MCP tools
+plus `config_propose`, `config_init`, `config_commit` and `config_freeze` as
+state-changing CLI/catalog-only operations: 76 catalog operations, 70 MCP
+tools and 38 read-only tools). `nod config` bare and `nod check` (the
+repository quality gate) are unchanged. There is no CLI flag, environment variable, JSON
 input field or NixOS module/NodeConfig key that enables the configuration
 layer.
 
@@ -103,7 +110,22 @@ nod config set|add|override <OPTION> <JSON|--str VALUE> --on SYSTEM...
 nod config retract <ID> --reason TEXT [--dry-run] [--flake PATH]
                   [--surface ID]
 nod config propose --file FILE [--dry-run] [--flake PATH] [--surface ID]
+nod config set|add|override ... --commit [--branch [NAME]]
+nod config retract <ID> --reason TEXT [--commit [--branch [NAME]]]
+nod config propose --file FILE [--commit [--branch [NAME]]]
+nod config init [--verify] [--base REV] [--dry-run] [--flake PATH]
+nod config commit [--proposal DIGEST] [--branch [NAME]] [--message TEXT]
+                  [--reprove] [--flake PATH]
+nod config undo [REV] --reason TEXT [--dry-run] [--flake PATH]
+nod config export [--system SYSTEM] [--out PATH] [--force] [--flake PATH]
+nod config freeze --reason TEXT [--dry-run] [--flake PATH]
 ```
+
+`--commit [--branch]` on `set|add|override|retract|propose` runs the proposal
+and then `config_commit` as two operations with two independent policy
+authorizations; `--commit` is invalid with `--dry-run` and `--branch` requires
+`--commit`. The omitted `--branch` value creates `nod/<12 hex proposal
+digest>`; omitting `--branch` commits to the current branch.
 
 `nod init --template device-container` (or `nix flake init -t
 <nod>#device-container`) creates a greenfield layout-v1 repository with an
@@ -287,6 +309,140 @@ timeout is 900 s. New `config.*` codes: `anchor_missing`,
 `secret_value_refused`, `intent_dirty`, `intents_ignored`,
 `layout_unsupported`, `repository_unsupported`, `concurrent_modification`,
 `workspace_locked`, `write_failed`, `restore_failed`.
+
+### Existing-repository intent compiler (CFG-4a)
+
+CFG-4a adopts an existing NixOS flake repo without changing layout v1 or
+loader v1: nod writes only its own files (`nod/loader.nix`,
+`nod/intents/.gitkeep`, `nod/intents/<id>.json`) and never writes `.nod.toml`
+or inserts an anchor. The flake root must equal the Git toplevel
+(`config.repository_unsupported`). The person places one anchor import per
+builder (literal, builder argument such as a shared `mk-system.nix` hostname,
+or an attr name from `genAttrs`/`mapAttrs`; an output-level `extendModules`
+mapping is also allowed) — `(import <rel>/nod/loader.nix { system = <name>;
+})`; `config_init` returns guidance text and never edits hand Nix. Anchor
+validity comes only from evaluation (`LoaderInfo` present, version `1`,
+canonical digest, matching system name, base-view marker `[]`), yielding
+per-system `anchored|missing|system_mismatch|loader_modified|unevaluated` and
+repository coverage `unanchored|partial|complete`. Every non-init write
+requires `complete` before writing (`config.anchor_incomplete`, exit 3).
+
+`config_init` (`nod config init [--verify] [--base REV] [--dry-run]`) writes
+only `nod/loader.nix` (canonical loader v1 bytes) and `nod/intents/.gitkeep`
+with the A13 write model (flock, atomic write, exact staging, restore).
+Refusals: modified loader `config.loader_unrecognized`; non-intent entries in
+`nod/intents` `config.layout_unsupported`; canonical loader already present
+`no_change`; frozen loader `config.layout_frozen`. Gate: level 0 and every
+discovered system evaluates toplevel at Q with no new failed assertions versus
+P; P-vs-Q drvPath differences are reported as `source_coupling` warnings and
+do not block. `--verify` is read-only: base HEAD or `--base`, candidate
+working tree; reports coverage and the inert proof per system (marker `[]` on
+C and V, drvPath C == V); B != C adds the `anchor_edit_changed_closure`
+warning with both drvPaths (4a cannot distinguish plumbing from source
+coupling). Outcome exit codes: kept/dry_run/no_change/verified 0, reverted or
+verify failed 1.
+
+`config_propose` adds coverage on P before admissibility, clean-tree
+committability (`P.tree == HEAD^{tree}`; otherwise `evidence {recorded:false,
+committable:false, reason:"worktree_dirty_outside_touched"}` and no evidence
+record), optional `undo: {commit}` exclusive with `changes`, and additive
+report fields `evidence {recorded, committable, reason?}` and `undo_of?`
+(schema_version stays 1). Kept clean proposals write an evidence record at
+`<git-common-dir>/nod-config/evidence/<digest>.json` (directory 0700, file
+0600, atomic temp/fsync/rename, newest 64 kept) containing schema_version 1,
+proposal digest, operation, reason, head commit, `proven_tree` (`git
+write-tree` after staging), touched paths, intent-set/loader/lock/environment
+digests, gate result, reverts, actor and created time — no values or secrets.
+Evidence is a cache, not desired state; it is deleted after a successful
+commit.
+
+`config_commit` (`nod config commit [--proposal DIGEST] [--branch [NAME]]
+[--message TEXT] [--reprove]`) loads the evidence record (latest when
+`--proposal` is omitted) or, with `--reprove` and no record, runs
+`check --full` (base HEAD, candidate working tree, scope from the intent
+diff) plus `write_gate` before committing (covers hand-edited intent JSON).
+Steps: lock and load; HEAD must equal the record head (`config.head_moved`,
+exit 4); index tree must equal `proven_tree`, touched paths must have no
+unstaged edits and no tracked changes outside touched paths are allowed
+(`config.commit_tree_mismatch`, exit 3); create the commit with
+`git commit-tree <tree> -p <head>` (passing `-S` explicitly only when
+`git config --bool commit.gpgSign` is true, `config.signing_failed` on
+refusal; identity from Git config else `config.git_identity_missing`; no
+hooks or remote); update ref compare-and-set — current branch
+`update-ref refs/heads/<cur> <new> <head>` (detached HEAD
+`config.head_detached`), `--branch` validates with `check-ref-format`
+(`config.branch_invalid`), defaults to `nod/<12 hex proposal digest>`, and
+creates only (`config.branch_exists`); then restore touched paths to HEAD so
+the checkout is exactly as before. A crash after the ref update is recognized
+on re-run (target tree == `proven_tree`) and the restore is repeated.
+Messages have a subject ≤72 characters, the proposal reason as body and
+trailers `Nod-Proposal-Digest`, `Nod-Intent-Set-Digest`, `Nod-Operation`,
+`Nod-Actor` and (undo) `Nod-Reverts`; message and branch are secret-scanned.
+`--reprove` enforces only touched intent-path changes and restores on failure.
+
+Undo (`nod config undo [REV] --reason TEXT [--dry-run]`, through
+`config_propose` with `undo`) requires a commit with exactly one parent whose
+`git diff-tree -r --no-renames -z` touches only `nod/intents/*` (else
+`config.undo_unsupported`; init/freeze commits use Git revert plus check) and
+whose touched intent ids match the current state (else `config.undo_conflict`
+naming ids). Inverse: added file → retract; deleted/modified file → upsert
+the validated parent document; the result flows through the normal proposal
+pipeline and records `operation: "undo"` with `reverts` and the
+`Nod-Reverts` trailer. Config undo is separate from system-generation
+rollback.
+
+`config_freeze` (`nod config freeze --reason TEXT [--dry-run]`) writes the
+frozen standalone module into `nod/loader.nix` and deletes intent files only
+when every discovered system's toplevel drvPath and failed assertions at Q
+equal P; a mismatch restores the write and reports `freeze_drv_mismatch`, plus
+`source_coupling_suspected` when systems without intents also changed.
+Source-coupled repositories cannot freeze via nod in 4a. The frozen format
+keeps the loader call interface so anchors stay unchanged:
+
+```nix
+# nod frozen module v1 (generated by nod config freeze; hand-owned after freeze)
+{ system, ... }:
+{ lib, ... }:
+let
+  bySystem = { "<name>" = [ ({ lib, ... }: { config = { <path> = <value>; }; }) ]; };
+in
+{ imports = bySystem.${system} or [ ]; }
+```
+
+One module per intent in reverse sorted-id order, definitions rendered via
+`render.rs`, no `mkIf enable`, no `nod.intents` options (B12 recorded
+ADR-095 deviation: the anchor stays and points at the hand-owned frozen
+file). After freeze the loader file is detected as `Frozen` by its exact
+header `# nod frozen module v1`; every write (including init and freeze)
+fails `config.layout_frozen` (re-adopt by moving frozen definitions into hand
+Nix). `config_export` is read-only and renders the same bytes from the
+snapshot intent set, redacted; `--system SYSTEM` renders one system, otherwise
+discovered systems (equal to the freeze bytes); `--out PATH` writes the text
+but refuses paths under `nod/` (`config.reserved_path`) and existing files
+without `--force` (invalid input). Export never stages or commits.
+
+New error codes: exit 1 `config.commit_failed`, `config.signing_failed`;
+exit 2 `config.branch_invalid`, `config.git_identity_missing`; exit 3
+`config.anchor_incomplete`, `config.head_detached`, `config.branch_exists`,
+`config.commit_tree_mismatch`, `config.evidence_missing` (hint `--reprove`),
+`config.undo_unsupported`, `config.undo_conflict`, `config.layout_frozen`;
+exit 4 `config.head_moved`. New proof reasons: `anchor_missing_on_system`,
+`anchor_edit_changed_closure`, `freeze_drv_mismatch`,
+`source_coupling_suspected`, `worktree_dirty_outside_touched`. Policy v1
+applies per capability (`config_init`, `config_commit`, `config_freeze`,
+`config_export`, plus `config_propose` for undo) with an empty host list;
+`require_approval` fails closed; MCP exposes only `config_export` read-only
+and never state-changing config writes. No nod audit record is written in
+4a (Git trailers are the trail); an intent commit is an ordinary commit for
+the existing deploy/GitOps/ADR-091 flow (CI should run `nod config check
+--full --base <deployed-rev>`; there is no apply gate in 4a). All Git calls
+set `GIT_TERMINAL_PROMPT=0`, use `--` before pathspecs, and refuse branch
+names starting with `-`. Honest limits: freeze refuses source-coupled repos
+(4/9 CFG-1 evidence repos); `--verify` cannot attribute source coupling
+versus plumbing; no apply gate/push/PR/forge; no audit record; a crash
+mid-write leaves staged drafts; CFG-4b (schema/loader v2),
+CFG-4c (hand boundary/rollout) and CFG-4d (repo-own preference/in-scope diff)
+are not implemented.
 
 ### GitOps runtime, plan, build placement and distribution
 
@@ -1249,10 +1405,12 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
 
 - 69 catalog operations by default, documented and described by `nod
   capabilities --json` and `docs/reference/schemas/`; enabling `[config_layer]
-  enabled = true` adds the two read-only CFG-2 operations `config_check` and
-  `config_explain` plus the state-changing CLI/catalog-only CFG-3 operation
-  `config_propose` (72 catalog operations, 69 MCP tools, 37 read-only tools
-  under `--read-only`; `config_propose` is not an MCP tool). With the gate off
+  enabled = true` adds the read-only CFG-2 operations `config_check` and
+  `config_explain`, read-only CFG-4a `config_export`, and the state-changing
+  CLI/catalog-only CFG-3/CFG-4a operations `config_propose`, `config_init`,
+  `config_commit` and `config_freeze` (76 catalog operations, 70 MCP tools, 38
+  read-only tools under `--read-only`; `config_propose`/`config_init`/
+  `config_commit`/`config_freeze` are not MCP tools). With the gate off
   MCP exposes 67 tools (all except `capabilities_list` and the
   credential-returning `enrollment_token_issue`), 35 read-only tools under
   `--read-only`; no shell/exec/SSH/repl/dashboard tools, no MCP Tasks, no

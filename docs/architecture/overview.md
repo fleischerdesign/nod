@@ -27,7 +27,9 @@
 > loader/anchor, paired evaluation proof, hand-written Nix first-class; CFG-1
 > spike complete, CFG-2 read-only `check`/`explain` and CFG-3 greenfield
 > intent compiler (`device-container` template, loader v1, `config_propose`,
-> `config_check --full`, `vm-config-intents`) implemented off by default), the
+> `config_check --full`, `vm-config-intents`) and CFG-4a existing-repository
+> intent compiler (`config_init`/verify, evidence/commit/undo, freeze/export,
+> `checks.intent-existing-repo`) implemented off by default), the
 > self-installing device image layout v1 (`nod.deviceImage`,
 > M2.1, ADR-096; public trust material only, no private keys/tokens), remote
 > enrollment (M2.2, ADR-092), the device-profile NixOS module
