@@ -105,6 +105,16 @@ pub mod reason {
     pub const SOURCE_COUPLING: &str = "source_coupling";
     /// I3 attribution: out-of-scope change without source coupling.
     pub const CROSS_SYSTEM_REFERENCE: &str = "cross_system_reference";
+    /// CFG-4a: anchor missing (or not anchored) on a discovered system.
+    pub const ANCHOR_MISSING_ON_SYSTEM: &str = "anchor_missing_on_system";
+    /// CFG-4a: an anchor edit changed the closure (warning in verify).
+    pub const ANCHOR_EDIT_CHANGED_CLOSURE: &str = "anchor_edit_changed_closure";
+    /// CFG-4a: freeze drvPath/assertions differ between P and Q.
+    pub const FREEZE_DRV_MISMATCH: &str = "freeze_drv_mismatch";
+    /// CFG-4a: systems without intents changed during freeze; source coupling suspected.
+    pub const SOURCE_COUPLING_SUSPECTED: &str = "source_coupling_suspected";
+    /// CFG-4a: P had tracked changes outside touched paths; proposal not committable.
+    pub const WORKTREE_DIRTY_OUTSIDE_TOUCHED: &str = "worktree_dirty_outside_touched";
 }
 
 /// Validated non-empty option path (segments).
@@ -1114,6 +1124,11 @@ pub enum LoaderFileDetection {
     /// `nod/loader.nix` differs from the embedded canonical bytes.
     Modified {
         /// SHA-256 hex digest of the loader file.
+        digest: String,
+    },
+    /// `nod/loader.nix` is a hand-owned frozen module (exact header).
+    Frozen {
+        /// SHA-256 hex digest of the frozen loader file.
         digest: String,
     },
 }

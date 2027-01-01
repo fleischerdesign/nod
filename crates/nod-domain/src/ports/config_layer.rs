@@ -13,6 +13,9 @@ use crate::config_layer::{
     EvalCacheKey, EvalEnvironment, EvalRequest, LoaderFileDetection, Observation, SourceState,
     SurfaceCapabilities, SurfaceQuery, SystemRef,
 };
+use crate::config_workspace::{
+    CommitIntentDiff, CommitReceipt, CommitSpec, EvidenceRecord, HeadRef, RevInfo, WorkspaceWrite,
+};
 use crate::errors::NodError;
 use crate::gitops::SourceSnapshot;
 
@@ -128,6 +131,21 @@ pub trait SurfaceAdapterPort: Send + Sync {
     fn loader_file_detection(&self, _source: &SourceState) -> LoaderFileDetection {
         LoaderFileDetection::Unknown
     }
+
+    /// Renders the frozen standalone module format (B12) covering the given
+    /// systems. Read-only export and freeze share this renderer.
+    fn render_frozen(&self, _intent_set: &IntentSet, _systems: &[String]) -> String {
+        String::new()
+    }
+
+    /// Returns repo-specific guidance text for placing an anchor for a
+    /// system. nod never inserts the anchor itself (B3).
+    fn anchor_guidance(&self, system: &SystemRef) -> String {
+        format!(
+            "(import ./nod/loader.nix {{ system = {}; }})",
+            serde_json::to_string(&system.name).unwrap_or_else(|_| format!("\"{}\"", system.name))
+        )
+    }
 }
 
 /// Typed evaluation engine used by surface adapters.
@@ -222,6 +240,101 @@ pub trait IntentRepoPort: Send + Sync {
     /// Fingerprints repository status excluding the touched intent paths.
     async fn status_fingerprint(&self, repo: &Path, exclude: &[String])
         -> Result<String, NodError>;
+
+    /// Writes allowlisted nod paths atomically and stages them (CFG-4a).
+    async fn write_paths(
+        &self,
+        _repo: &Path,
+        _writes: &[WorkspaceWrite],
+    ) -> Result<WriteReceipt, NodError> {
+        Err(NodError::config_layer(
+            "config.repository_unsupported",
+            "intent repository adapter does not support workspace path writes",
+        ))
+    }
+
+    /// Current Git index tree id (`git write-tree`).
+    async fn index_tree(&self, _repo: &Path) -> Result<String, NodError> {
+        Err(NodError::config_layer(
+            "config.repository_unsupported",
+            "intent repository adapter does not support index tree reads",
+        ))
+    }
+
+    /// Current HEAD commit and branch, if attached.
+    async fn head_ref(&self, _repo: &Path) -> Result<HeadRef, NodError> {
+        Err(NodError::config_layer(
+            "config.repository_unsupported",
+            "intent repository adapter does not support head ref reads",
+        ))
+    }
+
+    /// Whether working-tree tracked changes are absent outside the given
+    /// paths and the given paths have no unstaged edits.
+    async fn tracked_clean_except(
+        &self,
+        _repo: &Path,
+        _paths: &[String],
+    ) -> Result<bool, NodError> {
+        Err(NodError::config_layer(
+            "config.repository_unsupported",
+            "intent repository adapter does not support tracked cleanliness checks",
+        ))
+    }
+
+    /// Creates a commit and updates the target ref compare-and-set.
+    async fn commit(&self, _repo: &Path, _spec: &CommitSpec) -> Result<CommitReceipt, NodError> {
+        Err(NodError::config_layer(
+            "config.repository_unsupported",
+            "intent repository adapter does not support commits",
+        ))
+    }
+
+    /// Restores the given paths in index and working tree to HEAD.
+    async fn restore_to_head(&self, _repo: &Path, _paths: &[String]) -> Result<(), NodError> {
+        Err(NodError::config_layer(
+            "config.repository_unsupported",
+            "intent repository adapter does not support restore to HEAD",
+        ))
+    }
+
+    /// Reads the intent-only diff of one single-parent commit.
+    async fn commit_intent_diff(
+        &self,
+        _repo: &Path,
+        _rev: &str,
+    ) -> Result<CommitIntentDiff, NodError> {
+        Err(NodError::config_layer(
+            "config.repository_unsupported",
+            "intent repository adapter does not support commit diffs",
+        ))
+    }
+
+    /// Reads tree and parents of one revision (commit recovery/binding).
+    async fn rev_info(&self, _repo: &Path, _rev: &str) -> Result<RevInfo, NodError> {
+        Err(NodError::config_layer(
+            "config.repository_unsupported",
+            "intent repository adapter does not support revision info",
+        ))
+    }
+}
+
+/// Evidence record cache port (CFG-4a B9).
+#[async_trait]
+pub trait EvidenceStorePort: Send + Sync {
+    /// Stores one evidence record atomically, pruning to the newest 64.
+    async fn put(&self, repo: &Path, record: &EvidenceRecord) -> Result<(), NodError>;
+
+    /// Loads one evidence record by proposal digest.
+    async fn get(&self, repo: &Path, digest: &str) -> Result<Option<EvidenceRecord>, NodError>;
+
+    /// Deletes one evidence record after a successful commit.
+    async fn remove(&self, repo: &Path, digest: &str) -> Result<(), NodError>;
+
+    /// Returns the newest evidence record, when any exists.
+    async fn latest(&self, _repo: &Path) -> Result<Option<EvidenceRecord>, NodError> {
+        Ok(None)
+    }
 }
 
 /// Convenience alias for a source snapshot returned by source resolution.

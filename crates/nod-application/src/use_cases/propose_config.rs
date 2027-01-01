@@ -107,6 +107,10 @@ fn loader_summary(detection: &LoaderFileDetection) -> LoaderSummary {
             version: None,
             digest: Some(digest.clone()),
         },
+        LoaderFileDetection::Frozen { digest } => LoaderSummary {
+            version: None,
+            digest: Some(digest.clone()),
+        },
         LoaderFileDetection::Missing | LoaderFileDetection::Unknown => LoaderSummary {
             version: None,
             digest: None,
@@ -367,6 +371,13 @@ pub async fn execute(
             return Err(NodError::config_layer(
                 "config.loader_unrecognized",
                 "nod/loader.nix does not match the embedded loader v1 digest (loader_modified)",
+            )
+            .into());
+        }
+        LoaderFileDetection::Frozen { .. } => {
+            return Err(NodError::config_layer(
+                "config.layout_frozen",
+                "layout is frozen (hand-owned frozen module); writes are refused",
             )
             .into());
         }

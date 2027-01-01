@@ -19,6 +19,7 @@ pub mod closure;
 pub mod config;
 pub mod config_intent;
 pub mod config_layer;
+pub mod config_workspace;
 pub mod control;
 pub mod coordinator;
 pub mod daemon_ownership;

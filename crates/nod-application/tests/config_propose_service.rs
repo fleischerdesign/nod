@@ -494,6 +494,7 @@ impl FakeSurface {
                 let (digest, digest_matches) = match &state.loader_detection {
                     LoaderFileDetection::Canonical { digest } => (Some(digest.clone()), true),
                     LoaderFileDetection::Modified { digest } => (Some(digest.clone()), false),
+                    LoaderFileDetection::Frozen { digest } => (Some(digest.clone()), false),
                     LoaderFileDetection::Missing | LoaderFileDetection::Unknown => (None, false),
                 };
                 let applied = if base_view {
