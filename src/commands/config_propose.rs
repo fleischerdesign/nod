@@ -90,9 +90,11 @@ fn package_value_for_op(op: ProposeOp, packages: &[String]) -> Result<Value, Api
             }
             Ok(json!({ "kind": "package", "data": { "attr": attrs[0] } }))
         }
-        ProposeOp::Retract | ProposeOp::ExcludeModule | ProposeOp::Remove => Err(
-            ApiError::invalid_input("--package is only valid for set, add or override"),
-        ),
+        ProposeOp::Retract | ProposeOp::ExcludeModule | ProposeOp::Remove | ProposeOp::Adopt => {
+            Err(ApiError::invalid_input(
+                "--package is only valid for set, add or override",
+            ))
+        }
     }
 }
 
@@ -174,6 +176,49 @@ fn validate_commit_flags(
         ));
     }
     Ok(())
+}
+
+/// Executes `nod config adopt`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_adopt(
+    ctx: OperationsContext,
+    option: String,
+    systems: Vec<String>,
+    all: bool,
+    tag: Option<String>,
+    role: Option<String>,
+    reason: String,
+    dry_run: bool,
+    surface: Option<String>,
+    commit: bool,
+    branch: Option<String>,
+    output: &OutputOptions,
+) -> Result<u8, ApiError> {
+    validate_commit_flags(commit, branch.as_deref(), dry_run)?;
+    let path = crate::commands::config_path::parse_option_path(&option)?;
+    let (systems, selector) = scope_from_flags(systems, all, tag.as_deref(), role.as_deref())?;
+    let input = ConfigProposeInput {
+        changes: vec![ProposeChangeInput {
+            op: ProposeOp::Adopt,
+            path: path.segments().to_vec(),
+            value: None,
+            systems,
+            id: None,
+            order: None,
+            selector,
+            module: None,
+            elements: None,
+            keys: None,
+            freeze: false,
+            confirm_fallout: false,
+        }],
+        reason,
+        dry_run,
+        surface,
+        undo: None,
+        refresh: Vec::new(),
+    };
+    run(ctx, input, commit, branch, output).await
 }
 
 /// Executes `nod config exclude-module`.

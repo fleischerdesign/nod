@@ -2221,6 +2221,8 @@ pub struct GateExtras {
     pub fallout_unconfirmed: bool,
     /// Whether selector resolution changed after write (unstable).
     pub selector_resolution_unstable: bool,
+    /// Whether the CFG-4c adopt equivalence gate failed.
+    pub adopt_not_equivalent: bool,
 }
 
 /// Computes the CFG-3 write gate from a full check report and resolved
@@ -2245,6 +2247,7 @@ pub fn write_gate_with_extras(
         "full_systems".to_string(),
         "fallout_confirmation".to_string(),
         "selector_resolution_stable".to_string(),
+        "adopt_equivalent".to_string(),
     ];
     let mut blocking = Vec::new();
     for (level, result) in [
@@ -2306,6 +2309,14 @@ pub fn write_gate_with_extras(
             code: "selector_resolution_unstable".to_string(),
             detail: "selector resolution after write differs from the proposal resolution"
                 .to_string(),
+            system: None,
+            path: None,
+        });
+    }
+    if extras.adopt_not_equivalent {
+        blocking.push(ProofFailure {
+            code: crate::config_layer::reason::ADOPT_NOT_EQUIVALENT.to_string(),
+            detail: "adopt equivalence failed: value at Q differs from P or a discovered system's toplevel drvPath/assertions changed beyond source coupling".to_string(),
             system: None,
             path: None,
         });

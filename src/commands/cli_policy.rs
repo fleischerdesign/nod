@@ -234,7 +234,8 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
                     | ConfigCommands::Undo { .. }
                     | ConfigCommands::ExcludeModule { .. }
                     | ConfigCommands::Remove { .. }
-                    | ConfigCommands::Refresh { .. },
+                    | ConfigCommands::Refresh { .. }
+                    | ConfigCommands::Adopt { .. },
                 ),
             ..
         } => already_catalog(CapabilityId::ConfigPropose),

@@ -257,6 +257,41 @@ pub enum ConfigCommands {
         #[arg(long)]
         full: bool,
     },
+    /// Adopt a hand-owned effective value as a set intent (experimental, off by default)
+    Adopt {
+        /// Option path (dotted with optional quoted segments)
+        option: String,
+        /// Target system name (repeatable or multiple values); exclusive with selector flags
+        #[arg(long = "on", value_name = "SYSTEM", num_args = 1.., action = clap::ArgAction::Append)]
+        systems: Vec<String>,
+        /// Select every host in the fleet inventory (selector stored as all)
+        #[arg(long)]
+        all: bool,
+        /// Select hosts carrying this tag (selector stored as written)
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+        /// Select hosts with this role (selector stored as written)
+        #[arg(long, value_name = "ROLE")]
+        role: Option<String>,
+        /// Human reason for the change (required)
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Prove and restore instead of keeping the staged change
+        #[arg(long)]
+        dry_run: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Surface id (omitted selects the registered surface)
+        #[arg(long)]
+        surface: Option<String>,
+        /// Commit the kept proposal in the same invocation (two operations, two authorizations)
+        #[arg(long)]
+        commit: bool,
+        /// Branch for --commit (omitted value creates nod/<12 hex digest>)
+        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
+        branch: Option<String>,
+    },
     /// Propose a set intent for one option (experimental, off by default)
     Set {
         #[command(flatten)]

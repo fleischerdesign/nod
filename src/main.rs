@@ -1041,6 +1041,33 @@ async fn run(
             return Ok(0);
         }
         Commands::Config {
+            command:
+                Some(ConfigCommands::Adopt {
+                    option,
+                    systems,
+                    all,
+                    tag,
+                    role,
+                    reason,
+                    dry_run,
+                    flake,
+                    surface,
+                    commit,
+                    branch,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let code = nod::commands::config_propose::execute_adopt(
+                ctx, option, systems, all, tag, role, reason, dry_run, surface, commit, branch,
+                output,
+            )
+            .await?;
+            return Ok(code);
+        }
+        Commands::Config {
             command: Some(ConfigCommands::Set { args }),
             ..
         } => {

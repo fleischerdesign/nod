@@ -180,6 +180,8 @@ pub enum ProposeOp {
     ExcludeModule,
     /// Remove list elements or attrset keys from the base snapshot (CFG-4b C14).
     Remove,
+    /// Adopt a hand-owned effective value as a set intent (CFG-4c E4).
+    Adopt,
 }
 
 /// One requested change in `config_propose`.
@@ -446,6 +448,21 @@ pub async fn config_propose(
                     id,
                 }));
             }
+            ProposeOp::Adopt => {
+                if change.value.is_some()
+                    || change.order.is_some()
+                    || change.module.is_some()
+                    || change.elements.is_some()
+                    || change.keys.is_some()
+                    || change.freeze
+                    || change.id.is_some()
+                {
+                    return Err(proposal_input_error("adopt accepts only path and scope"));
+                }
+                let path = OptionPath::new(change.path.clone())?;
+                let scope = scope(change.systems, change.selector)?;
+                changes.push(ProposeChange::Adopt { path, scope });
+            }
             ProposeOp::Set | ProposeOp::Add | ProposeOp::Override => {
                 if change.module.is_some() || change.elements.is_some() || change.keys.is_some() {
                     return Err(proposal_input_error(
@@ -456,9 +473,10 @@ pub async fn config_propose(
                     ProposeOp::Set => IntentOp::Set,
                     ProposeOp::Add => IntentOp::Add,
                     ProposeOp::Override => IntentOp::Override,
-                    ProposeOp::Retract | ProposeOp::ExcludeModule | ProposeOp::Remove => {
-                        unreachable!()
-                    }
+                    ProposeOp::Retract
+                    | ProposeOp::ExcludeModule
+                    | ProposeOp::Remove
+                    | ProposeOp::Adopt => unreachable!(),
                 };
                 let path = OptionPath::new(change.path.clone())?;
                 let raw_value = change

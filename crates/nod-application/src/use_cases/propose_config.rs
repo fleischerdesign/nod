@@ -19,20 +19,23 @@ use crate::config_layer::{
 use crate::contract::ApiError;
 use crate::selection::TargetSelection;
 use crate::use_cases::check_config::{self, CheckRequest};
-use crate::use_cases::config_support::{anchor_coverage_for, ensure_complete};
+use crate::use_cases::config_support::{
+    anchor_coverage_for, derivation_diff_for, ensure_complete, query_closure,
+};
+use nod_domain::config_drv_diff::SystemDerivationDiff;
 use nod_domain::config_intent::{
     apply_changes, base_digest, derive_id_v2, document_digest, environment_digest,
     expected_markers, intent_set_digest, is_reserved_path, required_schema_version,
-    snapshot_remove, validate_document, write_gate_with_extras, Collection, ExclusionFallout,
-    Freeze, GateDecision, GateExtras, IndexSummary, IntentChange, IntentDocument, IntentId,
-    IntentOp, IntentScope, IntentSet, IntentValue, LoaderSummary, ModuleKind, PreviewSummary,
-    ProposalDigest, ProposalDigestInput, ProposeChangeReport, ProposeOutcome, ProposeReport,
-    Selector, SelectorResolution, WriteReceipt, INTENT_SCHEMA_V2,
+    snapshot_remove, validate_document, write_gate_with_extras, AdmissibilityObservation,
+    Collection, ExclusionFallout, Freeze, GateDecision, GateExtras, IndexSummary, IntentChange,
+    IntentDocument, IntentId, IntentOp, IntentScope, IntentSet, IntentValue, LoaderSummary,
+    ModuleKind, PreviewSummary, ProposalDigest, ProposalDigestInput, ProposeChangeReport,
+    ProposeOutcome, ProposeReport, Selector, SelectorResolution, WriteReceipt, INTENT_SCHEMA_V2,
 };
 use nod_domain::config_layer::{
-    reason, BaseViewSummary, CheckDepth, CheckReport, CheckStatus, EvalEnvironment,
-    LoaderFileDetection, Observation, OptionPath, ProofLevels, ProofResult, SourceState,
-    SurfaceQuery, SystemRef, ValueRepr,
+    reason, BaseViewSummary, CheckDepth, CheckReport, CheckStatus, DefinitionOwner,
+    EvalEnvironment, LoaderFileDetection, Observation, OptionPath, ProofLevels, ProofResult,
+    SourceState, SurfaceQuery, SystemRef, ValueRepr,
 };
 use nod_domain::config_workspace::{
     committable, invert_commit, EvidenceRecord, EvidenceSummary, EVIDENCE_SCHEMA_VERSION,
@@ -57,6 +60,13 @@ pub enum ProposeChange {
     Retract(IntentId),
     /// Remove list elements or attrset keys from the base (C14).
     Remove(RemoveChange),
+    /// Adopt a hand-owned effective value as a set intent (CFG-4c E4).
+    Adopt {
+        /// Target option path.
+        path: OptionPath,
+        /// Scope (systems and/or selector).
+        scope: IntentScope,
+    },
 }
 
 impl From<IntentChange> for ProposeChange {
@@ -410,6 +420,7 @@ pub async fn execute(
             freeze_ack,
         } => required_schema_version(document) == INTENT_SCHEMA_V2 || *freeze_ack,
         ProposeChange::Remove(_) => true,
+        ProposeChange::Adopt { scope, .. } => scope.selector.is_some(),
         ProposeChange::Retract(_) => false,
     });
     if will_write_v2 {
@@ -578,6 +589,12 @@ pub async fn execute(
     let mut selector_resolutions: Vec<SelectorResolution> = Vec::new();
     let mut touched_selector = false;
     let mut prepared_changes: Vec<IntentChange> = Vec::new();
+    let mut adopted: Vec<(OptionPath, Vec<String>, Value)> = Vec::new();
+    let adopt_requested = request
+        .changes
+        .iter()
+        .any(|change| matches!(change, ProposeChange::Adopt { .. }));
+    let mut adopt_equivalence_failed = false;
 
     if !request.refresh.is_empty() {
         for id in &request.refresh {
@@ -764,6 +781,334 @@ pub async fn execute(
                     };
                     validate_document(&document)?;
                     check_prepared_document(service, &reserved_prefixes, &document)?;
+                    prepared_changes.push(IntentChange::Upsert(document));
+                }
+                ProposeChange::Adopt { path, scope } => {
+                    if scope.selector.is_none()
+                        && (scope.systems.is_empty()
+                            || scope.systems.windows(2).any(|pair| pair[0] >= pair[1]))
+                    {
+                        return Err(NodError::config_layer(
+                            "config.intent_invalid",
+                            "adopt scope systems must be non-empty, sorted and unique",
+                        )
+                        .into());
+                    }
+                    let mut scope = scope;
+                    let pending_resolution = if let Some(selector) = scope.selector.clone() {
+                        if loader_version.as_deref() == Some("1") {
+                            return Err(loader_upgrade_required().into());
+                        }
+                        let (resolved, inventory_only) = resolve_selector_systems(
+                            &selector,
+                            request.inventory.as_deref(),
+                            &systems,
+                        )?;
+                        selector_inventory_only |= inventory_only;
+                        touched_selector = true;
+                        scope.systems = resolved.clone();
+                        Some((selector, resolved))
+                    } else {
+                        None
+                    };
+                    for system_name in &scope.systems {
+                        if !discovered.contains_key(system_name) {
+                            return Err(NodError::config_layer(
+                                "config.system_not_found",
+                                format!("system `{system_name}` was not discovered"),
+                            )
+                            .into());
+                        }
+                    }
+                    if before_set
+                        .iter()
+                        .any(|(_, document)| document.path.as_ref() == Some(&path))
+                    {
+                        return Err(NodError::config_layer(
+                            "config.adopt_not_hand_owned",
+                            format!(
+                                "path `{}` already has an intent; adopt requires a hand-owned value",
+                                path.display_dotted()
+                            ),
+                        )
+                        .into());
+                    }
+                    let id = derive_id_v2(IntentOp::Set, Some(&path), None, &scope);
+                    if let Some((selector, resolved)) = pending_resolution {
+                        selector_resolutions.push(SelectorResolution {
+                            id: id.clone(),
+                            selector,
+                            systems: resolved,
+                        });
+                    }
+                    let mut agreed_value: Option<Value> = None;
+                    for system_name in &scope.systems {
+                        let system = discovered
+                            .get(system_name)
+                            .expect("discovered system checked above");
+                        let observation = match bounded_query(
+                            surface.query_base_view(
+                                &pre_source,
+                                system,
+                                &SurfaceQuery::Option {
+                                    path: path.clone(),
+                                    include_descriptor: true,
+                                    include_definitions: true,
+                                },
+                                &env,
+                                false,
+                            ),
+                            deadline,
+                            service.limits.query_timeout_secs,
+                        )
+                        .await
+                        {
+                            Ok(Observation::Option {
+                                mut observation, ..
+                            }) => {
+                                nod_domain::config_layer::sort_definitions(
+                                    &mut observation.definitions,
+                                );
+                                observation
+                            }
+                            Ok(_) => {
+                                return Err(NodError::config_layer(
+                                    "config.invalid_result",
+                                    "adapter returned a non-option observation for adopt",
+                                )
+                                .into())
+                            }
+                            Err(error) => return Err(error.into()),
+                        };
+                        if !observation.origin_status.available
+                            || observation
+                                .definitions
+                                .iter()
+                                .any(|definition| definition.owner == DefinitionOwner::Unknown)
+                        {
+                            return Err(NodError::config_layer(
+                                "config.adopt_not_hand_owned",
+                                format!(
+                                    "definition origins are unavailable for `{}` on system `{system_name}`",
+                                    path.display_dotted()
+                                ),
+                            )
+                            .into());
+                        }
+                        if observation
+                            .definitions
+                            .iter()
+                            .any(|definition| definition.owner == DefinitionOwner::Nod)
+                        {
+                            return Err(NodError::config_layer(
+                                "config.adopt_not_hand_owned",
+                                format!(
+                                    "path `{}` has a nod-owned definition on system `{system_name}`",
+                                    path.display_dotted()
+                                ),
+                            )
+                            .into());
+                        }
+                        if !observation
+                            .definitions
+                            .iter()
+                            .any(|definition| definition.owner == DefinitionOwner::Hand)
+                        {
+                            return Err(NodError::config_layer(
+                                "config.adopt_not_hand_owned",
+                                format!(
+                                    "path `{}` has no hand-owned definition on system `{system_name}`",
+                                    path.display_dotted()
+                                ),
+                            )
+                            .into());
+                        }
+                        let value = match &observation.value {
+                            ValueRepr::Json { value } => value.clone(),
+                            ValueRepr::Redacted { .. } => {
+                                return Err(NodError::config_layer(
+                                    "config.secret_value_refused",
+                                    format!(
+                                        "value at `{}` looks secret and cannot be adopted",
+                                        path.display_dotted()
+                                    ),
+                                )
+                                .into())
+                            }
+                            ValueRepr::Unavailable {
+                                reason: Some(code),
+                            } if code == reason::OPTION_NOT_DECLARED => {
+                                return Err(NodError::config_layer(
+                                    "config.option_not_found",
+                                    format!("option `{}` is not declared", path.display_dotted()),
+                                )
+                                .into())
+                            }
+                            _ => {
+                                return Err(NodError::config_layer(
+                                    "config.adopt_value_unrepresentable",
+                                    format!(
+                                        "effective value at `{}` is not JSON-serializable and cannot be adopted",
+                                        path.display_dotted()
+                                    ),
+                                )
+                                .into())
+                            }
+                        };
+                        if service
+                            .redaction_rules()
+                            .value_contains_secret_in_values(&value)
+                        {
+                            return Err(NodError::config_layer(
+                                "config.secret_value_refused",
+                                format!(
+                                    "value at `{}` looks secret and cannot be adopted",
+                                    path.display_dotted()
+                                ),
+                            )
+                            .into());
+                        }
+                        let admission =
+                            match bounded_query(
+                                surface.query_base_view(
+                                    &pre_source,
+                                    system,
+                                    &SurfaceQuery::Admissibility {
+                                        path: path.clone(),
+                                        op: IntentOp::Set,
+                                        value: IntentValue::literal(value.clone()),
+                                    },
+                                    &env,
+                                    false,
+                                ),
+                                deadline,
+                                service.limits.query_timeout_secs,
+                            )
+                            .await
+                            {
+                                Ok(Observation::Admissibility(admission)) => admission,
+                                Ok(_) => return Err(NodError::config_layer(
+                                    "config.invalid_result",
+                                    "adapter returned a non-admissibility observation for adopt",
+                                )
+                                .into()),
+                                Err(error) => return Err(error.into()),
+                            };
+                        let AdmissibilityObservation {
+                            declared,
+                            collection,
+                            type_accepts,
+                            base_priority,
+                            ..
+                        } = admission;
+                        if !declared {
+                            return Err(NodError::config_layer(
+                                "config.option_not_found",
+                                format!(
+                                    "option `{}` is not declared on system `{system_name}`",
+                                    path.display_dotted()
+                                ),
+                            )
+                            .into());
+                        }
+                        if !matches!(collection, Collection::None | Collection::Record) {
+                            return Err(NodError::config_layer(
+                                "config.adopt_collection_unsupported",
+                                format!(
+                                    "adopt supports scalar or record options only; `{}` is a list or attrs collection",
+                                    path.display_dotted()
+                                ),
+                            )
+                            .into());
+                        }
+                        match base_priority {
+                            Some(priority) if priority <= 50 => {
+                                return Err(NodError::config_layer(
+                                    "config.locked_by_hand",
+                                    format!(
+                                        "value at `{}` is locked by hand at priority {priority} on system `{system_name}`",
+                                        path.display_dotted()
+                                    ),
+                                )
+                                .into())
+                            }
+                            Some(100) => {}
+                            Some(priority) => {
+                                return Err(NodError::config_layer(
+                                    "config.adopt_priority_unsupported",
+                                    format!(
+                                        "adopt requires highestPrio 100; `{}` has priority {priority} on system `{system_name}`",
+                                        path.display_dotted()
+                                    ),
+                                )
+                                .into())
+                            }
+                            None => {
+                                return Err(NodError::config_layer(
+                                    "config.adopt_priority_unsupported",
+                                    format!(
+                                        "priority metadata is unavailable for `{}` on system `{system_name}`",
+                                        path.display_dotted()
+                                    ),
+                                )
+                                .into())
+                            }
+                        }
+                        if !type_accepts {
+                            return Err(NodError::config_layer(
+                                "config.value_type_mismatch",
+                                format!(
+                                    "effective value at `{}` does not satisfy the option type on system `{system_name}`",
+                                    path.display_dotted()
+                                ),
+                            )
+                            .into());
+                        }
+                        match &agreed_value {
+                            None => agreed_value = Some(value),
+                            Some(first) if first == &value => {}
+                            Some(_) => {
+                                return Err(NodError::config_layer(
+                                    "config.adopt_value_diverges",
+                                    format!(
+                                        "effective value at `{}` differs across in-scope systems; split the adopt per system",
+                                        path.display_dotted()
+                                    ),
+                                )
+                                .into())
+                            }
+                        }
+                    }
+                    let value = agreed_value.ok_or_else(|| {
+                        NodError::config_layer(
+                            "config.adopt_not_hand_owned",
+                            "adopt requires at least one in-scope system",
+                        )
+                    })?;
+                    let mut document = IntentDocument {
+                        schema_version: if scope.selector.is_some() {
+                            INTENT_SCHEMA_V2
+                        } else {
+                            nod_domain::config_intent::INTENT_SCHEMA_VERSION
+                        },
+                        id,
+                        surface: surface.surface_id().to_string(),
+                        scope: scope.clone(),
+                        path: Some(path.clone()),
+                        op: IntentOp::Set,
+                        value: Some(IntentValue::literal(value.clone())),
+                        reason: request.reason.clone(),
+                        actor: request.actor.clone(),
+                        order: None,
+                        provenance: None,
+                        module: None,
+                        freeze: None,
+                    };
+                    document.schema_version =
+                        nod_domain::config_intent::required_schema_version(&document);
+                    validate_document(&document)?;
+                    check_prepared_document(service, &reserved_prefixes, &document)?;
+                    adopted.push((path, scope.systems.clone(), value));
                     prepared_changes.push(IntentChange::Upsert(document));
                 }
                 ProposeChange::Upsert {
@@ -1237,12 +1582,30 @@ pub async fn execute(
     }
     let fallout_unconfirmed =
         fallout.iter().any(|entry| !entry.is_empty()) && !request.confirm_fallout;
+    if !adopted.is_empty() {
+        adopt_equivalence_failed = match check_adopt_equivalence(
+            service,
+            surface.as_ref(),
+            &pre_source,
+            &post_source,
+            &env,
+            &check,
+            &adopted,
+            deadline,
+        )
+        .await
+        {
+            Ok(()) => false,
+            Err(_) => true,
+        };
+    }
     let gate = write_gate_with_extras(
         &check,
         &in_scope_vec,
         &GateExtras {
             fallout_unconfirmed,
             selector_resolution_unstable: selector_unstable,
+            adopt_not_equivalent: adopt_equivalence_failed,
         },
     );
     apply_selector_coverage_note(&mut check, selector_inventory_only);
@@ -1337,6 +1700,8 @@ pub async fn execute(
                 proposal_digest: proposal_digest.as_str().to_string(),
                 operation: if undo_of.is_some() {
                     "undo".to_string()
+                } else if adopt_requested {
+                    "adopt".to_string()
                 } else {
                     "propose".to_string()
                 },
@@ -1394,6 +1759,149 @@ pub async fn execute(
         drift,
         selector_resolutions,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn check_adopt_equivalence(
+    service: &ConfigLayerService,
+    surface: &dyn nod_domain::ports::config_layer::SurfaceAdapterPort,
+    pre_source: &SourceState,
+    post_source: &SourceState,
+    env: &EvalEnvironment,
+    check: &CheckReport,
+    adopted: &[(OptionPath, Vec<String>, Value)],
+    deadline: Instant,
+) -> Result<(), ApiError> {
+    // In-scope effective value at Q must equal P's adopted value.
+    for (path, systems, expected) in adopted {
+        for system_name in systems {
+            let Some(system) = check
+                .systems
+                .iter()
+                .find(|entry| entry.system.name == *system_name)
+                .map(|entry| entry.system.clone())
+            else {
+                return Err(NodError::config_layer(
+                    reason::ADOPT_NOT_EQUIVALENT,
+                    format!("system `{system_name}` missing from check report"),
+                )
+                .into());
+            };
+            let observation = match bounded_query(
+                surface.query(
+                    post_source,
+                    &system,
+                    &SurfaceQuery::Option {
+                        path: path.clone(),
+                        include_descriptor: false,
+                        include_definitions: false,
+                    },
+                    env,
+                    false,
+                ),
+                deadline,
+                service.limits.query_timeout_secs,
+            )
+            .await
+            {
+                Ok(Observation::Option { observation, .. }) => observation,
+                _ => {
+                    return Err(NodError::config_layer(
+                        reason::ADOPT_NOT_EQUIVALENT,
+                        format!(
+                            "cannot read value at `{}` on system `{system_name}` after adopt",
+                            path.display_dotted()
+                        ),
+                    )
+                    .into())
+                }
+            };
+            let matches =
+                matches!(&observation.value, ValueRepr::Json { value } if value == expected);
+            if !matches {
+                return Err(NodError::config_layer(
+                    reason::ADOPT_NOT_EQUIVALENT,
+                    format!(
+                        "value at `{}` on system `{system_name}` changed across adopt",
+                        path.display_dotted()
+                    ),
+                )
+                .into());
+            }
+        }
+    }
+    // Every discovered system's toplevel drvPath and assertions must be
+    // Equal or SourceCouplingOnly.
+    let timeout = service.limits.closure_timeout_secs;
+    for entry in &check.systems {
+        let system = &entry.system;
+        let Some(full) = &entry.full_system else {
+            return Err(NodError::config_layer(
+                reason::ADOPT_NOT_EQUIVALENT,
+                format!("system `{}` has no full-system report", system.name),
+            )
+            .into());
+        };
+        let after_drv = full.drv_path.clone();
+        let after_assertions = full.failed_assertions.clone();
+        let before = query_closure(
+            surface, pre_source, system, env, false, true, deadline, timeout,
+        )
+        .await
+        .map_err(|reason_obj| {
+            NodError::config_layer(
+                reason::ADOPT_NOT_EQUIVALENT,
+                format!(
+                    "system `{}` closure at P is unavailable ({})",
+                    system.name, reason_obj.code
+                ),
+            )
+        })?;
+        if before.evaluation_failed || before.drv_path.is_none() || after_drv.is_none() {
+            return Err(NodError::config_layer(
+                reason::ADOPT_NOT_EQUIVALENT,
+                format!("system `{}` toplevel closure did not evaluate", system.name),
+            )
+            .into());
+        }
+        if before.failed_assertions != after_assertions {
+            return Err(NodError::config_layer(
+                reason::ADOPT_NOT_EQUIVALENT,
+                format!(
+                    "system `{}` failed assertions changed across adopt",
+                    system.name
+                ),
+            )
+            .into());
+        }
+        if before.drv_path != after_drv {
+            let diff = derivation_diff_for(
+                service,
+                before.drv_path.as_deref(),
+                after_drv.as_deref(),
+                Some(pre_source),
+                Some(post_source),
+                deadline,
+                timeout,
+            )
+            .await;
+            if !matches!(
+                diff,
+                SystemDerivationDiff::Equal | SystemDerivationDiff::SourceCouplingOnly
+            ) {
+                return Err(NodError::config_layer(
+                    reason::ADOPT_NOT_EQUIVALENT,
+                    format!(
+                        "system `{}` toplevel closure changed beyond source coupling ({})",
+                        system.name,
+                        diff.detail_redacted()
+                    ),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn loader_upgrade_required() -> NodError {
