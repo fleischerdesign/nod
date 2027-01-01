@@ -988,7 +988,7 @@ async fn mcp_raw_stdio_negotiates_legacy_and_discover_and_stays_clean() {
         .unwrap();
     let response: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(response["id"], 2);
-    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 65);
+    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 67);
     // Every stdout line was a complete JSON-RPC document (the raw parse above
     // succeeded) and no logs leaked into it.
     assert!(line.trim_start().starts_with('{'));

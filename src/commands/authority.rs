@@ -357,6 +357,7 @@ fn render_verify(result: &ReleaseAuthorizationVerifyOutput) {
 }
 
 /// Executes `nod authority sign`.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_sign(
     statement_path: &Path,
     key_path: &Path,

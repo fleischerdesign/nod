@@ -828,7 +828,7 @@ mod tests {
                     "--public-key-out",
                     "/tmp/key.pub",
                 ],
-                cli("authority_keygen", Effect::StateChanging),
+                cli("cli_authority_keygen", Effect::StateChanging),
             ),
             (
                 &[
@@ -845,7 +845,7 @@ mod tests {
                     "--out",
                     "/tmp/auth.json",
                 ],
-                cli("authority_sign", Effect::StateChanging),
+                cli("cli_authority_sign", Effect::StateChanging),
             ),
             (
                 &[
@@ -858,7 +858,7 @@ mod tests {
                     "--out",
                     "/tmp/statement.json",
                 ],
-                cli("authority_statement_sign", Effect::StateChanging),
+                cli("cli_authority_statement_sign", Effect::StateChanging),
             ),
             (&["graph"], cli("cli_graph", Effect::ReadOnly)),
             (&["export", "json"], cli("cli_export", Effect::ReadOnly)),

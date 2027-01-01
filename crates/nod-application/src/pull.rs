@@ -280,7 +280,7 @@ impl PullPermitWorker {
                 detail: AuthorizationError::Missing.to_string(),
             })?;
         let policy = ReleaseAuthorizationService::policy_for_config(
-            &config,
+            config,
             config.trust.tenant.clone(),
             config.trust.trust_domain.clone(),
         )

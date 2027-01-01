@@ -341,6 +341,6 @@ fn catalog_exposes_enrollment_operations_but_not_issue_over_mcp() {
         .iter()
         .filter(|entry| entry.feature.is_none() && entry.mcp_exposed)
         .count();
-    assert_eq!(mcp_tools, 65);
+    assert_eq!(mcp_tools, 67);
     let _ = (NodeId::parse_hex, EnrollmentError::Disabled);
 }

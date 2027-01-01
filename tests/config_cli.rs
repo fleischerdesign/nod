@@ -174,7 +174,7 @@ fn config_commands_are_off_by_default_and_do_not_spawn_nix() {
     assert!(output.status.success());
     let value = stdout_json(&output);
     assert_eq!(value["operation"], "config");
-    // `nod capabilities` still reports the default 67 operations.
+    // `nod capabilities` still reports the default 69 operations.
     let output = run_with_env(dir.path(), &fake, &["--json", "capabilities"], None);
     assert!(output.status.success());
     assert_eq!(
@@ -182,7 +182,7 @@ fn config_commands_are_off_by_default_and_do_not_spawn_nix() {
             .as_array()
             .unwrap()
             .len(),
-        67
+        69
     );
 }
 
@@ -658,6 +658,6 @@ fn capabilities_catalog_counts_follow_config_layer_gate() {
             .as_array()
             .unwrap()
             .len(),
-        67
+        69
     );
 }

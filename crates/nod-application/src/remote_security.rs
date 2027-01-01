@@ -4211,19 +4211,16 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(refused, PeerAdmission::Refused(_)));
-        assert_eq!(
-            fixture
-                .service
-                .verify_peer_handshake_admission(
-                    fixture.coordinator.node_id(),
-                    Some("other"),
-                    Some("default"),
-                    &[],
-                    now,
-                )
-                .is_err(),
-            true
-        );
+        assert!(fixture
+            .service
+            .verify_peer_handshake_admission(
+                fixture.coordinator.node_id(),
+                Some("other"),
+                Some("default"),
+                &[],
+                now,
+            )
+            .is_err());
 
         // Read-only operation request signed by the delivery peer with an explicit policy grant.
         let allow = policy_for(
