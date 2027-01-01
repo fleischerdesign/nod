@@ -170,7 +170,7 @@ impl SyncStatusUseCase {
             .node_config()
             .and_then(|config| config.gitops.as_ref())
             .is_some_and(|gitops| gitops.pull.enabled);
-        let pull = match self.ctx.pull_permit_state() {
+        let mut pull = match self.ctx.pull_permit_state() {
             Some(store) if pull_enabled => match store.load().await {
                 Ok(Some(state)) => Some(state.status(pull_enabled)),
                 Ok(None) => Some(nod_domain::permit::PullPermitStatus {
@@ -190,6 +190,12 @@ impl SyncStatusUseCase {
             },
             _ => None,
         };
+        if let Some(status) = pull.as_mut() {
+            status.boot_assessment =
+                crate::use_cases::boot_assessment::current_boot_assessment_status(&self.ctx)
+                    .await
+                    .unwrap_or_default();
+        }
         let backoff_secs = state.backoff_remaining(now_secs());
         let policy = RetryPolicy::from_options(options);
         let conditions = state

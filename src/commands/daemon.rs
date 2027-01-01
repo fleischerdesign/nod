@@ -956,6 +956,11 @@ fn metrics_prometheus(metrics: &RuntimeMetrics) -> String {
             metrics.permits_failed,
         ),
         (
+            "nod_boot_fallback_total",
+            "Boot assessment fallbacks to an older generation.",
+            metrics.boot_fallbacks,
+        ),
+        (
             "nod_rollout_resumes_total",
             "Interrupted rollouts resumed from persisted state.",
             metrics.rollout_resumes,
@@ -1256,6 +1261,7 @@ mod metrics_tests {
             "nod_build_verification_failures_total 18",
             "nod_build_bytes_in_total 19",
             "nod_build_bytes_out_total 20",
+            "nod_boot_fallback_total 0",
             "nod_pull_local_rollbacks_total{outcome=\"succeeded\"} 0",
             "nod_pull_health_verdicts_total{verdict=\"healthy\"} 0",
             "# TYPE nod_build_active_leases gauge\nnod_build_active_leases 21",

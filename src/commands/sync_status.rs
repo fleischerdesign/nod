@@ -169,6 +169,18 @@ fn render_pull(status: &PullPermitStatus) {
             status.local_rollback.quarantine.len()
         );
     }
+    println!("  boot assessment {}", status.boot_assessment.state);
+    if status.boot_assessment.boot_change_pending {
+        println!("    boot change pending (kernel/initrd/params change takes effect on reboot)");
+    }
+    if let Some(outcome) = &status.boot_assessment.last_outcome {
+        println!(
+            "    last      {} target={} booted={}",
+            outcome.outcome.as_str(),
+            outcome.target_closure.as_deref().unwrap_or("none"),
+            outcome.booted_closure.as_deref().unwrap_or("none")
+        );
+    }
 }
 
 fn render(status: &SyncStatus) {

@@ -17,6 +17,7 @@ use crate::context::AppContext;
 use crate::execution::verify_pulled_closure;
 use crate::release_authorization::ReleaseAuthorizationService;
 use nod_domain::audit::{AuditEntry, AuditOperation};
+use nod_domain::boot_assessment::PULL_LAYOUT_INCOMPATIBLE_CODE;
 use nod_domain::capability::{builtin, NodeCapabilityId};
 use nod_domain::errors::NodError;
 use nod_domain::event::Event;
@@ -325,6 +326,10 @@ impl PullPermitWorker {
         let enabled = self.local_rollback_enabled();
         let state = self.load_local_rollback_state().await.unwrap_or_default();
         status.local_rollback = state.status(enabled);
+        status.boot_assessment =
+            crate::use_cases::boot_assessment::current_boot_assessment_status(&self.ctx)
+                .await
+                .unwrap_or_default();
         status
     }
 
@@ -490,6 +495,20 @@ impl PullPermitWorker {
             if failure.is_none() && existing_inflight.is_none() {
                 if let Err(error) = self.acquire_closure(permit).await {
                     failure = Some(error);
+                }
+            }
+            if failure.is_none() {
+                if let Err(error) = crate::use_cases::boot_assessment::check_layout_compatibility(
+                    &self.ctx,
+                    &permit.expected_closure,
+                )
+                .await
+                {
+                    failure = Some(PullFailure {
+                        stage: "activation",
+                        code: PULL_LAYOUT_INCOMPATIBLE_CODE.into(),
+                        detail: error.to_string(),
+                    });
                 }
             }
             if failure.is_none() {

@@ -28,6 +28,101 @@
       ],
       "type": "object"
     },
+    "BootAssessmentOutcome": {
+      "additionalProperties": false,
+      "description": "One recorded boot assessment outcome.",
+      "properties": {
+        "at": {
+          "description": "Time the outcome was recorded.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "booted_closure": {
+          "default": null,
+          "description": "Booted fallback closure, when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "default": null,
+          "description": "Safe bounded detail (never secrets).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "$ref": "#/$defs/BootAssessmentOutcomeKind",
+          "description": "Outcome kind."
+        },
+        "reason_code": {
+          "default": null,
+          "description": "Stable reason code, when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_closure": {
+          "default": null,
+          "description": "Profile closure that failed (fallback target), when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "outcome",
+        "at"
+      ],
+      "type": "object"
+    },
+    "BootAssessmentOutcomeKind": {
+      "description": "Kind of recorded boot assessment outcome.",
+      "oneOf": [
+        {
+          "const": "boot_fallback",
+          "description": "The profile generation failed to boot and the device fell back.",
+          "type": "string"
+        },
+        {
+          "const": "boot_verified",
+          "description": "A boot-relevant reboot completed successfully (slice 5).",
+          "type": "string"
+        }
+      ]
+    },
+    "BootAssessmentStatus": {
+      "description": "Additive pull-status view of boot assessment (`boot_assessment`).",
+      "properties": {
+        "boot_change_pending": {
+          "default": false,
+          "description": "Whether kernel, initrd or kernel parameters differ between the booted\nsystem and the current profile.",
+          "type": "boolean"
+        },
+        "last_outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BootAssessmentOutcome"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Most recent recorded boot assessment outcome."
+        },
+        "state": {
+          "default": "unknown",
+          "description": "Classification label (`consistent`, `pending_bless`, `fallback`,\n`unknown`).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "BuildAuthorityPolicy": {
       "additionalProperties": false,
       "description": "Authority identity and scope policy bound into a plan.",
@@ -2836,6 +2931,15 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "boot_assessment": {
+          "$ref": "#/$defs/BootAssessmentStatus",
+          "default": {
+            "boot_change_pending": false,
+            "last_outcome": null,
+            "state": "unknown"
+          },
+          "description": "Boot assessment summary (ADR-099, additive)."
         },
         "enabled": {
           "description": "Whether the pull executor is enabled/configured.",

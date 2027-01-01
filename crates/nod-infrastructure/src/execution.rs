@@ -840,6 +840,11 @@ impl LocalCapabilityHandler {
                     None => Default::default(),
                 };
                 status.local_rollback = rollback_state.status(local_rollback_enabled);
+                status.boot_assessment =
+                    nod_application::use_cases::boot_assessment::current_boot_assessment_status(
+                        &self.ctx,
+                    )
+                    .await?;
                 Ok(json!({
                     "host": host.name,
                     "pull": status,

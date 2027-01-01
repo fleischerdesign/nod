@@ -12,6 +12,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::artifact::ArtifactHash;
+use crate::boot_assessment::BootAssessmentStatus;
 use crate::canonical::canonical_json_without_fields;
 use crate::errors::NodError;
 use crate::health::{HealthFinding, HealthVerdict};
@@ -437,6 +438,9 @@ pub struct PullPermitStatus {
     /// Device-local rollback state summary (ADR-098).
     #[serde(default)]
     pub local_rollback: LocalRollbackStatusView,
+    /// Boot assessment summary (ADR-099, additive).
+    #[serde(default)]
+    pub boot_assessment: BootAssessmentStatus,
     /// Last state update time, when known.
     #[serde(default)]
     pub updated_at: Option<Timestamp>,
@@ -699,6 +703,7 @@ impl PullPermitState {
             latest_result: self.results.last().cloned(),
             executed_count: self.executed_permit_ids.len(),
             local_rollback: LocalRollbackStatusView::default(),
+            boot_assessment: BootAssessmentStatus::default(),
             updated_at: self.updated_at,
         }
     }

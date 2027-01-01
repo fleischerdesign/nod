@@ -444,6 +444,9 @@ impl EventBus {
             Event::PullLocalRollback { outcome, .. } => {
                 snapshot.metrics.pull_local_rollbacks.record(outcome);
             }
+            Event::BootFallback { .. } => {
+                snapshot.metrics.boot_fallbacks = snapshot.metrics.boot_fallbacks.saturating_add(1);
+            }
             Event::RolloutResumed { .. } => {
                 snapshot.metrics.rollout_resumes =
                     snapshot.metrics.rollout_resumes.saturating_add(1);

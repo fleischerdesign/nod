@@ -39,6 +39,7 @@ use nod_domain::ports::store_path::StorePathDistributionPort;
 use nod_domain::ports::transport::TransportPort;
 use nod_domain::trust::Principal;
 use nod_infrastructure::artifacts::{RuntimeArtifacts, ARTIFACT_BLOBS_ALPN};
+use nod_infrastructure::boot_loader::LocalBootLoader;
 use nod_infrastructure::build::LocalNixStoreAdapter;
 use nod_infrastructure::build::{
     build_artifacts_root, FileBuildCampaignLock, JsonBuildCampaignStore,
@@ -72,9 +73,9 @@ use nod_infrastructure::provision::LocalIsoBuilder;
 use nod_infrastructure::secret::PluggableSecretStore;
 use nod_infrastructure::state::{
     DaemonApprovalStore, DaemonAuditStore, FileCoordinatorSnapshotStore, JsonGitOpsRolloutStore,
-    LocalAuditStore, PrivateApprovalStore, PrivateAuthorityStore, PrivateLocalRollbackStore,
-    PrivatePlatformPolicyStore, PrivatePullPermitStore, PrivateReleaseAuthorizationStore,
-    ReleaseAuthorizationDirectory,
+    LocalAuditStore, PrivateApprovalStore, PrivateAuthorityStore, PrivateBootAssessmentStore,
+    PrivateLocalRollbackStore, PrivatePlatformPolicyStore, PrivatePullPermitStore,
+    PrivateReleaseAuthorizationStore, ReleaseAuthorizationDirectory,
 };
 use nod_infrastructure::state::{FileRuntimeLock, FileSyncLock, JsonSyncStateStore, SyncLock};
 use nod_infrastructure::storage::integration_state::FileIntegrationState;
@@ -268,6 +269,7 @@ fn production_with_config(
     let pull_permit_store = Arc::new(PrivatePullPermitStore::new(&state_dir));
     let release_authorization_store = Arc::new(PrivateReleaseAuthorizationStore::new(&state_dir));
     let local_rollback_store = Arc::new(PrivateLocalRollbackStore::new(&state_dir));
+    let boot_assessment_store = Arc::new(PrivateBootAssessmentStore::new(&state_dir));
     let release_authorization_directory = node_config
         .gitops
         .as_ref()
@@ -332,6 +334,8 @@ fn production_with_config(
     .with_pull_permit_state(pull_permit_store.clone())
     .with_release_authorization_state(release_authorization_store.clone())
     .with_local_rollback_state(local_rollback_store.clone())
+    .with_boot_assessment_state(boot_assessment_store.clone())
+    .with_boot_loader(Arc::new(LocalBootLoader::new()))
     .with_coordinator_snapshot_store(Some(coordinator_snapshot_store.clone()));
     if let Some(directory) = &release_authorization_directory {
         inner = inner.with_release_authorization_directory(directory.clone());
@@ -470,6 +474,8 @@ fn production_with_config(
         .with_pull_permit_state(pull_permit_store.clone())
         .with_release_authorization_state(release_authorization_store.clone())
         .with_local_rollback_state(local_rollback_store.clone())
+        .with_boot_assessment_state(boot_assessment_store.clone())
+        .with_boot_loader(Arc::new(LocalBootLoader::new()))
         .with_coordinator_snapshot_store(Some(coordinator_snapshot_store))
         .with_build_state_store(build_state_store)
         .with_build_lock(build_lock)
@@ -1013,6 +1019,8 @@ pub fn with_sync(ctx: AppContext, state_dir: &Path) -> Result<AppContext, NodErr
             state_dir,
         )))
         .with_local_rollback_state(Arc::new(PrivateLocalRollbackStore::new(state_dir)))
+        .with_boot_assessment_state(Arc::new(PrivateBootAssessmentStore::new(state_dir)))
+        .with_boot_loader(Arc::new(LocalBootLoader::new()))
         .with_sync_state(Arc::new(JsonSyncStateStore::new(state_dir)))
         .with_build_state_store(Arc::new(JsonBuildCampaignStore::new(state_dir)))
         .with_build_lock(Arc::new(FileBuildCampaignLock::new(state_dir)))

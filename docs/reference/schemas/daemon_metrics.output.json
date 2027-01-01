@@ -320,6 +320,13 @@
     "RuntimeMetrics": {
       "description": "Runtime counters updated from daemon events and activities.",
       "properties": {
+        "boot_fallbacks": {
+          "default": 0,
+          "description": "Boot assessment fallbacks to an older generation (ADR-099).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "build_active_leases": {
           "default": 0,
           "description": "Active build leases gauge.",

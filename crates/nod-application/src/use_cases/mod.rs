@@ -3,6 +3,7 @@
 
 pub mod adopt;
 pub mod audit_log;
+pub mod boot_assessment;
 pub mod check_config;
 pub mod check_secrets;
 pub mod collect_garbage;

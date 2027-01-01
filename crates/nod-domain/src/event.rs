@@ -712,6 +712,16 @@ pub enum Event {
         #[serde(default)]
         reason_code: Option<String>,
     },
+    /// Boot assessment fell back to an older generation (ADR-099).
+    BootFallback {
+        /// Profile closure that failed to boot.
+        target: String,
+        /// Booted fallback closure.
+        booted: String,
+        /// Stable reason code (`boot_fallback`), when present.
+        #[serde(default)]
+        reason_code: Option<String>,
+    },
     /// An interrupted GitOps rollout resumed from persisted state.
     RolloutResumed {
         /// Git revision being rolled out.
@@ -1159,6 +1169,7 @@ impl Event {
             Event::ReleaseAuthorizationAccepted { .. } => "release_authorization_accepted",
             Event::ReleaseAuthorizationRejected { .. } => "release_authorization_rejected",
             Event::PullLocalRollback { .. } => "pull_local_rollback",
+            Event::BootFallback { .. } => "boot_fallback",
             Event::RolloutResumed { .. } => "rollout_resumed",
             Event::RolloutReset { .. } => "rollout_reset",
             Event::BuildPlanPreviewed { .. } => "build_plan_previewed",

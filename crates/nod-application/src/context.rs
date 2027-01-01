@@ -21,6 +21,8 @@ use nod_domain::node_config::{GitOpsBuildConfig, NodeConfig};
 use nod_domain::permit::{GitOpsPermit, GitOpsPermitAck, StoreClosureSource};
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::audit_store::AuditStorePort;
+use nod_domain::ports::boot_assessment::BootAssessmentStatePort;
+use nod_domain::ports::boot_loader::BootLoaderPort;
 use nod_domain::ports::build::{
     BuildAdapterRegistryPort, BuildCampaignLockPort, BuildCampaignStatePort,
     BuildContentTransferPort, BuildTransportPort,
@@ -78,6 +80,8 @@ pub struct AppContext {
     release_authorization_state: Option<Arc<dyn ReleaseAuthorizationStatePort>>,
     release_authorization_directory: Option<Arc<dyn ReleaseAuthorizationDirectoryPort>>,
     local_rollback_state: Option<Arc<dyn LocalRollbackStatePort>>,
+    boot_assessment_state: Option<Arc<dyn BootAssessmentStatePort>>,
+    boot_loader: Option<Arc<dyn BootLoaderPort>>,
     event_sink: Option<Arc<dyn EventSink>>,
     closure_diff: Option<Arc<dyn ClosureDiffPort>>,
     sync_lock: Option<Arc<dyn SyncLockPort>>,
@@ -144,6 +148,8 @@ impl AppContext {
             release_authorization_state: None,
             release_authorization_directory: None,
             local_rollback_state: None,
+            boot_assessment_state: None,
+            boot_loader: None,
             event_sink: None,
             closure_diff: None,
             sync_lock: None,
@@ -652,6 +658,28 @@ impl AppContext {
     /// The target-private local rollback state store, when bound.
     pub fn local_rollback_state(&self) -> Option<Arc<dyn LocalRollbackStatePort>> {
         self.local_rollback_state.clone()
+    }
+
+    /// Registers the target-private boot assessment state store.
+    pub fn with_boot_assessment_state(mut self, value: Arc<dyn BootAssessmentStatePort>) -> Self {
+        self.boot_assessment_state = Some(value);
+        self
+    }
+
+    /// The target-private boot assessment state store, when bound.
+    pub fn boot_assessment_state(&self) -> Option<Arc<dyn BootAssessmentStatePort>> {
+        self.boot_assessment_state.clone()
+    }
+
+    /// Registers the local boot loader environment port.
+    pub fn with_boot_loader(mut self, value: Arc<dyn BootLoaderPort>) -> Self {
+        self.boot_loader = Some(value);
+        self
+    }
+
+    /// The local boot loader environment port, when bound.
+    pub fn boot_loader(&self) -> Option<Arc<dyn BootLoaderPort>> {
+        self.boot_loader.clone()
     }
 
     /// Registers a flake port.

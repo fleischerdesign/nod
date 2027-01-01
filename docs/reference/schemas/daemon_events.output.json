@@ -3129,6 +3129,45 @@
           "type": "object"
         },
         {
+          "description": "Boot assessment fell back to an older generation (ADR-099).",
+          "properties": {
+            "data": {
+              "properties": {
+                "booted": {
+                  "description": "Booted fallback closure.",
+                  "type": "string"
+                },
+                "reason_code": {
+                  "default": null,
+                  "description": "Stable reason code (`boot_fallback`), when present.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "target": {
+                  "description": "Profile closure that failed to boot.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target",
+                "booted"
+              ],
+              "type": "object"
+            },
+            "type": {
+              "const": "boot_fallback",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
           "description": "An interrupted GitOps rollout resumed from persisted state.",
           "properties": {
             "data": {

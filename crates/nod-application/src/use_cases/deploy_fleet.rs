@@ -3960,6 +3960,7 @@ mod tests {
                         latest_result: None,
                         executed_count: 0,
                         local_rollback: Default::default(),
+                        boot_assessment: Default::default(),
                         updated_at: None,
                     },
                     PullBehavior::Success | PullBehavior::DuplicateAckThenSuccess => {
@@ -3978,6 +3979,7 @@ mod tests {
                             )),
                             executed_count: 1,
                             local_rollback: Default::default(),
+                            boot_assessment: Default::default(),
                             updated_at: None,
                         }
                     }
@@ -3996,6 +3998,7 @@ mod tests {
                         )),
                         executed_count: 1,
                         local_rollback: Default::default(),
+                        boot_assessment: Default::default(),
                         updated_at: None,
                     },
                     PullBehavior::ActivationFailureThenRollback => {
@@ -4015,6 +4018,7 @@ mod tests {
                                 )),
                                 executed_count: 1,
                                 local_rollback: Default::default(),
+                                boot_assessment: Default::default(),
                                 updated_at: None,
                             }
                         } else {
@@ -4047,6 +4051,7 @@ mod tests {
                                 latest_result: Some(result),
                                 executed_count: 1,
                                 local_rollback: Default::default(),
+                                boot_assessment: Default::default(),
                                 updated_at: None,
                             }
                         }

@@ -66,6 +66,8 @@ pub async fn pull_status(
         None => Default::default(),
     };
     status.local_rollback = rollback_state.status(local_rollback_enabled);
+    status.boot_assessment =
+        crate::use_cases::boot_assessment::current_boot_assessment_status(&app).await?;
     Ok(status)
 }
 

@@ -479,6 +479,9 @@ pub struct RuntimeMetrics {
     /// Post-activation health verdicts by label (ADR-098).
     #[serde(default)]
     pub pull_health_verdicts: PullHealthVerdictMetrics,
+    /// Boot assessment fallbacks to an older generation (ADR-099).
+    #[serde(default)]
+    pub boot_fallbacks: u64,
     /// Interrupted rollouts resumed from persisted state.
     #[serde(default)]
     pub rollout_resumes: u64,

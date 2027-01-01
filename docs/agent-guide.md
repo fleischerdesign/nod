@@ -189,6 +189,51 @@ registry, digest pinning, archive mode, secret leak checks),
 `vm-device-health-rollback` is the M2.4 health/rollback/offline proof and
 `vm-config-intents` proves the greenfield intent build.
 
+**Base/runtime update path and boot assessment (ADR-099, DEC-4).** The
+customer-signed NixOS system closure is the only update unit (nod binary,
+nixpkgs, kernel, initrd, systemd-boot) and travels through the existing pull
+permit, ADR-098 health/local rollback and deployment lock. `nod.bootAssessment`
+(`modules/nixos/boot-assessment.nix`, off unless `nod.deviceImage.enable`) sets
+upstream `boot.loader.systemd-boot.bootCounting` (`tries` 1..=10 default 3),
+kernel parameters `panic=<panicRebootSecs>`/`boot.panic_on_fail`, optional
+`watchdog.runtimeSecs` (`systemd.settings.Manager.RuntimeWatchdogSec`),
+`rebootAfterBootChange` (default false) and writes
+`/etc/nod/boot-assessment.json` (`nod-boot-assessment/v1`: `enabled`,
+`tries`, `requiredUnits` default `nod-daemon.service`, `settleSecs`,
+`rebootAfterBootChange`). Assertions require systemd-boot enabled, GRUB
+disabled and nixpkgs with `boot.loader.systemd-boot.bootCounting`. Unit
+`nod-boot-check.service` runs before `boot-complete.target`, waits for
+`requiredUnits` to stay active with unchanged `NRestarts` for `settleSecs`
+(bounded by `timeoutSecs`), and on failure reads the `LoaderBootCountPath`
+EFI variable: with tries left it logs `nod-boot: result=failed
+reason=<unit> tries_left=<n>` and reboots; exhausted/blessed logs
+`nod-boot: result=exhausted` and exits 1 without reboot. On success upstream
+`systemd-bless-boot` removes the counter. `nod-boot-recover.service`
+(`OnFailure=` of `nod-daemon`) reboots only when the profile default loader
+entry still has tries left. Boot success means kernel, initrd, root, stage-2
+and required units stay up; network/coordinator/application health stay
+ADR-098. `nod.deviceImage` also writes `/etc/nod/device-layout.json`
+(`layoutVersion`, `espLabel`, `rootLabel`): a pull permit whose target closure
+changes the layout version or labels is refused before activation with
+`gitops.pull_layout_incompatible`. On daemon start, when the closure contract
+is enabled, the reconciler classifies boot state from `/run/booted-system`,
+`/nix/var/nix/profiles/system`, `/boot/loader/entries` (matched to `init=`)
+and the EFI variable; a `Fallback` quarantines the failed closure in the
+existing `pull-local-rollback.json`, records a `boot_fallback` outcome in
+`private/boot-assessment.json` (schema 1, 32 bounded outcomes, 0600, fsync +
+`.bak`), emits event `boot_fallback`, audit `rollback` with reason
+`boot_fallback`, metric `nod_boot_fallback_total`, and runs `exec.activate
+action=boot` on the booted closure to move the profile back. Pull status
+gains additive `boot_assessment { state, boot_change_pending, last_outcome }`;
+`boot_change_pending` compares booted vs current bootspec kernel/initrd/params
+(`PendingReboot`/`/run/reboot-required` unchanged). `rebootAfterBootChange`
+records `awaiting_reboot` after a healthy boot-relevant switch, reboots and
+records `boot_verified` or fallback. Layout v1 updates in place for life; a
+reflash is the last-resort recovery (wipes state/identity). Limits: QEMU
+`x86_64-linux`, injected panic, no hardware watchdog/firmware quirks/ESP write
+power-loss/broken systemd-boot update proof (M3.2); `vm-base-update` is the
+two-VM proof.
+
 Configuration is strict; unknown fields, aliases and legacy names are
 rejected:
 
@@ -475,6 +520,7 @@ root are rejected.
 | `private/pull-permits.json` | `0600` | target pull-permit queue, latest/result history, epoch/sequence watermarks (schema v2; embedded authorization stripped in customer-held mode) |
 | `private/release-authorizations.json` (+ `.bak`) | `0600` | customer-held release floor, highest binding, last authorization and queued authorization documents (schema v1; `.bak` is never an automatic downgrade) |
 | `private/pull-local-rollback.json` | `0600` | device-local rollback in-flight stage/outcomes/quarantine (schema v1, bounded 64/16) |
+| `private/boot-assessment.json` | `0600` | boot assessment outcomes/awaiting_reboot (schema v1, bounded 32, `.bak` sibling) |
 | `private/build/state.json` | `0600` | builder lease/fencing/nonce/result replay state (schema v2, bounded histories) |
 | `private/enrollment-registry.json`, `private/enrollment.lock` | `0600` | coordinator enrollment tokens/uses/devices registry (schema v1) and lock |
 | `private/enrollment-pending.json` | `0600` | device frozen pending enrollment flow (schema v1, no token credential) |
@@ -795,6 +841,7 @@ and a pointer to `--json` for raw detail. `code` defaults to the kind string; sp
 `transport.protocol`, `gitops.cross_scope_dependency`, `gitops.plan_changed`,
 `gitops.rollout_state_invalid`, `gitops.pull_state_invalid`,
 `gitops.local_rollback_state_invalid`, `gitops.pull_closure_quarantined`,
+`gitops.boot_assessment_state_invalid`, `gitops.pull_layout_incompatible`,
 `gitops.pull_not_configured`, `gitops.pull_closure_unavailable`,
 `gitops.pull_health_failed`, `gitops.pull_failed`,
 `gitops.pull_coordinator_missing`, `gitops.permit_invalid`,
@@ -1336,7 +1383,8 @@ example `store.pull`/`store_pull`, `exec.activate`/`deploy_apply`,
 `exec.probe`, `fleet_status`; capability aliases are matched by policy
 evaluation). `nod sync pull-status` / catalog `pull_status` reads the local
 target queue/latest result, including M2.4 `local_rollback`, quarantine and
-readable `findings`; an explicit rollback permit for an already-running
+readable `findings` and additive M2.4/ADR-099 `boot_assessment`
+(`state`, `boot_change_pending`, `last_outcome`); an explicit rollback permit for an already-running
 closure completes as a no-op. Minimal target allow rule (default deny):
 
 ```toml
@@ -2220,15 +2268,17 @@ state dir is refused.
   `last_cycle_duration_ms`, `uptime_secs` and pull-permit/rollout counters
   (`permits_sent`, `permits_accepted`, `permits_rejected`, `permits_executed`,
   `permits_failed`, `rollout_resumes`, `rollout_resets`),
-  `pull_local_rollbacks` and `pull_health_verdicts` label maps (M2.4), plus
+  `pull_local_rollbacks` and `pull_health_verdicts` label maps (M2.4),
+  `boot_fallbacks` (ADR-099), plus
   `store_distribution` JSON counters/gauges (pull completion/failure,
   paths/bytes/chunks, served requests/bytes, denied, publications,
   quarantines, fallbacks, staging bytes, active exports). Prometheus text
   renders the daemon/cycle/integration/permit/rollout/build counter sets
   (`nod_*_total` with `# HELP`/`# TYPE ... counter`, including
   `nod_permits_*_total`, `nod_rollout_{resumes,resets}_total`,
-  `nod_pull_local_rollbacks_total{outcome}` and
-  `nod_pull_health_verdicts_total{verdict}` (no host/closure labels),
+  `nod_pull_local_rollbacks_total{outcome}`,
+  `nod_pull_health_verdicts_total{verdict}` (no host/closure labels) and
+  `nod_boot_fallback_total`,
   `nod_build_campaigns_{planned,started,resumed,completed,failed,cancelled}_total`,
   `nod_build_leases_{issued,accepted,rejected,expired,cancelled}_total`,
   `nod_build_steps_{completed,failed,cached,verified}_total`,

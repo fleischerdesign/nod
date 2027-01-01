@@ -1585,6 +1585,12 @@ impl DaemonRuntime {
         }
         let handler: Arc<dyn CapabilityExecutorPort> = Arc::new(local_handler);
         handle.set_capability_executor(handler.clone());
+        if let Err(error) =
+            nod_application::use_cases::boot_assessment::reconcile_boot_assessment(&ctx, &handler)
+                .await
+        {
+            tracing::warn!(%error, "boot assessment reconciliation failed");
+        }
         if let Some(router) = ctx.execution_router() {
             router.set_local_executor(handler.clone());
             if let Some(store_path) = &store_path_runtime {

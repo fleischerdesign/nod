@@ -8,6 +8,8 @@ pub mod approval_store;
 pub mod artifact;
 pub mod audit_store;
 pub mod authority;
+pub mod boot_assessment;
+pub mod boot_loader;
 pub mod build;
 pub mod cache;
 pub mod cache_peer;
