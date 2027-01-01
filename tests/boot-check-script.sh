@@ -203,4 +203,41 @@ assert_contains "$recover_dir/output" "nod-boot: result=recover-no-tries" "recov
   exit 1
 }
 
+# Exhausted profile entry with an older non-bad entry reboots once so
+# systemd-boot can fall back; with no other entry it stays put.
+rm -f "$recover_dir/actions" "$recover_dir/output" "$recover_dir/entries/nixos-aaaaaaaa.conf"
+mkdir -p "$recover_dir/store/cccccccc-system"
+# Both filenames start their hash with a digit: a blessed hash with no
+# exhausted suffix must not be misread as `nixos-<hash>-<digits>`.
+cat > "$recover_dir/entries/nixos-1ccccccc.conf" <<EOF
+title NixOS
+version 1
+options init=$recover_dir/store/cccccccc-system/init
+EOF
+cat > "$recover_dir/entries/nixos-0bbbbbbb-2.conf" <<EOF
+title NixOS
+version 3
+options init=$recover_dir/store/aaaaaaaa-system/init
+EOF
+FAKE_SYSTEMCTL_DIR="$recover_dir" bash "$recover_script" \
+  --entries-dir "$recover_dir/entries" \
+  --profile "$recover_dir/profile" \
+  --systemctl "$work/fake-systemctl" > "$recover_dir/output" 2>&1
+assert_contains "$recover_dir/output" "nod-boot: result=recover-reboot tries_left=0 fallback=available" "recover exhausted fallback log"
+[ -f "$recover_dir/actions" ] && grep -qF "reboot" "$recover_dir/actions" || {
+  echo "FAIL (recover exhausted fallback): expected reboot action" >&2
+  exit 1
+}
+
+rm -f "$recover_dir/actions" "$recover_dir/output" "$recover_dir/entries/nixos-1ccccccc.conf"
+FAKE_SYSTEMCTL_DIR="$recover_dir" bash "$recover_script" \
+  --entries-dir "$recover_dir/entries" \
+  --profile "$recover_dir/profile" \
+  --systemctl "$work/fake-systemctl" > "$recover_dir/output" 2>&1
+assert_contains "$recover_dir/output" "nod-boot: result=recover-no-tries" "recover exhausted no fallback log"
+[ ! -f "$recover_dir/actions" ] || {
+  echo "FAIL (recover exhausted no fallback): unexpected reboot" >&2
+  exit 1
+}
+
 echo "boot-check-script: all assertions passed"

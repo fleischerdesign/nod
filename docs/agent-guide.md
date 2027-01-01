@@ -209,8 +209,10 @@ EFI variable: with tries left it logs `nod-boot: result=failed
 reason=<unit> tries_left=<n>` and reboots; exhausted/blessed logs
 `nod-boot: result=exhausted` and exits 1 without reboot. On success upstream
 `systemd-bless-boot` removes the counter. `nod-boot-recover.service`
-(`OnFailure=` of `nod-daemon`) reboots only when the profile default loader
-entry still has tries left. Boot success means kernel, initrd, root, stage-2
+(`OnFailure=` of `nod-daemon`) reboots when the profile default loader entry
+still has tries left, or when it is exhausted and another non-bad loader entry
+exists so systemd-boot can fall back; a blessed entry or exhausted entry with
+no fallback does not reboot. Boot success means kernel, initrd, root, stage-2
 and required units stay up; network/coordinator/application health stay
 ADR-098. `nod.deviceImage` also writes `/etc/nod/device-layout.json`
 (`layoutVersion`, `espLabel`, `rootLabel`): a pull permit whose target closure

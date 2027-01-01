@@ -2011,6 +2011,11 @@
           nodModule = self.nixosModules.default;
         });
 
+        vm-base-update = pkgs.testers.nixosTest (import ./tests/nixos/vm-base-update.nix {
+          inherit pkgs nod;
+          nodModule = self.nixosModules.default;
+        });
+
         vm-daemon = pkgs.testers.nixosTest (import ./tests/nixos/vm-daemon.nix {
           inherit pkgs nod;
           nodModule = self.nixosModules.default;

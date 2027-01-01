@@ -171,7 +171,7 @@ pub async fn reconcile_boot_assessment(
 
         // Activation takes the deployment lock itself; release ours first.
         drop(deployment_lock);
-        activate_booted_closure(ctx, executor, &booted).await?;
+        activate_booted_closure(ctx, executor, &target, &booted).await?;
         return Ok(Some(BootAssessmentReconcileResult {
             classification,
             boot_change_pending: change_pending,
@@ -342,7 +342,8 @@ async fn rollback_after_boot_health_failure(
 
     let actor = ctx.actor().unwrap_or_default();
     let key = format!(
-        "boot-assessment:rollback:{}",
+        "boot-assessment:rollback:{}:{}",
+        &ArtifactHash::of_bytes(awaiting.target_closure.as_bytes()).to_hex()[..16],
         &ArtifactHash::of_bytes(previous.as_bytes()).to_hex()[..16]
     );
     let mut request = CapabilityRequest::new(
@@ -413,6 +414,7 @@ async fn rollback_after_boot_health_failure(
 async fn activate_booted_closure(
     ctx: &AppContext,
     executor: &Arc<dyn CapabilityExecutorPort>,
+    target: &str,
     booted: &str,
 ) -> Result<(), NodError> {
     let hostname = ctx.system().hostname();
@@ -422,7 +424,8 @@ async fn activate_booted_closure(
         hostname
     };
     let key = format!(
-        "boot-assessment:fallback:{}",
+        "boot-assessment:fallback:{}:{}",
+        &ArtifactHash::of_bytes(target.as_bytes()).to_hex()[..16],
         &ArtifactHash::of_bytes(booted.as_bytes()).to_hex()[..16]
     );
     let actor = ctx.actor().unwrap_or_default();
@@ -932,6 +935,61 @@ mod tests {
             assert_eq!(requests.len(), 2);
             assert_eq!(requests[0].idempotency_key, requests[1].idempotency_key);
             assert_eq!(requests[0].operation_id, requests[1].operation_id);
+        });
+    }
+
+    #[test]
+    fn fallback_activation_key_distinguishes_failed_targets_with_same_booted_closure() {
+        runtime().block_on(async {
+            let executor = Arc::new(RecordingExecutor::default());
+            let executor_port: Arc<dyn CapabilityExecutorPort> = executor.clone();
+            let first = FakeBootLoader {
+                snapshot: fallback_snapshot(),
+                contract: Some(contract(true)),
+                layout: None,
+                mounted: MountedLayout::default(),
+            };
+            let first_ctx = build_context(
+                first,
+                Arc::new(MemoryStateStore::default()),
+                Arc::new(MemoryRollbackStore::default()),
+                Arc::new(RecordingEvents::default()),
+                Arc::new(RecordingAudit::default()),
+            );
+            reconcile_boot_assessment(&first_ctx, &executor_port)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let profile_c = "/nix/store/cccccccc-system";
+            let mut second_snapshot = fallback_snapshot();
+            second_snapshot.profile_closure = Some(profile_c.into());
+            second_snapshot.entries[1].name = format!("nixos-{}-2.conf", "c".repeat(64));
+            second_snapshot.entries[1].init = Some(format!("{profile_c}/init"));
+            let second = FakeBootLoader {
+                snapshot: second_snapshot,
+                contract: Some(contract(true)),
+                layout: None,
+                mounted: MountedLayout::default(),
+            };
+            let second_ctx = build_context(
+                second,
+                Arc::new(MemoryStateStore::default()),
+                Arc::new(MemoryRollbackStore::default()),
+                Arc::new(RecordingEvents::default()),
+                Arc::new(RecordingAudit::default()),
+            );
+            reconcile_boot_assessment(&second_ctx, &executor_port)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let requests = executor.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].arguments["closure"], BOOTED);
+            assert_eq!(requests[1].arguments["closure"], BOOTED);
+            assert_ne!(requests[0].idempotency_key, requests[1].idempotency_key);
+            assert_ne!(requests[0].operation_id, requests[1].operation_id);
         });
     }
 

@@ -676,9 +676,11 @@ Two systemd units implement boot assessment:
   counter left or an already blessed entry it logs `result=exhausted` and exits
   1 without rebooting. Unit failure while the entry still has tries triggers
   fallback on the next boot.
-- `nod-boot-recover.service` is `OnFailure=` of `nod-daemon` and reboots only
-  when the profile default entry still has a counter with tries left. It covers
-  a live switch to a broken nod binary.
+- `nod-boot-recover.service` is `OnFailure=` of `nod-daemon` and reboots when
+  the profile default entry still has a counter with tries left, or when its
+  counter is exhausted and another non-bad loader entry exists so systemd-boot
+  can fall back. A blessed entry or an exhausted entry without a fallback does
+  not reboot. It covers a live switch to a broken nod binary.
 
 "Boot good" means kernel, initrd, root and stage-2 come up and the required
 units (by default `nod-daemon.service`) stay up without restarting. Network,
@@ -753,8 +755,9 @@ reboots; channels are Git branches/tags, not a core server.
 - `module-eval`: disabled toplevel equality, enabled boot counting/tries/kernel
   parameters/unit wiring/contract JSON, and one negative fixture per assertion.
 - Pure flake check `boot-check-script`: fake `systemctl`/efivar inputs prove
-  tries left → reboot, tries used → no reboot, blessed → no reboot and a
-  restarting unit → failure.
+  tries left → reboot, tries used → no reboot, blessed → no reboot, a
+  restarting unit → failure, and recover exhausted-with-fallback → reboot /
+  exhausted-without-fallback → no reboot.
 - Rust tests: entry parser, bootspec compare, classification matrix, state v1
   round trip/strictness/limits, reconciler crash resume, layout refusal and
   boot-change reporting; `tests/state_compat.rs` with committed 7.2.1

@@ -2972,7 +2972,18 @@ struct PullWorkerTask {
 impl PullWorkerTask {
     async fn shutdown(self) {
         let _ = self.shutdown.send(true);
-        let _ = self.join.await;
+        let mut join = self.join;
+        if tokio::time::timeout(SERVICE_SHUTDOWN_GRACE, &mut join)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "pull worker did not stop within shutdown grace; aborting it \
+                 (durable permit state is resumed by the next daemon)"
+            );
+            join.abort();
+            let _ = join.await;
+        }
     }
 }
 

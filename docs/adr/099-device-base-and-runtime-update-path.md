@@ -84,10 +84,13 @@ Add **boot-level rollback** using upstream
   When the counter is exhausted or the entry is already blessed, the check logs
   `nod-boot: result=exhausted` and exits 1 without rebooting; the next boot
   selects an older good generation.
-- `nod-boot-recover.service` is `OnFailure=` of `nod-daemon` and reboots only
-  when the default profile entry still has a counter with tries left. This
-  covers a live switch to a broken nod binary (or any unit that fails after a
-  live switch) without waiting for an operator.
+- `nod-boot-recover.service` is `OnFailure=` of `nod-daemon` and reboots when
+  the default profile entry still has a counter with tries left, or when the
+  profile entry is exhausted and another non-bad loader entry exists so
+  systemd-boot can fall back. A blessed entry or an exhausted entry with no
+  fallback stays put to avoid a reboot loop. This covers a live switch to a
+  broken nod binary (or any unit that fails after a live switch) without
+  waiting for an operator.
 
 "Boot good" means the device is still manageable: kernel, initrd, root and
 stage-2 come up and `nod-daemon` stays up without restarting. It deliberately
@@ -258,7 +261,8 @@ last_outcome }`. New typed error codes:
   fixture per assertion.
 - Pure flake check `boot-check-script`: fake `systemctl`/efivar inputs prove
   tries left → reboot, tries used → no reboot, blessed → no reboot, unit
-  restarting → failure.
+  restarting → failure, and recover exhausted-with-fallback → reboot versus
+  exhausted-without-fallback → no reboot.
 - `tests/nixos/vm-base-update.nix` (flake check `vm-base-update`): two VMs
   (coordinator from the `vm-device-health-rollback` harness; device with
   `useBootLoader`, `useEFIBoot`, `canTouchEfiVariables = false`, tries=2,
