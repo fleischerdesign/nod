@@ -15,13 +15,18 @@ use nod_coordinator::harness::{
 use nod_coordinator::{CoordinatorNodeRegistration, CoordinatorWorker, CoordinatorWorkerConfig};
 use nod_domain::capability::NodeCapabilityId;
 use nod_domain::errors::NodError;
+use nod_domain::governance::PolicyDocument;
 use nod_domain::host::NodePeer;
-use nod_domain::identity::{EnrollmentToken, NodeId, NodeKeypair, Signature, TrustAnchors};
-use nod_domain::node_config::{
-    IrohRelayMode, IrohTransportConfig, NodeConfig, TransportConfig, TrustConfig,
+use nod_domain::identity::{
+    EnrollmentToken, NodeId, NodeKeypair, RevocationList, Signature, TrustAnchors,
 };
+use nod_domain::node_config::{
+    GitOpsPullAction, IrohRelayMode, IrohTransportConfig, NodeConfig, TransportConfig, TrustConfig,
+};
+use nod_domain::permit::{GitOpsPermit, StoreClosureSource};
 use nod_domain::ports::capability_executor::{CapabilityRequest, RemoteNodePort};
 use nod_domain::ports::transport::{StreamPort, TransportEndpoint, TransportPort};
+use nod_domain::release_authorization::parse_authorization_bytes;
 use nod_domain::time::now;
 use nod_domain::trust::Principal;
 use nod_infrastructure::crypto::random_nonce;
@@ -29,9 +34,10 @@ use nod_infrastructure::node_protocol::IrohRemoteNodePort;
 use nod_infrastructure::transport::{IrohBindOptions, IrohEndpointTicket, IrohTransport};
 use nod_protocol::codec::{decode_payload, encode_payload, NODE_PROTOCOL_VERSION};
 use nod_protocol::handshake::{create_finish, create_hello, HandshakeExpectation};
-use nod_protocol::messages::{Envelope, Heartbeat, Message};
+use nod_protocol::messages::{Envelope, Heartbeat, Message, PolicyUpdate, TrustUpdate};
 use nod_protocol::{
-    BUILD_GRAPH_FEATURE, GIT_OPS_PERMIT_FEATURE, REMOTE_ENROLLMENT_FEATURE, STORE_PATH_FEATURE,
+    BUILD_GRAPH_FEATURE, GIT_OPS_PERMIT_FEATURE, RELEASE_AUTHORIZATION_FEATURE,
+    REMOTE_ENROLLMENT_FEATURE, STORE_PATH_FEATURE,
 };
 
 struct Args {
@@ -44,7 +50,7 @@ impl Args {
         let mut args = std::env::args().skip(1);
         let mode = args.next().ok_or_else(|| {
             NodError::config(
-                "usage: nod-test-harness <coordinate|tls|enrollment-probe|legacy-token|capability-probe> [flags]",
+                "usage: nod-test-harness <coordinate|tls|enrollment-probe|legacy-token|capability-probe|authority-probe|closure-digest> [flags]",
             )
         })?;
         let mut values: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -598,6 +604,431 @@ async fn capability_probe(args: &Args) -> Result<serde_json::Value, NodError> {
     Ok(report)
 }
 
+async fn recv_reply_report(
+    stream: &mut Box<dyn StreamPort>,
+    kind: &str,
+) -> Result<serde_json::Value, NodError> {
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        recv_probe_message(stream),
+    )
+    .await
+    .map_err(|_| NodError::timeout(format!("authority probe `{kind}` reply timed out")))??;
+    let mut report = serde_json::json!({ "ok": true, "kind": kind });
+    match reply {
+        Some(Message::GitOpsPermitAck(ack)) => {
+            report["reply"] = serde_json::json!("permit_ack");
+            report["accepted"] = serde_json::json!(ack.accepted);
+            report["queued"] = serde_json::json!(ack.queued);
+            report["code"] = serde_json::json!(ack.code);
+            report["message"] = serde_json::json!(ack.message);
+        }
+        Some(Message::OperationError(error)) => {
+            report["reply"] = serde_json::json!("operation_error");
+            report["code"] = serde_json::json!(error.error.code);
+            report["message"] = serde_json::json!(error.error.message);
+            report["operation_id"] = serde_json::json!(error.operation_id);
+        }
+        Some(other) => {
+            report["reply"] = serde_json::json!("unexpected");
+            report["detail"] = serde_json::json!(format!("{other:?}"));
+        }
+        None => {
+            report["reply"] = serde_json::json!("closed");
+        }
+    }
+    let stream_closed = matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            recv_probe_message(stream)
+        )
+        .await,
+        Ok(Ok(None)) | Ok(Err(_)) | Err(_)
+    );
+    report["stream_closed"] = serde_json::json!(stream_closed);
+    Ok(report)
+}
+
+async fn authority_probe(args: &Args) -> Result<serde_json::Value, NodError> {
+    use nod_domain::build::descriptor::{
+        AuthorityId, BuildRequirements, CampaignId, LeaseId, StepId, VerificationMode,
+    };
+    use nod_domain::build::lease::{BuildLease, BuildLeaseStep};
+    use nod_domain::build::model::{BuildPlanHash, GraphDigest};
+
+    let kind = args.one("--kind").unwrap_or("permit").to_string();
+    let keypair = keypair_from_args(args, 201)?;
+    let (ticket, target_id) = target_from_args(args)?;
+    let tenant = args.one("--tenant").unwrap_or("acme").to_string();
+    let domain = args.one("--trust-domain").unwrap_or("default").to_string();
+    let config = probe_transport_config(args, &tenant, &domain, target_id)?;
+    let transport = IrohTransport::bind_with_options(
+        &config.transport.iroh,
+        &keypair,
+        IrohBindOptions::default(),
+    )
+    .await
+    .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
+    let connection = transport
+        .connect(&TransportEndpoint::new(ticket.clone()))
+        .await
+        .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
+    let mut stream = connection
+        .open_stream()
+        .await
+        .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
+    let include_release_feature = args.one("--omit-release-feature").is_none();
+    let mut features = vec![
+        "capabilities-v1".to_string(),
+        GIT_OPS_PERMIT_FEATURE.to_string(),
+        BUILD_GRAPH_FEATURE.to_string(),
+        STORE_PATH_FEATURE.to_string(),
+        REMOTE_ENROLLMENT_FEATURE.to_string(),
+    ];
+    if include_release_feature {
+        features.push(RELEASE_AUTHORIZATION_FEATURE.to_string());
+    }
+    let hello = create_hello(
+        &keypair,
+        vec![NODE_PROTOCOL_VERSION],
+        Some(tenant.clone()),
+        Some(domain.clone()),
+        BTreeMap::new(),
+        Vec::new(),
+        features,
+        Default::default(),
+        random_nonce()?,
+        now() + chrono::Duration::seconds(60),
+    )
+    .map_err(|error| NodError::transport("transport.protocol", error.to_string()))?;
+    send_probe_message(&mut stream, Message::Hello(hello.clone())).await?;
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        recv_probe_message(&mut stream),
+    )
+    .await
+    .map_err(|_| NodError::timeout("authority probe handshake reply timed out"))??;
+    let ack = match reply {
+        Some(Message::HelloAck(ack)) => ack,
+        Some(Message::OperationError(error)) => {
+            let report = serde_json::json!({
+                "ok": true,
+                "kind": kind,
+                "handshake": "refused",
+                "code": error.error.code,
+                "message": error.error.message,
+            });
+            let _ = transport.close().await;
+            return Ok(report);
+        }
+        other => {
+            let _ = transport.close().await;
+            return Err(NodError::transport(
+                "transport.protocol",
+                format!("expected NodeHelloAck, got {other:?}"),
+            ));
+        }
+    };
+    let expectation = HandshakeExpectation {
+        anchors: TrustAnchors::new([target_id]),
+        tenant: Some(tenant.clone()),
+        trust_domain: Some(domain.clone()),
+        required_features: vec!["capabilities-v1".into()],
+    };
+    ack.verify(&hello, &expectation, now())
+        .map_err(|error| NodError::unauthorized(error.to_string()))?;
+    let finish = create_finish(&keypair, &hello, &ack)
+        .map_err(|error| NodError::transport("transport.protocol", error.to_string()))?;
+    send_probe_message(&mut stream, Message::HandshakeFinish(finish)).await?;
+
+    let report = match kind.as_str() {
+        "permit" => {
+            let authorization = match args.one("--authorization") {
+                Some(path) => {
+                    let bytes = std::fs::read(path).map_err(|error| {
+                        NodError::config(format!("cannot read authorization `{path}`: {error}"))
+                    })?;
+                    let parsed = parse_authorization_bytes(&bytes).map_err(|error| {
+                        NodError::config(format!("invalid authorization: {error}"))
+                    })?;
+                    Some(parsed)
+                }
+                None => None,
+            };
+            let target_host = args.one("--target-host").unwrap_or("target").to_string();
+            let permit_target = args
+                .one("--permit-target")
+                .unwrap_or(&target_host)
+                .to_string();
+            let action = match args.one("--action").unwrap_or("switch") {
+                "switch" => GitOpsPullAction::Switch,
+                "test" => GitOpsPullAction::Test,
+                "boot" => GitOpsPullAction::Boot,
+                "rollback" => GitOpsPullAction::Rollback,
+                other => {
+                    return Err(NodError::config(format!(
+                        "unsupported permit action `{other}`"
+                    )))
+                }
+            };
+            let closure = args
+                .one("--closure")
+                .unwrap_or("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target")
+                .to_string();
+            let digest = args.one("--digest").unwrap_or(&"a".repeat(64)).to_string();
+            let permit_id = args
+                .one("--permit-id")
+                .unwrap_or("probe-permit-1")
+                .to_string();
+            let sequence = args
+                .one("--sequence")
+                .map(|value| value.parse::<u64>())
+                .transpose()
+                .map_err(|_| NodError::config("invalid --sequence"))?
+                .unwrap_or(1);
+            let epoch = args
+                .one("--epoch")
+                .map(|value| value.parse::<u64>())
+                .transpose()
+                .map_err(|_| NodError::config("invalid --epoch"))?
+                .unwrap_or(1);
+            let expires_secs = args
+                .one("--expires-secs")
+                .map(|value| value.parse::<i64>())
+                .transpose()
+                .map_err(|_| NodError::config("invalid --expires-secs"))?
+                .unwrap_or(300);
+            let issued_at = now();
+            let mut permit = GitOpsPermit {
+                permit_id,
+                plan_hash: format!("sha256:{}", "a".repeat(64)),
+                revision: "probe".into(),
+                target_host: permit_target,
+                action,
+                expected_closure: if action == GitOpsPullAction::Rollback
+                    && args.one("--closure").is_none()
+                {
+                    String::new()
+                } else {
+                    closure.clone()
+                },
+                expected_closure_digest: if action == GitOpsPullAction::Rollback
+                    && args.one("--digest").is_none()
+                {
+                    String::new()
+                } else {
+                    digest
+                },
+                store_sources: if action == GitOpsPullAction::Rollback {
+                    Vec::new()
+                } else {
+                    vec![StoreClosureSource {
+                        node_id: target_id,
+                        source_ticket: "nod-iroh:v1:probe".into(),
+                    }]
+                },
+                release_authorization: authorization,
+                authority_epoch: epoch,
+                sequence,
+                tenant: Some(tenant.clone()),
+                trust_domain: Some(domain.clone()),
+                issued_at,
+                expires_at: issued_at + chrono::Duration::seconds(expires_secs),
+                nonce: random_nonce()?,
+                signer: keypair.node_id(),
+                signature: Signature::from_bytes([0; 64]),
+            };
+            permit
+                .sign(&keypair)
+                .map_err(|error| NodError::config(format!("cannot sign probe permit: {error}")))?;
+            send_probe_message(&mut stream, Message::GitOpsPermit(Box::new(permit))).await?;
+            recv_reply_report(&mut stream, "permit").await?
+        }
+        "policy-update" => {
+            let policy = PolicyDocument::from_toml_str("version = 1\ndefault = \"deny\"\n")
+                .map_err(|error| NodError::config(error.to_string()))?;
+            let issued_at = now();
+            let mut update = PolicyUpdate {
+                version: 1,
+                policy,
+                tenant: Some(tenant.clone()),
+                trust_domain: Some(domain.clone()),
+                issued_at,
+                expires_at: issued_at + chrono::Duration::seconds(300),
+                nonce: random_nonce()?,
+                signer: keypair.node_id(),
+                signature: Signature::from_bytes([0; 64]),
+            };
+            update
+                .sign(&keypair)
+                .map_err(|error| NodError::config(format!("cannot sign policy update: {error}")))?;
+            send_probe_message(&mut stream, Message::PolicyUpdate(update)).await?;
+            recv_reply_report(&mut stream, "policy-update").await?
+        }
+        "trust-update" => {
+            let anchors: Vec<NodeId> = args
+                .many("--anchor")
+                .iter()
+                .map(|raw| {
+                    NodeId::parse_hex(raw)
+                        .map_err(|error| NodError::config(format!("invalid --anchor: {error}")))
+                })
+                .collect::<Result<_, _>>()?;
+            let issued_at = now();
+            let mut update = TrustUpdate {
+                version: 1,
+                trust_anchors: if anchors.is_empty() {
+                    vec![keypair.node_id()]
+                } else {
+                    anchors
+                },
+                revocation_list_version: None,
+                revocation_digest: None,
+                tenant: Some(tenant.clone()),
+                trust_domain: Some(domain.clone()),
+                issued_at,
+                expires_at: issued_at + chrono::Duration::seconds(300),
+                nonce: random_nonce()?,
+                signer: keypair.node_id(),
+                signature: Signature::from_bytes([0; 64]),
+            };
+            update
+                .sign(&keypair)
+                .map_err(|error| NodError::config(format!("cannot sign trust update: {error}")))?;
+            send_probe_message(&mut stream, Message::TrustUpdate(update)).await?;
+            recv_reply_report(&mut stream, "trust-update").await?
+        }
+        "revocation" => {
+            let issued_at = now();
+            let mut list = RevocationList {
+                version: 1,
+                tenant: Some(tenant.clone()),
+                trust_domain: Some(domain.clone()),
+                issuer: keypair.node_id(),
+                issued_at,
+                expires_at: issued_at + chrono::Duration::seconds(300),
+                entries: Vec::new(),
+                signature: Signature::from_bytes([0; 64]),
+            };
+            list.sign(&keypair)
+                .map_err(|error| NodError::config(format!("cannot sign revocation: {error}")))?;
+            send_probe_message(&mut stream, Message::KeyRevocation(list)).await?;
+            recv_reply_report(&mut stream, "revocation").await?
+        }
+        "build-lease" => {
+            let issued_at = now();
+            let mut lease = BuildLease {
+                schema_version: nod_domain::build::BUILD_LEASE_SCHEMA_VERSION,
+                lease_id: LeaseId::parse("lease-probe")
+                    .map_err(|error| NodError::config(error.to_string()))?,
+                campaign_id: CampaignId::parse("campaign-probe")
+                    .map_err(|error| NodError::config(error.to_string()))?,
+                plan_hash: BuildPlanHash::from_hex(&"a".repeat(64))
+                    .map_err(|error| NodError::config(error.to_string()))?,
+                graph_digest: GraphDigest::from_hex(&"b".repeat(64))
+                    .map_err(|error| NodError::config(error.to_string()))?,
+                steps: vec![BuildLeaseStep {
+                    step_id: StepId::parse("leaf")
+                        .map_err(|error| NodError::config(error.to_string()))?,
+                    attempt: 1,
+                    action_digest: nod_domain::artifact::ArtifactHash::of_bytes(b"action"),
+                    input_digests: Vec::new(),
+                    requirements: BuildRequirements::default(),
+                }],
+                input_refs: Vec::new(),
+                verification: VerificationMode::TrustedBuilder,
+                coordinator_node_id: keypair.node_id(),
+                builder_node_id: target_id,
+                authority_id: AuthorityId::parse("authority-probe")
+                    .map_err(|error| NodError::config(error.to_string()))?,
+                authority_epoch: 1,
+                authority_sequence: 1,
+                fencing_token: 1,
+                nonce: random_nonce()?,
+                issued_at,
+                expires_at: issued_at + chrono::Duration::seconds(300),
+                policy_constraints: Default::default(),
+                tenant: Some(tenant.clone()),
+                trust_domain: Some(domain.clone()),
+                graph_ref: None,
+                signature: None,
+            };
+            lease
+                .sign(&keypair)
+                .map_err(|error| NodError::config(format!("cannot sign build lease: {error}")))?;
+            send_probe_message(&mut stream, Message::BuildLease(Box::new(lease))).await?;
+            recv_reply_report(&mut stream, "build-lease").await?
+        }
+        "unknown-message" => {
+            let unknown = serde_json::json!({
+                "protocol_version": NODE_PROTOCOL_VERSION,
+                "message_id": "probe-unknown-1",
+                "sent_at": now(),
+                "message": { "type": "future_message", "data": {} },
+            });
+            let bytes = nod_domain::canonical::canonical_json(&unknown)
+                .map_err(|error| NodError::config(error.to_string()))?;
+            stream
+                .send(&bytes)
+                .await
+                .map_err(|error| NodError::transport("transport.unavailable", error.to_string()))?;
+            recv_reply_report(&mut stream, "unknown-message").await?
+        }
+        other => {
+            let _ = transport.close().await;
+            return Err(NodError::config(format!(
+                "unsupported authority probe kind `{other}`"
+            )));
+        }
+    };
+    let _ = transport.close().await;
+    Ok(report)
+}
+
+async fn closure_digest(args: &Args) -> Result<serde_json::Value, NodError> {
+    use nod_domain::ports::store_path::StorePathNixPort;
+    use nod_domain::store_path::{closure_digest, StorePathLimits};
+    use nod_infrastructure::store_path::LocalStorePathNix;
+
+    let root = args.required("--root")?.to_string();
+    let temp = tempfile::tempdir().map_err(|error| NodError::internal(error.to_string()))?;
+    for dir in ["leases", "roots", "temp"] {
+        std::fs::create_dir_all(temp.path().join(dir))
+            .map_err(|error| NodError::internal(error.to_string()))?;
+    }
+    let nix = LocalStorePathNix::new(
+        None,
+        temp.path().join("leases"),
+        temp.path().join("roots"),
+        temp.path().join("temp"),
+    );
+    let limits = StorePathLimits::default();
+    let mut stream = nix
+        .query_closure(&root, &limits)
+        .await
+        .map_err(|error| NodError::config(format!("cannot query closure: {error}")))?;
+    let mut entries = Vec::new();
+    loop {
+        match stream.next_batch(1024).await {
+            Ok(Some(batch)) => entries.extend(batch),
+            Ok(None) => break,
+            Err(error) => {
+                let _ = stream.close().await;
+                return Err(NodError::config(format!("cannot read closure: {error}")));
+            }
+        }
+    }
+    let _ = stream.close().await;
+    let digest = closure_digest(&root, &entries, &limits)
+        .map_err(|error| NodError::config(format!("cannot compute closure digest: {error}")))?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "root": root,
+        "closure_digest": digest.to_hex(),
+        "paths": entries.len(),
+    }))
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let result = async {
@@ -608,6 +1039,8 @@ async fn main() {
             "enrollment-probe" => enrollment_probe(&args).await,
             "legacy-token" => legacy_token(&args),
             "capability-probe" => capability_probe(&args).await,
+            "authority-probe" => authority_probe(&args).await,
+            "closure-digest" => closure_digest(&args).await,
             other => Err(NodError::config(format!("unknown harness mode `{other}`"))),
         }
     }

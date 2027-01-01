@@ -1859,6 +1859,10 @@
           inherit pkgs nod;
         });
 
+        vm-authority = pkgs.testers.nixosTest (import ./tests/nixos/vm-authority.nix {
+          inherit pkgs nod;
+        });
+
         vm-gitops-distributed = pkgs.testers.nixosTest (import ./tests/nixos/vm-gitops-distributed.nix {
           inherit pkgs nod;
         });
