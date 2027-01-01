@@ -871,6 +871,31 @@
       ],
       "type": "object"
     },
+    "EvidenceSummary": {
+      "description": "Evidence summary in a proposal report (B7).",
+      "properties": {
+        "committable": {
+          "description": "Whether the proposal is committable (P clean and equal to HEAD tree).",
+          "type": "boolean"
+        },
+        "reason": {
+          "description": "Reason code when recording/committing is unavailable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recorded": {
+          "description": "Whether an evidence record was written.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "recorded",
+        "committable"
+      ],
+      "type": "object"
+    },
     "FileAction": {
       "description": "Net file action for one intent file.",
       "oneOf": [
@@ -1466,6 +1491,14 @@
           "$ref": "#/$defs/CheckReport",
           "description": "Full check report proving the attempted change."
         },
+        "evidence": {
+          "$ref": "#/$defs/EvidenceSummary",
+          "default": {
+            "committable": false,
+            "recorded": false
+          },
+          "description": "CFG-4a evidence summary: recorded/committable flags and reason."
+        },
         "gate": {
           "$ref": "#/$defs/GateDecision",
           "description": "Write gate decision (A17)."
@@ -1499,6 +1532,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "undo_of": {
+          "description": "CFG-4a: commit revision undone by this proposal, when `undo` was used.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

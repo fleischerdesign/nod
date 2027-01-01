@@ -761,32 +761,52 @@ impl From<NodError> for ApiError {
                     | "config.reserved_path"
                     | "config.secret_value_refused"
                     | "config.intent_dirty"
-                    | "config.layout_unsupported" => (ErrorKind::Refused, false),
+                    | "config.layout_unsupported"
+                    | "config.anchor_incomplete"
+                    | "config.head_detached"
+                    | "config.branch_exists"
+                    | "config.commit_tree_mismatch"
+                    | "config.evidence_missing"
+                    | "config.undo_unsupported"
+                    | "config.undo_conflict"
+                    | "config.layout_frozen" => (ErrorKind::Refused, false),
                     "config.invalid_path"
                     | "config.ambiguous_option"
                     | "config.intent_invalid"
                     | "config.duplicate_claim"
                     | "config.op_mismatch"
-                    | "config.value_type_mismatch" => (ErrorKind::InvalidInput, false),
+                    | "config.value_type_mismatch"
+                    | "config.branch_invalid" => (ErrorKind::InvalidInput, false),
                     "config.option_not_found"
                     | "config.system_not_found"
                     | "config.no_systems"
                     | "config.intent_not_found" => (ErrorKind::NotFound, false),
-                    "config.intents_ignored" | "config.repository_unsupported" => {
-                        (ErrorKind::Config, false)
-                    }
+                    "config.intents_ignored"
+                    | "config.repository_unsupported"
+                    | "config.git_identity_missing" => (ErrorKind::Config, false),
                     "config.query_unsupported"
                     | "config.ifd_unavailable"
                     | "config.evaluator_incompatible" => (ErrorKind::Capability, false),
                     "config.evaluation_timeout" => (ErrorKind::Timeout, true),
                     "config.concurrent_modification" => (ErrorKind::Conflict, true),
                     "config.workspace_locked" => (ErrorKind::Busy, true),
-                    "config.write_failed" | "config.restore_failed" => (ErrorKind::Internal, false),
+                    "config.write_failed"
+                    | "config.restore_failed"
+                    | "config.commit_failed"
+                    | "config.signing_failed" => (ErrorKind::Internal, false),
+                    "config.head_moved" => (ErrorKind::Conflict, true),
                     "config.evaluation_failed" => (ErrorKind::Evaluation, false),
                     "config.invalid_result" => (ErrorKind::Internal, false),
                     _ => (ErrorKind::Config, false),
                 };
-                Self::new(kind, code, detail, retryable)
+                let api = Self::new(kind, code.clone(), detail, retryable);
+                if code == "config.evidence_missing" {
+                    api.with_hint(
+                        "run `nod config commit --reprove` to prove and commit the current intent changes",
+                    )
+                } else {
+                    api
+                }
             }
             NodError::CursorExpired {
                 detail,
@@ -1694,6 +1714,19 @@ mod tests {
             ("config.workspace_locked", ErrorKind::Busy, 4, true),
             ("config.write_failed", ErrorKind::Internal, 1, false),
             ("config.restore_failed", ErrorKind::Internal, 1, false),
+            ("config.commit_failed", ErrorKind::Internal, 1, false),
+            ("config.signing_failed", ErrorKind::Internal, 1, false),
+            ("config.branch_invalid", ErrorKind::InvalidInput, 2, false),
+            ("config.git_identity_missing", ErrorKind::Config, 2, false),
+            ("config.anchor_incomplete", ErrorKind::Refused, 3, false),
+            ("config.head_detached", ErrorKind::Refused, 3, false),
+            ("config.branch_exists", ErrorKind::Refused, 3, false),
+            ("config.commit_tree_mismatch", ErrorKind::Refused, 3, false),
+            ("config.evidence_missing", ErrorKind::Refused, 3, false),
+            ("config.undo_unsupported", ErrorKind::Refused, 3, false),
+            ("config.undo_conflict", ErrorKind::Refused, 3, false),
+            ("config.layout_frozen", ErrorKind::Refused, 3, false),
+            ("config.head_moved", ErrorKind::Conflict, 4, true),
         ];
         for (code, kind, exit, retryable) in cases {
             let api: ApiError = NodError::config_layer(code, "detail").into();

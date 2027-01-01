@@ -76,6 +76,20 @@
           "type": "string"
         }
       ]
+    },
+    "UndoInput": {
+      "additionalProperties": false,
+      "description": "Undo target for `config_propose` (B11).",
+      "properties": {
+        "commit": {
+          "description": "Commit revision to invert (exactly one parent, intent-only diff).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -83,7 +97,8 @@
   "description": "Input for `config_propose` (strict; unknown fields are rejected).",
   "properties": {
     "changes": {
-      "description": "Requested changes in application order.",
+      "default": [],
+      "description": "Requested changes in application order (exclusive with `undo`).",
       "items": {
         "$ref": "#/$defs/ProposeChangeInput"
       },
@@ -105,10 +120,21 @@
         "string",
         "null"
       ]
+    },
+    "undo": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UndoInput"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "CFG-4a: undo one intent commit instead of applying `changes`."
     }
   },
   "required": [
-    "changes",
     "reason"
   ],
   "title": "ConfigProposeInput",

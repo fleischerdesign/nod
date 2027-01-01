@@ -5,7 +5,9 @@ use std::sync::Arc;
 use nod_domain::config_intent::IntentSet;
 use nod_domain::config_layer::{EvalLimits, RedactionRules};
 use nod_domain::errors::NodError;
-use nod_domain::ports::config_layer::{IntentRepoPort, SourceFetchPort, SurfaceAdapterPort};
+use nod_domain::ports::config_layer::{
+    EvidenceStorePort, IntentRepoPort, SourceFetchPort, SurfaceAdapterPort,
+};
 
 /// Feature token for the configuration layer.
 pub const CONFIG_LAYER_FEATURE: &str = "config_layer";
@@ -65,6 +67,8 @@ pub struct ConfigLayerService {
     pub limits: EvalLimits,
     /// Optional Git intent repository adapter (CFG-3 writes).
     pub intent_repo: Option<Arc<dyn IntentRepoPort>>,
+    /// Optional evidence record cache adapter (CFG-4a B9).
+    pub evidence_store: Option<Arc<dyn EvidenceStorePort>>,
     /// Fail-closed redaction/secret-scan rules for reports and intents.
     pub redaction: RedactionRules,
 }
@@ -83,6 +87,7 @@ impl ConfigLayerService {
             intents_dir: intents_dir.into(),
             limits,
             intent_repo: None,
+            evidence_store: None,
             redaction: RedactionRules::default(),
         }
     }
@@ -90,6 +95,12 @@ impl ConfigLayerService {
     /// Binds the Git intent repository adapter.
     pub fn with_intent_repo(mut self, intent_repo: Arc<dyn IntentRepoPort>) -> Self {
         self.intent_repo = Some(intent_repo);
+        self
+    }
+
+    /// Binds the evidence record cache adapter.
+    pub fn with_evidence_store(mut self, evidence_store: Arc<dyn EvidenceStorePort>) -> Self {
+        self.evidence_store = Some(evidence_store);
         self
     }
 
@@ -102,6 +113,11 @@ impl ConfigLayerService {
     /// The bound intent repository adapter, when configured.
     pub fn intent_repo(&self) -> Option<Arc<dyn IntentRepoPort>> {
         self.intent_repo.clone()
+    }
+
+    /// The bound evidence record cache adapter, when configured.
+    pub fn evidence_store(&self) -> Option<Arc<dyn EvidenceStorePort>> {
+        self.evidence_store.clone()
     }
 
     /// Redaction/secret-scan rules.

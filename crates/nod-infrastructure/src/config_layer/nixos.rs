@@ -193,6 +193,10 @@ impl SurfaceAdapterPort for NixOsSurfaceAdapter {
         render_frozen_module(intent_set, systems)
     }
 
+    fn canonical_loader_bytes(&self) -> Option<&'static str> {
+        Some(super::loader::CANONICAL_LOADER_V1)
+    }
+
     fn anchor_guidance(&self, system: &SystemRef) -> String {
         let name =
             serde_json::to_string(&system.name).unwrap_or_else(|_| format!("\"{}\"", system.name));

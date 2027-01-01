@@ -55,6 +55,7 @@ pub async fn execute_intent(
         reason: args.reason,
         dry_run: args.dry_run,
         surface: args.surface,
+        undo: None,
     };
     run(ctx, input, output).await
 }
@@ -80,6 +81,7 @@ pub async fn execute_retract(
         reason,
         dry_run,
         surface,
+        undo: None,
     };
     run(ctx, input, output).await
 }

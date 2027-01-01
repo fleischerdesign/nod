@@ -23,12 +23,13 @@ use nod_domain::config_layer::{
     Observation, ObservationSummary, OptionDescriptor, OptionPath, OriginStatus, ProofResult,
     SourceState, SurfaceCapabilities, SurfaceQuery, SystemClosureObservation, SystemRef, ValueRepr,
 };
+use nod_domain::config_workspace::{EvidenceRecord, HeadRef, RevInfo};
 use nod_domain::errors::NodError;
 use nod_domain::gitops::SourceSnapshot;
 use nod_domain::governance::{PolicyDocument, PolicySet};
 use nod_domain::host::{BuilderHost, HostEntity};
 use nod_domain::ports::config_layer::{
-    IntentLockGuard, IntentRepoPort, SourceFetchPort, SurfaceAdapterPort,
+    EvidenceStorePort, IntentLockGuard, IntentRepoPort, SourceFetchPort, SurfaceAdapterPort,
 };
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::evaluator::EvaluatorPort;
@@ -94,6 +95,8 @@ struct FakeState {
     admissibility_error: Option<NodError>,
     hand_defs: HashMap<(String, String), (Value, i64)>,
     option_override: Option<(String, String, String, ObservationSummary)>,
+    evidence: BTreeMap<String, EvidenceRecord>,
+    evidence_puts: u32,
 }
 
 impl FakeState {
@@ -124,6 +127,8 @@ impl FakeState {
             admissibility_error: None,
             hand_defs: HashMap::new(),
             option_override: None,
+            evidence: BTreeMap::new(),
+            evidence_puts: 0,
         }
     }
 }
@@ -170,6 +175,7 @@ impl SourceFetchPort for FakeSource {
 }
 
 fn source_state(rev: &str) -> SourceState {
+    let dirty = rev == "Q";
     SourceState {
         snapshot: SourceSnapshot {
             revision: rev.to_string(),
@@ -177,10 +183,14 @@ fn source_state(rev: &str) -> SourceState {
             digest: Some(format!("digest-{rev}")),
             pinned: true,
         },
-        dirty: rev == "Q",
+        dirty,
         untracked_count: 0,
         untracked_included: false,
-        tree: None,
+        tree: if dirty {
+            None
+        } else {
+            Some("head-tree".to_string())
+        },
     }
 }
 
@@ -279,6 +289,62 @@ impl IntentRepoPort for FakeRepo {
         } else {
             "fp2".to_string()
         })
+    }
+    async fn index_tree(&self, _repo: &Path) -> Result<String, NodError> {
+        Ok(if self.0.lock().written {
+            "tree-Q".to_string()
+        } else {
+            "head-tree".to_string()
+        })
+    }
+    async fn head_ref(&self, _repo: &Path) -> Result<HeadRef, NodError> {
+        Ok(HeadRef {
+            commit: "head-commit".to_string(),
+            branch: Some("main".to_string()),
+        })
+    }
+    async fn rev_info(&self, _repo: &Path, rev: &str) -> Result<RevInfo, NodError> {
+        if rev == "HEAD" || rev == "head-commit" {
+            Ok(RevInfo {
+                commit: "head-commit".to_string(),
+                tree: "head-tree".to_string(),
+                parents: Vec::new(),
+            })
+        } else {
+            Err(NodError::config_layer(
+                "config.repository_unsupported",
+                "unknown revision",
+            ))
+        }
+    }
+}
+
+struct FakeEvidence(Shared);
+#[async_trait]
+impl EvidenceStorePort for FakeEvidence {
+    async fn put(&self, _repo: &Path, record: &EvidenceRecord) -> Result<(), NodError> {
+        let mut state = self.0.lock();
+        state.evidence_puts += 1;
+        state
+            .evidence
+            .insert(record.proposal_digest.clone(), record.clone());
+        Ok(())
+    }
+    async fn get(&self, _repo: &Path, digest: &str) -> Result<Option<EvidenceRecord>, NodError> {
+        Ok(self.0.lock().evidence.get(digest).cloned())
+    }
+    async fn remove(&self, _repo: &Path, digest: &str) -> Result<(), NodError> {
+        self.0.lock().evidence.remove(digest);
+        Ok(())
+    }
+    async fn latest(&self, _repo: &Path) -> Result<Option<EvidenceRecord>, NodError> {
+        Ok(self
+            .0
+            .lock()
+            .evidence
+            .values()
+            .max_by(|left, right| left.created.cmp(&right.created))
+            .cloned())
     }
 }
 
@@ -609,6 +675,7 @@ fn make_context(
         EvalLimits::default(),
     )
     .with_intent_repo(Arc::new(FakeRepo(shared.clone())))
+    .with_evidence_store(Arc::new(FakeEvidence(shared.clone())))
     .with_redaction_rules(nod_domain::config_layer::RedactionRules::default());
     let app = AppContext::new(
         Arc::new(NoEvaluator),
@@ -637,6 +704,7 @@ fn set_input(path: &[&str], data: Value, systems: &[&str], dry_run: bool) -> Con
         reason: "proposal test".into(),
         dry_run,
         surface: None,
+        undo: None,
     }
 }
 
@@ -1070,6 +1138,7 @@ async fn every_prewrite_refusal_code() {
             reason: "retract test".into(),
             dry_run: false,
             surface: None,
+            undo: None,
         };
         let error = config_propose(&ctx, input).await.unwrap_err();
         assert_eq!(error.body.code, "config.intent_not_found");

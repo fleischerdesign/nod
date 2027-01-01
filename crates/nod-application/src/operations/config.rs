@@ -7,12 +7,16 @@ use serde_json::json;
 use crate::catalog::CapabilityId;
 use crate::contract::ApiError;
 use crate::operations::OperationsContext;
-use crate::use_cases::{check_config, explain_config, propose_config};
+use crate::use_cases::{
+    check_config, commit_config, explain_config, export_config, freeze_config, init_config,
+    propose_config,
+};
 use nod_domain::config_intent::{
     derive_id, validate_document, IntentChange, IntentDocument, IntentId, IntentOp, IntentScope,
     IntentValue, ProposeReport, INTENT_SCHEMA_VERSION,
 };
 use nod_domain::config_layer::{CheckDepth, CheckReport, ExplainReport, OptionPath};
+use nod_domain::config_workspace::{CommitReceipt, ExportReport, FreezeReport, InitReport};
 use nod_domain::errors::NodError;
 use nod_domain::time::now;
 
@@ -85,7 +89,7 @@ fn authorize_config(ctx: &OperationsContext, capability: &str) -> Result<(), Api
     let permit = ctx.authorize(capability, &[], now())?;
     if permit.requires_approval {
         return Err(ApiError::policy_approval_required(format!(
-            "capability '{capability}' requires an approval, which CFG-3 config operations do not consume"
+            "capability '{capability}' requires an approval, which config operations do not consume"
         )));
     }
     Ok(())
@@ -189,11 +193,20 @@ pub struct ProposeChangeInput {
     pub order: Option<u32>,
 }
 
+/// Undo target for `config_propose` (B11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UndoInput {
+    /// Commit revision to invert (exactly one parent, intent-only diff).
+    pub commit: String,
+}
+
 /// Input for `config_propose` (strict; unknown fields are rejected).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigProposeInput {
-    /// Requested changes in application order.
+    /// Requested changes in application order (exclusive with `undo`).
+    #[serde(default)]
     pub changes: Vec<ProposeChangeInput>,
     /// Human reason for the change set (1..500 bytes).
     pub reason: String,
@@ -203,6 +216,9 @@ pub struct ConfigProposeInput {
     /// Surface id; omitted selects the single registered adapter.
     #[serde(default)]
     pub surface: Option<String>,
+    /// CFG-4a: undo one intent commit instead of applying `changes`.
+    #[serde(default)]
+    pub undo: Option<UndoInput>,
 }
 
 /// Output for `config_propose`.
@@ -252,6 +268,16 @@ pub async fn config_propose(
         return Err(proposal_input_error(
             "reason must be 1..500 bytes and not blank",
         ));
+    }
+    if input.undo.is_some() && !input.changes.is_empty() {
+        return Err(proposal_input_error("undo is exclusive with changes"));
+    }
+    if let Some(undo) = &input.undo {
+        if undo.commit.trim().is_empty() || undo.commit.trim().starts_with('-') {
+            return Err(proposal_input_error(
+                "undo.commit must be a non-empty revision not starting with `-`",
+            ));
+        }
     }
     let actor = actor_label(ctx);
     let mut changes = Vec::with_capacity(input.changes.len());
@@ -312,8 +338,202 @@ pub async fn config_propose(
             changes,
             dry_run: input.dry_run,
             surface: input.surface,
+            undo: input.undo.as_ref().map(|undo| undo.commit.clone()),
+            reason: input.reason,
+            actor,
         },
     )
     .await?;
     Ok(ConfigProposeOutput { report })
+}
+
+/// Input for `config_init`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigInitInput {
+    /// Read-only verify mode: report coverage and inert proof (B6).
+    #[serde(default)]
+    pub verify: bool,
+    /// Base revision for `--verify` (defaults to HEAD).
+    #[serde(default)]
+    pub base: Option<String>,
+    /// Prove and restore instead of keeping the scaffold.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Output for `config_init`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigInitOutput {
+    /// The init/verify report.
+    pub report: InitReport,
+}
+
+/// Input for `config_commit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigCommitInput {
+    /// Proposal digest to commit; omitted uses the latest evidence record.
+    #[serde(default)]
+    pub proposal_digest: Option<String>,
+    /// Target branch: omitted commits to the current branch; an empty string
+    /// creates `nod/<12 hex digest>`; a name creates that branch selectively.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Commit subject (1..72 characters); default describes the operation.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Re-prove the working tree when no evidence record exists.
+    #[serde(default)]
+    pub reprove: bool,
+}
+
+/// Output for `config_commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigCommitOutput {
+    /// The commit receipt/report.
+    pub report: CommitReceipt,
+}
+
+/// Input for `config_freeze`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigFreezeInput {
+    /// Human reason (1..500 bytes).
+    pub reason: String,
+    /// Prove and restore instead of keeping the frozen module.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Output for `config_freeze`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigFreezeOutput {
+    /// The freeze report.
+    pub report: FreezeReport,
+}
+
+/// Input for `config_export`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigExportInput {
+    /// Optional single system to render.
+    #[serde(default)]
+    pub system: Option<String>,
+    /// Optional output path (refused under `nod/`; existing files need `force`).
+    #[serde(default)]
+    pub out: Option<String>,
+    /// Overwrite an existing output file.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Output for `config_export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigExportOutput {
+    /// The export report (rendered Nix text and metadata).
+    pub report: ExportReport,
+}
+
+/// Runs `config_init` (`--verify` is read-only).
+pub async fn config_init(
+    ctx: &OperationsContext,
+    input: ConfigInitInput,
+) -> Result<ConfigInitOutput, ApiError> {
+    if !ctx.features().config_layer_enabled() {
+        return Err(feature_error());
+    }
+    authorize_config(ctx, "config_init")?;
+    let service = ctx.config_layer()?;
+    let report = init_config::execute(
+        &service,
+        init_config::InitRequest {
+            repo: ctx.flake_path().to_path_buf(),
+            verify: input.verify,
+            base: input.base,
+            dry_run: input.dry_run,
+        },
+    )
+    .await?;
+    Ok(ConfigInitOutput { report })
+}
+
+/// Runs `config_commit`.
+pub async fn config_commit(
+    ctx: &OperationsContext,
+    input: ConfigCommitInput,
+) -> Result<ConfigCommitOutput, ApiError> {
+    if !ctx.features().config_layer_enabled() {
+        return Err(feature_error());
+    }
+    authorize_config(ctx, "config_commit")?;
+    let service = ctx.config_layer()?;
+    let report = commit_config::execute(
+        &service,
+        commit_config::CommitRequest {
+            repo: ctx.flake_path().to_path_buf(),
+            proposal_digest: input.proposal_digest,
+            branch: input.branch,
+            message: input.message,
+            reprove: input.reprove,
+            actor: actor_label(ctx),
+        },
+    )
+    .await?;
+    Ok(ConfigCommitOutput { report })
+}
+
+/// Runs `config_freeze`.
+pub async fn config_freeze(
+    ctx: &OperationsContext,
+    input: ConfigFreezeInput,
+) -> Result<ConfigFreezeOutput, ApiError> {
+    if !ctx.features().config_layer_enabled() {
+        return Err(feature_error());
+    }
+    authorize_config(ctx, "config_freeze")?;
+    if input.reason.trim().is_empty() || input.reason.len() > 500 {
+        return Err(proposal_input_error(
+            "reason must be 1..500 bytes and not blank",
+        ));
+    }
+    let service = ctx.config_layer()?;
+    let report = freeze_config::execute(
+        &service,
+        freeze_config::FreezeRequest {
+            repo: ctx.flake_path().to_path_buf(),
+            reason: input.reason,
+            dry_run: input.dry_run,
+        },
+    )
+    .await?;
+    Ok(ConfigFreezeOutput { report })
+}
+
+/// Runs `config_export`.
+pub async fn config_export(
+    ctx: &OperationsContext,
+    input: ConfigExportInput,
+) -> Result<ConfigExportOutput, ApiError> {
+    if !ctx.features().config_layer_enabled() {
+        return Err(feature_error());
+    }
+    authorize_config(ctx, "config_export")?;
+    let service = ctx.config_layer()?;
+    if let Some(system) = &input.system {
+        if system.trim().is_empty() {
+            return Err(proposal_input_error("system must be a non-empty name"));
+        }
+    }
+    let report = export_config::execute(
+        &service,
+        export_config::ExportRequest {
+            repo: ctx.flake_path().to_path_buf(),
+            system: input.system,
+            out: input.out.map(std::path::PathBuf::from),
+            force: input.force,
+        },
+    )
+    .await?;
+    Ok(ConfigExportOutput { report })
 }

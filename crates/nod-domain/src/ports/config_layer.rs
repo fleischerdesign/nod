@@ -138,6 +138,12 @@ pub trait SurfaceAdapterPort: Send + Sync {
         String::new()
     }
 
+    /// Canonical loader v1 bytes for this surface's layout v1 scaffold.
+    /// `None` when the surface cannot scaffold (init refuses).
+    fn canonical_loader_bytes(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Returns repo-specific guidance text for placing an anchor for a
     /// system. nod never inserts the anchor itself (B3).
     fn anchor_guidance(&self, system: &SystemRef) -> String {

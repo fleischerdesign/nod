@@ -18,6 +18,7 @@ use crate::config_layer::{
 };
 use crate::contract::ApiError;
 use crate::use_cases::check_config::{self, CheckRequest};
+use crate::use_cases::config_support::{anchor_coverage_for, ensure_complete};
 use nod_domain::config_intent::{
     apply_changes, document_digest, environment_digest, expected_markers, intent_set_digest,
     is_reserved_path, validate_document, write_gate, GateDecision, IndexSummary, IntentChange,
@@ -29,8 +30,12 @@ use nod_domain::config_layer::{
     LoaderFileDetection, Observation, ProofLevels, ProofResult, SourceState, SurfaceQuery,
     SystemRef,
 };
+use nod_domain::config_workspace::{
+    committable, invert_commit, EvidenceRecord, EvidenceSummary, EVIDENCE_SCHEMA_VERSION,
+};
 use nod_domain::errors::NodError;
 use nod_domain::ports::config_layer::IntentRepoPort;
+use nod_domain::time::now;
 
 /// Request for `config_propose`.
 pub struct ProposeRequest {
@@ -42,6 +47,12 @@ pub struct ProposeRequest {
     pub dry_run: bool,
     /// Requested surface id (omitted selects the single registered adapter).
     pub surface: Option<String>,
+    /// CFG-4a: commit revision to undo instead of explicit changes (B11).
+    pub undo: Option<String>,
+    /// Human reason for the proposal (used in evidence/commit body).
+    pub reason: String,
+    /// Actor label (used in evidence).
+    pub actor: String,
 }
 
 async fn restore_receipt(
@@ -384,7 +395,27 @@ pub async fn execute(
         LoaderFileDetection::Canonical { .. } | LoaderFileDetection::Unknown => {}
     }
     let before_set = repo_port.read_intents(&pre_source).await?;
-    let applied = apply_changes(&before_set, &request.changes, &reserved_prefixes)?;
+    let (changes, undo_of, reverts) = if let Some(undo_commit) = &request.undo {
+        if !request.changes.is_empty() {
+            return Err(NodError::config_layer(
+                "config.intent_invalid",
+                "undo is exclusive with changes",
+            )
+            .into());
+        }
+        let diff = repo_port
+            .commit_intent_diff(&request.repo, undo_commit)
+            .await?;
+        let inverted = invert_commit(&diff.before, &diff.after, &before_set)?;
+        (
+            inverted,
+            Some(diff.commit.clone()),
+            vec![diff.commit.clone()],
+        )
+    } else {
+        (request.changes.clone(), None, Vec::new())
+    };
+    let applied = apply_changes(&before_set, &changes, &reserved_prefixes)?;
     let loader = loader_summary(&loader_detection);
     let preview_systems_from_set = || {
         let mut systems: BTreeSet<String> = BTreeSet::new();
@@ -398,7 +429,7 @@ pub async fn execute(
 
     if applied.writes.is_empty() {
         let mut in_scope: BTreeSet<String> = BTreeSet::new();
-        for change in &request.changes {
+        for change in &changes {
             if let IntentChange::Upsert(document) = change {
                 for system in &document.scope.systems {
                     in_scope.insert(system.clone());
@@ -437,13 +468,15 @@ pub async fn execute(
                 staged: false,
                 restored: false,
             },
+            evidence: EvidenceSummary::default(),
+            undo_of: undo_of.clone(),
         });
     }
 
     // Resolve in-scope systems and target paths from changes.
     let mut in_scope: BTreeSet<String> = BTreeSet::new();
     let mut target_paths: BTreeSet<nod_domain::config_layer::OptionPath> = BTreeSet::new();
-    for change in &request.changes {
+    for change in &changes {
         match change {
             IntentChange::Upsert(document) => {
                 for system in &document.scope.systems {
@@ -494,8 +527,12 @@ pub async fn execute(
         )
         .into());
     }
+    let anchor_report =
+        anchor_coverage_for(service, &surface, &pre_source, &systems, &env, deadline).await?;
+    ensure_complete(&anchor_report)?;
     let discovered: BTreeMap<String, SystemRef> = systems
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|system| (system.name.clone(), system))
         .collect();
     for system in &in_scope_vec {
@@ -507,7 +544,7 @@ pub async fn execute(
             .with_details(json!({ "system": system })));
         }
     }
-    for change in &request.changes {
+    for change in &changes {
         let IntentChange::Upsert(document) = change else {
             continue;
         };
@@ -664,20 +701,98 @@ pub async fn execute(
     let ld = lock_digest(service, &pre_source).await;
     let digest_input = proposal_digest_input(
         &pre_source,
-        ld,
+        ld.clone(),
         &applied.set,
         &loader,
         &in_scope_vec,
         &check.environment,
     );
-    let changes = change_reports(&applied, &before_set)?;
+    let proposal_digest = ProposalDigest::compute(&digest_input);
+    let mut evidence = EvidenceSummary::default();
+    if outcome == ProposeOutcome::Kept {
+        let head = match repo_port.head_ref(&request.repo).await {
+            Ok(head) => head,
+            Err(error) => {
+                return Err(rollback_nod_error(&repo_port, &request.repo, &receipt, error).await)
+            }
+        };
+        let head_tree = repo_port
+            .rev_info(&request.repo, &head.commit)
+            .await
+            .ok()
+            .map(|info| info.tree);
+        let comm = committable(&pre_source, head_tree.as_deref());
+        if comm.committable {
+            let store = match service.evidence_store() {
+                Some(store) => store,
+                None => {
+                    return Err(rollback_nod_error(
+                        &repo_port,
+                        &request.repo,
+                        &receipt,
+                        NodError::config_layer(
+                            "config.repository_unsupported",
+                            "no evidence store adapter is bound",
+                        ),
+                    )
+                    .await)
+                }
+            };
+            let proven_tree = match repo_port.index_tree(&request.repo).await {
+                Ok(tree) => tree,
+                Err(error) => {
+                    return Err(
+                        rollback_nod_error(&repo_port, &request.repo, &receipt, error).await,
+                    )
+                }
+            };
+            let record = EvidenceRecord {
+                schema_version: EVIDENCE_SCHEMA_VERSION,
+                proposal_digest: proposal_digest.as_str().to_string(),
+                operation: if undo_of.is_some() {
+                    "undo".to_string()
+                } else {
+                    "propose".to_string()
+                },
+                reason: request.reason.clone(),
+                head_commit: head.commit.clone(),
+                proven_tree,
+                touched_paths: touched_paths.clone(),
+                intent_set_digest: intent_set_digest(&applied.set),
+                loader_digest: loader.digest.clone().unwrap_or_else(|| "none".to_string()),
+                lock_digest: ld,
+                environment_digest: environment_digest(&check.environment),
+                gate: gate.clone(),
+                reverts: reverts.clone(),
+                actor: request.actor.clone(),
+                created: now(),
+            };
+            if let Err(error) = store.put(&request.repo, &record).await {
+                return Err(
+                    rollback_error(&repo_port, &request.repo, &receipt, error.into()).await,
+                );
+            }
+            evidence = EvidenceSummary {
+                recorded: true,
+                committable: true,
+                reason: None,
+            };
+        } else {
+            evidence = EvidenceSummary {
+                recorded: false,
+                committable: false,
+                reason: comm.reason.map(|reason| reason.code),
+            };
+        }
+    }
+    let change_reports = change_reports(&applied, &before_set)?;
     let preview = preview_for_systems(&surface, &applied.set, &in_scope_vec, service);
     Ok(ProposeReport {
         schema_version: 1,
         outcome,
-        changes,
+        changes: change_reports,
         intent_set_digest: intent_set_digest(&applied.set),
-        proposal_digest: ProposalDigest::compute(&digest_input),
+        proposal_digest,
         loader,
         check,
         preview,
@@ -686,5 +801,7 @@ pub async fn execute(
             staged: outcome == ProposeOutcome::Kept,
             restored: matches!(outcome, ProposeOutcome::DryRun | ProposeOutcome::Reverted),
         },
+        evidence,
+        undo_of,
     })
 }

@@ -1570,6 +1570,12 @@ pub struct ProposeReport {
     pub gate: GateDecision,
     /// Git index final state.
     pub index: IndexSummary,
+    /// CFG-4a evidence summary: recorded/committable flags and reason.
+    #[serde(default)]
+    pub evidence: crate::config_workspace::EvidenceSummary,
+    /// CFG-4a: commit revision undone by this proposal, when `undo` was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_of: Option<String>,
 }
 
 /// Canonical environment digest used in [`ProposalDigestInput`].
