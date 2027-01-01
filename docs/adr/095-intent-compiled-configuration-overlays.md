@@ -2,9 +2,13 @@
 
 - **Status:** Accepted — revision 2 with CFG-1 conditions (see
   [specification §11.4](../spec/nix-configuration-layer.spec.md#114-cfg-1-outcome-summary-and-gochangereject-recommendation)).
-  Planning/spike complete; implementation has not started and proceeds slice by
-  slice under the conditions and acceptance gates. Accepted 2026-12-31 by
-  maintainer direction after CFG-1 outcome "GO with conditions".
+  Accepted 2026-12-31 by maintainer direction after CFG-1 outcome "GO with
+  conditions". CFG-2 (read-only `config_check`/`config_explain`) is implemented
+  off by default; the CFG-3 greenfield intent compiler implementation contract
+  (intent schema v1, loader v1, `device-container` template, `config_propose`,
+  `config_check --full`, D5/A16 `SystemClosure` deviation) is accepted in
+  [specification §18](../spec/nix-configuration-layer.spec.md)
+  (2027-01-01) and is being implemented slice by slice.
 - **Date:** 2026-12-31 (revision 2; original 2026-12-30)
 - **Deciders:** maintainers
 - **Supersedes (writing model):** [ADR-094](094-intent-based-configuration-layer.md)

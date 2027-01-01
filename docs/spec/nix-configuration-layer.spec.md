@@ -1,4 +1,4 @@
-# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 contract drafted)
+# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 contract drafted)
 
 > **Status:** Accepted — ADR-095 revision 2 accepted with conditions
 > (2026-12-31); CFG-1 spike complete with outcome **GO with conditions**
@@ -6,7 +6,12 @@
 > (2026-12-31):** §17 domain/application/infrastructure slice, `nod config
 > check|explain`, catalog operations/schemas, feature gate and tests landed;
 > see §17 status note for residuals and additive implementation details.
-> **Date:** 2026-12-31
+> **CFG-3 implementation contract accepted 2027-01-01 (§18):** greenfield
+> intent compiler (device-container template, loader v1, `config_propose`,
+> `nod config set|add|override|retract|propose`, `config_check --full`),
+> off by default behind `[config_layer]`; §18 A1–A22 are normative for the
+> CFG-3 slice.
+> **Date:** 2026-12-31 (CFG-3 contract §18 added 2027-01-01)
 > **Revision:** CFG-0 deep-design revision 2 + CFG-1 spike results. This
 > document and [ADR-095](../adr/095-intent-compiled-configuration-overlays.md)
 > replace the earlier intent-compiled overlay draft (generated Nix modules
@@ -766,7 +771,12 @@ Every proposal yields typed per-system results:
 | 4 | Full systems | Complete systems evaluate; assertions, warnings and unintended differences listed; in-scope before merge, all systems before apply, background when long | in-scope commit/merge; all apply |
 
 - I3 reuses the existing plan pipeline (`resolve_closures`, `closure_diff`) and
-  `nix/closure_diff.rs`; no second closure pipeline is built.
+  `nix/closure_diff.rs`; no second closure pipeline is built. **CFG-3
+  deviation (A16, §18):** the greenfield CFG-3 slice uses the typed
+  `SystemClosure` query (base/candidate/control `drvPath` + assertions/warnings)
+  instead, because `resolve_closures` has no loader-disabled base-view handle
+  and `ClosureDiffPort` needs realized paths; evaluating `drvPath` writes
+  `.drv` files but builds nothing. CFG-4 adds dependency-path attribution.
 - **Source and cross-system coupling:** committing intent files changes the
   flake's `self` store path; repositories embedding `self`/`./.` change
   `drvPath`s on all systems even for an intent that touches no host
@@ -1841,12 +1851,19 @@ CFG-1 spike gates pass.
 - **D4** Derived ownership/states; paired base-vs-candidate evaluation; anchor
   exposes base view.
 - **D5** Proof levels 0–4 with typed per-system results; I3/level 4 reuse
-  `resolve_closures`/`closure_diff`; source-coupling attribution.
+  `resolve_closures`/`closure_diff`; source-coupling attribution. **CFG-3
+  deviation (A16):** CFG-3 I3 and level 4 use the typed `SystemClosure` query
+  (toplevel `drvPath` plus failed assertions and warnings) because
+  `resolve_closures` has no base-view handle and `ClosureDiffPort` requires
+  realized paths; `resolve_closures`/`closure_diff` remain the eventual
+  CFG-4 pipeline for dependency-path attribution.
 - **D6** Evidence core (`ProposalDigest`, `EvalEnvironment`, attachments) and
   ports (`SurfaceAdapterPort`, `EvaluationPort`, `EvalCachePort`,
   `SourceFetchPort`, `EvidenceStorePort`, `IntentRepoPort`, Policy v2).
 - **D7** Schema versioning for repository-canonical artifacts (intents, loader,
-  anchor) with forward migration as reviewable commits; exception to ADR-063 §4.
+  anchor) with forward migration as reviewable commits; exception to ADR-063 §4
+  (accepted amendment; intent schema v1 and loader v1 are the first
+  repository-canonical schema version, §18).
 - **D8** Policy v2 with option-path and surface globs; ADR-051 amendment.
 
 ### 13.2 Open questions
@@ -3234,3 +3251,332 @@ written by this contract.
 8. **Local bounds confirmed:** timeouts/concurrency and bounded raw detail;
    cgroup memory limits are out of scope locally; raw detail is opt-in,
    redacted fail-closed (omit rather than leak).
+
+## 18. CFG-3 implementation contract — greenfield intent compiler
+
+> **Status:** implementation contract accepted 2027-01-01 (CFG-3); the
+> greenfield slice is implemented off by default behind `.nod.toml
+> [config_layer] enabled = true`. A1–A22 are normative for this slice.
+> CFG-4 extends the same model only where explicitly stated; §17 remains the
+> CFG-2 baseline and interactive `config_check`/`config_explain` behavior is
+> preserved.
+
+### 18.1 Scope, trigger and non-goals
+
+CFG-3 is unblocked by CFG-2, accepted ADR-095 and the M3.1 device entrance.
+It is one bounded greenfield slice:
+
+- a built-in `device-container` template under `templates/device-container/`
+  (anchor line in `flake.nix`, vendored loader v1 in `nod/loader.nix`,
+  `nod/intents/`, `.nod.toml [config_layer] enabled = true`, starter host);
+- canonical loader v1 at `nix/intent-loader/v1.nix` (template copy
+  byte-identical; binary embeds its SHA-256);
+- inventory schema v1 intents over `nod.deviceProfile` (data only; no option
+  names in Rust templates/domain/application);
+- new state-changing catalog operation `config_propose` (CLI
+  `nod config set|add|override|retract|propose`) and `config_check --full`;
+- the prerequisite discovery fix so the loader marker no longer breaks host
+  discovery, and full snapshot-path intent reads for level 1.
+
+**Greenfield** means a repository whose anchor and loader were written by nod
+(`nod init --template device-container` or `nix flake init -t <nod>#device-container`);
+it is recognized by evaluation and has no recorded nod state. In CFG-3 the
+NixOS flake surface has fixed layout v1 (`nod/loader.nix`,
+`nod/intents/<id>.json`, `nod/intents/.gitkeep`); operations are `set`, `add`,
+`override`, `retract`; values are literals only; scope is explicit
+`scope.systems`; writes go to the working tree plus Git index, are proved and
+then kept or reverted; proof covers levels 0–4 (I1, I2, three-way I3, level 4);
+preview is rendered Nix.
+
+Everything remains off by default behind `[config_layer] enabled = true`;
+hand-written `nod.deviceProfile` configurations still work unchanged and the
+`device-container` base leaves `nod.deviceProfile` and `nod.deviceImage`
+disabled (intents enable them).
+
+Explicitly deferred to CFG-4+: anchors in existing repositories and overlay
+mode; `exclude-module`; snapshot `override`/`freeze`; value kinds `package`,
+`secret`, `block`, `template`, `default`; role/tag/all selectors;
+commit/branch/PR creation; rollout; `undo`; `adopt`/`detach`/`export/freeze`;
+full closure diff/dependency paths/“brings”. CFG-5+: forms, Policy v2,
+approvals bound to `ProposalDigest`, audit of config operations, daemon route,
+service integration, agent MCP writes. Templates stay data only under
+`templates/<id>/`; `device-container` needs no parameter module because
+`nod.deviceProfile` is the typed interface (ADR-097).
+
+### 18.2 Resolutions A1–A22 (normative)
+
+- **A1 Prerequisite:** add strict `#[serde(default)] intents: IntentsConfig
+  { enable, applied, loaderVersion, system }` mirror to `NodConfig`
+  (`camelCase`, `deny_unknown_fields` at the mirror; discovery projects
+  `nod = x.nod`), and guard discovery projection with
+  `nod = if x ? nod && x.nod ? build then x.nod else null` so a loader marker
+  without the nod module still discovers hosts. Unit test deserializes nod JSON
+  with `intents` with and without `build`.
+- **A2:** level-1 expected intent ids are read from the evaluated snapshot
+  path, never the checkout; untracked files cannot cause a false
+  `marker_mismatch`.
+- **A3:** per-option `highestPrio` is read into `effective_priority` (closes
+  the CFG-2 priority-null residual and drives A9 refusals).
+- **A4 Layout v1:** `nod/loader.nix`, `nod/intents/<id>.json`,
+  `nod/intents/.gitkeep`; writes require `intents_dir == "nod/intents"` else
+  `config.layout_unsupported`. Loader definitions set
+  `_file = "nod/intents/<file>"` so owner classification works.
+- **A5 Anchor:** `(import ./nod/loader.nix { system = "<name>"; })` in each
+  `nixosSystem` module list of the template flake, one site per builder;
+  system name literal (static dispatch), never from config.
+- **A6 Loader v1:** pure Nix using `builtins` and module `lib`; no flake input
+  on nod. Declares `nod.intents.{enable bool default true, applied list of
+  strings, loaderVersion = "1" read-only, system read-only}`. Reads only
+  `^[a-z0-9][a-z0-9-]{0,62}\.json$`, ignores dot entries, throws on any other
+  entry or non-dot subdirectory (F9). Explicit traversal validation (not
+  `tryEval`): exact key set, `schema_version == 1`, id equals file stem,
+  `surface == "nixos"`, valid op, `kind == "literal"`, non-empty sorted unique
+  `scope.systems`, reserved path prefix `nod.intents.*`. Builds one module per
+  applicable intent with `config = mkIf cfg.enable (setAttrByPath path def)`;
+  `applied = if enable then sorted applicable ids else []`. Canonical file
+  `nix/intent-loader/v1.nix`; template copy byte-equal; binary embeds SHA-256;
+  hand-edited loader yields `unprovable(loader_modified)`. The loader accepts
+  an optional `intentsDir` argument defaulting to `./intents` for
+  conformance fixtures; the template anchor passes only `system`.
+- **A7 Base view:** `cfg.extendModules { modules = [ ({ lib, ... }: { nod.intents.enable = lib.mkForce false; }) ]; }`
+  when the option exists, otherwise `cfg`; NixOS adapter reports
+  `base_view: true` and retires CFG-2
+  `hand_under_override_unverified` on the real adapter.
+- **A8 Op mapping:** `set` plain definition (100); `add` = `mkOrder` (default
+  1500, optional `order`) on lists with ties sorted by id, or plain definition
+  on `attrsOf`; `override` = `mkForce` (50); `retract` deletes the file (never
+  stored). `set` on a list or attrs collection is refused `config.op_mismatch`
+  ("use add or override") because Nix merges; submodule options count as
+  records so `set` is allowed. `add` on scalar or record is refused
+  `config.op_mismatch`.
+- **A9 Pre-write refusals on pre-write evaluation:** base `highestPrio ≤ 50`
+  → `config.locked_by_hand{files}` for set/override; `< 100` →
+  `config.shadowed_by_hand` for set; undeclared path →
+  `config.option_not_found`; failed `type.check` →
+  `config.value_type_mismatch`; reserved path → `config.reserved_path`. When
+  highest priority is unavailable, fall back honestly to post-write level-2
+  states (shadowed/conflicting).
+- **A10 Scope:** `{ systems: [...] }` only: required, non-empty, sorted,
+  unique, each discovered at write time. Missing scope fails schema (loader
+  rejects); the CFG-2 scan's missing-scope-means-all is a distinct path and is
+  not used for CFG-3 writes.
+- **A11 Intent schema v1 exact fields:** `schema_version`, `id`, `surface`,
+  `scope`, `path`, `op`, `value{kind:"literal",data}`, `reason` (1–500
+  bytes), `actor`, optional `order` (add on lists only, 0..10000), optional
+  `provenance{template}`. Everything else fails closed. CFG-4 fields arrive
+  through schema v2 migration (D7). Canonical JSON has sorted keys, 2-space
+  indent, LF, trailing newline, mode 0644. Default id is deterministic
+  `<op>-<slug(path)>-<8 hex sha256(op,path,scope)>`: slug is lowercase
+  alphanumeric runs joined by `-` truncated to 40 chars (fallback `path`);
+  hash input is canonical JSON
+  `{"op":op,"path":[segments],"systems":[...]}`.
+- **A12 Claim rule:** at most one `set`/`override` per (surface, path,
+  system); several `add`s are allowed; violations fail level 0
+  `duplicate_claim`.
+- **A13 Write model:** take the flock; evaluate pre-write snapshot P; write
+  atomically (temp `.<id>.json.nod-tmp-*`, fsync, chmod 0644, rename; symlinks
+  and paths outside the repository refused); stage exactly touched paths with
+  `git update-index --add --remove`; evaluate post-write Q; run the gate. Gate
+  failure or `dry_run` restores each path's bytes and index entry (recorded
+  mode/blob or force-remove). No commit. Refuse if a target path has unstaged
+  edits (`config.intent_dirty`) or is gitignored (`config.intents_ignored`).
+  Detect concurrent edits from the fingerprint of
+  `git status --porcelain=v2 -z --untracked-files=no` minus touched paths
+  (`config.concurrent_modification`). Lock is `flock` on
+  `<git-common-dir>/nod-config.lock` (mode 0600). A crash leaves staged drafts
+  visible in Git status; there is no journal.
+- **A14 Proof baselines for writes:** base = P (pre-write working tree),
+  candidate = Q (post-write working tree), control = V (Q with base view);
+  P/Q differ only in nod paths, giving exact attribution.
+- **A15 Level semantics:** I3 uses B(P), C(Q), V: `B == C` → unchanged;
+  `C == V != B` → `source_coupling`; `C != V` with local marker `[]` →
+  `cross_system_reference` (dependency path reported unavailable); eval
+  failure → `closure_evaluation_failed` unprovable; “no out-of-scope systems”
+  → `not_evaluated(no_out_of_scope_systems)` and does not affect the gate.
+  Level 4 evaluates Q toplevel `drvPath`; failed assertions and warnings are
+  listed (`assertion_failed` fails; evaluation failure is
+  `closure_evaluation_failed` unprovable).
+- **A16 D5 deviation:** I3 and level 4 use the new typed `SystemClosure` query
+  (`drvPath` + failed assertions + warnings), not `resolve_closures` (no
+  base-view handle; `ClosureDiffPort` needs realized paths). Evaluating
+  `drvPath` writes `.drv` files but builds nothing. §7.7/D5 are updated.
+- **A17 Write gate:** levels 0, 1, 2 proven; I2 proven or vacuous
+  (`no_out_of_scope_systems`); level 4 proven on in-scope systems. I3 and
+  level 4 on out-of-scope systems are reported and gated at apply later
+  (CFG-4). Any failed, unprovable or timed-out required check → revert.
+- **A18 No unintended diffs:** runtime proof is I2 plus I3 on out-of-scope;
+  in-scope `drvPath` equality with a hand-written equivalent is proven at test
+  time. Listing in-scope option diffs/effects/brings is deferred →
+  `not_evaluated(option_diff_deferred)` (reported as a coverage limitation).
+- **A19 Exposure:** `config_propose` is in the catalog and CLI, not on MCP
+  (`mcp_exposed: false`) until CFG-7. It authorizes with an empty host list
+  (Policy v1 as CFG-2); `require_approval` fails closed. No nod audit record
+  is written in CFG-3; Git history plus intent `actor`/`reason` is the trail
+  until CFG-5.
+- **A20 Security:** intent JSON data is read by `fromJSON`; literal values are
+  scanned in value mode (PEM, token prefixes, JWT, URL userinfo; not key
+  names) → `config.secret_value_refused`; runtime path strings such as
+  `passwordFile` are allowed. Literals land in the world-readable Nix store;
+  docs say so. Evaluation is pure, IFD off, `--no-update-lock-file`; reports
+  and previews are redacted. No authority/build/sign/deploy changes.
+- **A21 Evidence:** compute and report
+  `ProposalDigest = sha256(canonical{P digest, lock digest, intent_set_digest,
+  loader_version, resolved scope (system→ids), env digest})`; no
+  EvidenceStore persistence yet; the report is evidence.
+- **A22 No new ADR:** this §18 is the normative CFG-3 contract; ADR-095
+  status records CFG-3 implementation and the A16 deviation; the ADR-063 D7
+  amendment is accepted for intent schema v1 / loader v1.
+
+### 18.3 Domain, ports, application and infrastructure
+
+**Domain** `crates/nod-domain/src/config_intent.rs` is pure (no I/O, no Nix
+syntax, no option/package names): `IntentId`, `IntentOp{Set,Add,Override}`,
+`IntentValue::Literal(Value)`, `IntentScope{systems}`, `IntentDocument`,
+`IntentSet(BTreeMap<IntentId, IntentDocument>)`,
+`IntentChange{Upsert,Retract(id)}`, `FileAction{Created,Updated,Deleted,Unchanged}`,
+`Collection{None,List,Attrs,Record}`, `AdmissibilityObservation`,
+`ClosureAttribution{Unchanged,SourceCoupling,CrossSystemReference,Unevaluated(ProofReason)}`,
+`ProposeOutcome{Kept,DryRun,Reverted,NoChange}`, `GateDecision`,
+`ProposalDigest`, plus pure functions `validate_document`, `parse_intent_json`,
+`canonical_bytes`, `derive_id`, `apply_changes`, `check_claims`,
+`expected_markers`, `intent_set_digest`, `admit`, `verify_add_preserved`,
+`attribute_closure`, `write_gate`, `compute_proposal_digest`. Reserved
+prefixes are supplied by the adapter.
+
+**Ports** (`ports/config_layer.rs`, additive):
+`SurfaceQuery` gains `LoaderInfo`,
+`Admissibility{path,op,value}` and `SystemClosure{include_assertions}` with
+matching `Observation` variants (`LoaderInfo`, `Admissibility`, `Closure`);
+`SurfaceAdapterPort` implements `query_base_view`, and gains defaulted
+`render(&IntentSet, system) -> String` and `reserved_prefixes()`.
+`IntentRepoPort` provides `lock`, `read_intents(&SourceState)`, `preflight`,
+`write(changes) -> WriteReceipt`, `restore(receipt)`, `status_fingerprint(exclude)`.
+Commit methods are CFG-4.
+
+**Application:** `use_cases/propose_config.rs` state machine
+Requested → L0 static → Locked → P → Admissible → Written → Q → Gate →
+Kept | Reverted (→ Refused); `check_config.rs` gains
+`depth: interactive|full` (full schema at level 0/1, I3 and level 4; default
+preserves CFG-2); `operations/config.rs` adds `config_propose` handler and
+DTOs.
+
+**Infrastructure** `config_layer/`: `evaluation.rs` loader-info,
+admissibility and closure lambdas, base-view wrapper, `highestPrio`;
+`render.rs` JSON→Nix preview reusing `quote_nix_string`; `intent_repo.rs` Git
+working-tree adapter; `loader.rs` `include_str` canonical loader + digest;
+`nod-node/src/local/scaffold_flake.rs` + `provision::validate_template_selector`
+add the embedded `device-container` template.
+
+**Nix:** `nix/intent-loader/v1.nix`;
+`templates/device-container/{flake.nix,hosts/device.nix,nod/loader.nix,nod/intents/.gitkeep,.nod.toml,README.md}`;
+flake outputs `templates.device-container` and `checks.intent-loader`. No
+NodeConfig/NixOS module option change and no new `.nod.toml` key.
+
+**Catalog:** `ConfigPropose => "config_propose"`, group Config,
+`Effect::StateChanging`, scope `None`, `Idempotency::Idempotent`,
+`open_world: true`, `long_running: true`, `streaming_events: false`,
+`mcp_exposed: false`, `required_node_capabilities ["exec.eval"]`, feature
+`config_layer`, approval unsupported. Counts: catalog 71 → 72; feature-off
+advertised 69 → 69; feature-on 71 → 72; MCP tools off/on stay 67/69; MCP
+read-only off/on stay 35/37.
+
+**CLI:** `nod config set|add|override <OPTION> <JSON> --on SYS… --reason TEXT
+[--id] [--order N] [--str VALUE] [--dry-run] [--flake]`;
+`nod config retract <ID> --reason TEXT [--dry-run]`;
+`nod config propose --file changes.json [--dry-run]`;
+`nod config check … [--full]`; `nod init --template device-container`
+(CLI-only like existing init). Exit codes: 0 kept/dry-run proven/no_change;
+1 reverted (success envelope with report); 2 invalid input; 3 refused/policy;
+4 timeout/lock/concurrency (retryable).
+
+**DTOs:** `ConfigProposeInput {changes:[{op,path,value?,systems,id?,order?}],
+reason, dry_run, surface?}` with `deny_unknown_fields`;
+`ProposeReport {schema_version:1, outcome, changes:[{id,op,path,systems,file,
+file_action,digest}], intent_set_digest, proposal_digest, loader{version,digest},
+check: CheckReport, preview{nix, redacted}, gate{required,satisfied,blocking},
+index{staged,restored}}`. `CheckReport` additions: per-system I3
+`attribution` and full-system detail (`drv_path`, `failed_assertions`,
+`warnings`); `EvalLimits.closure_timeout_secs` (300); propose total timeout
+900 s. `ConfigCheckInput` adds `depth` (`interactive` default, `full`).
+
+**Errors `config.*`** (with kind/exit):
+
+| Code | Exit | Retryable | Kind |
+|---|---|---|---|
+| `config.anchor_missing` | 3 | no | refused |
+| `config.loader_unrecognized` | 3 | no | refused |
+| `config.intent_invalid` | 2 | no | invalid_input |
+| `config.intent_not_found` | 2 | no | not_found |
+| `config.duplicate_claim` | 2 | no | invalid_input |
+| `config.op_mismatch` | 2 | no | invalid_input |
+| `config.value_kind_unsupported` | 3 | no | refused |
+| `config.value_type_mismatch` | 2 | no | invalid_input |
+| `config.locked_by_hand` | 3 | no | refused |
+| `config.shadowed_by_hand` | 3 | no | refused |
+| `config.reserved_path` | 3 | no | refused |
+| `config.secret_value_refused` | 3 | no | refused |
+| `config.intent_dirty` | 3 | no | refused |
+| `config.intents_ignored` | 2 | no | config |
+| `config.layout_unsupported` | 3 | no | refused |
+| `config.repository_unsupported` | 2 | no | config |
+| `config.concurrent_modification` | 4 | yes | conflict |
+| `config.workspace_locked` | 4 | yes | busy |
+| `config.write_failed` | 1 | no | internal |
+| `config.restore_failed` | 1 | no | internal (message names exact paths/blobs) |
+
+New proof reasons: `loader_modified`, `anchor_system_mismatch`,
+`add_dropped_base_elements`, `out_of_scope_intent_effect`,
+`no_out_of_scope_systems`, `assertion_failed`, `closure_evaluation_failed`,
+`option_diff_deferred` (plus `cross_system_reference`, `source_coupling`
+failure codes and `loader_unrecognized` failure code on full check).
+
+### 18.4 Proof and verification
+
+Levels for `config_propose` and `config_check --full`:
+
+- **Level 0:** Rust schema/claims validation of the intent set read from the
+  evaluated snapshot path; loader detection (`loaderVersion == "1"` and
+  embedded digest match; modified loader → `unprovable(loader_modified)`);
+  lock preflight; admissibility on P; secret scan.
+- **Level 1 (I1):** on Q the marker equals the expected ids computed from the
+  snapshot-read intents and `nod.intents.system` equals the system name; on V
+  the marker is `[]`. `anchor_system_mismatch` fails on mismatch.
+- **Level 2:** paired P/Q/V states; `add` preserves base elements else
+  `add_dropped_base_elements`; apply-transformed values report definition and
+  effective value.
+- **I2:** target paths unchanged P→Q on out-of-scope systems;
+  `no_out_of_scope_systems` when none.
+- **I3:** three-way B(P)/C(Q)/V `drvPath` classification per A15, recorded as
+  per-system `attribution`; dependency paths are unavailable in CFG-3
+  (reported as a limitation); cross-system/source-coupling are failures of
+  the isolation proof level but are reported and not blocking the CFG-3 write
+  gate.
+- **Level 4:** Q toplevel `drvPath` evaluates; failed assertions and warnings
+  are listed; in-scope failures block the write gate.
+
+Tests required for this slice: domain unit/property tests (schema table,
+canonical-bytes round trip/stability, id determinism, claims, admissibility
+truth table, attribution truth table, gate monotonicity, digest sensitivity);
+pure Nix `checks.intent-loader` fixtures (`lib.evalModules` bool/int/listOf/
+attrsOf/submodule/apply options; set/add order/override/marker/per-system
+dispatch/enable=false/`_file`/each fail-closed throw/equal-priority
+conflict/override vs base mkForce/R2 case 09; template device system with
+intents drvPath equals hand-written equivalent; loader byte equality);
+application fake tests (`tests/config_propose_service.rs`: kept, dry-run,
+gate-fail revert, unprovable, timeout, restore_failed, concurrency, lock busy,
+no-change, policy deny + approval before any write, feature off, every
+refusal code); infrastructure real-Git write→stage→restore byte/index exactness
+(absent/tracked/staged), symlinks, ignored paths, unstaged edits, partial write
+failure, preview goldens, ignored real-Nix fixture tests (levels 0–4,
+source_coupling, cross_system_reference, overrules_hand/shadowed_hand,
+untracked intent no false mismatch, flake.lock unchanged, <120 s warm); CLI/
+MCP/schema contracts; VM `vm-config-intents` (one node, no registry, no nod
+package; hand base holds `image.archive`; intents set enable, ports,
+environment, volumes, health; checks container serves, port binds, env from
+intent, volume persists, health unit required, nod package absent, drvPath
+equals hand equivalent; budget ≤180 s).
+
+Honest limits: in-scope effects/brings are not listed (`option_diff_deferred`);
+I3 dependency paths are not computed; selectors/HM/darwin/exclude-module are
+absent; a crash mid-write leaves staged drafts (no journal); hidden hand
+definitions under an override need `nod config check --full` in CI (F3).
