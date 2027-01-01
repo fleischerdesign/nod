@@ -448,6 +448,20 @@ in
     boot.loader.grub.enable = lib.mkDefault false;
     boot.loader.efi.canTouchEfiVariables = lib.mkDefault false;
 
+    # Layout contract read by the pre-activation layout check (ADR-099): a
+    # release changing the disk layout is refused before activation instead of
+    # leaving a device that cannot boot.
+    environment.etc."nod/device-layout.json" = {
+      source = pkgs.writeText "nod-device-layout.json" (
+        builtins.toJSON {
+          layoutVersion = 1;
+          espLabel = cfg.layout.espLabel;
+          rootLabel = cfg.layout.rootLabel;
+        }
+      );
+      mode = "0644";
+    };
+
     system.build = {
       raw = rawImage;
       qcow = qcowImage;

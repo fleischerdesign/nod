@@ -556,6 +556,7 @@ let
 in
 {
   imports = [
+    ./boot-assessment.nix
     ./device-image.nix
     ./device-profile.nix
   ];

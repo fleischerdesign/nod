@@ -83,6 +83,117 @@
       moduleDeviceImageBadRoot = mkModuleConfig ({ ... }: {
         nod.deviceImage.enable = true;
       });
+      moduleBootAssessmentDisabledBaseline = lib.nixosSystem {
+        inherit system;
+        modules = [
+          self.nixosModules.default
+          ({ ... }: {
+            system.stateVersion = "24.11";
+            fileSystems."/" = {
+              device = "/dev/null";
+              fsType = "ext4";
+            };
+            boot.loader.grub.enable = false;
+            boot.loader.systemd-boot.enable = true;
+            disabledModules = [ ./modules/nixos/boot-assessment.nix ];
+          })
+        ];
+      };
+      moduleBootAssessmentDisabled = mkModuleConfig ({ ... }: {
+        boot.loader.systemd-boot.enable = true;
+        nod.bootAssessment.enable = false;
+      });
+      moduleBootAssessmentEnabled = mkModuleConfig ({ ... }: {
+        boot.loader.systemd-boot.enable = true;
+        nod.bootAssessment = {
+          enable = true;
+          tries = 4;
+          requiredUnits = [ "nod-daemon.service" "podman-web.service" ];
+          settleSecs = 12;
+          timeoutSecs = 120;
+          panicRebootSecs = 7;
+          rebootOnFailure = false;
+          watchdog.runtimeSecs = 45;
+          rebootAfterBootChange = true;
+        };
+      });
+      moduleBootAssessmentDaemon = mkModuleConfig ({ ... }: {
+        boot.loader.systemd-boot.enable = true;
+        nod.daemon = {
+          enable = true;
+          package = nod;
+        };
+        nod.bootAssessment.enable = true;
+      });
+      moduleBootAssessmentNoSystemdBoot = mkModuleConfig ({ ... }: {
+        nod.bootAssessment.enable = true;
+      });
+      moduleBootAssessmentGrub = mkModuleConfig ({ lib, ... }: {
+        boot.loader.systemd-boot.enable = true;
+        boot.loader.grub.enable = lib.mkForce true;
+        nod.bootAssessment.enable = true;
+      });
+      # Synthetic nixpkgs without systemd-boot.bootCounting: the module must
+      # fail its assertion with the readable nixpkgs message instead of
+      # failing evaluation on an unknown option.
+      moduleBootAssessmentOlderNixpkgs = (lib.evalModules {
+        specialArgs = {
+          pkgs = pkgs // {
+            path = ./tests/fixtures/no-boot-counting;
+          };
+        };
+        modules = [
+          ./modules/nixos/boot-assessment.nix
+          ({ lib, ... }: {
+            options.nod.deviceImage.enable = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+            };
+            options.nod.daemon.enable = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+            };
+            options.boot.loader.systemd-boot = lib.mkOption {
+              type = lib.types.submodule {
+                options.enable = lib.mkOption {
+                  type = lib.types.bool;
+                  default = true;
+                };
+              };
+              default = { };
+            };
+            options.boot.loader.grub.enable = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+            };
+            options.boot.kernelParams = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+            };
+            options.systemd.settings.Manager = lib.mkOption {
+              type = lib.types.attrsOf lib.types.str;
+              default = { };
+            };
+            options.systemd.services = lib.mkOption {
+              type = lib.types.attrsOf lib.types.anything;
+              default = { };
+            };
+            options.systemd.package = lib.mkOption {
+              type = lib.types.anything;
+              default = "";
+            };
+            options.environment.etc = lib.mkOption {
+              type = lib.types.attrsOf lib.types.anything;
+              default = { };
+            };
+            options.assertions = lib.mkOption {
+              type = lib.types.listOf lib.types.anything;
+              default = [ ];
+            };
+            config.nod.bootAssessment.enable = true;
+          })
+        ];
+      }).config;
       moduleDeviceProfileDisabledBaseline = lib.nixosSystem {
         inherit system;
         modules = [
@@ -1542,6 +1653,36 @@
         assert builtins.any (a: !a.assertion && a.message == "nod.deviceImage: nod.node.identity.keyPath must not point into /nix/store (the image contains no private keys)") moduleDeviceImageSecretStore.config.assertions;
         assert builtins.any (a: !a.assertion && a.message == "nod.deviceImage.install.overwrite = \"allow\" requires nod.deviceImage.install.unattended = true") moduleDeviceImageOverwriteAllow.config.assertions;
         assert builtins.any (a: !a.assertion && lib.hasInfix "deviceImage owns the disk layout" a.message) moduleDeviceImageBadRoot.config.assertions;
+        assert moduleDeviceImageEnabled.config.nod.bootAssessment.enable;
+        assert moduleDeviceImageEnabled.config.boot.loader.systemd-boot.bootCounting.enable;
+        assert moduleDeviceImageEnabled.config.boot.loader.systemd-boot.bootCounting.tries == 3;
+        assert moduleDeviceImageEnabled.config.environment.etc ? "nod/device-layout.json";
+        assert moduleDeviceImageEnabled.config.environment.etc."nod/device-layout.json".mode == "0644";
+        assert moduleBootAssessmentDisabled.config.system.build.toplevel.drvPath == moduleBootAssessmentDisabledBaseline.config.system.build.toplevel.drvPath;
+        assert !(moduleBootAssessmentDisabled.config.environment.etc ? "nod/boot-assessment.json");
+        assert !(moduleBootAssessmentDisabled.config.systemd.services ? "nod-boot-check");
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleBootAssessmentEnabled.config.assertions) == 0;
+        assert moduleBootAssessmentEnabled.config.boot.loader.systemd-boot.bootCounting.enable;
+        assert moduleBootAssessmentEnabled.config.boot.loader.systemd-boot.bootCounting.tries == 4;
+        assert builtins.elem "panic=7" moduleBootAssessmentEnabled.config.boot.kernelParams;
+        assert builtins.elem "boot.panic_on_fail" moduleBootAssessmentEnabled.config.boot.kernelParams;
+        assert moduleBootAssessmentEnabled.config.systemd.settings.Manager.RuntimeWatchdogSec == "45s";
+        assert moduleBootAssessmentEnabled.config.systemd.services."nod-boot-check".requiredBy == [ "boot-complete.target" ];
+        assert moduleBootAssessmentEnabled.config.systemd.services."nod-boot-check".before == [ "boot-complete.target" ];
+        assert builtins.elem "multi-user.target" moduleBootAssessmentEnabled.config.systemd.services."nod-boot-check".after;
+        assert builtins.elem "nod-daemon.service" moduleBootAssessmentEnabled.config.systemd.services."nod-boot-check".after;
+        assert builtins.elem "podman-web.service" moduleBootAssessmentEnabled.config.systemd.services."nod-boot-check".after;
+        assert moduleBootAssessmentEnabled.config.systemd.services."nod-boot-check".serviceConfig.Type == "oneshot";
+        assert moduleBootAssessmentEnabled.config.systemd.services."nod-boot-check".serviceConfig.RemainAfterExit;
+        assert moduleBootAssessmentEnabled.config.systemd.services ? "nod-boot-recover";
+        assert moduleBootAssessmentEnabled.config.environment.etc."nod/boot-assessment.json".mode == "0644";
+        assert moduleBootAssessmentDaemon.config.nod.bootAssessment.requiredUnits == [ "nod-daemon.service" ];
+        assert moduleBootAssessmentDaemon.config.systemd.services."nod-daemon".unitConfig.OnFailure == [ "nod-boot-recover.service" ];
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleBootAssessmentDaemon.config.assertions) == 0;
+        assert builtins.any (a: !a.assertion && a.message == "nod.bootAssessment requires boot.loader.systemd-boot.enable = true") moduleBootAssessmentNoSystemdBoot.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "nod.bootAssessment requires boot.loader.grub.enable = false") moduleBootAssessmentGrub.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "nod.bootAssessment requires nixpkgs with systemd-boot bootCounting") moduleBootAssessmentOlderNixpkgs.assertions;
+        assert moduleBootAssessmentEnabled.config.nod.bootAssessment.rebootAfterBootChange;
         assert moduleDeviceProfileDisabled.config.system.build.toplevel.drvPath == moduleDeviceProfileDisabledBaseline.config.system.build.toplevel.drvPath;
         assert !(moduleDeviceProfileDisabled.config.virtualisation.oci-containers.containers ? app);
         assert !(moduleDeviceProfileDisabled.config.systemd.services ? podman-app);
@@ -1659,6 +1800,12 @@
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["gitops"]["pull"] == {"enabled":True,"actions":["switch"],"local_rollback":True}' ${moduleDeviceProfilePull.config.environment.etc."nod/node.toml".source}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); a=d["authority"]; assert a["kind"]=="customer_held"; assert a["coordinator_node_id"]=="8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"; assert len(a["authorization_keys"])==2; assert "max_validity_days" not in a; assert d["gitops"]["pull"]=={"enabled":True,"actions":["switch"]}; assert "release_authorizations_dir" not in d["gitops"]; assert "desired.gitops" in d["capabilities"]["enabled"]' ${moduleCustomerHeld.config.environment.etc."nod/node.toml".source}
           ${pkgs.python3}/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["schema"]=="nod-health/v1"; hc=d["healthChecks"]; assert hc["settleSecs"]==20; assert hc["systemd"]["requiredUnits"]==["podman-app.service"]; assert hc["tcpPorts"]==[8080]; assert hc["httpProbes"]==[{"url":"http://127.0.0.1:8080/health","expectedStatus":200,"timeoutSecs":10}]; assert "origins" not in hc; assert d["origins"]=={"podman-app.service":"nod.deviceProfile.containers.app","http http://127.0.0.1:8080/health":"nod.deviceProfile.containers.app.health.http","tcp port 8080":"nod.deviceProfile.containers.app.health.tcpPort"}' ${moduleDeviceProfilePull.config.environment.etc."nod/health.json".source}
+          ${pkgs.python3}/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d=={"schema":"nod-boot-assessment/v1","enabled":True,"tries":4,"requiredUnits":["nod-daemon.service","podman-web.service"],"settleSecs":12,"rebootAfterBootChange":True}, d' ${moduleBootAssessmentEnabled.config.environment.etc."nod/boot-assessment.json".source}
+          ${pkgs.python3}/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d=={"schema":"nod-boot-assessment/v1","enabled":True,"tries":3,"requiredUnits":["nod-daemon.service"],"settleSecs":30,"rebootAfterBootChange":False}, d' ${moduleBootAssessmentDaemon.config.environment.etc."nod/boot-assessment.json".source}
+          ${pkgs.python3}/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d=={"layoutVersion":1,"espLabel":"NOD-ESP","rootLabel":"nod-root"}, d' ${moduleDeviceImageEnabled.config.environment.etc."nod/device-layout.json".source}
+          ! grep -qF -- '--reboot-on-failure 1' ${pkgs.writeText "nod-boot-check-exec" moduleBootAssessmentEnabled.config.systemd.services."nod-boot-check".serviceConfig.ExecStart}
+          grep -qF -- '--settle-secs 12' ${pkgs.writeText "nod-boot-check-exec" moduleBootAssessmentEnabled.config.systemd.services."nod-boot-check".serviceConfig.ExecStart}
+          grep -qF -- '--timeout-secs 120' ${pkgs.writeText "nod-boot-check-exec" moduleBootAssessmentEnabled.config.systemd.services."nod-boot-check".serviceConfig.ExecStart}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["integrations"]["reconcile"] is True' ${moduleProviderLoop.config.environment.etc."nod/node.toml".source}
           ! grep -qF -- '--flake' ${pkgs.writeText "nod-runtime-only-execstart" moduleRuntimeOnly.config.systemd.services.nod-daemon.serviceConfig.ExecStart}
           grep -qF -- '--node-config /etc/nod/node.toml' ${pkgs.writeText "nod-module-node-execstart" moduleNode.config.systemd.services.nod-daemon.serviceConfig.ExecStart}
@@ -1827,6 +1974,20 @@
           ];
         } ''
           bash ${./tests/device-image-plan.sh} ${lib.getExe deviceImagePlanTool}
+          touch $out
+        '';
+
+        boot-check-script = pkgs.runCommand "nod-boot-check-script" {
+          nativeBuildInputs = [
+            pkgs.bash
+            pkgs.coreutils
+            pkgs.gnugrep
+            pkgs.python3
+          ];
+        } ''
+          bash ${./tests/boot-check-script.sh} \
+            ${./modules/nixos/boot-check.sh} \
+            ${./modules/nixos/boot-recover.sh}
           touch $out
         '';
 
