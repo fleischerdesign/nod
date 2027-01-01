@@ -34,10 +34,15 @@ use nod_domain::event::{Event, RunId};
 use nod_domain::gitops::{GitOpsBuildCandidate, GitOpsBuildCandidateKind};
 use nod_domain::health::HealthVerdict;
 use nod_domain::host::HostEntity;
-use nod_domain::node_config::GitOpsPullAction;
+use nod_domain::local_rollback::LocalRollbackStatus;
+use nod_domain::node_config::{AuthorityKind, GitOpsPullAction};
 use nod_domain::permit::{GitOpsPermit, PullPermitExecutionStatus, PullPermitStatus};
 use nod_domain::plan::{
     DeploymentAction, DeploymentOptions, DeploymentPlan, DeploymentTarget, RolloutStrategy,
+};
+use nod_domain::release_authorization::{
+    parse_authorization_bytes, AuthorizationError, AuthorizationKeyId, AuthorizationPolicy,
+    ReleaseAuthorization,
 };
 use nod_domain::rollout::{
     GitOpsBuildResult, GitOpsBuildResultState, GitOpsHostRolloutState, GitOpsRolloutPhase,
@@ -1406,6 +1411,134 @@ fn is_pull_target(host: &HostEntity) -> bool {
         .is_some_and(|gitops| gitops.pull.enabled)
 }
 
+fn is_customer_held_target(host: &HostEntity) -> bool {
+    host.nod_config
+        .node
+        .as_ref()
+        .and_then(|node| node.authority.as_ref())
+        .is_some_and(|authority| authority.kind == AuthorityKind::CustomerHeld)
+}
+
+fn authorization_matches_target(
+    host: &HostEntity,
+    authorization: &ReleaseAuthorization,
+    closure: &str,
+    digest: &str,
+    action: GitOpsPullAction,
+    now: nod_domain::time::Timestamp,
+) -> bool {
+    let Some(node) = host.nod_config.node.as_ref() else {
+        return false;
+    };
+    let Some(authority) = node
+        .authority
+        .as_ref()
+        .filter(|authority| authority.kind == AuthorityKind::CustomerHeld)
+    else {
+        return false;
+    };
+    let Ok(keys) = authority.authorization_key_ids() else {
+        return false;
+    };
+    let policy = AuthorizationPolicy {
+        keys: keys.into_iter().map(AuthorizationKeyId::new).collect(),
+        max_validity_days: authority.max_validity_days_effective(),
+        tenant: node.trust.tenant.clone(),
+        trust_domain: node.trust.trust_domain.clone(),
+    };
+    if authorization.verify_document(&policy, now).is_err() {
+        return false;
+    }
+    let Ok(entry) = authorization.entry_for(&host.name) else {
+        return false;
+    };
+    entry.closure == closure
+        && entry.closure_digest == digest
+        && authorization.actions.contains(&action)
+}
+
+async fn select_customer_authorization(
+    ctx: &Arc<AppContext>,
+    host: &HostEntity,
+    closure: &str,
+    digest: &str,
+    action: GitOpsPullAction,
+    now: nod_domain::time::Timestamp,
+) -> Result<ReleaseAuthorization, NodError> {
+    let directory = ctx
+        .release_authorization_directory()
+        .ok_or_else(|| NodError::authorization(AuthorizationError::Missing))?;
+    let documents = directory.load_documents().await?;
+    let mut best: Option<(u64, i64, String, ReleaseAuthorization)> = None;
+    for (_name, bytes) in documents {
+        let Ok(authorization) = parse_authorization_bytes(&bytes) else {
+            continue;
+        };
+        if !authorization_matches_target(host, &authorization, closure, digest, action, now) {
+            continue;
+        }
+        let digest_hex = authorization.digest().unwrap_or_default();
+        let candidate = (
+            authorization.release,
+            authorization.expires_at.timestamp(),
+            digest_hex,
+        );
+        if best
+            .as_ref()
+            .is_none_or(|(release, expires, digest_hex, _)| {
+                candidate > (*release, *expires, digest_hex.clone())
+            })
+        {
+            best = Some((candidate.0, candidate.1, candidate.2, authorization));
+        }
+    }
+    best.map(|(_, _, _, authorization)| authorization)
+        .ok_or_else(|| NodError::authorization(AuthorizationError::Missing))
+}
+
+async fn customer_held_local_rollback_result(
+    ctx: &Arc<AppContext>,
+    host: &HostEntity,
+) -> Result<(), NodError> {
+    let value = ctx
+        .execute_capability_for(
+            host,
+            builtin::EXEC_STATUS,
+            json!({ "kind": "gitops_pull", "host": host.name }),
+            None,
+        )
+        .await?;
+    let status = value
+        .get("pull")
+        .cloned()
+        .and_then(|raw| serde_json::from_value::<PullPermitStatus>(raw).ok())
+        .ok_or_else(|| {
+            NodError::authorization(AuthorizationError::Invalid(
+                "target returned no pull status for local rollback outcome".into(),
+            ))
+        })?;
+    let outcome = status
+        .latest_result
+        .as_ref()
+        .and_then(|result| result.local_rollback.as_ref())
+        .ok_or_else(|| {
+            NodError::authorization(AuthorizationError::LocalRollbackFailed(
+                "target reported no local rollback outcome".into(),
+            ))
+        })?;
+    match outcome.status {
+        LocalRollbackStatus::Succeeded | LocalRollbackStatus::Skipped => Ok(()),
+        LocalRollbackStatus::Failed | LocalRollbackStatus::RollbackUnhealthy => Err(
+            NodError::authorization(AuthorizationError::LocalRollbackFailed(
+                outcome
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| outcome.status.as_str().to_string()),
+            )),
+        ),
+    }
+}
+
 fn pull_action_for(action: &DeploymentAction) -> Result<GitOpsPullAction, NodError> {
     match action {
         DeploymentAction::Switch => Ok(GitOpsPullAction::Switch),
@@ -1515,23 +1648,68 @@ async fn run_pull_host(
             return outcome;
         }
     };
-    let reusable = rollout
-        .recorder
-        .pending_permit(&host.name)
-        .await
-        .filter(|pending| {
-            pending.permit.action == action
-                && pending.permit.expected_closure == expected
-                && pending.permit.expected_closure_digest == expected_closure_digest
-                && pending.permit.store_sources == sources
-                && pending.permit.plan_hash == rollout.plan_hash
-                && pending.permit.authority_epoch == rollout.authority_epoch
-                && pending.permit.expires_at > nod_domain::time::now()
-        });
+    let now_ts = nod_domain::time::now();
+    let customer_held_target = is_customer_held_target(&host);
+    let reusable =
+        rollout
+            .recorder
+            .pending_permit(&host.name)
+            .await
+            .filter(|pending| {
+                pending.permit.action == action
+                    && pending.permit.expected_closure == expected
+                    && pending.permit.expected_closure_digest == expected_closure_digest
+                    && pending.permit.store_sources == sources
+                    && pending.permit.plan_hash == rollout.plan_hash
+                    && pending.permit.authority_epoch == rollout.authority_epoch
+                    && pending.permit.expires_at > now_ts
+                    && (!customer_held_target
+                        || pending.permit.release_authorization.as_ref().is_some_and(
+                            |authorization| {
+                                authorization_matches_target(
+                                    &host,
+                                    authorization,
+                                    &expected,
+                                    &expected_closure_digest,
+                                    action,
+                                    now_ts,
+                                )
+                            },
+                        ))
+            });
     let permit = if let Some(pending) = reusable {
         pending.permit
     } else {
         let _ = rollout.recorder.clear_pending_permit(&host.name).await;
+        let release_authorization = if customer_held_target {
+            match select_customer_authorization(
+                &ctx,
+                &host,
+                &expected,
+                &expected_closure_digest,
+                action,
+                now_ts,
+            )
+            .await
+            {
+                Ok(authorization) => Some(authorization),
+                Err(error) => {
+                    tick_and_emit(
+                        &ctx,
+                        &mut machine,
+                        DeploymentEvent::TransferFail,
+                        &run_id,
+                        &host.name,
+                    );
+                    let mut outcome = HostOutcome::new(host.name.clone(), machine.state());
+                    outcome.failure = Some(error.to_string());
+                    outcome.error = Some(error);
+                    return outcome;
+                }
+            }
+        } else {
+            None
+        };
         let sequence = match rollout.recorder.next_permit_sequence(&host.name).await {
             Ok(sequence) => sequence,
             Err(error) => {
@@ -1555,7 +1733,7 @@ async fn run_pull_host(
             expected_closure: expected.clone(),
             expected_closure_digest: expected_closure_digest.clone(),
             store_sources: sources,
-            release_authorization: None,
+            release_authorization,
             authority_epoch: rollout.authority_epoch,
             sequence,
         };
@@ -1963,6 +2141,9 @@ async fn rollback_pull_target(
     rollout: Option<&RolloutPermitContext>,
     pull_poll: PullPollPolicy,
 ) -> Result<(), NodError> {
+    if is_customer_held_target(host) {
+        return Err(NodError::authorization(AuthorizationError::RollbackRefused));
+    }
     let rollout = rollout.ok_or_else(|| {
         NodError::gitops(
             "gitops.pull_coordinator_missing",
@@ -2117,7 +2298,13 @@ async fn end_host(
     tick_and_emit(ctx, machine, event, run_id, &host.name);
     if options.auto_rollback {
         let rollback = if is_pull_target(host) {
-            rollback_pull_target(ctx, host, rollout, pull_poll).await
+            if is_customer_held_target(host) {
+                // Never send rollback permits to customer-held targets: the
+                // device rolls back locally and the coordinator reads its result.
+                customer_held_local_rollback_result(ctx, host).await
+            } else {
+                rollback_pull_target(ctx, host, rollout, pull_poll).await
+            }
         } else {
             ctx.deployer_for(host).rollback(host).await
         };
@@ -3831,19 +4018,33 @@ mod tests {
                                 updated_at: None,
                             }
                         } else {
+                            let mut result = Self::record_result(
+                                &permit,
+                                PullPermitExecutionStatus::Failed,
+                                "activation",
+                                Some("deployment: activation failed".into()),
+                                None,
+                            );
+                            result.local_rollback =
+                                Some(nod_domain::local_rollback::LocalRollbackOutcome {
+                                    permit_id: permit.permit_id.clone(),
+                                    status:
+                                        nod_domain::local_rollback::LocalRollbackStatus::Succeeded,
+                                    previous_closure: Some(format!(
+                                        "/nix/store/{}-previous",
+                                        "1".repeat(32)
+                                    )),
+                                    reason_code: None,
+                                    detail: None,
+                                    finished_at: nod_domain::time::now(),
+                                });
                             PullPermitStatus {
                                 enabled: true,
                                 target_host: Some("target-a".into()),
                                 authority_epoch: permit.authority_epoch,
                                 last_sequence: permit.sequence,
                                 pending: Vec::new(),
-                                latest_result: Some(Self::record_result(
-                                    &permit,
-                                    PullPermitExecutionStatus::Failed,
-                                    "activation",
-                                    Some("deployment: activation failed".into()),
-                                    None,
-                                )),
+                                latest_result: Some(result),
                                 executed_count: 1,
                                 local_rollback: Default::default(),
                                 updated_at: None,
@@ -3972,6 +4173,96 @@ mod tests {
             host.node_id = Some(NodeId::parse_hex(&"c".repeat(64)).unwrap());
             host.nod_config.node = Some(pull_config(&[builder.node_id()]));
             host
+        }
+
+        fn customer_pull_host(
+            builder: &NodeKeypair,
+            coordinator: &NodeKeypair,
+            customer: &NodeKeypair,
+            backup: &NodeKeypair,
+        ) -> HostEntity {
+            let mut host = pull_host(builder);
+            let mut config = pull_config(&[builder.node_id()]);
+            config.gitops = Some(GitOpsConfig {
+                pull: GitOpsPullConfig {
+                    enabled: true,
+                    actions: vec![GitOpsPullAction::Switch],
+                    local_rollback: Some(true),
+                },
+                ..Default::default()
+            });
+            config.authority = Some(AuthorityConfig {
+                kind: AuthorityKind::CustomerHeld,
+                coordinator_node_id: Some(coordinator.node_id().to_hex()),
+                tenant: None,
+                authorization_keys: vec![customer.node_id().to_hex(), backup.node_id().to_hex()],
+                max_validity_days: Some(30),
+            });
+            host.nod_config.node = Some(config);
+            host
+        }
+
+        struct MemoryAuthorizationDirectory {
+            docs: Vec<(String, Vec<u8>)>,
+        }
+
+        #[async_trait]
+        impl nod_domain::ports::release_authorization::ReleaseAuthorizationDirectoryPort
+            for MemoryAuthorizationDirectory
+        {
+            async fn load_documents(&self) -> Result<Vec<(String, Vec<u8>)>, NodError> {
+                Ok(self.docs.clone())
+            }
+        }
+
+        fn customer_authorization_doc(
+            customer: &NodeKeypair,
+            release: u64,
+            closure: &str,
+            digest: &str,
+            issued: i64,
+            expires: i64,
+        ) -> Vec<u8> {
+            let mut document = nod_domain::release_authorization::ReleaseAuthorization {
+                schema_version: 1,
+                authorization_id: format!("auth-{release}"),
+                nonce: nod_domain::identity::Nonce::from_bytes([release as u8; 32]),
+                release,
+                revision: "rev1".into(),
+                tenant: None,
+                trust_domain: None,
+                entries: vec![nod_domain::release_authorization::AuthorizationEntry {
+                    target_host: "target-a".into(),
+                    closure: closure.into(),
+                    closure_digest: digest.into(),
+                }],
+                actions: vec![GitOpsPullAction::Switch],
+                issued_at: nod_domain::time::from_unix_secs(issued as u64),
+                expires_at: nod_domain::time::from_unix_secs(expires as u64),
+                signatures: Vec::new(),
+            };
+            document.sign(customer).unwrap();
+            serde_json::to_vec(&document).unwrap()
+        }
+
+        async fn run_pull_on(
+            harness: &PullTestHarness,
+            host: HostEntity,
+            action: DeploymentAction,
+            auto_rollback: bool,
+        ) -> FleetSummary {
+            let mut options = options_with(action);
+            options.auto_rollback = auto_rollback;
+            DeployFleetUseCase::new(harness.ctx.clone())
+                .with_pull_poll_policy(fast_poll())
+                .execute_targets_with_rollout(
+                    vec![DeploymentTarget::new(host, None, BuildPlacement::Local)],
+                    options,
+                    Path::new("/flake"),
+                    Some(rollout_ctx(harness)),
+                )
+                .await
+                .unwrap()
         }
 
         fn rollout_state(plan_hash: &str) -> GitOpsRolloutState {
@@ -4115,6 +4406,100 @@ mod tests {
                 )
                 .await
                 .unwrap()
+        }
+
+        #[tokio::test]
+        async fn customer_held_target_gets_selected_authorization_and_no_rollback_permit() {
+            let coordinator = NodeKeypair::from_secret_bytes([91; 32]);
+            let customer = NodeKeypair::from_secret_bytes([95; 32]);
+            let backup = NodeKeypair::from_secret_bytes([96; 32]);
+            let now_secs = nod_domain::time::now().timestamp();
+            let base = harness(PullBehavior::Success);
+            let doc = customer_authorization_doc(
+                &customer,
+                1,
+                &base.expected,
+                &"a".repeat(64),
+                now_secs - 10,
+                now_secs - 10 + 30 * 86_400,
+            );
+            let ctx = (*base.ctx)
+                .clone()
+                .with_release_authorization_directory(Arc::new(MemoryAuthorizationDirectory {
+                    docs: vec![("auth-1.json".into(), doc)],
+                }));
+            let base = PullTestHarness {
+                ctx: Arc::new(ctx),
+                ..base
+            };
+            let host = customer_pull_host(&base.builder, &coordinator, &customer, &backup);
+            let summary = run_pull_on(&base, host.clone(), DeploymentAction::Switch, false).await;
+            assert_eq!(
+                summary.outcomes[0].state,
+                DeploymentState::Completed,
+                "error={:?} failure={:?}",
+                summary.outcomes[0].error,
+                summary.outcomes[0].failure
+            );
+            let permits = base.remote.permits();
+            assert_eq!(permits.len(), 1);
+            let authorization = permits[0]
+                .release_authorization
+                .as_ref()
+                .expect("customer-held permit carries authorization");
+            assert_eq!(authorization.release, 1);
+            assert_eq!(permits[0].sequence, 1);
+
+            // Missing matching authorization fails before allocating a sequence or sending.
+            let missing = harness(PullBehavior::Success);
+            let ctx = (*missing.ctx)
+                .clone()
+                .with_release_authorization_directory(Arc::new(MemoryAuthorizationDirectory {
+                    docs: Vec::new(),
+                }));
+            let missing = PullTestHarness {
+                ctx: Arc::new(ctx),
+                ..missing
+            };
+            let summary = run_pull_on(&missing, host, DeploymentAction::Switch, false).await;
+            assert_eq!(summary.outcomes[0].state, DeploymentState::Failed);
+            let error = summary.outcomes[0]
+                .error
+                .as_ref()
+                .expect("failure carries typed error");
+            assert!(
+                matches!(error, NodError::Authorization { code, .. } if code == "authorization.missing"),
+                "{error:?}"
+            );
+            assert!(missing.remote.permits().is_empty());
+            let state = missing.store.state.lock().unwrap().clone().unwrap();
+            assert_eq!(state.hosts["target-a"].last_permit_sequence, 0);
+
+            // Activation failure rolls back locally; no rollback permit is sent.
+            let rollback = harness(PullBehavior::ActivationFailureThenRollback);
+            let doc = customer_authorization_doc(
+                &customer,
+                2,
+                &rollback.expected,
+                &"a".repeat(64),
+                now_secs - 10,
+                now_secs - 10 + 30 * 86_400,
+            );
+            let ctx = (*rollback.ctx)
+                .clone()
+                .with_release_authorization_directory(Arc::new(MemoryAuthorizationDirectory {
+                    docs: vec![("auth-2.json".into(), doc)],
+                }));
+            let rollback = PullTestHarness {
+                ctx: Arc::new(ctx),
+                ..rollback
+            };
+            let host = customer_pull_host(&rollback.builder, &coordinator, &customer, &backup);
+            let summary = run_pull_on(&rollback, host, DeploymentAction::Switch, true).await;
+            assert_eq!(summary.outcomes[0].state, DeploymentState::RolledBack);
+            let permits = rollback.remote.permits();
+            assert_eq!(permits.len(), 1, "no rollback permit may be sent");
+            assert_eq!(permits[0].action, GitOpsPullAction::Switch);
         }
 
         #[tokio::test]
