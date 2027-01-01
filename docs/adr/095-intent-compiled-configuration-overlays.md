@@ -10,6 +10,14 @@
   v1, loader v1, `device-container` template, `config_propose`,
   `config_check --full`, and the D5/A16 typed `SystemClosure` deviation; see
   the spec §18 status note and verification matrix for detail and residuals.
+  **CFG-4a existing-repository intent compiler slice is in progress
+  (2027-01-01)** as specified in
+  [specification §19](../spec/nix-configuration-layer.spec.md) B1–B23, off by
+  default behind the same gate; layout v1 and loader v1 are unchanged, and
+  the B12 frozen-module format records a deliberate deviation from §8 of this
+  ADR (freeze keeps the anchor and hand-owned `nod/loader.nix` call interface
+  instead of removing loader/anchor; recorded in spec §19). No ADR-100 is
+  created for this slice.
 - **Date:** 2026-12-31 (revision 2; original 2026-12-30)
 - **Deciders:** maintainers
 - **Supersedes (writing model):** [ADR-094](094-intent-based-configuration-layer.md)
@@ -415,7 +423,10 @@ intent, marker and `drvPath` comparison for the five hosts.
   v1, `config_propose`, `config_check --full`, `vm-config-intents`).
 - **CFG-4:** existing-repository intent compiler: loader/anchor or overlay
   repo, repo-own option preference, conflicts/overrides, adopt/detach, commit,
-  proof, rollout, undo, export/freeze.
+  proof, rollout, undo, export/freeze. Bounded slice **CFG-4a is in progress
+  (2027-01-01)** with spec §19; the freeze format deviates from §8 above
+  (anchor stays and points at the hand-owned frozen module; B12 in spec §19
+  and the status note record this).
 - **CFG-5:** forms/interfaces/policy/service integration (same typed proposal
   from CLI/UI/API/MCP; policy v2; approvals; customer Git canonical).
 - **CFG-6:** building-block descriptor/conformance/version/registry/

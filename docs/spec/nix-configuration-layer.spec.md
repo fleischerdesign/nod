@@ -1,4 +1,4 @@
-# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 implemented)
+# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 implemented; CFG-4a in progress)
 
 > **Status:** Accepted — ADR-095 revision 2 accepted with conditions
 > (2026-12-31); CFG-1 spike complete with outcome **GO with conditions**
@@ -3595,3 +3595,298 @@ Honest limits: in-scope effects/brings are not listed (`option_diff_deferred`);
 I3 dependency paths are not computed; selectors/HM/darwin/exclude-module are
 absent; a crash mid-write leaves staged drafts (no journal); hidden hand
 definitions under an override need `nod config check --full` in CI (F3).
+
+## 19. CFG-4a implementation contract — existing-repository intent compiler
+
+> **Status:** in progress (2027-01-01) on `develop` as the bounded CFG-4a
+> slice, off by default behind `.nod.toml [config_layer] enabled = true`.
+> Trigger: **maintainer direction 2027-01-01 (own operations: existing
+> nixfiles fleet)**, recorded like CFG-2. This section is the normative
+> contract; there is no ADR-100. ADR-095 remains accepted with its status
+> note recording the B12 freeze deviation. Layout v1 (`nod/loader.nix`,
+> `nod/intents/`) and loader v1 bytes/digest are unchanged; no migration is
+> performed. CFG-4b (intent schema v2 + loader v2: exclude-module, snapshot
+> override/freeze ack, role/tag/all selectors as written, package kind),
+> CFG-4c (hand boundary/rollout: adopt claim, release via verified patch
+> path, detach, derivation-diff attribution, apply gate bound to plan hash)
+> and CFG-4d (repo-own option preference/brings R9 and in-scope option diff
+> A18) remain deferred. Overlay-repo mode, home-manager/darwin/non-flake/
+> inputs surfaces and push/PR/forge stay parked on trigger.
+
+### 19.1 Scope, trigger and limits
+
+CFG-4a implements the existing-repository intent compiler over the unchanged
+layout v1 and loader v1, reusing CFG-2/CFG-3 proofs:
+
+- `nod config init [--verify] [--base REV] [--dry-run]` scaffolds only nod's
+  own files (`nod/loader.nix` canonical loader v1 bytes,
+  `nod/intents/.gitkeep`) using the A13 write model. The person places the
+  anchor line; nod never edits base files. `--verify` is read-only and proves
+  anchor wiring from evaluation.
+- `config_propose` keeps A1–A22 and adds anchor coverage on P, optional undo
+  (`undo: {commit}`) and the evidence summary (`evidence {recorded,
+  committable, reason?}`, `undo_of?`).
+- `config_commit` commits a proved proposal draft or, with `--reprove`,
+  re-proves the working tree first; local Git only, no hooks/remote/push.
+- `nod config undo` (through `config_propose` with `undo`) inverts one
+  single-parent intent-only commit.
+- `config_freeze` writes the frozen standalone module into `nod/loader.nix`
+  and deletes intent files after proving drvPath and assertion equality.
+- `config_export` renders the frozen standalone module format read-only,
+  redacted, optionally writing `--out`.
+- `--commit [--branch]` shorthand on `set|add|override|retract|propose`
+  performs two operations with two independent policy authorizations.
+
+Honest limits of CFG-4a (deferred to later slices): freeze fails on
+source-coupled repositories (4/9 CFG-1 evidence repositories); `--verify`
+warnings do not attribute plumbing changes versus source coupling; no apply
+gate, push, PR or forge integration; no nod audit record yet (CFG-5); a crash
+mid-write still leaves staged drafts; `exclude-module`, snapshot
+`override`/`freeze` acknowledgment, selectors, package/secret/block kinds,
+adopt/release/detach and derivation-diff attribution are CFG-4b/c/d; only
+the NixOS flake surface is implemented.
+
+### 19.2 Resolutions B1–B23 (normative)
+
+- **B1 Layout and repository root:** reuse layout v1 (`nod/loader.nix`,
+  `nod/intents/`) at the flake root. The flake root must equal the Git
+  toplevel (`git rev-parse --show-toplevel`), else
+  `config.repository_unsupported`.
+- **B2 `.nod.toml`:** nod never writes it; operations require the user-set
+  gate `[config_layer] enabled = true`.
+- **B3 Anchor form and guidance:** any import of the loader is accepted when
+  `system` is bound outside the module fixpoint: a literal, a builder
+  argument (for example a hostname passed by a shared `lib/mk-system.nix`),
+  or an attribute name from `genAttrs`/`mapAttrs`. Recommended entry per
+  builder: `(import <rel>/nod/loader.nix { system = <name>; })`. An
+  output-level `extendModules` mapping is also allowed (limit: a sibling
+  reading an unwrapped let-bound config does not see intents). nod NEVER
+  inserts the anchor; `SurfaceAdapterPort::anchor_guidance(&SystemRef)`
+  returns guidance text. Anchor validity comes only from evaluation:
+  `LoaderInfo` present, version `"1"`, canonical loader digest, `system` ==
+  discovered system name, and base-view marker `[]`.
+- **B4 Coverage:** per-system state `anchored | missing | system_mismatch |
+  loader_modified | unevaluated(reason)`; repository coverage `unanchored |
+  partial | complete` (no anchored system / some anchored / all anchored).
+  Every write except init requires `complete`, checked before the write,
+  else `config.anchor_incomplete` listing every system and state.
+- **B5 `config_init`:** writes only `nod/loader.nix` (canonical v1 bytes)
+  and `nod/intents/.gitkeep` using the A13 write model (flock, atomic write,
+  exact staging, restore). Refusals: loader present but modified →
+  `config.loader_unrecognized`; `nod/intents` holds non-intent entries →
+  `config.layout_unsupported`; canonical loader already present →
+  `no_change`; frozen loader → `config.layout_frozen`. Gate: level 0 and
+  every discovered system evaluates toplevel at Q with no new failed
+  assertions compared with P. P-vs-Q drvPath differences are reported as
+  `source_coupling` (files unreferenced without an anchor) and do not block.
+- **B6 `config_init --verify`:** read-only. Base is HEAD or `--base`;
+  candidate is the working tree. Reports coverage and the inert proof per
+  system: marker `[]` on C and V (base view), drvPath C == V. When B ≠ C,
+  report the `anchor_edit_changed_closure` warning with both drvPaths (4a
+  cannot distinguish source coupling from a plumbing change).
+- **B7 `config_propose`:** keeps A1–A22; adds the coverage check on P before
+  admissibility; accepts optional `undo: {commit}` exclusive with `changes`;
+  output adds `evidence {recorded, committable, reason?}` and `undo_of?`;
+  report `schema_version` stays 1.
+- **B8 Clean-tree rule:** a proposal is committable only when P has no
+  staged/unstaged tracked changes (`P.tree == HEAD^{tree}`); Q then equals
+  HEAD plus the touched paths, exactly what gets committed. Otherwise report
+  `committable: false` with reason `worktree_dirty_outside_touched` and write
+  no evidence record. CFG-3 behavior is otherwise unchanged.
+- **B9 Evidence record and store:** `<git-common-dir>/nod-config/evidence/
+  <digest>.json` (directory 0700, file 0600, atomic write). Fields:
+  `schema_version: 1`, proposal digest, operation, head commit,
+  `proven_tree` (`git write-tree` after staging), touched paths, intent-set /
+  loader / lock / environment digests, gate result, reverts, actor, created
+  (plus the proposal reason for the commit message body). No values or
+  secrets. Written only on a kept outcome; deleted after a successful commit;
+  otherwise the newest 64 kept. The evidence store is a cache, not desired
+  state.
+- **B10 `config_commit`:** input `{proposal_digest?, branch?, message?,
+  reprove}`. Steps: take the lock and load the record; HEAD must equal the
+  record head else `config.head_moved` (exit 4); verify index tree ==
+  `proven_tree`, touched paths have no unstaged edits and nothing outside the
+  touched paths is dirty, else `config.commit_tree_mismatch`; create the
+  commit with `git commit-tree <tree> -p <head>` (pass `-S` explicitly when
+  `git config --bool commit.gpgSign` is true; identity comes from Git config
+  else `config.git_identity_missing`; no hooks or remote); update the ref
+  compare-and-set — current branch `update-ref refs/heads/<cur> <new>
+  <head>`, detached HEAD `config.head_detached`; `--branch` validates with
+  `check-ref-format` (rejecting names starting with `-`), defaults to
+  `nod/<12 hex proposal digest>`, and creates only (`config.branch_exists`),
+  then restores touched paths to HEAD so the checkout is exactly as before.
+  A crash after the ref update is recognized on re-run (target branch tree ==
+  `proven_tree`) and the restore is repeated. With no record, `--reprove`
+  runs `check --full` (base HEAD, candidate working tree, scope from the
+  intent diff) plus `write_gate` before committing (covers hand-edited intent
+  JSON). Message: subject ≤72 characters, reason as body, trailers
+  `Nod-Proposal-Digest`, `Nod-Intent-Set-Digest`, `Nod-Operation`,
+  `Nod-Actor`, and `Nod-Reverts` for undo; message and branch are secret
+  scanned.
+- **B11 Undo:** the revision must have exactly one parent; `git diff-tree -r
+  --no-renames -z` must touch only `nod/intents/*`, else
+  `config.undo_unsupported` (this rules out undoing init/freeze commits; use
+  Git revert plus check). Each touched intent id's current state must equal
+  the commit's post-state, else `config.undo_conflict` naming the ids.
+  Inverse: an added file becomes `Retract`; a deleted or modified file
+  becomes `Upsert` of the parent document (parsed and validated again). The
+  result then goes through the normal proposal pipeline. Config undo is
+  separate from system-generation rollback.
+- **B12 Frozen module format (recorded ADR-095 deviation):** the frozen
+  module keeps the loader call interface so anchors stay unchanged:
+
+  ```nix
+  # nod frozen module v1 (generated by nod config freeze; hand-owned after freeze)
+  { system, ... }:
+  { lib, ... }:
+  let
+    bySystem = {
+      "<name>" = [
+        ({ lib, ... }: { config = { <definition> }; })
+      ];
+    };
+  in
+  { imports = bySystem.${system} or [ ]; }
+  ```
+
+  One module per intent in reverse sorted-id order (as loader v1), definitions
+  rendered through `render.rs`, no `mkIf enable`, no `nod.intents` options.
+  The anchor stays and points at the hand-owned frozen file; nod never edits
+  base files. ADR-095 §8 says freeze removes loader/anchor; this deviation is
+  recorded in ADR-095's status note and here.
+- **B13 `config_export`:** read-only; renders the frozen standalone module
+  format from the intent set in the snapshot, redacted. With `--system` only
+  that system is rendered; without it the discovered systems are rendered (the
+  output equals the bytes `config_freeze` writes for the same intent set).
+  `--out PATH` writes the rendered text but refuses paths under `nod/` and
+  existing files without `--force`.
+- **B14 `config_freeze`:** input `{reason, dry_run}`. Writes `nod/loader.nix`
+  ← frozen bytes and deletes every file under `nod/intents/` after the usual
+  coverage check. Gate: for EVERY discovered system, toplevel drvPath and
+  failed assertions at Q equal P. A mismatch reverts the write and reports
+  `freeze_drv_mismatch` in the gate, plus `source_coupling_suspected` when
+  systems without intents also changed. Source-coupled repositories cannot
+  freeze through nod in 4a (honest limit until CFG-4c). After freeze the
+  loader file is detected as `Frozen` (exact header `# nod frozen module v1`)
+  and every write fails `config.layout_frozen`, including init (re-adopt by
+  moving the frozen definitions into hand Nix first).
+- **B15 Policy and audit:** policy v1 per capability with an empty host list;
+  `require_approval` fails closed; MCP never exposes state-changing config
+  operations and `config_export` is read-only MCP. No nod audit record yet
+  (CFG-5); Git trailers are the trail.
+- **B16 Authority, signing and rollout:** unchanged; an intent commit is an
+  ordinary commit through the existing deploy/GitOps/ADR-091 flow. There is
+  no apply gate in 4a; documentation recommends CI `nod config check --full
+  --base <deployed-rev>`.
+- **B17 Surfaces:** NixOS flake only; other surfaces remain coverage
+  limitations.
+- **B18 Unchanged:** no NodeConfig, NixOS module or `.nod.toml` changes;
+  loader v1 bytes/digest unchanged; `device-container` template untouched.
+- **B19 Compatibility:** all CFG-2/CFG-3 behavior is preserved; the
+  greenfield template is already a `complete` repository.
+- **B20 New error codes (exit):** `config.commit_failed` (1),
+  `config.signing_failed` (1); `config.branch_invalid` (2),
+  `config.git_identity_missing` (2); `config.anchor_incomplete` (3),
+  `config.head_detached` (3), `config.branch_exists` (3),
+  `config.commit_tree_mismatch` (3), `config.evidence_missing` (3; message
+  tells the user `--reprove`), `config.undo_unsupported` (3),
+  `config.undo_conflict` (3), `config.layout_frozen` (3);
+  `config.head_moved` (4).
+- **B21 New proof reasons:** `anchor_missing_on_system`,
+  `anchor_edit_changed_closure`, `freeze_drv_mismatch`,
+  `source_coupling_suspected`, `worktree_dirty_outside_touched`.
+- **B22 Git environment:** `GIT_TERMINAL_PROMPT=0` on every Git call; no
+  pathspec injection (`--` before paths); branch names cannot start with `-`.
+- **B23 No ADR-100:** this §19 is the contract; the B12 deviation is
+  recorded here and in the ADR-095 status note.
+
+### 19.3 Domain, ports, application and infrastructure
+
+**Domain** (pure; `config_workspace.rs` plus additions to `config_layer.rs`):
+`AnchorState`, `AnchorStatus`, `AnchorCoverage`, `anchor_coverage()`;
+`NodPath` allowlist (`nod/loader.nix`, `nod/intents/.gitkeep`,
+`nod/intents/<id>.json`); `WorkspaceWrite{path, content: Option<Vec<u8>>}`
+generalizing `IntentWrite`; `BranchName::parse`, `CommitTarget
+{CurrentBranch, NewBranch}`, `CommitMessage::build(subject, reason,
+trailers)`; `EvidenceRecord`, `EvidenceSummary`, `CommitReceipt`;
+`invert_commit(before, after, current) -> Result<Vec<IntentChange>>`,
+`equivalence_gate(&[SystemEquivalence]) -> GateDecision`,
+`committable(P, head_tree)`; `LoaderFileDetection` gains `Frozen{digest}`;
+the new proof constants; report DTOs for init/commit/freeze/export.
+
+**Ports:** `IntentRepoPort` adds `write_paths`, `index_tree`,
+`head_ref -> {commit, branch?}`, `tracked_clean_except`, `commit(CommitSpec)`,
+`restore_to_head(paths)`, `commit_intent_diff(rev)`, plus revision tree/parent
+lookup for crash recovery; new `EvidenceStorePort {put, get, remove, latest}`
+(newest-64 pruning); `SurfaceAdapterPort` defaulted `render_frozen(&IntentSet,
+&[String])` and `anchor_guidance(&SystemRef)`.
+
+**Application:** new `use_cases/init_config.rs`, `commit_config.rs`,
+`freeze_config.rs`, `export_config.rs`; `propose_config.rs` gains anchor
+coverage, evidence recording, clean-tree committability and undo;
+`ConfigLayerService` gains `evidence_store`; operations/DTOs in
+`operations/config.rs` (`deny_unknown_fields`); typed error mapping in
+`contract.rs`; catalog entries in `catalog.rs` (single source of truth).
+
+**Infrastructure:** `intent_repo.rs` adds `commit-tree`, CAS `update-ref`,
+`write-tree`, `symbolic-ref`, `check-ref-format`, `diff-tree` (`-z`),
+`restore_to_head`, `write_paths` and repo-root == toplevel validation;
+new `evidence.rs`; `render.rs` adds `render_frozen_module`; `loader.rs` adds
+frozen header detection; `nixos.rs` implements `render_frozen` and
+`anchor_guidance`; wiring in `nod-engine/src/wiring.rs`.
+
+**Catalog** (group Config, feature `config_layer`, approval unsupported):
+`config_init` (StateChanging, MCP no), `config_commit` (StateChanging, MCP
+no), `config_freeze` (StateChanging, MCP no), `config_export` (ReadOnly, MCP
+yes). Counts: catalog 72 → 76; advertised feature-off stays 69; feature-on
+72 → 76; MCP-exposed whole catalog 69 → 70; MCP feature-off stays 67; MCP
+feature-on 69 → 70; MCP read-only feature-on 37 → 38.
+
+**CLI** (exit codes 0/1/2/3/4 as CFG-3): `nod config init [--verify]
+[--base REV] [--dry-run] [--flake PATH]`; `nod config commit [--proposal D]
+[--branch N] [--message T] [--reprove] [--flake PATH]`; `nod config undo
+[REV] --reason T [--dry-run] [--flake PATH]`; `nod config export [--system
+N] [--out PATH] [--force] [--flake PATH]`; `nod config freeze --reason T
+[--dry-run] [--flake PATH]`; `--commit [--branch NAME]` on
+`set|add|override|retract|propose`.
+
+**Schemas:** new `config_{init,commit,freeze,export}.{input,output}.json`;
+additive changes to `config_propose.{input,output}.json` and
+`capabilities_list.output.json`; regenerate with `UPDATE_SCHEMAS=1 cargo
+test --test schema_snapshots`.
+
+### 19.4 Proof and verification
+
+- Domain unit/property: `invert_commit` truth table, branch grammar, trailer
+  stability, equivalence-gate monotonicity, coverage derivation, `NodPath`
+  allowlist, committability truth table.
+- Application fakes: every new refusal code; authorization before any write;
+  dry-run changes nothing; init idempotent/no-change; commit head binding,
+  `head_moved`, tree mismatch, reprove and crash recovery; undo
+  conflict/unsupported; freeze revert on mismatch; feature off.
+- Infrastructure real Git: commit on current branch leaves a clean tree and
+  unrelated staged paths untouched; branch mode restores checkout byte- and
+  index-exactly; CAS race; signing attempted only when `commit.gpgSign` is
+  set (stub gpg); `diff-tree` odd filenames; evidence permissions
+  0600/0700 and atomicity; frozen-module golden output.
+- Pure Nix `checks.intent-existing-repo`: existing-repo fixture with host
+  table, shared builder with anchor at a builder argument, scanned modules
+  directory and cross-system reference; markers, intent drvPath == hand
+  drvPath, committed frozen-module fixture (equal Rust renderer output)
+  drvPath == intent build, conflict/override-vs-mkForce/half-anchored
+  failures, no nod flake input.
+- Ignored real-Nix end-to-end (<300 s warm): init → scripted anchor edit →
+  `--verify` → set/add/override with conflict/shadowed/locked refusals →
+  commit → plain `nix eval ...toplevel.drvPath` at the committed revision
+  with nod absent from PATH == hand → undo + commit → freeze → drvPath equal
+  → export == frozen file → `flake.lock` unchanged.
+- Existing checks stay green: `vm-config-intents`, `module-eval`,
+  `checks.intent-loader`, CFG-2/CFG-3 tests.
+- Optional nixfiles scratch acceptance measurement (read-only/scratch copy on
+  `hom-wrk-01` or carefully locally; no `builtins.getFlake` on a checkout):
+  propose and freeze <900 s for five hosts, recorded in the verification
+  matrix when run.
+- Honest limits to state in docs: freeze fails on source-coupled
+  repositories (4/9 evidence repositories); anchor verify warning does not
+  attribute source coupling versus plumbing; no apply gate/push/PR/forge; no
+  nod audit record; crash mid-write leaves staged drafts.
