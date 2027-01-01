@@ -1,0 +1,24 @@
+{
+  "actor": "user:test",
+  "id": "add-environment",
+  "op": "add",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "environment"
+  ],
+  "reason": "vm-config-intents add-environment",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": {
+      "NOD_GREETING": "from-intent"
+    },
+    "kind": "literal"
+  }
+}

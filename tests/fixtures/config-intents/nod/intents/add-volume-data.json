@@ -1,0 +1,28 @@
+{
+  "actor": "user:test",
+  "id": "add-volume-data",
+  "op": "add",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "containers",
+    "app",
+    "volumes"
+  ],
+  "reason": "vm-config-intents add-volume-data",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": {
+      "data": {
+        "path": "/data"
+      }
+    },
+    "kind": "literal"
+  }
+}

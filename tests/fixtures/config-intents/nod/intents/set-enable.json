@@ -1,0 +1,22 @@
+{
+  "actor": "user:test",
+  "id": "set-enable",
+  "op": "set",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "enable"
+  ],
+  "reason": "vm-config-intents set-enable",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": true,
+    "kind": "literal"
+  }
+}

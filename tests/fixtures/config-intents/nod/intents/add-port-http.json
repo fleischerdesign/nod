@@ -1,0 +1,28 @@
+{
+  "actor": "user:test",
+  "id": "add-port-http",
+  "op": "add",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "containers",
+    "app",
+    "ports"
+  ],
+  "reason": "vm-config-intents add-port-http",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": [
+      {
+        "container": 8080
+      }
+    ],
+    "kind": "literal"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "actor": "user:test",
+  "id": "set-health-http",
+  "op": "set",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "containers",
+    "app",
+    "health",
+    "http"
+  ],
+  "reason": "vm-config-intents set-health-http",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": {
+      "path": "/",
+      "port": 8080
+    },
+    "kind": "literal"
+  }
+}

@@ -1840,6 +1840,11 @@
           nodModule = self.nixosModules.default;
         });
 
+        vm-config-intents = pkgs.testers.nixosTest (import ./tests/nixos/vm-config-intents.nix {
+          inherit pkgs lib nod;
+          nodModule = self.nixosModules.default;
+        });
+
         vm-device-health-rollback = pkgs.testers.nixosTest (import ./tests/nixos/vm-device-health-rollback.nix {
           inherit pkgs nod;
           nodModule = self.nixosModules.default;

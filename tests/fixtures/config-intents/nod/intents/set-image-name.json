@@ -1,0 +1,23 @@
+{
+  "actor": "user:test",
+  "id": "set-image-name",
+  "op": "set",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "image",
+    "name"
+  ],
+  "reason": "vm-config-intents set-image-name",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": "registry:5000/fixture/app",
+    "kind": "literal"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "actor": "user:test",
+  "id": "set-image-tag",
+  "op": "set",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "image",
+    "tag"
+  ],
+  "reason": "vm-config-intents set-image-tag",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": "archive",
+    "kind": "literal"
+  }
+}

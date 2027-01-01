@@ -1,0 +1,25 @@
+{
+  "actor": "user:test",
+  "id": "set-health-tcp",
+  "op": "set",
+  "path": [
+    "nod",
+    "deviceProfile",
+    "containers",
+    "app",
+    "health",
+    "tcpPort"
+  ],
+  "reason": "vm-config-intents set-health-tcp",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "device"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": 8080,
+    "kind": "literal"
+  }
+}
