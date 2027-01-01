@@ -472,19 +472,20 @@ nix develop -c cargo test --release -p nod-infrastructure \
     `UPDATE_SCHEMAS=1`; CLI/MCP tests run under private user/mount namespace
     masking host `/etc/nod` and `/var/lib/nod`, as in CFG-4a).
   - Ignored real-Nix e2e: `cargo test -p nod-infrastructure --test
-    config_v2_e2e --offline -- --ignored --nocapture` **1/1 passed in 37.07 s
+    config_v2_e2e --offline -- --ignored --nocapture` **1/1 passed in 36.48 s
     warm** (300 s budget): v1 loader fixture upgraded with `init --upgrade`
     and equal P/Q drvPaths; exclude-module unconfirmed fallout reverted with
     `optRemoved` reported, confirmed exclusion kept/committed; snapshot
-    remove + tag-tag selector + package add kept/committed; package-list
+    remove + tag selector + package add kept/committed; package-list
     remove refused `value_kind_unsupported`; selector refreshed after host
     tag move from alpha to beta and committed; plain `nix eval` drvPaths with
     nodless PATH equal the hand-written equivalent for both systems; export
     bytes equal freeze output; post-freeze drvPaths equal hand; `flake.lock`
     unchanged. Existing `config_existing_repo_e2e` re-run **1/1 passed in
-    19.71 s** (v1 intents under upgraded v2 loader flow unchanged).
-  - Pure Nix checks (temporary git snapshot, no `builtins.getFlake` on the
-    checkout): `checks.intent-loader-v2` (v1 intents under v2, repo_path
+    16.26 s** (v1 intents under upgraded v2 loader flow unchanged).
+  - Pure Nix checks (committed `HEAD` via offline `git+file://` input, no
+    `builtins.getFlake` on the checkout): `checks.intent-loader-v2` (v1
+    intents under v2, repo_path
     top-level/nested exclusion, base-view exclusions restored, hand
     `enable=false` marker, modules_path exclusion, missing/nod path throws,
     freeze validation, selector validation/dispatch independence, package
@@ -495,13 +496,17 @@ nix develop -c cargo test --release -p nod-infrastructure \
     fixture equal intent build, no nod flake input), `checks.intent-loader`
     and `checks.intent-existing-repo` evaluated/built successfully.
   - VM check: `nix build --no-link --offline
-    'git+file:///tmp/opencode/nod-check#checks.x86_64-linux.vm-config-intents'`
-    passed; test script finished in **31.36 s** (180 s budget) with all
-    phases passed (intent-built toplevel equals hand drvPath, container
-    health/env/port/volume, no nod package in closure).
+    'git+file:///home/philipp/dev/nod#checks.x86_64-linux.vm-config-intents'`
+    passed on committed `HEAD`; test script finished in **28.58 s** (180 s
+    budget) with all phases passed (intent-built toplevel equals hand drvPath,
+    container health/env/port/volume, no nod package in closure).
+  - `nix eval --raw --offline
+    'git+file:///home/philipp/dev/nod#checks.x86_64-linux.module-eval.drvPath'`
+    succeeded (`/nix/store/421ysab0a4vsi0ass7s6sx6g0lqx0ry2-nod-module-eval.drv`);
+    the check was evaluated, not built (no NodeConfig/NixOS module/`.nod.toml`
+    change).
   - Unverified/deferred: optional nixfiles 5-host propose/register timing not
-    run; `checks.module-eval` not rerun (no NodeConfig/NixOS module/`.nod.toml`
-    change); CppNix lazy-trees `repo_path` path-key identity untested; full
+    run; CppNix lazy-trees `repo_path` path-key identity untested; full
     workspace test suite was not completed on this constrained host (the
     listed library/property/service/integration/config/CLI/MCP/schema suites
     ran and passed; a full `cargo test --workspace` run was interrupted after

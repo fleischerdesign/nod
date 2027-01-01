@@ -171,11 +171,12 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   ADR-100); ADR-095/ADR-063 status notes record v1/v2 coexistence and the
   selector/base-view refinements. Proof: domain/application/infrastructure/CLI
   tests, schema snapshots, pure Nix `intent-loader-v2`/`intent-existing-repo-v2`,
-  ignored real-Nix v2 e2e, and re-run `intent-loader`/`intent-existing-repo`/
-  `module-eval`/`vm-config-intents`. Limits: upgrade refuses source-coupled
-  repos, exclusion needs `evalModules.graph`, lazy-trees path-key identity is
-  untested, package-list override/remove and module-key exclusion are
-  deferred, selectors need `refresh` after label changes.
+  ignored real-Nix v2 e2e, re-run `intent-loader`/`intent-existing-repo`/
+  `vm-config-intents`, and `module-eval.drvPath` evaluation. Limits:
+  upgrade refuses source-coupled repos, exclusion needs `evalModules.graph`,
+  lazy-trees path-key identity is untested, package-list override/remove and
+  module-key exclusion are deferred, selectors need `refresh` after label
+  changes.
 - **Customer-held deployment authority (ADR-091 core implementation,
   unreleased)**: adds opt-in `authority.kind = "customer_held"` separating
   coordinator scheduling from customer authorization. Strict node config and
