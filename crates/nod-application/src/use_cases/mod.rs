@@ -23,6 +23,7 @@ pub mod integration_schedule;
 pub mod list_generations;
 pub mod list_inputs;
 pub mod optimize_store;
+pub mod propose_config;
 pub mod push_cache;
 pub mod reboot_fleet;
 pub mod reconcile;

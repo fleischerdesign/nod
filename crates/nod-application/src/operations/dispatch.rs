@@ -41,7 +41,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(enabled["operations"].as_array().unwrap().len(), 71);
+        assert_eq!(enabled["operations"].as_array().unwrap().len(), 72);
+        assert_eq!(enabled["operations"][62]["id"], "config_propose");
         assert_eq!(enabled["operations"][60]["id"], "config_check");
     }
 

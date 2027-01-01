@@ -136,21 +136,78 @@ fn config_commands_are_off_by_default_and_do_not_spawn_nix() {
     let repo = seed_repo(dir.path(), false);
     let fake = fake_nix_dir(dir.path());
     write_script(&fake, &fake_explain_script(dir.path()));
+    let proposal = dir.path().join("changes.json");
+    std::fs::write(&proposal, r#"{"changes":[],"reason":"probe"}"#).unwrap();
+    let proposal_path = proposal.to_str().unwrap();
+    let flake = repo.to_str().unwrap();
     for args in [
-        vec![
-            "--json",
-            "config",
-            "check",
-            "--flake",
-            repo.to_str().unwrap(),
-        ],
+        vec!["--json", "config", "check", "--flake", flake],
         vec![
             "--json",
             "config",
             "explain",
             "services.foo.enable",
             "--flake",
-            repo.to_str().unwrap(),
+            flake,
+        ],
+        vec![
+            "--json",
+            "config",
+            "set",
+            "services.foo.enable",
+            "true",
+            "--on",
+            "alpha",
+            "--reason",
+            "probe",
+            "--flake",
+            flake,
+        ],
+        vec![
+            "--json",
+            "config",
+            "add",
+            "services.foo.package",
+            "--str",
+            "x",
+            "--on",
+            "alpha",
+            "--reason",
+            "probe",
+            "--flake",
+            flake,
+        ],
+        vec![
+            "--json",
+            "config",
+            "override",
+            "services.foo.enable",
+            "false",
+            "--on",
+            "alpha",
+            "--reason",
+            "probe",
+            "--flake",
+            flake,
+        ],
+        vec![
+            "--json",
+            "config",
+            "retract",
+            "set-services-foo-enable-0123abcd",
+            "--reason",
+            "probe",
+            "--flake",
+            flake,
+        ],
+        vec![
+            "--json",
+            "config",
+            "propose",
+            "--file",
+            proposal_path,
+            "--flake",
+            flake,
         ],
     ] {
         let output = run_with_env(dir.path(), &fake, &args, None);
@@ -630,9 +687,12 @@ fn capabilities_catalog_counts_follow_config_layer_gate() {
     );
     let value = stdout_json(&output);
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 71);
+    assert_eq!(operations.len(), 72);
     assert_eq!(operations[60]["id"], "config_check");
     assert_eq!(operations[61]["id"], "config_explain");
+    assert_eq!(operations[62]["id"], "config_propose");
+    assert_eq!(operations[62]["effect"], "state_changing");
+    assert_eq!(operations[62]["mcp_exposed"], false);
     assert_eq!(operations[60]["group"], "config");
     assert_eq!(operations[60]["effect"], "read_only");
     assert_eq!(
@@ -660,4 +720,196 @@ fn capabilities_catalog_counts_follow_config_layer_gate() {
             .len(),
         69
     );
+}
+
+#[test]
+fn config_propose_cli_validation_and_policy_before_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = seed_repo(dir.path(), true);
+    let fake = fake_nix_dir(dir.path());
+    write_script(&fake, &fake_explain_script(dir.path()));
+    let log = dir.path().join("nix.log");
+    let flake = repo.to_str().unwrap();
+
+    // CLI value validation happens before any evaluation or write.
+    for (args, expected_code) in [
+        (
+            vec![
+                "--json",
+                "config",
+                "set",
+                "services.foo.enable",
+                "true",
+                "--str",
+                "true",
+                "--on",
+                "alpha",
+                "--reason",
+                "both",
+                "--flake",
+                flake,
+            ],
+            "invalid_input",
+        ),
+        (
+            vec![
+                "--json",
+                "config",
+                "set",
+                "services.foo.enable",
+                "--on",
+                "alpha",
+                "--reason",
+                "missing",
+                "--flake",
+                flake,
+            ],
+            "invalid_input",
+        ),
+        (
+            vec![
+                "--json",
+                "config",
+                "set",
+                "services.foo.enable",
+                "{not-json",
+                "--on",
+                "alpha",
+                "--reason",
+                "bad-json",
+                "--flake",
+                flake,
+            ],
+            "invalid_input",
+        ),
+        (
+            vec![
+                "--json",
+                "config",
+                "set",
+                "services..foo",
+                "true",
+                "--on",
+                "alpha",
+                "--reason",
+                "bad-path",
+                "--flake",
+                flake,
+            ],
+            "config.invalid_path",
+        ),
+    ] {
+        let output = run_with_env(dir.path(), &fake, &args, None);
+        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+        let value = stdout_json(&output);
+        assert_eq!(value["error"]["code"], expected_code, "args: {args:?}");
+    }
+
+    let bad_file = dir.path().join("bad.json");
+    std::fs::write(&bad_file, "not json").unwrap();
+    let output = run_with_env(
+        dir.path(),
+        &fake,
+        &[
+            "--json",
+            "config",
+            "propose",
+            "--file",
+            bad_file.to_str().unwrap(),
+            "--flake",
+            flake,
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stdout_json(&output)["error"]["code"], "invalid_input");
+
+    let unknown_field = dir.path().join("unknown.json");
+    std::fs::write(
+        &unknown_field,
+        r#"{"changes":[],"reason":"probe","unexpected":true}"#,
+    )
+    .unwrap();
+    let output = run_with_env(
+        dir.path(),
+        &fake,
+        &[
+            "--json",
+            "config",
+            "propose",
+            "--file",
+            unknown_field.to_str().unwrap(),
+            "--flake",
+            flake,
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stdout_json(&output)["error"]["code"], "invalid_input");
+    assert!(!log.exists(), "validation must not spawn nix");
+
+    // Policy deny, host-scoped allow and require_approval fail closed before
+    // evaluation and before any write intent can be staged.
+    let policy_dir = dir.path().join("policies");
+    std::fs::create_dir_all(&policy_dir).unwrap();
+    for (name, body, expected_code) in [
+        (
+            "deny.toml",
+            "version = 1\ndefault = \"deny\"\n",
+            "policy.denied",
+        ),
+        (
+            "host-only.toml",
+            "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"host\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\nscope = { hosts = [\"web-*\"] }\neffect = \"allow\"\n",
+            "policy.denied",
+        ),
+        (
+            "approval.toml",
+            "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"approve\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"require_approval\"\n",
+            "policy.approval_required",
+        ),
+    ] {
+        let policy_path = policy_dir.join(name);
+        std::fs::write(&policy_path, body).unwrap();
+        let calls_before = std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+        let output = run_with_env(
+            dir.path(),
+            &fake,
+            &[
+                "--json",
+                "config",
+                "set",
+                "services.foo.enable",
+                "true",
+                "--on",
+                "alpha",
+                "--reason",
+                "policy probe",
+                "--flake",
+                flake,
+            ],
+            Some(&policy_path),
+        );
+        assert_eq!(output.status.code(), Some(3), "policy {name}");
+        let value = stdout_json(&output);
+        assert_eq!(value["error"]["code"], expected_code, "policy {name}");
+        let calls_after = std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+        assert_eq!(calls_before, calls_after, "policy {name} must not spawn nix");
+        assert!(
+            !repo.join("nod/intents").exists(),
+            "policy {name} must not write intent files"
+        );
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(
+            status.stdout.is_empty(),
+            "policy {name} must leave the repository clean: {}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+    }
+    assert!(!log.exists(), "policy refusals must not spawn nix");
 }

@@ -1041,6 +1041,97 @@ async fn run(
             return Ok(0);
         }
         Commands::Config {
+            command: Some(ConfigCommands::Set { args }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&args.flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let code = nod::commands::config_propose::execute_intent(
+                ctx,
+                nod::application::operations::config::ProposeOp::Set,
+                args,
+                output,
+            )
+            .await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command: Some(ConfigCommands::Add { args }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&args.flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let code = nod::commands::config_propose::execute_intent(
+                ctx,
+                nod::application::operations::config::ProposeOp::Add,
+                args,
+                output,
+            )
+            .await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command: Some(ConfigCommands::Override { args }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&args.flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let code = nod::commands::config_propose::execute_intent(
+                ctx,
+                nod::application::operations::config::ProposeOp::Override,
+                args,
+                output,
+            )
+            .await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
+                Some(ConfigCommands::Retract {
+                    id,
+                    reason,
+                    dry_run,
+                    flake,
+                    surface,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let code = nod::commands::config_propose::execute_retract(
+                ctx, id, reason, dry_run, surface, output,
+            )
+            .await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
+                Some(ConfigCommands::Propose {
+                    file,
+                    dry_run,
+                    flake,
+                    surface,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let code = nod::commands::config_propose::execute_propose_file(
+                ctx,
+                PathBuf::from(file),
+                dry_run,
+                surface,
+                output,
+            )
+            .await?;
+            return Ok(code);
+        }
+        Commands::Config {
             command: None,
             flake,
             config,

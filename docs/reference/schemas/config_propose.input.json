@@ -1,0 +1,116 @@
+{
+  "$defs": {
+    "ProposeChangeInput": {
+      "additionalProperties": false,
+      "description": "One requested change in `config_propose`.",
+      "properties": {
+        "id": {
+          "default": null,
+          "description": "Optional explicit intent id (required for retract).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "op": {
+          "$ref": "#/$defs/ProposeOp",
+          "description": "Operation to perform."
+        },
+        "order": {
+          "default": null,
+          "description": "Optional list add order (0..10000, add on lists only).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "default": [],
+          "description": "Option path segments (required for set/add/override).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "systems": {
+          "default": [],
+          "description": "Explicit sorted unique system scope (required for set/add/override).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "value": {
+          "default": null,
+          "description": "Value object `{ \"kind\": \"literal\", \"data\": ... }` (required for set/add/override)."
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "type": "object"
+    },
+    "ProposeOp": {
+      "description": "Operation selector for one proposal change.",
+      "oneOf": [
+        {
+          "const": "set",
+          "description": "Set a scalar/record value at priority 100.",
+          "type": "string"
+        },
+        {
+          "const": "add",
+          "description": "Add list elements or attrs entries.",
+          "type": "string"
+        },
+        {
+          "const": "override",
+          "description": "Override with mkForce at priority 50.",
+          "type": "string"
+        },
+        {
+          "const": "retract",
+          "description": "Retract an existing intent file by id.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `config_propose` (strict; unknown fields are rejected).",
+  "properties": {
+    "changes": {
+      "description": "Requested changes in application order.",
+      "items": {
+        "$ref": "#/$defs/ProposeChangeInput"
+      },
+      "type": "array"
+    },
+    "dry_run": {
+      "default": false,
+      "description": "Prove and restore instead of keeping the staged change.",
+      "type": "boolean"
+    },
+    "reason": {
+      "description": "Human reason for the change set (1..500 bytes).",
+      "type": "string"
+    },
+    "surface": {
+      "default": null,
+      "description": "Surface id; omitted selects the single registered adapter.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "changes",
+    "reason"
+  ],
+  "title": "ConfigProposeInput",
+  "type": "object"
+}

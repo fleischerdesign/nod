@@ -160,6 +160,48 @@ pub struct SyncArgs {
     pub notify: Vec<String>,
 }
 
+/// Shared arguments for `nod config set|add|override`.
+#[derive(Args, Debug, Clone)]
+pub struct ConfigIntentArgs {
+    /// Option path (dotted with optional quoted segments)
+    pub option: String,
+
+    /// JSON literal value (for example true, 8080, "text", [...], {...})
+    pub value: Option<String>,
+
+    /// String literal value (alternative to the JSON positional)
+    #[arg(long = "str", value_name = "VALUE")]
+    pub str_value: Option<String>,
+
+    /// Target system name (repeatable or multiple values)
+    #[arg(long = "on", value_name = "SYSTEM", required = true, num_args = 1.., action = clap::ArgAction::Append)]
+    pub systems: Vec<String>,
+
+    /// Human reason for the change (required)
+    #[arg(long, value_name = "TEXT")]
+    pub reason: String,
+
+    /// Explicit intent id (default is deterministic)
+    #[arg(long, value_name = "ID")]
+    pub id: Option<String>,
+
+    /// List add order in 0..10000 (add on lists only)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32))]
+    pub order: Option<u32>,
+
+    /// Prove and restore instead of keeping the staged change
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Flake root
+    #[arg(long, default_value = ".")]
+    pub flake: String,
+
+    /// Surface id (omitted selects the registered surface)
+    #[arg(long)]
+    pub surface: Option<String>,
+}
+
 /// Subcommands under the existing `nod config` operational configuration command.
 #[derive(Subcommand, Debug)]
 pub enum ConfigCommands {
@@ -186,6 +228,53 @@ pub enum ConfigCommands {
         /// Run full-depth proof (level 1 schema, three-way I3, level 4)
         #[arg(long)]
         full: bool,
+    },
+    /// Propose a set intent for one option (experimental, off by default)
+    Set {
+        #[command(flatten)]
+        args: ConfigIntentArgs,
+    },
+    /// Propose an add intent for a list or attrsOf option (experimental, off by default)
+    Add {
+        #[command(flatten)]
+        args: ConfigIntentArgs,
+    },
+    /// Propose an override (mkForce) intent for one option (experimental, off by default)
+    Override {
+        #[command(flatten)]
+        args: ConfigIntentArgs,
+    },
+    /// Retract an existing intent file by id (experimental, off by default)
+    Retract {
+        /// Intent id to delete
+        id: String,
+        /// Human reason for the change (required)
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Prove and restore instead of keeping the staged change
+        #[arg(long)]
+        dry_run: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Surface id (omitted selects the registered surface)
+        #[arg(long)]
+        surface: Option<String>,
+    },
+    /// Propose a change set from a JSON file (experimental, off by default)
+    Propose {
+        /// JSON file with a ConfigProposeInput object
+        #[arg(long, value_name = "FILE")]
+        file: String,
+        /// Prove and restore instead of keeping the staged change
+        #[arg(long)]
+        dry_run: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Surface id (omitted selects the registered surface)
+        #[arg(long)]
+        surface: Option<String>,
     },
     /// Explain one exact option or value path on discovered systems (experimental, off by default)
     Explain {

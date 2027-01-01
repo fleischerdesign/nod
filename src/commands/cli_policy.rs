@@ -223,6 +223,17 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
             command: Some(ConfigCommands::Explain { .. }),
             ..
         } => already_catalog(CapabilityId::ConfigExplain),
+        Commands::Config {
+            command:
+                Some(
+                    ConfigCommands::Set { .. }
+                    | ConfigCommands::Add { .. }
+                    | ConfigCommands::Override { .. }
+                    | ConfigCommands::Retract { .. }
+                    | ConfigCommands::Propose { .. },
+                ),
+            ..
+        } => already_catalog(CapabilityId::ConfigPropose),
         Commands::Config { command: None, .. } => cli_op(cli_ops::CONFIG, None),
         Commands::Store {
             command: StoreCommands::Optimize { .. },
@@ -702,6 +713,61 @@ mod tests {
                     capability: "config_explain",
                     mechanism: "catalog_operation",
                 },
+            ),
+            (
+                &[
+                    "config",
+                    "set",
+                    "services.nginx.enable",
+                    "true",
+                    "--on",
+                    "alpha",
+                    "--reason",
+                    "enable",
+                ],
+                enforced("config_propose"),
+            ),
+            (
+                &[
+                    "config",
+                    "add",
+                    "services.nginx.package",
+                    "--str",
+                    "x",
+                    "--on",
+                    "alpha",
+                    "--reason",
+                    "add",
+                ],
+                enforced("config_propose"),
+            ),
+            (
+                &[
+                    "config",
+                    "override",
+                    "services.nginx.enable",
+                    "true",
+                    "--on",
+                    "alpha",
+                    "--reason",
+                    "override",
+                    "--dry-run",
+                ],
+                enforced("config_propose"),
+            ),
+            (
+                &[
+                    "config",
+                    "retract",
+                    "set-services-nginx-enable-0123abcd",
+                    "--reason",
+                    "retract",
+                ],
+                enforced("config_propose"),
+            ),
+            (
+                &["config", "propose", "--file", "changes.json"],
+                enforced("config_propose"),
             ),
             (
                 &["store", "optimize"],

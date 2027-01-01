@@ -271,6 +271,7 @@
         "build_leases",
         "config_check",
         "config_explain",
+        "config_propose",
         "enrollment_status",
         "enrollment_tokens",
         "enrollment_devices",

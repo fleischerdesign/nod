@@ -752,17 +752,36 @@ impl From<NodError> for ApiError {
                     | "config.lock_unusable" => (ErrorKind::Config, false),
                     "config.unsupported_surface"
                     | "config.impure"
-                    | "config.secret_redaction_failed" => (ErrorKind::Refused, false),
-                    "config.invalid_path" | "config.ambiguous_option" => {
-                        (ErrorKind::InvalidInput, false)
-                    }
-                    "config.option_not_found" | "config.system_not_found" | "config.no_systems" => {
-                        (ErrorKind::NotFound, false)
+                    | "config.secret_redaction_failed"
+                    | "config.anchor_missing"
+                    | "config.loader_unrecognized"
+                    | "config.value_kind_unsupported"
+                    | "config.locked_by_hand"
+                    | "config.shadowed_by_hand"
+                    | "config.reserved_path"
+                    | "config.secret_value_refused"
+                    | "config.intent_dirty"
+                    | "config.layout_unsupported" => (ErrorKind::Refused, false),
+                    "config.invalid_path"
+                    | "config.ambiguous_option"
+                    | "config.intent_invalid"
+                    | "config.duplicate_claim"
+                    | "config.op_mismatch"
+                    | "config.value_type_mismatch" => (ErrorKind::InvalidInput, false),
+                    "config.option_not_found"
+                    | "config.system_not_found"
+                    | "config.no_systems"
+                    | "config.intent_not_found" => (ErrorKind::NotFound, false),
+                    "config.intents_ignored" | "config.repository_unsupported" => {
+                        (ErrorKind::Config, false)
                     }
                     "config.query_unsupported"
                     | "config.ifd_unavailable"
                     | "config.evaluator_incompatible" => (ErrorKind::Capability, false),
                     "config.evaluation_timeout" => (ErrorKind::Timeout, true),
+                    "config.concurrent_modification" => (ErrorKind::Conflict, true),
+                    "config.workspace_locked" => (ErrorKind::Busy, true),
+                    "config.write_failed" | "config.restore_failed" => (ErrorKind::Internal, false),
                     "config.evaluation_failed" => (ErrorKind::Evaluation, false),
                     "config.invalid_result" => (ErrorKind::Internal, false),
                     _ => (ErrorKind::Config, false),
@@ -1640,6 +1659,41 @@ mod tests {
                 false,
             ),
             ("config.invalid_result", ErrorKind::Internal, 1, false),
+            ("config.anchor_missing", ErrorKind::Refused, 3, false),
+            ("config.loader_unrecognized", ErrorKind::Refused, 3, false),
+            ("config.intent_invalid", ErrorKind::InvalidInput, 2, false),
+            ("config.intent_not_found", ErrorKind::NotFound, 2, false),
+            ("config.duplicate_claim", ErrorKind::InvalidInput, 2, false),
+            ("config.op_mismatch", ErrorKind::InvalidInput, 2, false),
+            (
+                "config.value_kind_unsupported",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            (
+                "config.value_type_mismatch",
+                ErrorKind::InvalidInput,
+                2,
+                false,
+            ),
+            ("config.locked_by_hand", ErrorKind::Refused, 3, false),
+            ("config.shadowed_by_hand", ErrorKind::Refused, 3, false),
+            ("config.reserved_path", ErrorKind::Refused, 3, false),
+            ("config.secret_value_refused", ErrorKind::Refused, 3, false),
+            ("config.intent_dirty", ErrorKind::Refused, 3, false),
+            ("config.intents_ignored", ErrorKind::Config, 2, false),
+            ("config.layout_unsupported", ErrorKind::Refused, 3, false),
+            ("config.repository_unsupported", ErrorKind::Config, 2, false),
+            (
+                "config.concurrent_modification",
+                ErrorKind::Conflict,
+                4,
+                true,
+            ),
+            ("config.workspace_locked", ErrorKind::Busy, 4, true),
+            ("config.write_failed", ErrorKind::Internal, 1, false),
+            ("config.restore_failed", ErrorKind::Internal, 1, false),
         ];
         for (code, kind, exit, retryable) in cases {
             let api: ApiError = NodError::config_layer(code, "detail").into();
