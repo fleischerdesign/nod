@@ -63,7 +63,7 @@ The device profile owns container health mapping:
   port or `network = "host"` for HTTP/TCP checks and refuse them with
   `network = "none"`.
 - **Start hang protection:** each container has finite
-  `health.startTimeoutSecs` (default 300), written as `TimeoutStartSecs` at
+  `health.startTimeoutSecs` (default 300), written as `TimeoutStartSec` at
   `mkOverride 90`. A hanging image pull therefore fails the unit instead of
   hanging the system switch forever.
 - **Not used:** Podman `sdnotify=healthy` / `--health-cmd`. They depend on tools

@@ -246,8 +246,37 @@ enabled. Rollback permits are populated from stored host provenance
 (`current_closure_digest`/`current_store_sources`); when both are present the
 target verifies/delta-pulls the previous closure before `exec.rollback`, while
 older rollout state without provenance leaves them empty and skips the
-optional preflight until the next successful deployment. Offline targets fail
-explicitly and retry on a later cycle with the next epoch/sequence. Target policy example
+optional preflight until the next successful deployment; a rollback permit
+whose expected closure is already running completes as a no-op (ADR-098).
+Offline targets fail explicitly and retry on a later cycle with the next
+epoch/sequence, and returning intermittent hosts catch up directly to the
+current head without activating intermediate revisions (ADR-090).
+
+**Device-local health and rollback (M2.4, ADR-098).** With
+`[gitops.pull].local_rollback = true` (the NixOS module derives the default
+from `config.nod.deviceProfile.enable`) a pull target captures the running
+closure before activation in `<state>/private/pull-local-rollback.json`
+(schema 1, mode 0600, atomic temp+fsync+rename+fsync-directory). Only a
+`Degraded` verdict returned by an activation this execution performed with
+`switch` or `test` triggers rollback; `DegradedPreExisting`, `Unverified`,
+`PendingReboot`, probe/activation failures, `boot` actions and already-active
+skips never do. Rollback re-activates the captured closure (same `test` or
+`switch`) with operation id `gitops-permit:<id>:local-rollback` under the
+permit actor chain and plan hash, judged with the same settle window; the
+permit result stays `failed` at stage `health` with `health` and structured
+`local_rollback` outcome, readable `findings`, and event
+`pull_local_rollback` plus audit operation `rollback`. Durable in-flight
+stages are `activating`, `observing`, `rolling_back`, `done`; a crash or a
+broken-build binary replacement resumes by stage. Outcomes are bounded to 64
+and `rollback_unhealthy` stops without looping. A failed closure enters a
+bounded quarantine (16 entries); a later permit for it fails
+`gitops.pull_closure_quarantined` without activation. `skipped` with reason
+`no_previous_closure` covers first boot. The device-loadable health contract
+is `<closure>/etc/nod/health.json` (`nod-health/v1`) carrying the health
+values and the profile problem-origin map; a missing file keeps the default
+checks. Metrics `nod_pull_local_rollbacks_total{outcome}` and
+`nod_pull_health_verdicts_total{verdict}` carry no host or closure labels, and
+no container logs enter events, audit or state. Target policy example
 (default deny; the permit signer actor is `node:<control-node-id>`):
 
 ```toml
@@ -270,7 +299,9 @@ The actor may also be restricted with host scope rules; capability aliases
 (`exec.activate`↔`deploy_apply`, `exec.rollback`↔`rollback_apply`,
 `exec.health`/`exec.status`↔`fleet_status`) are matched by remote/local policy
 evaluation. `nod sync pull-status` / catalog `pull_status` reads the local
-target queue/latest result.
+target queue/latest result and exposes `local_rollback` (enabled, in-flight,
+outcomes, quarantine) plus the latest result's `findings` and
+`local_rollback` outcome.
 
 ## Node configuration (`node.toml` / `options.nod.node`)
 
@@ -365,7 +396,7 @@ Node config caveats verified against the current runtime:
 | `targets`, `all`, `tag`, `role` | empty/false; selectors normalized via `scope_summary()` (`targets` sorted, `targets=["all"]` → `all=true`, `all`+`targets` rejected, `"all"` mixed with a target rejected, duplicates rejected; `tag`/`role` alone select over all discovered hosts). A scope enables the coordinator worker |
 | `strategy`, `batch_size`, `concurrency`, `fail_fast`, `auto_rollback`, `canary_hold_secs`, `require_canary_healthy`, `allow_downgrade`, `require_signature`, `last_hosts` | `batch`, 1 (>=1), 4 (>=1), false, true, 0, false, false, false, `[]` |
 | `[gitops.build]` | `pool = []` (ordered selectors: exact host, `tag:<tag>`, `role:<role>`, `local`, `target`; globs/empty values/duplicates rejected), `allow_self_build = true`, `allow_local_fallback = true`, `max_parallel = 4` (>=1; also bounds distributed campaign parallelism), `distributed = "off"` (`off`\|`auto`\|`required`), `verification = "trusted-builder"` (`trusted-builder`\|`content-addressed`\|`rebuild-verify`). Non-default verification with distributed `off` is rejected (no-op/contradictory); `auto`/`required` require non-empty `[build].adapters` and a bound adapter registry. `auto` falls back to the existing single-builder closure path before build only for trusted-builder policy and fallback-eligible errors; stronger verification never silently downgrades. When enabled, the deterministic per-target build plan (graph digest, plan hash, policy, normalized pool/candidates/trust/limits) is embedded in `GitOpsPlan.distributed_build` and is covered by the GitOps plan hash/approval binding; apply recomputes and verifies it before any build/transfer/activation, runs daemon-managed campaigns and converts verified target outputs into G2/G3 `RealizedClosure` distribution/rollout provenance. With `off`, `distributed_build` is omitted and plan hashes are unchanged. |
-| `[gitops.pull]` | `enabled = false`, `actions = ["switch"]` (non-empty unique subset of `switch`, `test`, `boot`, `rollback`) |
+| `[gitops.pull]` | `enabled = false`, `actions = ["switch"]` (non-empty unique subset of `switch`, `test`, `boot`, `rollback`), `local_rollback = false` (Nix module derives true from `config.nod.deviceProfile.enable`; customer-held mode future default true; existing pull targets unset/false) |
 
 Validation requires `desired.gitops` in `[capabilities].enabled` when a scope
 or `pull.enabled` is present. `pull.enabled = true` additionally requires
@@ -418,7 +449,10 @@ GitOps/build/pull files and state:
   schema version 3, atomic); reconciler state: `<state>/shared/state.json`
   (`0660`, schema version 3 with bounded `verified_history`); target private
   pull-permit state: `<state>/private/pull-permits.json` (`0600`, schema
-  version 2, atomic).
+  version 2, atomic); target private device-local rollback state:
+  `<state>/private/pull-local-rollback.json` (`0600`, schema version 1,
+  atomic temp+fsync+rename+fsync-directory; bounded 64 outcomes and 16
+  quarantined closures).
 - Build/pull details and policy examples are in the section above and in
   [gitops-v2-model-and-plan.spec.md](../spec/gitops-v2-model-and-plan.spec.md),
   [gitops-builder-placement-and-distribution.spec.md](../spec/gitops-builder-placement-and-distribution.spec.md),
@@ -624,6 +658,17 @@ Exposes `options.nod` (`enable`, `peerEndpoint`, `nodeId`,
 `intermittent`; ADR-090), `dependsOn`, `description`, `build`, `rollout`,
 `healthChecks`, `hooks`, `daemon`, `node`, `deviceImage`, `deviceProfile`).
 
+`options.nod.healthChecks` mirrors `HealthCheckConfig` plus M2.4 options:
+`settleSecs` (unsigned, default 0 = immediate verdict; during the window the
+target samples every 2 seconds, fails early on a failed required unit or
+restart-counter rise, and otherwise judges the final sample) and internal
+`origins` (problem label → setting name, filled by profile modules and written
+to `/etc/nod/health.json` when `nod.daemon.enable` and
+`nod.node.gitops.pull.enabled`; schema `nod-health/v1`; restart counters for
+units the switch touched are compared against a post-switch sample).
+`.nod.toml` `health_checks` accepts `settle_secs` (and keeps generated origins
+from the flake).
+
 `options.nod.deviceImage` (off by default, ADR-096, layout v1) builds a
 self-installing installer medium for `x86_64-linux` hosts and owns
 `system.build.raw`/`system.build.qcow` when enabled. Options:
@@ -703,17 +748,31 @@ messages. Options:
   `restart` (`always` default, `on-failure`, `never`; systemd `Restart=` at
   `mkOverride 90`, always/on-failure add `RestartSec=2s`, `RestartSteps=6`,
   `RestartMaxDelaySec=60s`, `startLimitIntervalSec=0`; never adds no backoff)
-  and `resources.memoryMiB` (null or 16..1048576, adds `--memory=<n>m`).
+  and `resources.memoryMiB` (null or 16..1048576, adds `--memory=<n>m`),
+  plus M2.4 `health`:
+  `{ enable = true; http = null | { path = "/"; port = null; expectedStatus = 200; };
+  tcpPort = null; startupSecs = 30; startTimeoutSecs = 300; }`.
+  `health.http`/`health.tcpPort` map to `httpProbes`/`tcpPorts` and require a
+  published TCP port or `network = "host"` (refused with `network = "none"`);
+  container `podman-<name>.service` units are added to
+  `healthChecks.systemd.requiredUnits`; `startTimeoutSecs` sets
+  `TimeoutStartSec` at `mkOverride 90`; `settleSecs` defaults to the maximum
+  enabled container `startupSecs`; `healthChecks.origins` maps the generated
+  problem labels to `nod.deviceProfile.containers.<name>` and its
+  `.health.http`/`.health.tcpPort` settings for readable findings.
 
 Pulled images use `<name>@sha256:<digest>` with `pull = "missing"`; archive
 mode uses `imageFile` with `pull = "never"` and `<name>:<tag>`. `NodConfig`
-carries a strict camelCase `DeviceProfileConfig` mirror shared with
-`tests/fixtures/device-profile.nod.json`. Limits: `x86_64-linux` proof, no
-Docker/rootless/compose, no IPv6 bind addresses, arbitrary host paths/devices/
-privileges or image pruning, no health mapping/rollback (M2.4), no config
-generation/forms (CFG-3/M3.1), no reproducibility claim. Contract and proof:
-[device-images-and-profiles.spec.md](../spec/device-images-and-profiles.spec.md)
-and [ADR-097](../adr/097-device-profile-module.md).
+carries a strict camelCase `DeviceProfileConfig` mirror (including the health
+mirror) shared with `tests/fixtures/device-profile.nod.json`. Limits:
+`x86_64-linux` proof, no Docker/rootless/compose, no IPv6 bind addresses,
+arbitrary host paths/devices/privileges or image pruning, no Podman native
+`--health-cmd` or container log capture, rollback does not restore application
+data, no config generation/forms (CFG-3/M3.1), no reproducibility claim.
+Contract and proof:
+[device-images-and-profiles.spec.md](../spec/device-images-and-profiles.spec.md),
+[ADR-097](../adr/097-device-profile-module.md) and
+[ADR-098](../adr/098-device-local-health-rollback-and-readable-errors.md).
 `options.nod.node.enrollment` mirrors `[enrollment]` (`tokenFile`,
 `coordinatorNodeId`, `coordinatorAddresses`, `trustAnchor`, `remote`,
 `displayLabel`, `retryIntervalSecs`, `maxBackoffSecs`), and

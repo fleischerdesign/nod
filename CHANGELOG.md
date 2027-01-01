@@ -11,6 +11,50 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **Device health, automatic local rollback, readable errors and offline
+  catch-up (M2.4, ADR-098)**: adds `/etc/nod/health.json` (`nod-health/v1`,
+  health checks values plus profile `origins`) for daemon + pull-enabled hosts
+  and loads it from the activation closure (missing file keeps default checks).
+  `nod.deviceProfile.containers.<name>.health.{enable,http,tcpPort,startupSecs,
+  startTimeoutSecs}` maps Podman units to `healthChecks.systemd.requiredUnits`,
+  HTTP/TCP readiness probes (`health.http`/`health.tcpPort` require a published
+  TCP port or `network = "host"`, refused with `"none"`), `settleSecs`
+  (mkDefault max enabled `startupSecs`) and finite `TimeoutStartSec` at
+  `mkOverride 90`; `health.http.path`/`expectedStatus` and `nod.healthChecks`
+  `settleSecs`/`origins` are strict-mirrored in `HealthContract` and
+  `DeviceProfileConfig`. The local deployer samples every 2 s during the settle
+  window, fails early on a failed required unit or restart-counter rise,
+  compares touched-unit counters against a post-switch sample and judges the
+  final readiness sample; the pull worker uses the activation verdict instead
+  of a second health call. `gitops.pull.local_rollback` (Nix default derived
+  from `deviceProfile.enable`; runtime default false) captures the running
+  closure and automatically restores it once under the deployment lock
+  (`switch`, or `test` for `test`) after a `Degraded` activation performed in
+  this execution, judged with the same settle window; triggers only that
+  verdict, records structured `LocalRollbackOutcome`/`HealthFinding` in pull
+  status, emits event `pull_local_rollback`, audit `rollback`, metrics
+  `nod_pull_local_rollbacks_total{outcome}`/`nod_pull_health_verdicts_total{verdict}`
+  without host/closure labels, stores durable stages
+  `activating→observing→rolling_back→done` in
+  `private/pull-local-rollback.json` (schema 1, 0600, fsynced atomic) while
+  `pull-permits.json` stays v2, bounds outcomes 64/quarantine 16, refuses
+  quarantined closures with `gitops.pull_closure_quarantined`, handles
+  `no_previous_closure`, `rollback_unhealthy`, crash resume per stage and an
+  already-running rollback permit no-op; `gitops.local_rollback_state_invalid`
+  fails closed. Pure `nod_domain::nix_diagnostics::classify` extracts setting
+  paths from `Failed assertions:` and upstream option errors; `ErrorBody` gains
+  `setting` and `raw_detail` (last 16 KiB) and human CLI output prints the
+  setting plus a `--json` raw-detail pointer. Module-eval proves health
+  options/origins/health.json/negative fixtures; `vm-device-health-rollback`
+  proves P1 healthy v1b, P2 crash-loop local rollback and findings/events/
+  audit/status with volume data kept, P3 quarantine refusal, P4 HTTP-500
+  readiness finding and rollback, and P5 offline v4/v5 (reconnect activates
+  only head v5, Healthy, no non-loopback listener). Limits: `x86_64-linux`
+  QEMU only, no Podman native `--health-cmd`/container logs, rollback does not
+  restore application data, boot/kernel failures and boot counting remain
+  M3+/DEC-4, physical hardware M3.2, hosted UI/config generation M3.1, and
+  broken-build nod-binary replacement is covered by crash-resume unit tests
+  rather than the VM.
 - **Device profile NixOS module (M2.3, ADR-097)**: adds the off-by-default,
   pure NixOS `nod.deviceProfile` module (`modules/nixos/device-profile.nix`,
   imported by `modules/nixos/default.nix`) mapping one fully qualified image

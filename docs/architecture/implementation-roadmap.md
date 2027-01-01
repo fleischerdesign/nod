@@ -95,8 +95,8 @@ section's notes; it is never implied to be implemented.
 |---|---|
 | Now / in flight | `REL-1` done (`307f514` + re-review SHIP); `REL-2` done/recent (v7.2.1 released `ef2a0d2`); `REL-3` done/recent (rollout epoch 41 at `5b0c5761`; all 5 hosts verified incl. `hom-wrk-01`; sync status all healthy/not drifted); `DOC-1` done/recent |
 | Decision blockers | `DEC-1`/`DEC-2` resolved 2026-12-31 (ADR-091/092 accepted, specs complete); `DEC-6` screenless row resolved 2026-12-31 (M2.2) and profile spec-level questions resolved 2026-12-31 (M2.3, ADR-097; other rows remain open); `DEC-3`, `DEC-4` open; `DEC-5` resolved by CFG-0 |
-| Next sequence | `M1.1`/`M1.2`/`M1.3`/`M2.1`/`M2.2`/`M2.3` done/recent; `M2.4` next in the device path (container health/rollback, readable errors) |
-| Committed sequence | `M2.1`/`M2.2`/`M2.3` done/recent; `M2.4` → `M3` → `M4` → `M5` (`Later`; gated by decisions and earlier milestones) |
+| Next sequence | `M1.1`/`M1.2`/`M1.3`/`M2.1`/`M2.2`/`M2.3`/`M2.4` done/recent; `M3` next in the product sequence (UI/hosted demo, physical hardware, validation) |
+| Committed sequence | `M2.1`/`M2.2`/`M2.3`/`M2.4` done/recent; `M3` → `M4` → `M5` (`Later`; gated by decisions and earlier milestones) |
 | Parallel planning track | `CFG-0` done; `CFG-1` done/recent (spike + GO with conditions); ADR-095 revision 2 **accepted with conditions 2026-12-31**; `CFG-2` done/recent (read-only `config_check`/`config_explain` implemented off by default with tests/docs); `CFG-3`–`CFG-7` parked |
 | Parked / limits | `AUG-1`–`AUG-19`, `LIM-1`–`LIM-9` (not active work) |
 
@@ -371,7 +371,7 @@ roadmap itself, but each must be analysed in the review):
 | How is a screenless device recognised (code/label/one-device token)? | **Resolved 2026-12-31 (M2.2, DEC-6 screenless row):** Entrance A/self-provisioned devices use a host-bound single-device `enrollment.token_file` and activate immediately; image devices always use a batch token and write the `nod-enroll: state=… code=… label="…" node=<first12> expires=…` line to `/dev/console` (ttyS0+tty1), journal, `<state>/enrollment-status.json` (0644, secret-free) and `enrollment_local_state` events; LED/QR/local page/audio/printed label and dashboard are out of core and read that file/list; a no-output device is onboarded one at a time by accepting the one new pending entry by node id, never by code. DEC-6 overall stays Blocked on the other mapped questions |
 | Which entrance does the website lead with? | `M3.3` |
 | Does history move from hosted to self-hosted in full, including signatures? | `M4.3` before exit/self-hosted claims |
-| Can Nix errors be made understandable from real failures? | `M2.4` readable errors; collect real failures in `M3.2`/`M4.3` |
+| Can Nix errors be made understandable from real failures? | `M2.4` readable errors done (tested on a real captured Nix assertion); keep collecting real failures in `M3.2`/`M4.3` |
 | Is closure size/install time acceptable on slow links? | Measure in `M3.2`; validate before public claims |
 | What compatibility promise and upgrade path apply before pilots? | `M4.3` (pilot entry expectation) |
 | Is pilot demand assumed correctly (teams with devices without Nix knowledge)? | `M3.3` conversations before and during M3 |
@@ -453,7 +453,7 @@ run (no NixOS image fixture in this change); no version bump (unreleased).
 | `M2.1` | `Done/recent` | Self-installing device image layout v1 (ADR-096): `nod.deviceImage` owns `system.build.raw`/`qcow` (single raw source), public-only `nod-image/v1` manifest and `SHA256SUMS`, minimal offline installer with target selection/classification/confirmation state machine, strict `DeviceImageConfig` mirror and `nod iso` raw/qcow failure hint; installs the system to disk and boots it | `M1.1` | Pure `device-image-plan` check, module-eval fixtures/assertions, Rust config/hint tests and VM `vm-image-install` (raw P1 to blank 4 GiB and reboot; P2a/P2b first/second boot checks incl. node key/installed.json/image scan/checksums; qcow2 P3 installed-same overlay unchanged; P4 non-empty refusal unchanged; P5 ambiguous-target no writes); image contains no private key/reusable token/SSH host key; overwrite requires explicit confirmation or unattended/allow setting; docs updated. Full enrollment remains `M2.2` | [device images spec](../spec/device-images-and-profiles.spec.md); [ADR-096](../adr/096-self-installing-device-image.md); [user journeys](../architecture/user-journeys.md#the-first-ten-minutes) | core nod |
 | `M2.2` | `Done/recent` | Enrollment end to end: operator command to issue/list/revoke a token; daemon/coordinator runtime handler for enrollment messages; device registers and appears in the dashboard; screenless/label/one-device-token UX per spec | `M1.3`, `DEC-2`, `DEC-6` screenless decision | NixOS VM test enrolls a new node through a relay without an inbound port; replay, concurrent redemption, expiry, revocation, wrong tenant, wrong pin, exhausted uses, lost-response retry and crash-around-consumption tests; token issuance not exposed over MCP; no token in logs/events/metrics/audit; policy and audit covered | [remote enrollment spec](../spec/remote-enrollment.spec.md); [ADR-092](../adr/092-remote-device-enrollment.md) | core nod (+ separate service repo for dashboard) |
 | `M2.3` | `Done/recent` | Device-profile NixOS module (ADR-097): `nod.deviceProfile` turns one digest-pinned container image plus environment/ports/volumes/restart/limits into a Podman-backed NixOS system through upstream `virtualisation.oci-containers`; opt-in in-store archive mode; runtime credential paths and env files never enter the Nix store; strict `DeviceProfileConfig` mirror; foundation for templates P2/P3 and no inbound port required | `M2.1` (`DEC-3` does not gate: local module only) | Profile evaluates without nod-specific tools and yields readable upstream configuration; disabled host toplevel equals module-disabled baseline; module-eval proves rendered fields, archive mode, assertion negatives and path-literal refusal; `vm-device-profile` proves offline two-node digest pull, runtime credentials, loopback/0.0.0.0 port behavior, kill/restart persistence, tag-move resistance, specializations, offline archive and leak/auth-file/closure checks; Podman/Docker, closure-vs-pulled and credential decisions resolved in ADR-097/spec; templates remain thin layers; container health/rollback/broken-image proof is `M2.4` | [device images spec](../spec/device-images-and-profiles.spec.md); [ADR-097](../adr/097-device-profile-module.md); [product plan P2/P3](product-plan.md#product-ideas) | core nod |
-| `M2.4` | `Later` | Container health mapped to systemd/health checks; failed release rolls back without operator action; readable errors without Nix knowledge; offline device catches up | `M2.2`, `M2.3` | VM test with working and broken image proves health failure, automatic rollback without operator action, offline device catch-up after reconnect, and errors naming the setting with raw Nix available as detail; health maps to `requiredUnits`/existing checks; rollback semantics align with ADR-091 if customer-held mode is active | [device images spec](../spec/device-images-and-profiles.spec.md); [health verdicts spec](../spec/health-verdicts.spec.md) | core nod |
+| `M2.4` | `Done/recent` | Container health mapped to systemd/health checks; failed release rolls back without operator action; readable errors without Nix knowledge; offline device catches up | `M2.2`, `M2.3` | `vm-device-health-rollback` proves healthy v1b, crash-loop and HTTP-500 activation `Degraded` verdicts, automatic device-local rollback without operator action, quarantine refusal, volume data kept, findings naming `nod.deviceProfile.containers.web`/`...health.http`, audit/events/status, and offline catch-up to head v5 only with no non-loopback listener; module-eval health options/origins/health file; Rust classifier on captured real assertion output + ErrorBody `setting`/`raw_detail`; health maps to `requiredUnits`/existing checks; rollback semantics align with ADR-091 (shared `gitops.pull.local_rollback`, amended future customer-held field) | [device images spec](../spec/device-images-and-profiles.spec.md); [health verdicts spec](../spec/health-verdicts.spec.md); [ADR-098](../adr/098-device-local-health-rollback-and-readable-errors.md) | core nod (+ separate service repo for dashboard/hosted UI, physical hardware M3.2) |
 
 `M2.1` resolution (2026-12-31, unreleased local commit on `develop`): the
 `nod.deviceImage` NixOS module (`modules/nixos/device-image.nix`, imported by
@@ -565,6 +565,36 @@ catch-up (M2.4), no configuration/profile generation/forms (CFG-3/M3.1; the
 `profile` enrollment reference remains opaque), no bit-for-bit reproducibility
 claim; no CLI/catalog/MCP/daemon/schema change.
 
+`M2.4` resolution (2026-12-31, ADR-098, unreleased local commits on
+`develop`): the device health contract is written to `/etc/nod/health.json`
+(`nod-health/v1`, healthChecks values + origins) for daemon + pull-enabled
+hosts; the device profile maps `containers.<name>.health.{enable,http,tcpPort,
+startupSecs,startTimeoutSecs}` onto required systemd units, HTTP/TCP probes,
+`settleSecs` and finite `TimeoutStartSec` at `mkOverride 90`; the target
+worker loads the contract from the activation closure and judges with a settle
+window, post-switch counters and early failures; `gitops.pull.local_rollback`
+(Nix default derived from `deviceProfile.enable`) captures the running closure,
+automatically restores it once after a `Degraded` switch/test activation under
+the existing deployment lock, records `private/pull-local-rollback.json`
+schema 1 stages/outcomes/quarantine, emits `pull_local_rollback` events,
+`rollback` audit and label-only metrics, quarantines failed closures
+(`gitops.pull_closure_quarantined`), skips first boot
+(`no_previous_closure`), stops on `rollback_unhealthy`, resumes per durable
+stage and treats an already-running rollback permit as a no-op; findings name
+settings via origins; `nod_domain::nix_diagnostics::classify` extracts
+settings from real assertion/upstream option output and `ErrorBody` carries
+`setting`/`raw_detail` (last 16 KiB) with human CLI settings guidance; offline
+intermittent devices catch up to head only (ADR-090). Proof: domain/infra/
+application/CLI tests, real captured assertion fixture, module-eval health
+fixtures/assertions, schema snapshots regenerated and `vm-device-health-rollback`
+(two VMs: coordinator relay/registry/GitOps daemon + device firewall on,
+~1.5 GiB RAM, intermittent) passing P1–P5. Limits: `x86_64-linux` QEMU only,
+no Podman native `--health-cmd`/container logs, rollback does not restore
+application data, boot/kernel failures and boot counting remain M3+/DEC-4,
+physical hardware M3.2, hosted UI/config generation M3.1; the broken-build
+nod-binary replacement case is covered by crash-resume unit tests, not the
+VM.
+
 **M2 exit criteria (from the product plan).** The first demo has five steps:
 boot a prepared image on a real device; the device enrolls and appears in a
 minimal web dashboard; deploy a container by entering its image reference and
@@ -578,6 +608,21 @@ rolls back, and the dashboard shows why. Done when, per the
 - rollback in step 5 happens without operator action;
 - a device that was offline during a rollout catches up after reconnecting;
 - the flow is covered by a NixOS VM test and has run on physical hardware.
+
+**M2 exit-criteria evidence (2026-12-31, after M2.4):** the two-VM
+`vm-device-health-rollback` check covers the device-side flow end to end:
+a device without inbound ports (firewall on, relay-only loopback Iroh)
+receives a working container release healthy, receives a deliberately broken
+container release whose health fails, rolls back automatically without an
+operator action, reports why (readable setting-named findings plus raw
+health/audit/events), refuses the quarantined failed closure, rolls back an
+HTTP-500 readiness failure, and catches up after being offline to the latest
+head only. `vm-device-profile` covers the profile/registry/secret/offline
+image behavior, `vm-enrollment` covers screenless enrollment, and
+`vm-image-install` covers the self-installing image. The UI one-page flow
+(M3.1), hosted service repository surfaces, configuration generation/forms
+(CFG-3/M3.1) and physical-hardware validation/measurements (M3.2) remain M3
+work; the `DEC-6` physical demo question stays open for M3.2.
 
 Not in the demo: multi-tenancy, SSO, billing, ARM/SD images, and any
 augmentation direction the flow does not need.

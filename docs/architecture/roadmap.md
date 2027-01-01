@@ -298,9 +298,20 @@
   closure).
 - Limits: `x86_64-linux` proof, rootful Podman only (no Docker/rootless/
   compose), no IPv6 bind addresses or arbitrary host paths/devices/privileges,
-  no image pruning, no nod-delivered credentials, no health mapping/rollback
-  or readable errors (M2.4), no configuration/profile generation or forms
-  (CFG-3/M3.1), no reproducibility claim.
+  no image pruning, no nod-delivered credentials, no Podman native
+  `--health-cmd`/container logs, rollback does not restore application data,
+  no configuration/profile generation or forms (CFG-3/M3.1), no
+  reproducibility claim.
+- M2.4 (ADR-098) adds the NixOS health mapping and `/etc/nod/health.json`
+  (`nod-health/v1`) contract, the settle window and post-switch counter
+  sample, `gitops.pull.local_rollback` automatic device-local rollback with
+  durable `private/pull-local-rollback.json` stages/outcomes/quarantine,
+  readable `HealthFinding`s and `/etc/nod/health.json` origins, the pure
+  evaluation-error classifier with ErrorBody `setting`/`raw_detail` (16 KiB
+  tail), offline intermittent-device catch-up proof, and the
+  `vm-device-health-rollback` VM. Proof: module-eval health fixtures/assertions,
+  domain/infrastructure/application/CLI tests, schema snapshots and
+  `vm-device-health-rollback`.
 
 ### Node runtime, capabilities and open model
 - Unified `nod` binary / `nod daemon` runtime with systemd unit, private/shared
@@ -636,11 +647,13 @@ against 7.1.1 and the split between this repository and the hosted service:
   2026-12-31, normative spec complete; implementation not started**)
 - [Device images and profiles](../spec/device-images-and-profiles.spec.md)
   (phase 2a device-profile module implemented in M2.3 per
-  [ADR-097](../adr/097-device-profile-module.md); phase 3a self-installing
-  image layout v1 implemented in M2.1 per
+  [ADR-097](../adr/097-device-profile-module.md); phase 2b health/rollback/
+  readable errors/offline catch-up implemented in M2.4 per
+  [ADR-098](../adr/098-device-local-health-rollback-and-readable-errors.md);
+  phase 3a self-installing image layout v1 implemented in M2.1 per
   [ADR-096](../adr/096-self-installing-device-image.md); phase 3b enrollment
-  M2.2 done; phase 2b health/rollback proposed for M2.4; no private
-  keys/tokens, Disko, ARM/SD, ISO or reproducibility claim)
+  M2.2 done; no private keys/tokens, Disko, ARM/SD, ISO or reproducibility
+  claim)
 - [Nix configuration layer](../spec/nix-configuration-layer.spec.md)
   ([ADR-095](../adr/095-intent-compiled-configuration-overlays.md), **accepted
   revision 2 with CFG-1 conditions 2026-12-31; CFG-1 spike complete, CFG-2

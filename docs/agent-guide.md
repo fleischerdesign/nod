@@ -152,13 +152,40 @@ directories owned by `user` or root), numeric `user`, `network`
 bridge/host/none, `restart` always/on-failure/never (`Restart=` at
 `mkOverride 90`; `always`/`on-failure` retry without giving up with
 `RestartSec=2s`, `RestartSteps=6`, `RestartMaxDelaySec=60s`,
-`StartLimitIntervalSec=0`) and `resources.memoryMiB` (`--memory=<n>m`).
+`StartLimitIntervalSec=0`) and `resources.memoryMiB` (`--memory=<n>m`) and M2.4
+`health { enable = true; http = { path = "/"; port = null; expectedStatus = 200; };
+tcpPort = null; startupSecs = 30; startTimeoutSecs = 300; }`. Every
+`podman-<name>.service` is added to `nod.healthChecks.systemd.requiredUnits`;
+`health.http`/`health.tcpPort` map to `httpProbes`/`tcpPorts` (requiring a
+published TCP port or `network = "host"`, refused with `"none"`);
+`TimeoutStartSec` is set at `mkOverride 90`; `settleSecs` defaults to the
+largest enabled container `startupSecs`; `healthChecks.origins` maps problem
+labels to settings for readable findings; `/etc/nod/health.json`
+(`nod-health/v1`) is written for daemon + pull-enabled hosts and loaded by the
+target worker from the activation closure (missing file = default checks).
+With `gitops.pull.local_rollback` (Nix default derived from
+`deviceProfile.enable`; runtime default false), a `Degraded` verdict from a
+`switch`/`test` activation triggers one automatic rollback to the captured
+closure under the deployment lock (`gitops-permit:<id>:local-rollback`),
+records a structured outcome/event `pull_local_rollback`/audit `rollback`,
+quarantines the failed closure (16, `gitops.pull_closure_quarantined`), and
+stores durable `activating → observing → rolling_back → done` state in
+`private/pull-local-rollback.json` (schema 1, 0600); `pull-permits.json` stays
+v2. `nod sync pull-status` shows `local_rollback` and findings; metrics
+`nod_pull_local_rollbacks_total{outcome}` and
+`nod_pull_health_verdicts_total{verdict}` carry no host/closure labels.
+Evaluation errors carry readable `message`, `setting`, and bounded 16 KiB
+`raw_detail` in the envelope; human output prints the setting and points to
+`--json` for raw detail. Offline intermittent devices still catch up to head
+via ADR-090 (no intermediate activation).
 Limits: `x86_64-linux` proof, rootful Podman only, no compose/rootless/Docker,
 no IPv6 bind addresses or arbitrary host paths/devices/privileges, no image
-pruning, no container health/rollback (M2.4), no configuration/profile
-generation or forms (CFG-3/M3.1), no reproducibility claim; `vm-device-profile`
-is the offline two-node proof (TLS registry, digest pinning, archive mode,
-secret leak checks).
+pruning, no Podman native `--health-cmd` or container logs, rollback does not
+restore application data, no configuration/profile generation or forms
+(CFG-3/M3.1), no reproducibility claim; `vm-device-profile` is the offline
+two-node proof (TLS registry, digest pinning, archive mode, secret leak
+checks) and `vm-device-health-rollback` is the M2.4 health/rollback/offline
+proof.
 
 Configuration is strict; unknown fields, aliases and legacy names are
 rejected:
@@ -266,8 +293,8 @@ rejected:
   (`enable`, `roles` open list, `tags`, `availability` enum
   `always-on|intermittent` default `always-on`, `peerEndpoint`, `nodeId`,
   `expectedCapabilities`, `dependsOn`, `description`, `build`, `rollout`,
-  `healthChecks`, `hooks`, `daemon`, and `node` mirroring the strict node
-  config). `options.nod.daemon` holds runtime service options only (`enable`,
+  `healthChecks` including M2.4 `settleSecs`/internal `origins`, `hooks`,
+  `daemon`, and `node` mirroring the strict node config). `options.nod.daemon` holds runtime service options only (`enable`,
   `socket`, `package`, optional `flakePath`, `configFile`, `policyFile`,
   `eventNotify`, `stateDir`, `environmentFiles`, `user`/`group`,
   `timeoutStopSec`, `extraArgs`); GitOps worker settings live under
@@ -640,13 +667,19 @@ Every `--json` command writes exactly one envelope to stdout:
     "message": "deployment lock is held on web-01",
     "retryable": true,
     "hint": null,
-    "details": { "host": "web-01" }
+    "details": { "host": "web-01" },
+    "setting": null,
+    "raw_detail": null
   }
 }
 ```
 
-`ErrorBody` has `kind`, `code`, `message`, `retryable`, optional `hint` and
-optional `details`. `code` defaults to the kind string; specific codes include
+`ErrorBody` has `kind`, `code`, `message`, `retryable`, optional `hint`,
+optional `details`, and M2.4 `setting` (normalized `nod.…` path extracted by
+the pure evaluation-error classifier from `Failed assertions:` lines and
+upstream option errors) and `raw_detail` (last 16 KiB of raw Nix output for
+evaluation errors). Human CLI output prints the readable message, the setting
+and a pointer to `--json` for raw detail. `code` defaults to the kind string; specific codes include
 `daemon.unavailable`, `daemon.starting`, `daemon.busy`, `daemon.paused`,
 `daemon.draining`, `daemon.version_mismatch`, `daemon.protocol_error`,
 `daemon.cursor_expired`, `daemon.subscription_lagged`, `control.unauthorized`,
@@ -663,6 +696,7 @@ optional `details`. `code` defaults to the kind string; specific codes include
 `capability.precondition`, `capability.trust`, `transport.unavailable`,
 `transport.protocol`, `gitops.cross_scope_dependency`, `gitops.plan_changed`,
 `gitops.rollout_state_invalid`, `gitops.pull_state_invalid`,
+`gitops.local_rollback_state_invalid`, `gitops.pull_closure_quarantined`,
 `gitops.pull_not_configured`, `gitops.pull_closure_unavailable`,
 `gitops.pull_health_failed`, `gitops.pull_failed`,
 `gitops.pull_coordinator_missing`, `gitops.permit_invalid`,
@@ -1191,7 +1225,9 @@ example `store.pull`/`store_pull`, `exec.activate`/`deploy_apply`,
 `exec.rollback`/`rollback_apply`, `exec.health`, `exec.status`,
 `exec.probe`, `fleet_status`; capability aliases are matched by policy
 evaluation). `nod sync pull-status` / catalog `pull_status` reads the local
-target queue/latest result. Minimal target allow rule (default deny):
+target queue/latest result, including M2.4 `local_rollback`, quarantine and
+readable `findings`; an explicit rollback permit for an already-running
+closure completes as a no-op. Minimal target allow rule (default deny):
 
 ```toml
 version = 1
@@ -1939,9 +1975,10 @@ Non-default `verification` with `distributed = "off"` is rejected; `auto`
 falls back before build only for trusted-builder verification, and
 `required`/`auto` require non-empty `[build].adapters` and a runtime adapter
 registry. `[gitops.pull]`: `enabled = false`, `actions = ["switch"]` (non-empty
-unique subset of `switch`/`test`/`boot`/`rollback`). A scope or enabled pull
-requires `desired.gitops` in `[capabilities].enabled`; enabled pull also
-requires `[authority]`, node identity/Iroh transport, `store.pull`,
+unique subset of `switch`/`test`/`boot`/`rollback`), `local_rollback = false`
+(Nix module derives true when `deviceProfile.enable` is set). A scope or
+enabled pull requires `desired.gitops` in `[capabilities].enabled`; enabled
+pull also requires `[authority]`, node identity/Iroh transport, `store.pull`,
 `exec.health`, `exec.status`, `exec.activate` for any non-rollback action and
 `exec.rollback` when rollback is allowed; artifacts are not required. A
 `[gitops]` section with neither a scope nor enabled pull is invalid; manual
@@ -2001,13 +2038,16 @@ state dir is refused.
   cycle, host, integration, gate and event counters plus
   `last_cycle_duration_ms`, `uptime_secs` and pull-permit/rollout counters
   (`permits_sent`, `permits_accepted`, `permits_rejected`, `permits_executed`,
-  `permits_failed`, `rollout_resumes`, `rollout_resets`), plus
+  `permits_failed`, `rollout_resumes`, `rollout_resets`),
+  `pull_local_rollbacks` and `pull_health_verdicts` label maps (M2.4), plus
   `store_distribution` JSON counters/gauges (pull completion/failure,
   paths/bytes/chunks, served requests/bytes, denied, publications,
   quarantines, fallbacks, staging bytes, active exports). Prometheus text
   renders the daemon/cycle/integration/permit/rollout/build counter sets
   (`nod_*_total` with `# HELP`/`# TYPE ... counter`, including
   `nod_permits_*_total`, `nod_rollout_{resumes,resets}_total`,
+  `nod_pull_local_rollbacks_total{outcome}` and
+  `nod_pull_health_verdicts_total{verdict}` (no host/closure labels),
   `nod_build_campaigns_{planned,started,resumed,completed,failed,cancelled}_total`,
   `nod_build_leases_{issued,accepted,rejected,expired,cancelled}_total`,
   `nod_build_steps_{completed,failed,cached,verified}_total`,

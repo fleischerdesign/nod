@@ -203,7 +203,7 @@ existing `nod.healthChecks` contract and the existing target pull worker.
 | `http` | null or `{ path = "/", port = null, expectedStatus = 200 }`, `null` | Readiness HTTP check. `path` starts with `/` and is a safe path without whitespace/control characters; `port` is `1..65535` or null (defaults to the container's first published TCP host port); `expectedStatus` is `100..599` (default `200`). Maps to one `nod.healthChecks.httpProbes` entry with URL `http://<address>:<effective port><path>`, where `<address>` is `127.0.0.1` when the published address is `0.0.0.0` or loopback, otherwise the published IPv4 address. Requires `network = "bridge"` with a matching published TCP port (or `network = "host"`, where the port is required) and is refused for `network = "none"`. |
 | `tcpPort` | null or `1..65535`, `null` | Readiness TCP check. Maps to `nod.healthChecks.tcpPorts`. Requires a published port or `network = "host"`; refused for `network = "none"`. |
 | `startupSecs` | int `0..=3600`, `30` | Per-container startup settle allowance. `nod.healthChecks.settleSecs` is set with `mkDefault` to the maximum of all enabled containers' `health.startupSecs`. |
-| `startTimeoutSecs` | int `1..=3600`, `300` | Finite `systemd.services.podman-<name>.serviceConfig.TimeoutStartSecs` written at `mkOverride 90`, so a hanging image pull fails the unit instead of hanging the system switch. |
+| `startTimeoutSecs` | int `1..=3600`, `300` | Finite `systemd.services.podman-<name>.serviceConfig.TimeoutStartSec` written at `mkOverride 90`, so a hanging image pull fails the unit instead of hanging the system switch. |
 
 Every `podman-<name>.service` is added to
 `nod.healthChecks.systemd.requiredUnits`. Failed units, stuck `activating`
@@ -323,7 +323,7 @@ for example `` `podman-web.service` from setting
 ### M2.4 proof and limits
 
 - `module-eval`: health options render `requiredUnits`, `httpProbes`,
-  `tcpPorts`, `settleSecs`, `origins`, `TimeoutStartSecs`, health contract file
+  `tcpPorts`, `settleSecs`, `origins`, `TimeoutStartSec`, health contract file
   JSON, disabled-profile toplevel equality, and one negative fixture per new
   assertion.
 - Rust tests: settle window and early failure, post-switch restart counter

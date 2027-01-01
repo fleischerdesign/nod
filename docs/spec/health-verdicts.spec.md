@@ -4,7 +4,11 @@
 > host after activation, and when the fleet may call a revision verified. The
 > scenarios are the decision rules in `src/domain/health.rs` and the probes in
 > `src/infrastructure/health/probe.rs`; they describe observable behaviour, not
-> an implementation.
+> an implementation. M2.4 (ADR-098) adds the device-local health contract
+> (`/etc/nod/health.json`), the optional settle window (`healthChecks.settleSecs`)
+> with early failure and post-switch restart-counter comparison, and
+> device-local rollback; see
+> [device-images-and-profiles.spec.md](device-images-and-profiles.spec.md#phase-2b--container-health-local-rollback-and-readable-errors-m24).
 
 ---
 
