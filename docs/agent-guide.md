@@ -470,7 +470,9 @@ root are rejected.
 | `private/audit.jsonl`, `audit.key`, `audit.head`, `audit.lock` | `0600` | signed audit chain, key, head anchor, lock |
 | `private/authority-state.json` | `0600` | authority epoch, desired-state revision, lease |
 | `private/platform-policy.json` | `0600` | signed platform policy layer |
-| `private/pull-permits.json` | `0600` | target pull-permit queue, latest/result history, epoch/sequence watermarks (schema v2) |
+| `private/pull-permits.json` | `0600` | target pull-permit queue, latest/result history, epoch/sequence watermarks (schema v2; embedded authorization stripped in customer-held mode) |
+| `private/release-authorizations.json` (+ `.bak`) | `0600` | customer-held release floor, highest binding, last authorization and queued authorization documents (schema v1; `.bak` is never an automatic downgrade) |
+| `private/pull-local-rollback.json` | `0600` | device-local rollback in-flight stage/outcomes/quarantine (schema v1, bounded 64/16) |
 | `private/build/state.json` | `0600` | builder lease/fencing/nonce/result replay state (schema v2, bounded histories) |
 | `private/enrollment-registry.json`, `private/enrollment.lock` | `0600` | coordinator enrollment tokens/uses/devices registry (schema v1) and lock |
 | `private/enrollment-pending.json` | `0600` | device frozen pending enrollment flow (schema v1, no token credential) |
@@ -506,7 +508,7 @@ root are rejected.
   committed under `docs/reference/schemas/`; regenerate with
   `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`.
 
-The v1 catalog contains **67 operations**: `capabilities_list`, `fleet_status`,
+The v1 catalog contains **69 operations**: `capabilities_list`, `fleet_status`,
 `fleet_plan`, `fleet_diff`, `fleet_drift`, `deploy_apply`, `rollback_apply`,
 `sync_status`, `pull_status`, `sync_plan`, `sync_apply`, `sync_rollback`, `daemon_status`, `daemon_metrics`,
 `daemon_fleet_status`, `daemon_ownership`, `daemon_events`, `daemon_trigger`,
@@ -522,13 +524,14 @@ The v1 catalog contains **67 operations**: `capabilities_list`, `fleet_status`,
 `cache_scrub`, `cache_repair`, `build_plan`, `build_status`, `build_cancel`,
 `build_builders`, `build_queue`, `build_leases`, `enrollment_status`,
 `enrollment_tokens`, `enrollment_token_issue`, `enrollment_token_revoke`,
-`enrollment_devices`, `enrollment_device_accept` and
-`enrollment_device_reject`. They are also the MCP tool names except
-`capabilities_list` and the credential-returning `enrollment_token_issue` (65
-MCP tools; 33 read-only with `--read-only`; 18 declare `streaming_events:
+`enrollment_devices`, `enrollment_device_accept`,
+`enrollment_device_reject`, `release_authorization_status` and
+`release_authorization_verify`. They are also the MCP tool names except
+`capabilities_list` and the credential-returning `enrollment_token_issue` (67
+MCP tools; 35 read-only with `--read-only`; 18 declare `streaming_events:
 true` including `build_plan`). Enabling the off-by-default `[config_layer]`
 gate adds the two read-only CFG-2 operations `config_check` and
-`config_explain` (69 catalog operations, 67 MCP tools, 35 read-only tools with
+`config_explain` (71 catalog operations, 69 MCP tools, 37 read-only tools with
 `--read-only`); with the gate off those operations and tools are absent and
 the counts above are unchanged.
 `open_world` is true for operations that may interact with external entities —
@@ -705,6 +708,18 @@ and a pointer to `--json` for raw detail. `code` defaults to the kind string; sp
 `gitops.permit_target_mismatch`, `gitops.permit_duplicate`,
 `gitops.permit_stale_epoch`, `gitops.permit_stale_sequence`,
 `gitops.permit_action_not_allowed` and `gitops.permit_rejected`.
+Customer-held deployment failures use stable `authorization.*` codes:
+`authorization.missing`, `authorization.invalid`,
+`authorization.unsupported_version`, `authorization.unsupported_algorithm`,
+`authorization.signature_count`, `authorization.signature_invalid`,
+`authorization.signer_unauthorized`, `authorization.binding_mismatch`,
+`authorization.target_mismatch`, `authorization.closure_mismatch`,
+`authorization.digest_mismatch`, `authorization.action_not_allowed`,
+`authorization.expired`, `authorization.not_yet_valid`,
+`authorization.validity_exceeded`, `authorization.release_downgrade`,
+`authorization.release_conflict`, `authorization.rollback_refused`,
+`authorization.remote_path_closed` and `authorization.state_invalid`
+(`gitops.local_rollback_failed` remains for local rollback failure).
 Distributed build failures use stable `build.*` codes
 (`build.graph_invalid`, `build.adapter_unsupported`, `build.not_distributable`,
 `build.verification_unsupported`, `build.feature_unsupported`,
@@ -1000,10 +1015,10 @@ remote head).
 1. **Observe**: `fleet_status`, `sync_status`, `integration_status`,
    `daemon_status`, `daemon_metrics`, `daemon_ownership`, `audit_list`,
    `coordinator_status`, `build_status`, `build_builders`, `build_queue`,
-   `build_leases`.
+   `build_leases`, `release_authorization_status`.
 2. **Plan, diff or drift** (read-only, no activation):
    `fleet_plan`, `fleet_diff`, `fleet_drift`, `pull_status` (`nod sync
-   pull-status`), `sync_plan` (`nod sync --once --dry-run` / `--plan`),
+   pull-status`), `release_authorization_verify`, `sync_plan` (`nod sync --once --dry-run` / `--plan`),
    `integration_plan` (`nod integration plan <name>`), `integration_check`
    (`nod integration check [name]`, offline handshake/desired/env check),
    `build_plan` (`nod build --plan`).
@@ -1244,6 +1259,76 @@ capabilities = [
 ]
 effect = "allow"
 ```
+
+### Customer-held deployment authority (`authority.kind = "customer_held"`, ADR-091, unreleased)
+
+Customer-held mode adds a customer-signed `ReleaseAuthorization` document to
+each coordinator-scheduled `GitOpsPermit`. The target still verifies the
+permit (ADR-079), then requires authorization presence, exactly one Ed25519
+signature from the configured `authorization.authorization_keys` (2..=16
+distinct public keys), tenant/trust-domain binding, validity within
+`max_validity_days` (default 30), a unique target entry matching local host,
+closure, BLAKE3 closure digest and action (`switch`/`test`/`boot` only), and
+release ordering against `<state>/private/release-authorizations.json` schema
+v1 (`highest_release`, `highest_release_binding`, `last_authorization`,
+bounded `queued`). Lower releases fail `authorization.release_downgrade`;
+equal release with a different binding fails
+`authorization.release_conflict`; equal binding is accepted for retry/catch-up.
+Accepted authorization state is persisted before the stripped permit queue in
+`pull-permits.json` schema v2; the worker re-attaches the queued authorization,
+rechecks expiry, key removal, downgrade and rollback before activation, and
+prunes stale queue entries. No rollback permit is accepted or sent; a failing
+`Degraded` activation rolls back locally under `gitops.pull.local_rollback`
+(default true) without coordinator contact, recording the normal failed
+result/local-rollback outcome and status/audit.
+
+The optional `release-authorization-v1` feature gates permits carrying the
+field (old non-customer-held permits omit it and keep their v2 bytes); missing
+feature/authorization fails closed (`capability.version_mismatch` or
+`authorization.missing`) before queueing. `authority.coordinator_node_id` is
+accepted as a delivery/scheduling peer without becoming a trust anchor, is
+never an authorization key/trust anchor/peer/identity, and is refused for
+enrollment, policy/trust/revocation, rotation, build, store-serving, config
+and other closed paths. The closed remote-path gate runs before policy on
+every inbound message: only permit `switch`/`test`/`boot`, the five read-only
+capabilities (`exec.status`, `exec.health`, `exec.probe`, `exec.generations`,
+`exec.events`, still requiring explicit policy grant), authorization-key-signed
+policy/trust/revocation documents and recorded desired-state/leases are
+allowed; all other capabilities, build leases/messages, store serving,
+configuration/enrollment/rotation/heartbeat/audit/subscription/unknown
+messages fail with `authorization.remote_path_closed` or protocol error and
+stream closure. Desired state/leases never trigger activation. Existing modes
+and state are unchanged; switching off/on keeps the persisted release floor.
+
+Strict node config/module validation rejects overlaps, pull-disabled,
+coordinator-scope, rollback-action, integrations, builder/store-serve,
+policy-anchor and invalid validity combinations (`nod.node.authority` adds
+`kind = "customer_held"`, `authorizationKeys`, `maxValidityDays`;
+`nod.node.gitops.releaseAuthorizationsDir` is coordinator-only). Local signing
+is CLI-only and never MCP: `nod authority keygen --key-out PATH
+--public-key-out PATH [--label TEXT]`, `nod authority sign --statement PATH
+--key PATH --builder-key HEX... --release N [--valid-days 30]
+[--expected-offline-days N] [--authorization-id ID] [--out PATH] [--yes]
+[--json]` (verifies the pinned trusted-builder signed statement, shows only
+its summary/targets/digests/checks/undo, requires confirmation) and
+`nod authority statement-sign --draft PATH --key PATH --out PATH` (test/
+operator helper). Private key files are 0600 JSON (`nod-authorization-key/v1`,
+refuse overwrite and group/other-readable load), never appear in output,
+audit, state or MCP. Read-only catalog operations `release_authorization_status`
+(`nod authority status`) and `release_authorization_verify` (`nod authority
+verify --document PATH`) validate local key set/binding/order without
+mutation; public keys only. Stable errors use the `authorization.*` namespace
+(`missing`, `invalid`, `unsupported_version`, `unsupported_algorithm`,
+`signature_count`, `signature_invalid`, `signer_unauthorized`,
+`binding_mismatch`, `target_mismatch`, `closure_mismatch`,
+`digest_mismatch`, `action_not_allowed`, `expired`, `not_yet_valid`,
+`validity_exceeded`, `release_downgrade`, `release_conflict`,
+`rollback_refused`, `remote_path_closed`, `state_invalid`) mapped to error
+kind `refused`/exit 3. Metrics `nod_release_authorizations_total{result}` and
+`nod_release_authorization_highest_release`; events
+`release_authorization_accepted`/`release_authorization_rejected`; audit
+operation `authorization`. The normative contract is
+`docs/spec/customer-held-deployment-authority.spec.md`.
 
 Remote execution is capability-routed, not SSH: local node capabilities
 (`exec.eval`, `exec.build`, `exec.activate`, `exec.rollback`, `exec.health`,
@@ -1692,10 +1777,10 @@ global flags):
   `build_builders`, `build_queue`, `build_leases` (no duplicate CLI leaf for
   the last three; `build_builders`/`build_queue`/`build_leases` are MCP-only
   read-only tools). `build_cancel` is destructive/open approval. Catalog is
-  67 operations, 65 MCP tools, 33 read-only tools, 18 streaming operations
+  69 operations, 67 MCP tools, 35 read-only tools, 18 streaming operations
   (`build_plan`, `sync_rollback`) by default; enabling `[config_layer]` adds
-  the two read-only CFG-2 operations `config_check`/`config_explain` (69
-  operations, 67 MCP tools, 35 read-only). `--node-config` binds the configured `state.root` for
+  the two read-only CFG-2 operations `config_check`/`config_explain` (71
+  operations, 69 MCP tools, 37 read-only). `--node-config` binds the configured `state.root` for
   build/store/artifact CLI paths rather than relying on the ambient default
   state.
 
@@ -2257,9 +2342,9 @@ the operation) and `NOD_AGENT_TOKEN` is resolved per call through the local
 daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 
 - **Tools**: all catalog operations except `capabilities_list` and the
-  credential-returning `enrollment_token_issue` (65 tools; 33 remain with
+  credential-returning `enrollment_token_issue` (67 tools; 35 remain with
   `--read-only`; with `[config_layer]` enabled the CFG-2 read-only tools
-  `config_check` and `config_explain` are added: 67 tools, 35 read-only),
+  `config_check` and `config_explain` are added: 69 tools, 37 read-only),
   in deterministic order, with the operation id as the tool name. Direct calls
   to the CFG-2 tools while the gate is off return an error envelope with
   `config.feature_disabled`. `capabilities_list` is not a tool: calling it returns an
@@ -2343,6 +2428,16 @@ nod sync --node-config /etc/nod/node.toml --once --builder builder-a --json
 nod sync status --drift --node-config /etc/nod/node.toml --json
 nod sync pull-status --node-config /etc/nod/node.toml --json
 nod daemon --node-config /etc/nod/node.toml --flake /srv/fleet --json
+```
+
+Customer-held authority (read-only status/verify and local signing):
+
+```text
+nod authority status --flake /srv/fleet --node-config /etc/nod/node.toml --json
+nod authority verify --document release-auth.json --flake /srv/fleet --node-config /etc/nod/node.toml --json
+nod authority keygen --key-out customer.key.json --public-key-out customer.pub --label "primary"
+nod authority statement-sign --draft statement-draft.json --key builder.key.json --out statement.json
+nod authority sign --statement statement.json --key customer.key.json --builder-key <builder-pub-hex> --release 1 --valid-days 30 --out release-auth.json --yes --json
 ```
 
 Preview, run and inspect a distributed build (node config enables `[build]`):

@@ -3,9 +3,9 @@
 > **Status:** Living operational document — updated at every release and plan
 > change; not an architecture or decision record (accepted ADRs and
 > specifications remain authoritative for decisions and contracts).
-> **Date:** 2026-12-31
+> **Date:** 2027-01-01
 > **Deciders / maintainers:** maintainers
-> **State:** `develop` at v7.2.1 plus local CFG/M1.1/docs commits; 7.2.1 rollout verified on all five hosts.
+> **State:** `develop` at v7.2.1 plus local CFG/M1.1/docs and unreleased ADR-091 customer-held authority commits; 7.2.1 rollout verified on all five hosts.
 > **Related:** [product plan](product-plan.md),
 > [user journeys](user-journeys.md),
 > [business plan](business-plan.md),
@@ -251,9 +251,10 @@ M1 item is the resulting specification-complete readiness item.
 
 ### DEC-1 — customer-held deployment authorization
 
-**Resolution (2026-12-31, M1.2).** ADR-091 is **Accepted**; implementation is
-in progress (unreleased); the customer-held deployment authority specification is complete
-and normative (1,031 lines): strict `authority.kind = "customer_held"` config
+**Resolution (2026-12-31, M1.2).** ADR-091 is **Accepted**; core
+implementation landed unreleased on `develop` 2027-01-01 (two-VM `vm-authority`
+and workspace/CLI proof); the customer-held deployment authority specification is complete
+and normative (1,151 lines): strict `authority.kind = "customer_held"` config
 with coordinator delivery peer, `authorization_keys` (primary + offline backup,
 2..=16), `max_validity_days` default 30 (1..=365), `local_rollback` default
 true; optional feature `release-authorization-v1` with optional
@@ -421,13 +422,13 @@ mapped questions.
 
 M1 comes from the [product plan § Sequence](product-plan.md#sequence). `M1.1`
 is implemented (unreleased local commit); `M1.2`/`M1.3` are complete
-(ADR-091/092 accepted and specs complete; implementation remains future work
-under their specs).
+(ADR-091/092 accepted and specs complete; ADR-091 core implementation landed
+unreleased, ADR-092 implementation landed in M2.2).
 
 | ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
 |---|---|---|---|---|---|---|
 | `M1.1` | `Done/recent` | Fix `nod iso --format`: `LocalIsoBuilder` now honours the requested format (`iso`, `raw-efi`, `qcow2`) instead of always building `isoImage`, and refuses unsupported formats typed | None | Unit tests prove format handling (and typed refusal for unsupported formats); VM/boot check where appropriate; CLI/reference docs and CHANGELOG/verification matrix updated | [device images spec](../spec/device-images-and-profiles.spec.md); [day-0 spec](../spec/day0-provisioning-and-scaffolding.spec.md) AC2 | core nod |
-| `M1.2` | `Done/recent` | ADR-091 review → accepted; implementation specification completed (contracts, signing flow, trust boundary, local signer, hosted limits, negative tests); gates `M3`/`M4` | `DEC-1` done | ADR-091 Accepted 2026-12-31; complete normative spec with config/wire/state/errors/CLI/catalog/MCP and negative-test plan for every remote path (spec 1,031 lines) | [ADR-091](../adr/091-customer-held-deployment-authorization.md); [customer-held spec](../spec/customer-held-deployment-authority.spec.md) | core nod (+ separate service repo for signing app UX) |
+| `M1.2` | `Done/recent` | ADR-091 review → accepted; implementation specification completed (contracts, signing flow, trust boundary, local signer, hosted limits, negative tests); core implementation landed unreleased; gates `M3`/`M4` | `DEC-1` done | ADR-091 Accepted 2026-12-31; complete normative spec with config/wire/state/errors/CLI/catalog/MCP and negative-test plan for every remote path (spec 1,151 lines); unreleased core implementation with strict config/module, `release-authorization-v1` protocol, target verification/ordered state, closed remote paths, delivery-peer boundary, local rollback without coordinator, governance signer rules, catalog/CLI/MCP status+verify, local offline keygen/sign/statement-sign CLI and `tests/authority_cli.rs` + adversarial/offline-rollback `vm-authority` proof | [ADR-091](../adr/091-customer-held-deployment-authorization.md); [customer-held spec](../spec/customer-held-deployment-authority.spec.md); [verification matrix](../verification-matrix.md) | core nod (+ separate service repo for signing app UX) |
 | `M1.3` | `Done/recent` | ADR-092 review → accepted; implementation specification completed (token issuance, enrollment protocol handler, coordinator registration, identity/trust, device UX/security); gates `M2.2` | `DEC-2` done | ADR-092 Accepted 2026-12-31; complete normative spec with schemas/state/errors/CLI/catalog/MCP and negative/VM test plan (spec 973 lines) | [ADR-092](../adr/092-remote-device-enrollment.md); [remote enrollment spec](../spec/remote-enrollment.spec.md) | core nod |
 
 `M1.1` fix scope: verify the `IsoBuilder` port path and `LocalIsoBuilder`
@@ -445,6 +446,27 @@ Unit and CLI tests plus recorded gate results are in the
 [verification matrix](../verification-matrix.md); day-0/device-images specs,
 CLI help, product plan and CHANGELOG `Unreleased` updated. No VM/boot check was
 run (no NixOS image fixture in this change); no version bump (unreleased).
+
+`M1.2` implementation resolution (2027-01-01, unreleased local commits on
+`develop`): the customer-held authority contracts in the
+[customer-held spec](../spec/customer-held-deployment-authority.spec.md) are
+implemented in `nod-domain` (release authorization/statement documents, golden
+signing vectors, digest/state/order/closed-path types, approved errors),
+`nod-protocol` (optional permit field and `release-authorization-v1` feature
+with v2 bytes preserved), node config and NixOS module options/assertions,
+`nod-application` (target acceptance/persistence order, worker rechecks,
+delivery-peer boundary, closed-path gate, governance signer rules, coordinator
+directory selection/attachment and no rollback permits to customer-held
+targets), `nod-infrastructure` (private fsync+backup state store, bounded
+directory loader, protocol gate) and CLI/catalog/MCP (`release_authorization_status`,
+`release_authorization_verify`, local `nod authority` keygen/sign/statement-sign).
+Proof: domain/application/infrastructure/config/CLI tests and schema snapshots
+(see [verification matrix](../verification-matrix.md)), plus the two-VM
+`vm-authority` check (compromised coordinator refusal, authorized release,
+offline local rollback while the control link is down, ordering/replay/conflict
+and private-key non-exposure). DEC-3 (operated builder) and the separate
+signing GUI/hosted UI remain out of scope/open; existing modes stay on their
+existing behavior and state. No version bump (unreleased).
 
 ## 4. M2 — Device path (first end-to-end demo; depends on M1)
 

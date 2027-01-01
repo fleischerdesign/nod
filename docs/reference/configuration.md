@@ -76,9 +76,9 @@ intents_dir = "nod/intents"     # optional; relative, non-empty, no `..`
 against hand-written Nix; no path is hardcoded in domain or application code.
 With the flag off, `nod config check`/`nod config explain` return
 `config.feature_disabled` (exit 2) before any evaluation, and the catalog/MCP
-surface omits the two operations (default surface is 67 catalog operations,
-65 MCP tools and 33 read-only tools; enabled adds two operations/tools: 69
-catalog operations, 67 MCP tools and 35 read-only tools). `nod config` bare and
+surface omits the two operations (default surface is 69 catalog operations,
+67 MCP tools and 35 read-only tools; enabled adds two operations/tools: 71
+catalog operations, 69 MCP tools and 37 read-only tools). `nod config` bare and
 `nod check` (the repository quality gate) are unchanged. There is no CLI flag,
 environment variable, JSON input field or NixOS module/NodeConfig key that
 enables CFG-2.
@@ -303,6 +303,58 @@ target queue/latest result and exposes `local_rollback` (enabled, in-flight,
 outcomes, quarantine) plus the latest result's `findings` and
 `local_rollback` outcome.
 
+### Customer-held deployment authority (ADR-091)
+
+`authority.kind = "customer_held"` makes a target require both the
+coordinator-signed permit (scheduling) and a customer-signed
+`ReleaseAuthorization` document (what may run). The opt-in node sets
+`authority.coordinator_node_id` as the delivery/scheduling peer only,
+`authority.authorization_keys` (2..=16 distinct Ed25519 public keys),
+optional `authority.max_validity_days` (1..=365,
+effective default 30), `[gitops.pull] enabled = true`, actions limited to
+`switch`/`test`/`boot`, and the effective local rollback setting (default
+true). The coordinator alias is never a trust anchor and cannot overlap keys,
+identity, anchors or peers; customer-held targets reject local GitOps scopes,
+integration reconciliation, builder configuration, remote store serving and
+non-empty `[policy].trust_anchors`. A coordinator scope may set
+`[gitops].release_authorizations_dir` (absolute path, at most 256 files, 1 MiB
+each) to load authorization documents for attached permits.
+
+The optional `release-authorization-v1` protocol feature keeps old permits'
+canonical bytes unchanged (the field is omitted when absent) and refuses
+mixed-version customer-held permits before side effects. The target verifies
+the permit and authorization in order (presence, signature, algorithm,
+binding, time/validity cap, target/closure/digest/action, release ordering,
+state), persists authorization state before the stripped permit queue, and
+re-verifies authorization before activation (expiry, removed key, downgrade,
+rollback). Accepted permits never include a rollback action; automatic
+rollback is local on a `Degraded` verdict without coordinator contact.
+ADR-091 section 4 is enforced before policy: only permit
+`switch`/`test`/`boot`, read-only capabilities (`exec.status`, `exec.health`,
+`exec.probe`, `exec.generations`, `exec.events`), authorization-key-signed
+policy/trust/revocation updates and desired-state/leases are allowed;
+everything else returns `authorization.remote_path_closed`, build leases/
+messages are refused, and unknown messages fail closed. Read-only requests
+require the existing explicit policy grant.
+
+Catalog operations `release_authorization_status` and
+`release_authorization_verify` (read-only, MCP-exposed) back
+`nod authority status`/`verify`; `nod authority keygen|sign|statement-sign`
+are local CLI-only signing tools whose private key files stay local (0600,
+never printed, logged or persisted by the daemon). Signing verifies a
+trusted-builder release statement (builder pin, summary/targets/digests/
+actions/checks/undo, tenant/trust-domain) before signing and requires
+confirmation. Status exposes public keys, release floor/binding and recent
+local rollback outcomes only. Target state lives in
+`<state>/private/release-authorizations.json` (schema version 1, 0600,
+fsync atomic with `.bak` never auto-used to lower the release floor);
+`pull-permits.json` remains schema v2 with authorization documents stripped.
+Metrics `nod_release_authorizations_total{result}` and
+`nod_release_authorization_highest_release` plus `release_authorization_*`
+events/audit record acceptance/rejection. Existing modes are unchanged and
+do not require the feature, state or new fields. The normative contract is
+in [customer-held-deployment-authority.spec.md](../spec/customer-held-deployment-authority.spec.md).
+
 ## Node configuration (`node.toml` / `options.nod.node`)
 
 `nod_domain::node_config::NodeConfig` is strict at every level and shares its
@@ -326,9 +378,9 @@ also reads `NOD_NODE_CONFIG` or `/etc/nod/node.toml` when present.
 | `[policy]` | `trust_anchors` (unique 64-hex anchors permitted to sign platform policy layers); policy file paths are not node configuration |
 | `[integrations]` | optional `reconcile` (bool, default false): daemon integration reconciliation loop; `max_parallel` (default 2, range 1..=16): concurrent integration workers; old `providers.reconcile` is rejected |
 | `[providers]` | provider adapter plugin runners: optional `config_dir`, `enabled` entries `{name, command?, settings_file?, capabilities, capability_descriptors}` (unique names/capabilities/descriptors) |
-| `[gitops]` | optional coordinator/pull worker: `remote`/`branch` (`origin`/`main`), `flake_path` (absolute), `interval_secs` (>=15, default 60), `gate_interval_secs` (0 or >=5, default 15), `offline_backoff_secs` (>=1, default 60), `offline_backoff_max_secs` (>=backoff, default 1800), `gone_after_secs` (default 86400; 0 disables the gone status label; never a verification waiver, ADR-090), `jitter_percent` (0..=50, default 10), normalized scope `targets`/`all`/`tag`/`role` (`targets=["all"]` → `all=true`; `all`+`targets` and mixed `"all"` rejected; `tag`/`role` alone valid), `strategy` (`all`\|`canary`\|`batch`, default `batch`), `batch_size` (>=1, default 1), `concurrency` (>=1, default 4), `fail_fast` (false), `auto_rollback` (true), `canary_hold_secs` (0), `require_canary_healthy` (false), `allow_downgrade` (false), `require_signature` (false), `last_hosts`, `build` (`[gitops.build]`), `pull` (`[gitops.pull]`). A scope or enabled pull requires `desired.gitops` in `[capabilities].enabled`; pull requires `[authority]`, Iroh/identity, `store.pull` and local action capabilities (artifacts are not required); an empty `[gitops]` is invalid. Detailed validation below. |
+| `[gitops]` | optional coordinator/pull worker: `remote`/`branch` (`origin`/`main`), `flake_path` (absolute), `interval_secs` (>=15, default 60), `gate_interval_secs` (0 or >=5, default 15), `offline_backoff_secs` (>=1, default 60), `offline_backoff_max_secs` (>=backoff, default 1800), `gone_after_secs` (default 86400; 0 disables the gone status label; never a verification waiver, ADR-090), `jitter_percent` (0..=50, default 10), normalized scope `targets`/`all`/`tag`/`role` (`targets=["all"]` → `all=true`; `all`+`targets` and mixed `"all"` rejected; `tag`/`role` alone valid), `strategy` (`all`\|`canary`\|`batch`, default `batch`), `batch_size` (>=1, default 1), `concurrency` (>=1, default 4), `fail_fast` (false), `auto_rollback` (true), `canary_hold_secs` (0), `require_canary_healthy` (false), `allow_downgrade` (false), `require_signature` (false), `last_hosts`, `release_authorizations_dir` (absolute coordinator-scope directory of customer authorization documents; rejected on a pull-only node without coordinator scope), `build` (`[gitops.build]`), `pull` (`[gitops.pull]`). A scope or enabled pull requires `desired.gitops` in `[capabilities].enabled`; pull requires `[authority]`, Iroh/identity, `store.pull` and local action capabilities (artifacts are not required); an empty `[gitops]` is invalid. Detailed validation below. |
 | `[coordinator]` | optional `enabled`, `node_id` (required when enabled; must equal the node identity key when coordinator enrollment is enabled), `addresses`, `trust_anchor`; `[coordinator.enrollment]`: `enabled` (default false; requires `coordinator.enabled = true`), `pending_ttl_secs` (3600..=2592000, default 86400), `max_pending_devices` (1..=10000, default 1024), `max_tokens` (1..=65536, default 4096), `rate_limit_per_minute` (1..=600, default 10) |
-| `[authority]` | optional `kind` (`platform`\|`coordinator`\|`local_gitops`), `coordinator_node_id` (required for coordinator), `tenant` |
+| `[authority]` | optional `kind` (`platform`\|`coordinator`\|`local_gitops`\|`customer_held`), `coordinator_node_id` (required for coordinator; in `customer_held` the delivery/scheduling coordinator and never an authorization key, trust anchor, peer or local identity), `tenant`, and customer-held-only `authorization_keys` (2..=16 distinct Ed25519 public keys), `max_validity_days` (`Option<u32>` 1..=365; `None` means 30) |
 | `[lease]` | optional `ttl_secs`, `renew_interval_secs` (>0, renew < ttl) |
 | `[exec.command]` | `enabled` (default false), optional `timeout_secs` (>0; executor default 60) |
 | `[artifacts]` | generic opaque content only: `enabled` (default false), `cache_dir`, `max_blob_bytes` (8 GiB), `max_chunk_bytes` (<=1 MiB), `max_chunks` (100000), `max_parallel_pulls` (1..=64, default 4), `max_manifest_bytes` (64 MiB), `require_manifest_signature` (true), `trusted_nodes` (64-hex), optional `http_cache {base_url, timeout_secs}`. Removed Nix closure fields (`nix_store_root`, `max_closure_paths`, `require_nix_signatures`, `trusted_nix_public_keys`, `serve_store_paths`) are rejected by strict config. |
@@ -396,17 +448,23 @@ Node config caveats verified against the current runtime:
 | `targets`, `all`, `tag`, `role` | empty/false; selectors normalized via `scope_summary()` (`targets` sorted, `targets=["all"]` → `all=true`, `all`+`targets` rejected, `"all"` mixed with a target rejected, duplicates rejected; `tag`/`role` alone select over all discovered hosts). A scope enables the coordinator worker |
 | `strategy`, `batch_size`, `concurrency`, `fail_fast`, `auto_rollback`, `canary_hold_secs`, `require_canary_healthy`, `allow_downgrade`, `require_signature`, `last_hosts` | `batch`, 1 (>=1), 4 (>=1), false, true, 0, false, false, false, `[]` |
 | `[gitops.build]` | `pool = []` (ordered selectors: exact host, `tag:<tag>`, `role:<role>`, `local`, `target`; globs/empty values/duplicates rejected), `allow_self_build = true`, `allow_local_fallback = true`, `max_parallel = 4` (>=1; also bounds distributed campaign parallelism), `distributed = "off"` (`off`\|`auto`\|`required`), `verification = "trusted-builder"` (`trusted-builder`\|`content-addressed`\|`rebuild-verify`). Non-default verification with distributed `off` is rejected (no-op/contradictory); `auto`/`required` require non-empty `[build].adapters` and a bound adapter registry. `auto` falls back to the existing single-builder closure path before build only for trusted-builder policy and fallback-eligible errors; stronger verification never silently downgrades. When enabled, the deterministic per-target build plan (graph digest, plan hash, policy, normalized pool/candidates/trust/limits) is embedded in `GitOpsPlan.distributed_build` and is covered by the GitOps plan hash/approval binding; apply recomputes and verifies it before any build/transfer/activation, runs daemon-managed campaigns and converts verified target outputs into G2/G3 `RealizedClosure` distribution/rollout provenance. With `off`, `distributed_build` is omitted and plan hashes are unchanged. |
-| `[gitops.pull]` | `enabled = false`, `actions = ["switch"]` (non-empty unique subset of `switch`, `test`, `boot`, `rollback`), `local_rollback = false` (Nix module derives true from `config.nod.deviceProfile.enable`; customer-held mode future default true; existing pull targets unset/false) |
+| `[gitops.pull]` | `enabled = false`, `actions = ["switch"]` (non-empty unique subset of `switch`, `test`, `boot`, `rollback`; `rollback` rejected in `customer_held`), `local_rollback = false` (`Option<bool>`; Nix module derives true from `config.nod.deviceProfile.enable`, customer-held mode effective default true when unset, existing pull targets unset/false) |
 
 Validation requires `desired.gitops` in `[capabilities].enabled` when a scope
 or `pull.enabled` is present. `pull.enabled = true` additionally requires
 `[authority]`, node identity, `[transport.iroh] enabled = true`, `store.pull`,
 `exec.health`, `exec.status`, `exec.activate` for any non-rollback action, and
-`exec.rollback` when `rollback` is allowed; `[artifacts]` is not required
-(store closure trust uses `[store.trust]`). A `[gitops]` section with no scope
-and `pull.enabled = false` fails validation. Manual node configuration must
-list `desired.gitops`; the NixOS module appends it automatically when
-`node.gitops` is set.
+`exec.rollback` when `rollback` is allowed or customer-held local rollback is
+effective; `[artifacts]` is not required
+(store closure trust uses `[store.trust]`). `authority.kind = "customer_held"`
+also requires the pull executor settings and rejects coordinator scopes,
+integration reconciliation, builder configuration, remote store serving,
+rollback actions, non-empty `[policy].trust_anchors`, overlapping
+coordinator/key/anchor/peer/identity ids and `max_validity_days` outside
+1..=365; customer-held-only fields are rejected under other kinds. A
+`[gitops]` section with no scope and `pull.enabled = false` fails validation.
+Manual node configuration must list `desired.gitops`; the NixOS module appends
+it automatically when `node.gitops` is set.
 
 GitOps/build/pull files and state:
 
@@ -449,7 +507,10 @@ GitOps/build/pull files and state:
   schema version 3, atomic); reconciler state: `<state>/shared/state.json`
   (`0660`, schema version 3 with bounded `verified_history`); target private
   pull-permit state: `<state>/private/pull-permits.json` (`0600`, schema
-  version 2, atomic); target private device-local rollback state:
+  version 2, atomic; customer-held authorization documents are stripped into
+  `<state>/private/release-authorizations.json`, schema version 1, 0600 with
+  fsynced atomic writes and a `.bak` backup that is never an automatic
+  downgrade path); target private device-local rollback state:
   `<state>/private/pull-local-rollback.json` (`0600`, schema version 1,
   atomic temp+fsync+rename+fsync-directory; bounded 64 outcomes and 16
   quarantined closures).
@@ -605,8 +666,8 @@ nod coordinator enrollment device reject NODE_ID [--reason TEXT] [--state-dir PA
 
 Catalog ids are `enrollment_status`, `enrollment_tokens`, `enrollment_token_issue`,
 `enrollment_token_revoke`, `enrollment_devices`, `enrollment_device_accept` and
-`enrollment_device_reject` (default surface 67 operations / 65 MCP tools;
-69/67 with `[config_layer]` enabled). `enrollment_token_issue` is never
+`enrollment_device_reject` (default surface 69 operations / 67 MCP tools;
+71/69 with `[config_layer]` enabled). `enrollment_token_issue` is never
 MCP-exposed because it returns the credential once (`data.token`); with
 `--token-out` the result carries `data.token = null` and `data.token_out` and
 the file is created exclusively (0600, `O_NOFOLLOW`, fsynced). Credentials,
@@ -809,7 +870,10 @@ retired `[providers.<name>]` / `providers` keys are rejected naming
 `concurrency`, `failFast`, `autoRollback`, `canaryHoldSecs`,
 `requireCanaryHealthy`, `allowDowngrade`, `requireSignature`, `lastHosts`,
 `build {pool, allowSelfBuild, allowLocalFallback, maxParallel, distributed,
-verification}` and `pull {enabled, actions}`), distributed builder config under
+verification}`, `releaseAuthorizationsDir` and `pull {enabled, actions,
+localRollback}`), customer-held authority options `node.authority {kind,
+coordinatorNodeId, tenant, authorizationKeys, maxValidityDays}`, distributed
+builder config under
 `options.nod.node.build` (camelCase mirror of `[build]`; options and defaults
 listed in the distributed build subsection above), and integration loop
 reconciliation under `options.nod.node.integrations.reconcile` and
@@ -918,7 +982,9 @@ Root `<state-dir>` (default `NOD_STATE_DIR` or `/var/lib/nod`) has mode
 `operation-journal.json`, `approvals.json` v3, `agents.json` v1,
 `audit.jsonl`/`audit.key`/`audit.head`/`audit.lock`, `authority-state.json`,
 `platform-policy.json`, `pull-permits.json` (schema version 2),
-`build/state.json` (schema version 2), coordinator
+`release-authorizations.json` (schema version 1, customer-held release floor/
+binding/queued authorizations; `.bak` backup), `pull-local-rollback.json`
+(schema version 1), `build/state.json` (schema version 2), coordinator
 `enrollment-registry.json` schema version 1 and `enrollment.lock`, device
 `enrollment-pending.json` schema version 1 and the installer/device token
 file), public `audit.pub` (`0644`) and device `<state>/enrollment-status.json`
@@ -988,13 +1054,13 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
 
 ## Operation surface
 
-- 67 catalog operations by default, documented and described by `nod
+- 69 catalog operations by default, documented and described by `nod
   capabilities --json` and `docs/reference/schemas/`; enabling `[config_layer]
   enabled = true` adds the two read-only CFG-2 operations `config_check` and
-  `config_explain` (69 catalog operations, 67 MCP tools, 35 read-only tools
-  under `--read-only`). With the gate off MCP exposes 65 tools (all except
+  `config_explain` (71 catalog operations, 69 MCP tools, 37 read-only tools
+  under `--read-only`). With the gate off MCP exposes 67 tools (all except
   `capabilities_list` and the credential-returning `enrollment_token_issue`),
-  33 read-only tools under `--read-only`; no shell/exec/SSH/repl/dashboard
+  35 read-only tools under `--read-only`; no shell/exec/SSH/repl/dashboard
   tools, no MCP Tasks, no HTTP/SSE transport. GitOps
   operations include `sync_status`, `pull_status` (local target pull queue/
   latest result; CLI `nod sync pull-status`), `sync_plan`/`sync_apply`

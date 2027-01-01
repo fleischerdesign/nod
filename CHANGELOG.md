@@ -11,6 +11,57 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **Customer-held deployment authority (ADR-091 core implementation,
+  unreleased)**: adds opt-in `authority.kind = "customer_held"` separating
+  coordinator scheduling from customer authorization. Strict node config and
+  NixOS module options (`coordinator_node_id`, 2..=16 distinct
+  `authorization_keys`, `max_validity_days` 1..=365 default 30,
+  `gitops.pull.local_rollback` default true, coordinator-only
+  `gitops.release_authorizations_dir`, discovery null handling) reject
+  overlaps, non-pull targets, coordinator scopes, integrations, builders,
+  remote store serving, rollback actions and policy trust anchors. Domain
+  `ReleaseAuthorization`/`BuilderReleaseStatement` v1 canonical documents,
+  golden signing vectors, BLAKE3 digests, strict two-stage parse/validation,
+  release ordering/replay/downgrade/conflict rules and `authorization.*`
+  errors are exposed through the optional `release-authorization-v1` feature
+  and optional `GitOpsPermit.release_authorization` (omitted when absent so
+  existing `gitops-permit-v2` bytes/signatures are unchanged; mixed-version
+  permits fail before side effects). Targets verify permits and authorizations
+  in order, persist private `private/release-authorizations.json` schema v1
+  (0600, fsync atomic, `.bak` never auto-downgrades) before the stripped
+  schema-v2 permit queue, re-attach/recheck queued permits before activation,
+  and prune stale entries. The delivery/scheduling coordinator is admitted
+  only as a non-anchor delivery peer (read-only requests need explicit policy;
+  enrollment and all other paths refused), policy/trust/revocation updates
+  accept only configured authorization-key signatures, desired state/leases
+  record without activation, and an exhaustive closed-path gate runs before
+  policy/limited/main message handling (build leases/messages, store serving,
+  rotation/enrollment/config/heartbeat/unknown messages and every non-read-only
+  capability refused with `authorization.remote_path_closed` or protocol
+  error; read-only capabilities remain policy-gated). No rollback permit is
+  accepted or sent to a customer-held target; a failing `Degraded` activation
+  rolls back locally without coordinator contact. Coordinator rollouts select
+  and attach a matching authorization document from the bounded directory and
+  read the target-local rollback result instead of sending a rollback permit.
+  Adds read-only catalog/MCP operations `release_authorization_status` and
+  `release_authorization_verify` (default surface 69 catalog operations / 67
+  MCP tools / 35 read-only; 71/69/37 with `[config_layer]`), local CLI-only
+  `nod authority status|verify|keygen|sign|statement-sign` (private keys 0600,
+  never printed/logged/persisted; trusted-builder statement pinning and
+  confirmation; primary + offline backup key set); schema snapshots; events
+  `release_authorization_accepted`/`release_authorization_rejected`, audit
+  `authorization` and metrics `nod_release_authorizations_total{result}` /
+  `nod_release_authorization_highest_release`. Proof includes domain/application/
+  infrastructure/config/CLI tests, schema snapshots and the two-VM
+  `vm-authority` check covering a compromised coordinator (unsigned/missing,
+  wrong digest/target/action/signer, rollback, closed capabilities, build
+  lease, unauthorized policy/trust/revocation, unknown message refused with no
+  activation), an authorized release, offline local rollback while the
+  control link is down, release ordering/replay/conflict/duplicate and
+  private-key scans; exact gate results are recorded in the verification
+  matrix. Existing modes/config/state/rollback behavior are unchanged; no new
+  signing GUI, hosted UI/provisioning or operated trusted-builder path
+  (DEC-3 remains open); no version bump (unreleased).
 - **Device health, automatic local rollback, readable errors and offline
   catch-up (M2.4, ADR-098)**: adds `/etc/nod/health.json` (`nod-health/v1`,
   health checks values plus profile `origins`) for daemon + pull-enabled hosts

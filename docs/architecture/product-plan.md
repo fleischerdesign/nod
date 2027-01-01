@@ -182,8 +182,10 @@ claim implementation:
 2. [Customer-held deployment authority](../spec/customer-held-deployment-authority.spec.md)
    — a hosted service cannot deploy what the customer has not signed. This does
    not hold in 7.1.1 and is a precondition for hosting customer fleets.
-   **ADR-091 Accepted 2026-12-31, normative spec complete (M1.2);
-   implementation not started.**
+   **ADR-091 Accepted 2026-12-31, normative spec complete (M1.2); core
+   implementation landed unreleased on `develop` 2027-01-01 with `vm-authority`
+   proof; DEC-3 trusted-builder operator and signing GUI/hosted UI remain
+   open.**
 3. [Device images and profiles](../spec/device-images-and-profiles.spec.md) —
    self-installing images and container-based device systems. **Phase 2a
    device-profile module (M2.3) implemented per

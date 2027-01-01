@@ -1,8 +1,9 @@
 # ADR-091: Customer-Held Deployment Authorization
 
-- **Status:** Accepted — implementation in progress (unreleased)
+- **Status:** Accepted — implemented (unreleased)
 - **Date:** 2026-12-31 (proposed 2026-12-30)
-- **Accepted:** 2026-12-31 by maintainer direction; implementation not started
+- **Accepted:** 2026-12-31 by maintainer direction; implemented on `develop`
+  (unreleased local commits, 2027-01-01)
 - **Deciders:** maintainers
 - **Refines:** ADR-068 (remote trust and authority), ADR-079 (signed pull permits)
 - **Related:** ADR-064 (identity), ADR-069 (self-hosted boundary), ADR-078 (rollout authority), ADR-084 (store-path distribution), [ADR-092](092-remote-device-enrollment.md), [customer-held-deployment-authority.spec.md](../spec/customer-held-deployment-authority.spec.md)
@@ -190,14 +191,20 @@ specification.
 - Existing self-hosted and other non-customer-held deployments are unchanged by
   default; customer-held mode requires explicit configuration and key
   provisioning.
-- Implementation is in progress; completion is claimed only once the proof
-  plan passes. The normative contracts, schemas, state versions, error codes,
-  operations, migration notes and proof plan live in the
+- Implemented (unreleased on `develop`, 2027-01-01) with the proof plan run
+  in the Rust unit/integration tests, CLI signing tests and the two-VM
+  `vm-authority` check (recorded in the
+  [verification matrix](../verification-matrix.md)). The normative contracts,
+  schemas, state versions, error codes, operations, migration notes and proof
+  plan live in the
   [specification](../spec/customer-held-deployment-authority.spec.md).
   Implementation alignment: `pull-permits.json` stays schema v2 with
   authorization documents stored in `release-authorizations.json`; local
   rollback state stays in `pull-local-rollback.json`; the coordinator loads
   customer authorizations from `[gitops] release_authorizations_dir`.
+  DEC-3 (operated trusted-builder location/isolation) remains open; signing
+  GUI/desktop application, hosted UI, provisioning and physical-hardware
+  proof remain outside this core implementation.
 
 ## Rejected alternatives
 
@@ -231,6 +238,19 @@ specification.
 - An adversarial VM test in which the coordinator key is fully compromised.
 - A VM test in which a failing release rolls back locally while the coordinator
   is unreachable.
+
+**Implementation evidence (unreleased, 2027-01-01):** unit and integration
+tests cover the closed-path table, document validation/golden vectors,
+ordering/replay/conflict, crash/state corruption and signing workflow;
+`tests/authority_cli.rs` covers status/verify/keygen/sign/statement-sign and
+private-key non-exposure; `tests/nixos/vm-authority.nix` runs the two-VM
+adversarial coordinator and offline local-rollback proof (unsigned/missing,
+wrong digest/target/action, unauthorized signer, closed capabilities, build
+lease, non-authorization policy/trust/revocation updates and unknown message
+refused with no activation; authorized release 1 activates; release 2 degrades
+and rolls back locally while the control link is down; replay/downgrade/
+conflict/duplicate and private-key scans pass). Exact commands/results are in
+the [verification matrix](../verification-matrix.md).
 
 ## Open questions
 

@@ -1,8 +1,8 @@
 # nod — Customer-Held Deployment Authority Specification
 
-> **Status:** Normative implementation specification for ADR-091 — accepted
-> 2026-12-31; implementation in progress (unreleased; no completion is claimed
-> until the proof plan passes).
+> **Status:** Normative specification for ADR-091 — accepted 2026-12-31;
+> implemented (unreleased) on `develop` 2027-01-01 with the proof plan in
+> [tests and verification matrix](../verification-matrix.md).
 > **Date:** 2026-12-31 (ADR-091 proposed 2026-12-30, accepted 2026-12-31)
 > **Related:** [product plan](../architecture/product-plan.md),
 > [implementation roadmap](../architecture/implementation-roadmap.md),
@@ -18,8 +18,8 @@
 > [supply-chain provenance](supply-chain-provenance.spec.md).
 >
 > Normative keywords **MUST**, **MUST NOT**, **SHOULD** and **MAY** have their
-> usual meaning. Names marked *(proposed)* do not exist in the current code or
-> schema snapshots; existing contracts are named exactly as implemented.
+> usual meaning. The contracts, names and schema snapshots below are
+> implemented in the unreleased tree; existing contracts keep their names.
 > ADR-091 section 4 is the closed remote-path decision; this specification
 > gives its normative enumeration, contracts, state, operations and proof plan.
 
@@ -109,8 +109,8 @@ later be referenced by provenance without depending on it.
 
 ## Design decisions (accepted 2026-12-31)
 
-- **Mode:** explicit opt-in via `authority.kind = "customer_held"` *(proposed
-  `AuthorityKind::CustomerHeld` variant; serialized `customer_held`)*. The
+- **Mode:** explicit opt-in via `authority.kind = "customer_held"`
+  (`AuthorityKind::CustomerHeld`, serialized `customer_held`). The
   existing `[authority]` block keeps scheduling/delivery coordinator identity in
   `coordinator_node_id`. Existing modes are untouched.
 - **Two signatures:** coordinator-signed `GitOpsPermit` schedules; customer
@@ -132,7 +132,7 @@ later be referenced by provenance without depending on it.
 - **Local rollback:** enabled by default in customer-held mode on a `Degraded`
   health verdict; no new signature, no coordinator. The single setting is
   `[gitops.pull].local_rollback` (default true in customer-held mode; ADR-098
-  supersedes the earlier proposed `authority.local_rollback` field). A
+  supersedes the earlier rejected `authority.local_rollback` field). A
   non-customer-held target follows the same setting; existing pull targets keep
   the M2.4 default (derived from `nod.deviceProfile.enable`, false otherwise).
 - **Coordinator contact loss:** not an unhealthy verdict by default; offline
@@ -157,8 +157,7 @@ later be referenced by provenance without depending on it.
 ### Node configuration (`node.toml`)
 
 Existing `[authority]` fields (`kind`, `coordinator_node_id`, `tenant`) remain.
-New fields are proposed and are only meaningful with
-`kind = "customer_held"`:
+The new fields are only meaningful with `kind = "customer_held"`:
 
 ```toml
 [authority]
@@ -281,8 +280,8 @@ evaluation.
 
 ### NixOS module options
 
-Expose the same strict options under `modules/nixos/default.nix` *(proposed
-option extension; names follow existing camelCase module style)*:
+Expose the same strict options under `modules/nixos/default.nix` (names follow
+existing camelCase module style):
 
 | Module option | Type/default | Maps to |
 |---|---|---|
@@ -322,7 +321,7 @@ send or receive customer-held authorization documents. A document of up to
 limit is enforced by the codec, and the authorization bounds stay below it.
 
 - `GitOpsPermit` gains optional field `release_authorization:
-  Option<ReleaseAuthorization>` *(proposed field)*. When absent the field is
+  Option<ReleaseAuthorization>`. When absent the field is
   omitted from canonical JSON so existing `gitops-permit-v2` permits keep their
   exact signing bytes and old peers continue to parse them. When present, the
   permit is a feature-gated extension: the sender MUST check the negotiated
@@ -338,14 +337,14 @@ limit is enforced by the codec, and the authorization bounds stay below it.
   coordinator offering only `gitops-permit-v2` cannot authorize a
   customer-held target; it receives a rejected `GitOpsPermitAck` or a protocol
   feature error before any state change.
-- Schema snapshots (proposed additions; update with
-  `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`):
+- Committed schema snapshots live under `docs/reference/schemas/` and are
+  regenerated with `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots` and
+  `UPDATE_SCHEMAS=1 cargo test -p nod-protocol --test schema_snapshots`:
   `docs/reference/schemas/protocol/release_authorization.schema.json`,
   updated `gitops_permit.schema.json`, and
   `docs/reference/schemas/protocol/builder_release_statement.schema.json` for
-  the builder statement contract. Catalog input/output snapshots for the new
-  operations in [CLI, catalog and MCP](#cli-catalog-and-mcp) are added in the
-  same change.
+  the builder statement contract, plus the catalog input/output snapshots for
+  the new operations in [CLI, catalog and MCP](#cli-catalog-and-mcp).
 
 ### `ReleaseAuthorization` version 1
 
@@ -621,10 +620,10 @@ worker fails at stage `authorization` with the code and does not activate.
 
 ## State, persistence and backup
 
-### Authorization state file *(proposed)*
+### Authorization state file
 
-New private file `<state-dir>/private/release-authorizations.json` with schema
-version `1` (`RELEASE_AUTHORIZATION_STATE_SCHEMA_VERSION = 1`, proposed),
+Private file `<state-dir>/private/release-authorizations.json` with schema
+version `1` (`RELEASE_AUTHORIZATION_STATE_SCHEMA_VERSION = 1`),
 mode `0600` in `0700` private dir:
 
 ```json
@@ -901,12 +900,12 @@ new codes.
 All daemon-facing operations are defined once in the catalog
 (`crates/nod-application/src/catalog.rs`) and derive MCP tools; signing/key
 material commands are local CLI-only and MUST NOT be added as MCP tools or
-daemon operations. New names are proposed.
+daemon operations.
 
 | Surface | Name / CLI | Classification and contract |
 |---|---|---|
-| Catalog/MCP/CLI read-only status | `release_authorization_status` *(proposed catalog id; CLI `nod authority status [--flake PATH] [--node-config PATH] [--json]` proposed)* | `Effect::ReadOnly`, `ScopeRequirement::None`, `Idempotency::Pure`, `open_world: false`, `long_running: false`, `streaming_events: false`, `mcp_exposed: true`, available in MCP read-only mode, `approval: unsupported`, capability `release_authorization_status`, required node capability `exec.status`. Input `{}`; output `{enabled, authority_kind, coordinator_node_id, authorization_keys: [public hex ids], max_validity_days, local_rollback, highest_release, highest_release_binding?, last_authorization?, local_rollbacks[], state_schema_version}`. Public keys only; never private key material, paths to keys or credentials. Read-only; no approval; no mutation audit (query may be policy-gated). |
-| Catalog/MCP/CLI verify | `release_authorization_verify` *(proposed)* | `Effect::ReadOnly`, `ScopeRequirement::None`, `Idempotency::Pure`, `open_world: false`, `mcp_exposed: true`, read-only MCP allowed, `approval: unsupported`, capability `release_authorization_verify`, no state mutation/side effects. Input `{document: ReleaseAuthorization, now?}`; output `{valid, release?, authorization_digest?, checks[]}` or typed `authorization.*` error. Verifies structure/signature/algorithm/binding/expiry/entry against local key set/binding/max validity and reports release order status without consuming/recording it. No secrets; document caller-supplied only. |
+| Catalog/MCP/CLI read-only status | `release_authorization_status` (CLI `nod authority status [--flake PATH] [--node-config PATH] [--json]`) | `Effect::ReadOnly`, `ScopeRequirement::None`, `Idempotency::Pure`, `open_world: false`, `long_running: false`, `streaming_events: false`, `mcp_exposed: true`, available in MCP read-only mode, `approval: unsupported`, capability `release_authorization_status`, required node capability `exec.status`. Input `{}`; output `{enabled, authority_kind, coordinator_node_id, authorization_keys: [public hex ids], max_validity_days, local_rollback, highest_release, highest_release_binding?, last_authorization?, local_rollbacks[], state_schema_version}`. Public keys only; never private key material, paths to keys or credentials. Read-only; no approval; no mutation audit (query may be policy-gated). |
+| Catalog/MCP/CLI verify | `release_authorization_verify` | `Effect::ReadOnly`, `ScopeRequirement::None`, `Idempotency::Pure`, `open_world: false`, `mcp_exposed: true`, read-only MCP allowed, `approval: unsupported`, capability `release_authorization_verify`, no state mutation/side effects. Input `{document: ReleaseAuthorization, now?}`; output `{valid, release?, authorization_digest?, checks[]}` or typed `authorization.*` error. Verifies structure/signature/algorithm/binding/expiry/entry against local key set/binding/max validity and reports release order status without consuming/recording it. No secrets; document caller-supplied only. |
 | CLI offline verify/status | `nod authority status [--flake PATH] [--node-config PATH] [--json]` (over `release_authorization_status`) and `nod authority verify --document PATH [--json]` (over `release_authorization_verify`) | Local CLI evaluates the same read-only operations; no approval; no audit write. |
 | CLI local signing/keygen (CLI-only) | `nod authority keygen --key-out PATH --public-key-out PATH [--label TEXT]`, `nod authority sign --statement PATH --key PATH --builder-key HEX [--builder-key HEX]... --release N [--valid-days 30] [--expected-offline-days N] [--authorization-id ID] [--out PATH] [--yes] [--json]`, `nod authority statement-sign --draft PATH --key PATH --out PATH` | **CLI-only, offline/local workstation, not catalog/MCP**, never served by daemon or hosted service. `keygen` creates one Ed25519 key pair per call (guidance uses two calls for primary and backup): private key file JSON `{"schema":"nod-authorization-key/v1","algorithm":"ed25519","public_key":"...","secret_key":"...","label":...,"created_at":"..."}` created new with mode `0600`, refuses to overwrite, refuses to load if group/other access is readable (`mode & 0o077`); public key file is one hex line mode `0644`. `sign` requires repeatable pinned `--builder-key` values, verifies the builder statement, prints summary/targets/digests and requires confirmation (`--yes` for non-TTY); refuses validity shorter than the expected offline window and outside 1..=365 days; never prints private key bytes (redacted Debug). `statement-sign` is a test/operator helper that signs a local builder statement draft with a provided key. |
 
@@ -1044,7 +1043,7 @@ milestone. No emergency remote commands exist through the hosted service.
 - **Schemas/catalog/CLI/MCP:** regenerate and commit protocol/catalog schema
   snapshots; new operations are additive; existing `pull_status` remains.
   `authority.kind` plan authority string `customer_held` is added to rollout
-  authority mapping *(proposed)*; plans in existing modes are unchanged.
+  authority mapping; plans in existing modes are unchanged.
 - **Old binaries:** reject new schema/feature/unknown fields fail-closed;
   downgrading from customer-held mode requires local root or an authorized
   release/config change. No compatibility shim accepts unsigned customer-held
@@ -1147,7 +1146,6 @@ checks pass). Required negative and adversarial cases:
   solved; open source/reproducible builds help. Root/local physical access can
   change keys/config/state; first installation is the root of trust. Non-
   customer-held local rollback default remains unchanged in M1.2 and is a
-  future revisit. Names marked *(proposed)* and exact file/module/schema
-  identifiers require alignment during implementation; code-level plumbing
-  such as the delivery-peer acceptance path and policy/trust signer path is
-  unverified beyond the existing contracts cited in the relationship section.
+  future revisit. The delivery-peer acceptance path and policy/trust signer
+  path are implemented and covered by the tests recorded in the
+  [verification matrix](../verification-matrix.md).

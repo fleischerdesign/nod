@@ -644,7 +644,8 @@ against 7.1.1 and the split between this repository and the hosted service:
   normative spec complete; implementation not started**)
 - [Customer-held deployment authority](../spec/customer-held-deployment-authority.spec.md)
   ([ADR-091](../adr/091-customer-held-deployment-authorization.md), **accepted
-  2026-12-31, normative spec complete; implementation not started**)
+  2026-12-31; core implementation landed unreleased on `develop` 2027-01-01
+  with `vm-authority` proof; DEC-3 and signing GUI/hosted UI remain open**)
 - [Device images and profiles](../spec/device-images-and-profiles.spec.md)
   (phase 2a device-profile module implemented in M2.3 per
   [ADR-097](../adr/097-device-profile-module.md); phase 2b health/rollback/
