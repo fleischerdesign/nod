@@ -2128,6 +2128,11 @@ pub enum ClosureAttribution {
     SourceCoupling,
     /// Candidate differs from the control on a system with marker `[]`.
     CrossSystemReference,
+    /// Closure difference attributed to hand-written content (CFG-4c E10).
+    HandChange,
+    /// Closure difference attributed to an unintended intent effect (CFG-4c
+    /// E10).
+    UnintendedEffect,
     /// Attribution could not be established.
     Unevaluated(ProofReason),
 }
@@ -3216,6 +3221,7 @@ mod tests {
             changes: Vec::new(),
             raw: None,
             attribution: None,
+            derivation_diff: None,
             full_system: None,
         };
         CheckReport {
@@ -3324,6 +3330,7 @@ mod tests {
             changes: Vec::new(),
             raw: None,
             attribution: None,
+            derivation_diff: None,
             full_system: None,
         });
         out_of_scope.proof.isolation_closure = ProofResult::Unprovable {

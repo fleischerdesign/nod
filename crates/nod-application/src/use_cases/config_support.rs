@@ -9,6 +9,10 @@ use tokio::time::Instant;
 
 use crate::config_layer::{bounded_query, reason_from_error, ConfigLayerService};
 use crate::contract::ApiError;
+use nod_domain::config_drv_diff::{
+    diff_derivations, DerivationGraphBounds, SystemDerivationDiff, MAX_DERIVATIONS_VISITED,
+    MAX_DRV_BYTES,
+};
 use nod_domain::config_intent::LoaderSummary;
 use nod_domain::config_layer::{
     reason, EvalEnvironment, LoaderFileDetection, Observation, ProofReason, SourceState,
@@ -298,4 +302,74 @@ pub(crate) fn ensure_not_frozen(
         .into());
     }
     Ok(detection)
+}
+
+/// Computes per-system derivation-graph attribution inside the operation
+/// deadline and closure timeout (CFG-4c E9). Callers receive redacted root
+/// causes only; unreadable stores and bound stops become typed `Unprovable`
+/// reasons.
+pub(crate) async fn derivation_diff_for(
+    service: &ConfigLayerService,
+    base_drv: Option<&str>,
+    candidate_drv: Option<&str>,
+    base_source: Option<&SourceState>,
+    candidate_source: Option<&SourceState>,
+    deadline: Instant,
+    timeout_secs: u64,
+) -> SystemDerivationDiff {
+    let unprovable = |code: &str| SystemDerivationDiff::Unprovable {
+        reason: ProofReason::new(code),
+    };
+    let (Some(base), Some(candidate)) = (base_drv, candidate_drv) else {
+        return unprovable(reason::DERIVATION_UNAVAILABLE);
+    };
+    if base.is_empty() || candidate.is_empty() {
+        return unprovable(reason::DERIVATION_UNAVAILABLE);
+    }
+    if base == candidate {
+        return SystemDerivationDiff::Equal;
+    }
+    let Some(port) = service.derivation_graph() else {
+        return unprovable(reason::DERIVATION_UNAVAILABLE);
+    };
+    let now = Instant::now();
+    if now >= deadline {
+        return unprovable(reason::DERIVATION_DIFF_BOUND_EXCEEDED);
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    let budget = remaining.min(std::time::Duration::from_secs(timeout_secs.max(1)));
+    if budget.is_zero() {
+        return unprovable(reason::DERIVATION_DIFF_BOUND_EXCEEDED);
+    }
+    let bounds = DerivationGraphBounds {
+        max_derivations: MAX_DERIVATIONS_VISITED,
+        max_drv_bytes: MAX_DRV_BYTES,
+        timeout_secs: budget.as_secs().max(1),
+    };
+    let paths = vec![base.to_string(), candidate.to_string()];
+    let graph = match tokio::time::timeout(budget, port.read(&paths, &bounds)).await {
+        Ok(Ok(graph)) => graph,
+        Ok(Err(error)) => {
+            let code = match &error {
+                nod_domain::errors::NodError::ConfigLayer { code, .. }
+                    if code == "config.derivation_diff_bound_exceeded" =>
+                {
+                    reason::DERIVATION_DIFF_BOUND_EXCEEDED
+                }
+                _ => reason::DERIVATION_UNAVAILABLE,
+            };
+            return unprovable(code);
+        }
+        Err(_) => return unprovable(reason::DERIVATION_DIFF_BOUND_EXCEEDED),
+    };
+    if graph.truncated {
+        return unprovable(reason::DERIVATION_DIFF_BOUND_EXCEEDED);
+    }
+    let base_path = base_source
+        .map(|source| source.snapshot.source_path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let candidate_path = candidate_source
+        .map(|source| source.snapshot.source_path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    diff_derivations(base, candidate, &graph, &base_path, &candidate_path)
 }

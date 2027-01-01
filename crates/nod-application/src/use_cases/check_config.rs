@@ -14,6 +14,8 @@ use crate::config_layer::{
 };
 use crate::contract::ApiError;
 use crate::selection::TargetSelection;
+use crate::use_cases::config_support::derivation_diff_for;
+use nod_domain::config_drv_diff::SystemDerivationDiff;
 use nod_domain::config_intent::{
     attribute_closure, check_claims, drift_findings, expected_markers, is_reserved_path,
     validate_document, verify_add_preserved, ClosureAttribution, Collection, DriftFinding,
@@ -1064,6 +1066,7 @@ pub async fn execute(
     };
 
     let mut closure_attributions: BTreeMap<String, ClosureAttribution> = BTreeMap::new();
+    let mut derivation_diffs: BTreeMap<String, SystemDerivationDiff> = BTreeMap::new();
     let mut full_system_reports: BTreeMap<String, FullSystemReport> = BTreeMap::new();
     let mut full_system_proofs: BTreeMap<String, ProofResult> = BTreeMap::new();
     let mut cross_reference_seen = false;
@@ -1095,7 +1098,7 @@ pub async fn execute(
                 };
             }
         }
-        let (isolation_closure, attributions, cross_reference) = evaluate_closure_isolation(
+        let (isolation_closure, attributions, diffs) = evaluate_closure_isolation(
             service,
             surface.as_ref(),
             &base_state,
@@ -1104,10 +1107,17 @@ pub async fn execute(
             &env,
             &full_scope_set,
             deadline,
+            request.base_source.is_some(),
         )
         .await?;
+        cross_reference_seen = attributions.iter().any(|(name, attribution)| {
+            matches!(attribution, ClosureAttribution::CrossSystemReference)
+                && diffs
+                    .get(name)
+                    .is_none_or(|diff| diff.dependency_paths().is_empty())
+        });
         closure_attributions = attributions;
-        cross_reference_seen = cross_reference;
+        derivation_diffs = diffs;
         let (full_systems, reports, proofs) = evaluate_level4(
             service,
             surface.as_ref(),
@@ -1199,6 +1209,7 @@ pub async fn execute(
             changes,
             raw,
             attribution: closure_attributions.get(&system_name).cloned(),
+            derivation_diff: derivation_diffs.get(&system_name).cloned(),
             full_system: full_system_reports.get(&system_name).cloned(),
         });
     }
@@ -1756,7 +1767,15 @@ async fn evaluate_closure_isolation(
     env: &EvalEnvironment,
     scope: &BTreeSet<String>,
     deadline: Instant,
-) -> Result<(ProofResult, BTreeMap<String, ClosureAttribution>, bool), ApiError> {
+    propose_context: bool,
+) -> Result<
+    (
+        ProofResult,
+        BTreeMap<String, ClosureAttribution>,
+        BTreeMap<String, SystemDerivationDiff>,
+    ),
+    ApiError,
+> {
     let out_of_scope: Vec<(String, SystemRef)> = candidate_systems
         .iter()
         .filter(|(name, _)| !scope.contains(*name))
@@ -1766,14 +1785,14 @@ async fn evaluate_closure_isolation(
         return Ok((
             ProofResult::not_evaluated(reason::NO_OUT_OF_SCOPE_SYSTEMS),
             BTreeMap::new(),
-            false,
+            BTreeMap::new(),
         ));
     }
     let timeout = service.limits.closure_timeout_secs;
     let mut attributions: BTreeMap<String, ClosureAttribution> = BTreeMap::new();
+    let mut diffs: BTreeMap<String, SystemDerivationDiff> = BTreeMap::new();
     let mut failures: Vec<ProofFailure> = Vec::new();
     let mut unprovables: Vec<ProofReason> = Vec::new();
-    let mut cross_reference_seen = false;
     for (name, system) in out_of_scope {
         let marker_empty = match bounded_query(
             surface.query(candidate_source, &system, &SurfaceQuery::Marker, env, false),
@@ -1811,7 +1830,7 @@ async fn evaluate_closure_isolation(
         } else {
             Err(ProofReason::new(reason::CLOSURE_EVALUATION_FAILED))
         };
-        let attribution = match (base, candidate, control) {
+        let mut attribution = match (&base, &candidate, &control) {
             (Ok(base), Ok(candidate), Ok(control)) => attribute_closure(
                 base.as_deref(),
                 candidate.as_deref(),
@@ -1819,30 +1838,87 @@ async fn evaluate_closure_isolation(
                 marker_empty,
             ),
             (Err(reason_obj), _, _) | (_, Err(reason_obj), _) | (_, _, Err(reason_obj)) => {
-                ClosureAttribution::Unevaluated(reason_obj)
+                ClosureAttribution::Unevaluated(reason_obj.clone())
             }
         };
+        // `check --full` computes derivation diffs only for out-of-scope
+        // systems whose drvPath changed (E10). The diff refines SourceCoupling
+        // into proved source coupling, hand change or unintended effect.
+        if let (Ok(base_drv), Ok(candidate_drv)) = (&base, &candidate) {
+            if base_drv.is_some() && base_drv != candidate_drv {
+                let diff = derivation_diff_for(
+                    service,
+                    base_drv.as_deref(),
+                    candidate_drv.as_deref(),
+                    Some(base_source),
+                    Some(candidate_source),
+                    deadline,
+                    timeout,
+                )
+                .await;
+                if matches!(attribution, ClosureAttribution::SourceCoupling) {
+                    match &diff {
+                        SystemDerivationDiff::Equal | SystemDerivationDiff::SourceCouplingOnly => {
+                            // SourceCoupling counts as a proven I3 pass only
+                            // when SourceCouplingOnly is proved.
+                        }
+                        SystemDerivationDiff::Changed {
+                            root_causes,
+                            dependency_paths,
+                            truncated,
+                        } => {
+                            let detail = format!(
+                                "out-of-scope system `{name}` closure changed with content root causes ({} root causes, {} dependency paths, truncated={truncated})",
+                                root_causes.len(),
+                                dependency_paths.len()
+                            );
+                            if propose_context {
+                                attribution = ClosureAttribution::UnintendedEffect;
+                                failures.push(ProofFailure {
+                                    code: reason::UNINTENDED_EFFECT.to_string(),
+                                    detail,
+                                    system: Some(name.clone()),
+                                    path: None,
+                                });
+                            } else {
+                                attribution = ClosureAttribution::HandChange;
+                            }
+                        }
+                        SystemDerivationDiff::Unprovable { reason: reason_obj } => {
+                            attribution = ClosureAttribution::Unevaluated(reason_obj.clone());
+                            if !unprovables.contains(reason_obj) {
+                                unprovables.push(reason_obj.clone());
+                            }
+                        }
+                    }
+                }
+                diffs.insert(name.clone(), diff);
+            }
+        }
         match &attribution {
-            ClosureAttribution::Unchanged => {}
-            ClosureAttribution::SourceCoupling => failures.push(ProofFailure {
-                code: reason::SOURCE_COUPLING.to_string(),
-                detail: format!(
-                    "out-of-scope system `{name}` closure changed due to source coupling"
-                ),
-                system: Some(name.clone()),
-                path: None,
-            }),
+            ClosureAttribution::Unchanged
+            | ClosureAttribution::HandChange
+            | ClosureAttribution::SourceCoupling => {}
             ClosureAttribution::CrossSystemReference => {
-                cross_reference_seen = true;
+                let path_detail = diffs
+                    .get(&name)
+                    .map(|diff| diff.detail_redacted())
+                    .unwrap_or_else(|| "dependency path unavailable".to_string());
                 failures.push(ProofFailure {
                     code: reason::CROSS_SYSTEM_REFERENCE.to_string(),
                     detail: format!(
-                        "out-of-scope system `{name}` closure changed via cross-system reference (dependency path unavailable)"
+                        "out-of-scope system `{name}` closure changed via cross-system reference ({path_detail})"
                     ),
                     system: Some(name.clone()),
                     path: None,
                 });
             }
+            ClosureAttribution::UnintendedEffect => failures.push(ProofFailure {
+                code: reason::UNINTENDED_EFFECT.to_string(),
+                detail: format!("out-of-scope system `{name}` has an unintended intent effect"),
+                system: Some(name.clone()),
+                path: None,
+            }),
             ClosureAttribution::Unevaluated(reason_obj) => {
                 if !unprovables.contains(reason_obj) {
                     unprovables.push(reason_obj.clone());
@@ -1860,7 +1936,7 @@ async fn evaluate_closure_isolation(
     } else {
         ProofResult::Proven
     };
-    Ok((global, attributions, cross_reference_seen))
+    Ok((global, attributions, diffs))
 }
 
 async fn evaluate_level4(
@@ -2590,7 +2666,7 @@ fn resolve_selector_for_drift(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn compute_full_drift(
+pub(crate) async fn compute_full_drift(
     service: &ConfigLayerService,
     surface: &dyn SurfaceAdapterPort,
     candidate_source: &SourceState,

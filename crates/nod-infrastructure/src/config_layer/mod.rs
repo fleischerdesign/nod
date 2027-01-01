@@ -5,6 +5,7 @@
 //! only typed queries and observations.
 
 pub mod cache;
+pub mod derivation_graph;
 pub mod evaluation;
 pub mod evidence;
 pub mod intent_repo;
@@ -14,6 +15,7 @@ pub mod render;
 pub mod source;
 
 pub use cache::InMemoryEvalCache;
+pub use derivation_graph::{parse_drv_aterm, AtermDerivationGraph};
 pub use evaluation::NixCliEvaluation;
 pub use evidence::GitEvidenceStore;
 pub use intent_repo::GitIntentRepo;

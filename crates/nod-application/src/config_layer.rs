@@ -8,6 +8,7 @@ use nod_domain::errors::NodError;
 use nod_domain::ports::config_layer::{
     EvidenceStorePort, IntentRepoPort, SourceFetchPort, SurfaceAdapterPort,
 };
+use nod_domain::ports::derivation_graph::DerivationGraphPort;
 
 /// Feature token for the configuration layer.
 pub const CONFIG_LAYER_FEATURE: &str = "config_layer";
@@ -69,6 +70,8 @@ pub struct ConfigLayerService {
     pub intent_repo: Option<Arc<dyn IntentRepoPort>>,
     /// Optional evidence record cache adapter (CFG-4a B9).
     pub evidence_store: Option<Arc<dyn EvidenceStorePort>>,
+    /// Optional local-store derivation graph reader (CFG-4c E9).
+    pub derivation_graph: Option<Arc<dyn DerivationGraphPort>>,
     /// Fail-closed redaction/secret-scan rules for reports and intents.
     pub redaction: RedactionRules,
 }
@@ -88,6 +91,7 @@ impl ConfigLayerService {
             limits,
             intent_repo: None,
             evidence_store: None,
+            derivation_graph: None,
             redaction: RedactionRules::default(),
         }
     }
@@ -102,6 +106,17 @@ impl ConfigLayerService {
     pub fn with_evidence_store(mut self, evidence_store: Arc<dyn EvidenceStorePort>) -> Self {
         self.evidence_store = Some(evidence_store);
         self
+    }
+
+    /// Binds the local-store derivation graph reader (CFG-4c E9).
+    pub fn with_derivation_graph(mut self, derivation_graph: Arc<dyn DerivationGraphPort>) -> Self {
+        self.derivation_graph = Some(derivation_graph);
+        self
+    }
+
+    /// The bound derivation graph reader, when configured.
+    pub fn derivation_graph(&self) -> Option<Arc<dyn DerivationGraphPort>> {
+        self.derivation_graph.clone()
     }
 
     /// Binds redaction/secret-scan rules.

@@ -1489,6 +1489,10 @@ pub struct SystemCheckReport {
     /// Per-system I3 closure attribution (out-of-scope systems, full depth).
     #[serde(default)]
     pub attribution: Option<ClosureAttribution>,
+    /// Per-system derivation-graph diff attribution (out-of-scope systems
+    /// whose drvPath changed, full depth; CFG-4c E9/E10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivation_diff: Option<crate::config_drv_diff::SystemDerivationDiff>,
     /// Level-4 toplevel/assertion/warning summary (full depth).
     #[serde(default)]
     pub full_system: Option<FullSystemReport>,
@@ -2624,6 +2628,7 @@ mod tests {
             changes: Vec::new(),
             raw: None,
             attribution: None,
+            derivation_diff: None,
             full_system: None,
         };
         let mut levels = system.proof.clone();

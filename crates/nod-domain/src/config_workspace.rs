@@ -549,6 +549,9 @@ pub struct SystemEquivalence {
     pub after_failed_assertions: Vec<String>,
     /// Whether at least one intent applied to this system at P.
     pub had_intents: bool,
+    /// Derivation-graph attribution when the drvPath changed (CFG-4c E8/E9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivation_diff: Option<crate::config_drv_diff::SystemDerivationDiff>,
 }
 
 /// Freeze equivalence gate: every system must have equal toplevel drvPath and
@@ -557,8 +560,12 @@ pub struct SystemEquivalence {
 pub fn equivalence_gate(systems: &[SystemEquivalence]) -> GateDecision {
     let mut blocking = Vec::new();
     for system in systems {
-        let drv_equal =
-            system.before_drv_path.is_some() && system.before_drv_path == system.after_drv_path;
+        let drv_equal = system.before_drv_path.is_some()
+            && (system.before_drv_path == system.after_drv_path
+                || matches!(
+                    system.derivation_diff,
+                    Some(crate::config_drv_diff::SystemDerivationDiff::SourceCouplingOnly)
+                ));
         let assertions_equal = system.before_failed_assertions == system.after_failed_assertions;
         if drv_equal && assertions_equal {
             continue;
@@ -602,8 +609,12 @@ pub fn equivalence_gate(systems: &[SystemEquivalence]) -> GateDecision {
 pub fn upgrade_equivalence_gate(systems: &[SystemEquivalence]) -> GateDecision {
     let mut blocking = Vec::new();
     for system in systems {
-        let drv_equal =
-            system.before_drv_path.is_some() && system.before_drv_path == system.after_drv_path;
+        let drv_equal = system.before_drv_path.is_some()
+            && (system.before_drv_path == system.after_drv_path
+                || matches!(
+                    system.derivation_diff,
+                    Some(crate::config_drv_diff::SystemDerivationDiff::SourceCouplingOnly)
+                ));
         let assertions_equal = system.before_failed_assertions == system.after_failed_assertions;
         if drv_equal && assertions_equal {
             continue;
@@ -1219,6 +1230,7 @@ mod tests {
             before_failed_assertions: Vec::new(),
             after_failed_assertions: Vec::new(),
             had_intents: true,
+            derivation_diff: None,
         };
         let changed = SystemEquivalence {
             system: "b".into(),
@@ -1227,6 +1239,7 @@ mod tests {
             before_failed_assertions: Vec::new(),
             after_failed_assertions: Vec::new(),
             had_intents: false,
+            derivation_diff: None,
         };
         let gate = equivalence_gate(std::slice::from_ref(&ok));
         assert!(gate.satisfied);
@@ -1252,11 +1265,41 @@ mod tests {
             before_failed_assertions: Vec::new(),
             after_failed_assertions: vec!["broken".into()],
             had_intents: true,
+            derivation_diff: None,
         };
         let gate = equivalence_gate(&[failed_assertion]);
         assert!(!gate.satisfied);
         assert_eq!(gate.blocking.len(), 1);
         assert_eq!(gate.blocking[0].code, "freeze_drv_mismatch");
+
+        // CFG-4c E8: SourceCouplingOnly is accepted by both equivalence gates.
+        let source_coupled = SystemEquivalence {
+            system: "d".into(),
+            before_drv_path: Some("/nix/store/d.drv".into()),
+            after_drv_path: Some("/nix/store/d2.drv".into()),
+            before_failed_assertions: Vec::new(),
+            after_failed_assertions: Vec::new(),
+            had_intents: false,
+            derivation_diff: Some(crate::config_drv_diff::SystemDerivationDiff::SourceCouplingOnly),
+        };
+        assert!(equivalence_gate(std::slice::from_ref(&source_coupled)).satisfied);
+        assert!(upgrade_equivalence_gate(std::slice::from_ref(&source_coupled)).satisfied);
+        let content_change = SystemEquivalence {
+            derivation_diff: Some(crate::config_drv_diff::SystemDerivationDiff::Changed {
+                root_causes: Vec::new(),
+                dependency_paths: Vec::new(),
+                truncated: false,
+            }),
+            ..source_coupled.clone()
+        };
+        assert!(!equivalence_gate(&[content_change.clone()]).satisfied);
+        assert!(!upgrade_equivalence_gate(&[content_change]).satisfied);
+        let assertion_diff = SystemEquivalence {
+            after_failed_assertions: vec!["broken".into()],
+            ..source_coupled
+        };
+        assert!(!equivalence_gate(&[assertion_diff.clone()]).satisfied);
+        assert!(!upgrade_equivalence_gate(&[assertion_diff]).satisfied);
         // Reused outcome/file action tokens stay serializable.
         let _ = ProposeOutcome::Kept;
         let _ = FileAction::Created;

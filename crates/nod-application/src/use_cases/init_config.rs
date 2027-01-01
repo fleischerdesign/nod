@@ -12,9 +12,10 @@ use crate::config_layer::{
 };
 use crate::contract::ApiError;
 use crate::use_cases::config_support::{
-    anchor_coverage_for, discover_with_env, ensure_not_frozen, loader_summary_from_detection,
-    query_closure, AnchorReport,
+    anchor_coverage_for, derivation_diff_for, discover_with_env, ensure_not_frozen,
+    loader_summary_from_detection, query_closure, AnchorReport,
 };
+use nod_domain::config_drv_diff::SystemDerivationDiff;
 use nod_domain::config_intent::{GateDecision, IndexSummary};
 use nod_domain::config_layer::{
     reason, LoaderFileDetection, Observation, ProofFailure, ProofReason, SourceState, SurfaceQuery,
@@ -656,38 +657,33 @@ async fn execute_upgrade(
             .await
             .map(|set| !set.expected_markers(&system.name).is_empty())
             .unwrap_or(false);
+        let before_drv = before.as_ref().and_then(|obs| obs.drv_path.clone());
+        let after_drv = after.as_ref().and_then(|obs| obs.drv_path.clone());
+        let derivation_diff = if before_drv.is_some() && before_drv != after_drv {
+            Some(
+                derivation_diff_for(
+                    service,
+                    before_drv.as_deref(),
+                    after_drv.as_deref(),
+                    Some(&pre_source),
+                    Some(&post_source),
+                    deadline,
+                    service.limits.closure_timeout_secs,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
         let equivalence = SystemEquivalence {
             system: system.name.clone(),
-            before_drv_path: before.as_ref().and_then(|obs| obs.drv_path.clone()),
-            after_drv_path: after.as_ref().and_then(|obs| obs.drv_path.clone()),
+            before_drv_path: before_drv,
+            after_drv_path: after_drv,
             before_failed_assertions: before_failed.clone(),
             after_failed_assertions: after_failed.clone(),
             had_intents,
+            derivation_diff,
         };
-        if equivalence.before_drv_path.is_none()
-            || equivalence.before_drv_path != equivalence.after_drv_path
-        {
-            blocking.push(ProofFailure {
-                code: reason::UPGRADE_DRV_MISMATCH.to_string(),
-                detail: format!(
-                    "system `{}`: toplevel drvPath before={:?} after={:?}",
-                    system.name, equivalence.before_drv_path, equivalence.after_drv_path
-                ),
-                system: Some(system.name.clone()),
-                path: None,
-            });
-            if !had_intents {
-                blocking.push(ProofFailure {
-                    code: reason::SOURCE_COUPLING_SUSPECTED.to_string(),
-                    detail: format!(
-                        "system `{}` without intents also changed across the loader upgrade; source coupling suspected",
-                        system.name
-                    ),
-                    system: Some(system.name.clone()),
-                    path: None,
-                });
-            }
-        }
         if before_failed != after_failed {
             blocking.push(ProofFailure {
                 code: reason::UPGRADE_DRV_MISMATCH.to_string(),
@@ -701,9 +697,17 @@ async fn execute_upgrade(
         }
         let source_coupling = equivalence.before_drv_path.is_some()
             && equivalence.before_drv_path != equivalence.after_drv_path;
+        let source_coupling_accepted = matches!(
+            equivalence.derivation_diff,
+            Some(SystemDerivationDiff::SourceCouplingOnly)
+        );
         if source_coupling {
             let warning = ProofReason::with_detail(
-                reason::SOURCE_COUPLING_SUSPECTED,
+                if source_coupling_accepted {
+                    reason::SOURCE_COUPLING_ATTRIBUTED
+                } else {
+                    reason::SOURCE_COUPLING_SUSPECTED
+                },
                 format!("system `{}` changed during loader upgrade", system.name),
             );
             system_reports.push(InitSystemReport {
@@ -1035,10 +1039,45 @@ async fn execute_verify(
         let source_coupling =
             matches!((&base_drv, &candidate_drv), (Some(before), Some(after)) if before != after);
         if source_coupling {
+            let diff = derivation_diff_for(
+                service,
+                base_drv.as_deref(),
+                candidate_drv.as_deref(),
+                Some(&base_state),
+                Some(&candidate_source),
+                deadline,
+                service.limits.closure_timeout_secs,
+            )
+            .await;
+            let (code, classification) = match &diff {
+                SystemDerivationDiff::SourceCouplingOnly => (
+                    reason::SOURCE_COUPLING_ATTRIBUTED,
+                    "source coupling (source-path only)",
+                ),
+                SystemDerivationDiff::Changed { .. } => {
+                    (reason::HAND_CHANGE, "plumbing (derivation content change)")
+                }
+                SystemDerivationDiff::Unprovable { reason: reason_obj } => (
+                    reason::ANCHOR_EDIT_CHANGED_CLOSURE,
+                    match reason_obj.code.as_str() {
+                        reason::DERIVATION_UNAVAILABLE => {
+                            "closure change attribution unprovable (derivation_unavailable)"
+                        }
+                        reason::DERIVATION_DIFF_BOUND_EXCEEDED => {
+                            "closure change attribution unprovable (derivation_diff_bound_exceeded)"
+                        }
+                        _ => "closure change attribution unprovable",
+                    },
+                ),
+                SystemDerivationDiff::Equal => (
+                    reason::ANCHOR_EDIT_CHANGED_CLOSURE,
+                    "closure change attribution unavailable",
+                ),
+            };
             let warning = ProofReason::with_detail(
-                reason::ANCHOR_EDIT_CHANGED_CLOSURE,
+                code,
                 format!(
-                    "system `{}`: base drvPath {} differs from candidate drvPath {}",
+                    "system `{}`: base drvPath {} differs from candidate drvPath {} ({classification})",
                     system.name,
                     base_drv.as_deref().unwrap_or("-"),
                     candidate_drv.as_deref().unwrap_or("-")

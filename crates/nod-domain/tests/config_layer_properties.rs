@@ -355,6 +355,7 @@ fn proof_aggregation_is_monotone_in_failures_and_unprovables() {
         changes: Vec::new(),
         raw: None,
         attribution: None,
+        derivation_diff: None,
         full_system: None,
     };
     let proven = system(CheckStatus::Proven);
@@ -413,6 +414,7 @@ fn proof_aggregation_is_monotone_in_failures_and_unprovables() {
         changes: Vec::new(),
         raw: None,
         attribution: None,
+        derivation_diff: None,
         full_system: None,
     };
     assert_eq!(

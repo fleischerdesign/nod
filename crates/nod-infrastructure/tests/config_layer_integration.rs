@@ -1092,6 +1092,9 @@ fn cfg3_check_service() -> nod_application::config_layer::ConfigLayerService {
         limits,
     )
     .with_redaction_rules(RedactionRules::default())
+    .with_derivation_graph(Arc::new(
+        nod_infrastructure::config_layer::AtermDerivationGraph::new(),
+    ))
 }
 
 fn cfg3_full_request(repo: &Path, scope: &[&str], paths: &[&[&str]]) -> CheckRequest {
@@ -1238,7 +1241,7 @@ async fn real_nix_cfg3_full_check_levels_proven_and_attribution() {
     )
     .await
     .unwrap();
-    assert_eq!(report.status, CheckStatus::Failed, "report: {report:?}");
+    assert_eq!(report.status, CheckStatus::Proven, "report: {report:?}");
     let sibling = report
         .systems
         .iter()
@@ -1248,11 +1251,11 @@ async fn real_nix_cfg3_full_check_levels_proven_and_attribution() {
         sibling.attribution,
         Some(nod_domain::config_intent::ClosureAttribution::SourceCoupling)
     );
-    assert!(matches!(
-        &report.proof.isolation_closure,
-        ProofResult::Failed { failures }
-            if failures.iter().any(|failure| failure.code == "source_coupling")
-    ));
+    assert_eq!(
+        sibling.derivation_diff,
+        Some(nod_domain::config_drv_diff::SystemDerivationDiff::SourceCouplingOnly)
+    );
+    assert_eq!(report.proof.isolation_closure, ProofResult::Proven);
 
     // Sibling reading another system config: cross-system reference failure.
     let dir = tempfile::tempdir().unwrap();
@@ -1292,10 +1295,10 @@ async fn real_nix_cfg3_full_check_levels_proven_and_attribution() {
                 .iter()
                 .any(|failure| failure.code == "cross_system_reference")
     ));
-    assert!(report
-        .coverage
-        .limitations
-        .contains(&"cross_system_dependency_path_unavailable".to_string()));
+    assert!(sibling
+        .derivation_diff
+        .as_ref()
+        .is_some_and(|diff| !diff.dependency_paths().is_empty()));
 }
 
 #[tokio::test]

@@ -52,8 +52,8 @@ use nod_infrastructure::config::policy::FilePolicyLoader;
 pub use nod_infrastructure::config::runtime::default_state_dir;
 use nod_infrastructure::config::toml_config::TomlConfigStore;
 use nod_infrastructure::config_layer::{
-    GitEvidenceStore, GitIntentRepo, GitSourceFetch, InMemoryEvalCache, NixCliEvaluation,
-    NixOsSurfaceAdapter,
+    AtermDerivationGraph, GitEvidenceStore, GitIntentRepo, GitSourceFetch, InMemoryEvalCache,
+    NixCliEvaluation, NixOsSurfaceAdapter,
 };
 use nod_infrastructure::control::{agent_token_from_env, local_daemon_socket, DaemonClient};
 use nod_infrastructure::crypto::generate_node_keypair;
@@ -580,6 +580,7 @@ fn production_with_config(
             )
             .with_intent_repo(intent_repo)
             .with_evidence_store(evidence_store)
+            .with_derivation_graph(Arc::new(AtermDerivationGraph::new()))
             .with_redaction_rules(redaction),
         );
         ctx = ctx.with_config_layer(service);

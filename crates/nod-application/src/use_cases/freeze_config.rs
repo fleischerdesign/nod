@@ -9,8 +9,8 @@ use tokio::time::Instant;
 use crate::config_layer::{ConfigLayerService, LAYOUT_V1_INTENTS_DIR, PROPOSE_TOTAL_TIMEOUT_SECS};
 use crate::contract::ApiError;
 use crate::use_cases::config_support::{
-    anchor_coverage_for, discover_with_env, ensure_complete, ensure_not_frozen,
-    loader_summary_from_detection, query_closure, sha256_hex, system_names,
+    anchor_coverage_for, derivation_diff_for, discover_with_env, ensure_complete,
+    ensure_not_frozen, loader_summary_from_detection, query_closure, sha256_hex, system_names,
 };
 use nod_domain::config_intent::{intent_set_digest, IndexSummary, ProposeOutcome};
 use nod_domain::config_layer::LoaderFileDetection;
@@ -148,10 +148,28 @@ pub async fn execute(
         .await
         .ok()
         .filter(|observation| !observation.evaluation_failed);
+        let before_drv = before.as_ref().and_then(|obs| obs.drv_path.clone());
+        let after_drv = after.as_ref().and_then(|obs| obs.drv_path.clone());
+        let derivation_diff = if before_drv.is_some() && before_drv != after_drv {
+            Some(
+                derivation_diff_for(
+                    service,
+                    before_drv.as_deref(),
+                    after_drv.as_deref(),
+                    Some(&pre_source),
+                    Some(&post_source),
+                    deadline,
+                    service.limits.closure_timeout_secs,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
         equivalences.push(SystemEquivalence {
             system: system.name.clone(),
-            before_drv_path: before.as_ref().and_then(|obs| obs.drv_path.clone()),
-            after_drv_path: after.as_ref().and_then(|obs| obs.drv_path.clone()),
+            before_drv_path: before_drv,
+            after_drv_path: after_drv,
             before_failed_assertions: before
                 .as_ref()
                 .map(|obs| obs.failed_assertions.clone())
@@ -161,6 +179,7 @@ pub async fn execute(
                 .map(|obs| obs.failed_assertions.clone())
                 .unwrap_or_default(),
             had_intents: !intent_set.expected_markers(&system.name).is_empty(),
+            derivation_diff,
         });
     }
     let gate = guard_equivalence_gate(&equivalences);
