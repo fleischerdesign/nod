@@ -1,0 +1,270 @@
+{
+  "$defs": {
+    "AuthorizationEntry": {
+      "additionalProperties": false,
+      "description": "One target entry in a release authorization.",
+      "properties": {
+        "closure": {
+          "description": "Verified closure store path.",
+          "type": "string"
+        },
+        "closure_digest": {
+          "description": "BLAKE3 closure digest (64 lowercase hex).",
+          "type": "string"
+        },
+        "target_host": {
+          "description": "Target host name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "target_host",
+        "closure",
+        "closure_digest"
+      ],
+      "type": "object"
+    },
+    "BuilderIdentity": {
+      "additionalProperties": false,
+      "description": "Builder identity in a release statement.",
+      "properties": {
+        "label": {
+          "default": null,
+          "description": "Optional builder display label.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "node_id": {
+          "description": "Builder node id (Ed25519 public key).",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node_id"
+      ],
+      "type": "object"
+    },
+    "GitOpsPullAction": {
+      "description": "Actions a pull executor may perform from a signed permit.",
+      "oneOf": [
+        {
+          "const": "switch",
+          "description": "Activate the new generation.",
+          "type": "string"
+        },
+        {
+          "const": "test",
+          "description": "Run `switch-to-configuration test`.",
+          "type": "string"
+        },
+        {
+          "const": "boot",
+          "description": "Set the default boot generation.",
+          "type": "string"
+        },
+        {
+          "const": "rollback",
+          "description": "Roll back to the previous generation.",
+          "type": "string"
+        }
+      ]
+    },
+    "SignatureEntry": {
+      "additionalProperties": false,
+      "description": "One signature entry over the canonical document.",
+      "properties": {
+        "algorithm": {
+          "description": "Algorithm identifier; version 1 accepts only `ed25519`.",
+          "type": "string"
+        },
+        "signature": {
+          "description": "Ed25519 signature bytes.",
+          "pattern": "^[0-9a-f]{128}$",
+          "type": "string"
+        },
+        "signer": {
+          "description": "Signing public key.",
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "signer",
+        "algorithm",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "StatementCheck": {
+      "additionalProperties": false,
+      "description": "One check reported by the builder.",
+      "properties": {
+        "detail": {
+          "default": "",
+          "description": "Bounded detail (0..=512).",
+          "type": "string"
+        },
+        "name": {
+          "description": "Check name (1..=128).",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/StatementCheckStatus",
+          "description": "Check status."
+        }
+      },
+      "required": [
+        "name",
+        "status"
+      ],
+      "type": "object"
+    },
+    "StatementCheckStatus": {
+      "description": "Builder release statement check status.",
+      "oneOf": [
+        {
+          "const": "passed",
+          "description": "Check passed.",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "Check failed.",
+          "type": "string"
+        },
+        {
+          "const": "skipped",
+          "description": "Check skipped.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Check result unknown.",
+          "type": "string"
+        }
+      ]
+    },
+    "StatementUndo": {
+      "additionalProperties": false,
+      "description": "Undo information reported by the builder.",
+      "properties": {
+        "available": {
+          "description": "Whether the release can be undone.",
+          "type": "boolean"
+        },
+        "description": {
+          "default": "",
+          "description": "Plain-language description (0..=512).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "available"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Trusted-builder signed release statement (signer input contract).",
+  "properties": {
+    "actions": {
+      "description": "Planned activation actions.",
+      "items": {
+        "$ref": "#/$defs/GitOpsPullAction"
+      },
+      "type": "array"
+    },
+    "builder": {
+      "$ref": "#/$defs/BuilderIdentity",
+      "description": "Builder identity."
+    },
+    "checks": {
+      "default": [],
+      "description": "Builder-reported checks.",
+      "items": {
+        "$ref": "#/$defs/StatementCheck"
+      },
+      "type": "array"
+    },
+    "issued_at": {
+      "description": "Issue time.",
+      "format": "date-time",
+      "type": "string"
+    },
+    "prepared_by": {
+      "description": "Who prepared the release.",
+      "type": "string"
+    },
+    "revision": {
+      "description": "Source revision.",
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "Document schema version.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "signatures": {
+      "description": "Builder signature entries.",
+      "items": {
+        "$ref": "#/$defs/SignatureEntry"
+      },
+      "type": "array"
+    },
+    "statement_id": {
+      "description": "Statement id.",
+      "type": "string"
+    },
+    "summary": {
+      "description": "Plain-language summary of what changes.",
+      "type": "string"
+    },
+    "targets": {
+      "description": "Target entries (host, closure, digest).",
+      "items": {
+        "$ref": "#/$defs/AuthorizationEntry"
+      },
+      "type": "array"
+    },
+    "tenant": {
+      "default": null,
+      "description": "Optional tenant binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trust_domain": {
+      "default": null,
+      "description": "Optional trust-domain binding.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "undo": {
+      "$ref": "#/$defs/StatementUndo",
+      "description": "Undo information."
+    }
+  },
+  "required": [
+    "schema_version",
+    "statement_id",
+    "builder",
+    "issued_at",
+    "revision",
+    "summary",
+    "prepared_by",
+    "actions",
+    "targets",
+    "undo",
+    "signatures"
+  ],
+  "title": "BuilderReleaseStatement",
+  "type": "object"
+}

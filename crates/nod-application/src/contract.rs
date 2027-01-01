@@ -719,6 +719,9 @@ impl From<NodError> for ApiError {
                 };
                 Self::new(kind, code, detail, retryable)
             }
+            NodError::Authorization { code, detail } => {
+                Self::new(ErrorKind::Refused, code, detail, false)
+            }
             NodError::Enrollment(error) => {
                 let kind = match error.api_kind() {
                     nod_domain::enrollment::EnrollmentApiKind::InvalidInput => {

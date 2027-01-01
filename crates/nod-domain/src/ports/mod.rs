@@ -33,6 +33,7 @@ pub mod local_rollback;
 pub mod policy_loader;
 pub mod process;
 pub mod pull_permit;
+pub mod release_authorization;
 pub mod secret;
 pub mod shutdown;
 pub mod store;

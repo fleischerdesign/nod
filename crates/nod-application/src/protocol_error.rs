@@ -50,7 +50,10 @@ fn protocol_kind(api: &ApiError) -> ProtocolErrorKind {
         ProtocolErrorKind::Approval
     } else if code.starts_with("plan.") {
         ProtocolErrorKind::Plan
-    } else if code.starts_with("policy.") || code == "mcp.read_only" {
+    } else if code.starts_with("policy.")
+        || code.starts_with("authorization.")
+        || code == "mcp.read_only"
+    {
         ProtocolErrorKind::Policy
     } else if code.starts_with("capability.") {
         ProtocolErrorKind::Capability
@@ -211,5 +214,21 @@ mod tests {
         assert_eq!(api.body.kind, ErrorKind::Busy);
         assert_eq!(api.body.code, "host.busy");
         assert!(api.body.retryable);
+    }
+
+    #[test]
+    fn authorization_errors_map_to_refused_exit_code_three_and_policy_protocol_kind() {
+        let api = ApiError::from(nod_domain::errors::NodError::Authorization {
+            code: "authorization.expired".into(),
+            detail: "expired".into(),
+        });
+        assert_eq!(api.body.kind, ErrorKind::Refused);
+        assert_eq!(api.body.code, "authorization.expired");
+        assert_eq!(api.exit_code(), 3);
+        let body = protocol_error_from_api(&api);
+        assert_eq!(body.kind, ProtocolErrorKind::Policy);
+        let roundtrip = api_error_from_protocol(&body);
+        assert_eq!(roundtrip.body.kind, ErrorKind::Refused);
+        assert_eq!(roundtrip.exit_code(), 3);
     }
 }

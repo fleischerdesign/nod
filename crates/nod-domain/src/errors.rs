@@ -155,6 +155,15 @@ pub enum NodError {
     /// Strongly typed remote enrollment failure with stable `enrollment.*` code.
     #[error("enrollment error: {0}")]
     Enrollment(crate::enrollment::EnrollmentError),
+    /// Customer-held deployment authorization refusal with stable
+    /// `authorization.*` code (ADR-091).
+    #[error("authorization refused: {detail}")]
+    Authorization {
+        /// Stable machine code (`authorization.*`).
+        code: String,
+        /// Human-readable detail (sanitized, no secret material).
+        detail: String,
+    },
     /// Configuration-layer failure with a stable `config.*` code (CFG-2).
     #[error("config layer error: {detail}")]
     ConfigLayer {
@@ -264,6 +273,15 @@ impl NodError {
     /// Raises a typed enrollment error with a stable `enrollment.*` code.
     pub fn enrollment(error: crate::enrollment::EnrollmentError) -> Self {
         NodError::Enrollment(error)
+    }
+
+    /// Raises a typed customer-held authorization error with a stable
+    /// `authorization.*` code.
+    pub fn authorization(error: crate::release_authorization::AuthorizationError) -> Self {
+        NodError::Authorization {
+            code: error.code().to_string(),
+            detail: error.to_string(),
+        }
     }
 
     /// Raises a configuration-layer error with a stable `config.*` code.

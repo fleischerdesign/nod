@@ -47,6 +47,7 @@ pub mod policy;
 pub mod ports;
 pub mod provider;
 pub mod provision;
+pub mod release_authorization;
 pub mod rollout;
 pub mod runtime_config;
 pub mod secret;
