@@ -754,6 +754,8 @@ pub fn coordinator_authority(coordinator: NodeId, tenant: Option<String>) -> Aut
         kind: AuthorityKind::Coordinator,
         coordinator_node_id: Some(coordinator.to_hex()),
         tenant,
+        authorization_keys: Vec::new(),
+        max_validity_days: None,
     }
 }
 

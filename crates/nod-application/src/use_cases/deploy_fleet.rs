@@ -3950,7 +3950,7 @@ mod tests {
                 pull: GitOpsPullConfig {
                     enabled: true,
                     actions: vec![GitOpsPullAction::Switch, GitOpsPullAction::Rollback],
-                    local_rollback: false,
+                    local_rollback: Some(false),
                 },
                 ..Default::default()
             });
@@ -3958,6 +3958,8 @@ mod tests {
                 kind: AuthorityKind::LocalGitops,
                 coordinator_node_id: None,
                 tenant: None,
+                authorization_keys: Vec::new(),
+                max_validity_days: None,
             });
             config
         }

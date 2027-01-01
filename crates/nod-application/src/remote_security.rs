@@ -953,6 +953,19 @@ impl RemoteSecurityService {
                         ));
                     }
                 }
+                AuthorityKind::CustomerHeld => {
+                    let expected = authority
+                        .coordinator_node_id
+                        .as_deref()
+                        .ok_or_else(|| NodError::config("authority coordinator node id missing"))?;
+                    let expected = NodeId::parse_hex(expected)
+                        .map_err(|error| NodError::config(error.to_string()))?;
+                    if signer != expected {
+                        return Err(NodError::authorization(
+                            nod_domain::release_authorization::AuthorizationError::SignerUnauthorized,
+                        ));
+                    }
+                }
             }
         } else if !anchors.contains(&signer) {
             return Err(NodError::unauthorized(
@@ -1991,6 +2004,8 @@ mod tests {
             kind: AuthorityKind::Coordinator,
             coordinator_node_id: Some(authority_key.node_id().to_hex()),
             tenant: Some("acme".into()),
+            authorization_keys: Vec::new(),
+            max_validity_days: None,
         };
         let (service, _, _) = service(vec![authority_key.node_id()], Some(authority_config));
         let mut update = DesiredStateUpdate {
@@ -2647,6 +2662,8 @@ mod tests {
             kind: AuthorityKind::LocalGitops,
             coordinator_node_id: None,
             tenant: None,
+            authorization_keys: Vec::new(),
+            max_validity_days: None,
         };
         let (service, _, audit) = service(anchors, Some(authority));
         let store = Arc::new(MemoryPermitStore::new());
@@ -2870,6 +2887,8 @@ mod tests {
             kind: AuthorityKind::LocalGitops,
             coordinator_node_id: None,
             tenant: None,
+            authorization_keys: Vec::new(),
+            max_validity_days: None,
         };
         let (service, _, _) = service(
             vec![authority.node_id(), peer.node_id()],

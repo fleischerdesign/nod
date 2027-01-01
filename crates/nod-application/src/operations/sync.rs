@@ -44,8 +44,7 @@ pub async fn pull_status(
         .is_some_and(|gitops| gitops.pull.enabled);
     let local_rollback_enabled = app
         .node_config()
-        .and_then(|config| config.gitops.as_ref())
-        .is_some_and(|gitops| gitops.pull.local_rollback);
+        .is_some_and(|config| config.local_rollback_effective());
     let target_host = Some(app.system().hostname()).filter(|host| !host.is_empty());
     let mut status = match app.pull_permit_state() {
         Some(store) => match store.load().await? {
@@ -1150,7 +1149,7 @@ mod operation_tests {
                 pull: GitOpsPullConfig {
                     enabled: true,
                     actions: vec![GitOpsPullAction::Switch],
-                    local_rollback: false,
+                    local_rollback: Some(false),
                 },
                 ..Default::default()
             }),
@@ -1224,7 +1223,7 @@ mod operation_tests {
                 pull: GitOpsPullConfig {
                     enabled: true,
                     actions: vec![GitOpsPullAction::Switch],
-                    local_rollback: false,
+                    local_rollback: Some(false),
                 },
                 ..Default::default()
             }),

@@ -188,8 +188,7 @@ impl PullPermitWorker {
     fn local_rollback_enabled(&self) -> bool {
         self.ctx
             .node_config()
-            .and_then(|config| config.gitops.as_ref())
-            .is_some_and(|gitops| gitops.pull.local_rollback)
+            .is_some_and(|config| config.local_rollback_effective())
     }
 
     async fn load_local_rollback_state(&self) -> Result<LocalRollbackState, NodError> {
@@ -1476,7 +1475,7 @@ mod tests {
             pull: GitOpsPullConfig {
                 enabled: true,
                 actions: vec![GitOpsPullAction::Switch, GitOpsPullAction::Rollback],
-                local_rollback: false,
+                local_rollback: Some(false),
             },
             ..Default::default()
         });
@@ -1484,6 +1483,8 @@ mod tests {
             kind: AuthorityKind::LocalGitops,
             coordinator_node_id: None,
             tenant: None,
+            authorization_keys: Vec::new(),
+            max_validity_days: None,
         });
         config
     }
@@ -2264,7 +2265,7 @@ mod tests {
     ) -> NodeConfig {
         let mut config = target_config(trusted);
         let gitops = config.gitops.as_mut().expect("gitops config");
-        gitops.pull.local_rollback = local_rollback;
+        gitops.pull.local_rollback = Some(local_rollback);
         gitops.pull.actions = actions;
         config
     }

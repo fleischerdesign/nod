@@ -65,6 +65,7 @@ pub fn authority_for_epoch(
         AuthorityKind::Platform => "platform",
         AuthorityKind::Coordinator => "coordinator",
         AuthorityKind::LocalGitops => "local_gitops",
+        AuthorityKind::CustomerHeld => "customer_held",
     };
     GitOpsAuthority {
         kind: Some(kind.to_string()),

@@ -79,6 +79,23 @@ let
     && node.trust.trustDomain != null && node.trust.trustDomain != "";
   storePullCapabilityEnabled = builtins.elem "store.pull" nodeCapabilitiesEnabled;
   builderRoleEnabled = node.build != null || builtins.elem "build.execute" nodeCapabilitiesEnabled;
+  authorityCustomerHeld = node.authority != null && node.authority.kind == "customer_held";
+  localRollbackEffective =
+    if node.gitops == null then
+      false
+    else if node.gitops.pull.localRollback != null then
+      node.gitops.pull.localRollback
+    else
+      config.nod.deviceProfile.enable || authorityCustomerHeld;
+  peerNodeIds = lib.mapAttrsToList (_: peer: peer.nodeId) node.peers;
+  authorityAnchors =
+    node.trust.trustAnchors
+    ++ peerNodeIds
+    ++ lib.optional (node.enrollment.trustAnchor != null) node.enrollment.trustAnchor
+    ++ lib.optional (node.identity.nodeId != null) node.identity.nodeId
+    ++ lib.optional (node.coordinator != null && node.coordinator.nodeId != null) node.coordinator.nodeId
+    ++ lib.optional (node.coordinator != null && node.coordinator.trustAnchor != null) node.coordinator.trustAnchor;
+  authorityKeys = if node.authority != null then node.authority.authorizationKeys else [ ];
   capabilityIdType = lib.types.strMatching "^[a-z0-9][a-z0-9_-]*(\\.[a-z0-9][a-z0-9_-]*)+$";
   nodeIdType = lib.types.strMatching "^[0-9a-f]{64}$";
 
@@ -466,6 +483,7 @@ let
       allow_downgrade = node.gitops.allowDowngrade;
       require_signature = node.gitops.requireSignature;
       last_hosts = node.gitops.lastHosts;
+      release_authorizations_dir = node.gitops.releaseAuthorizationsDir;
       build = {
         pool = node.gitops.build.pool;
         allow_self_build = node.gitops.build.allowSelfBuild;
@@ -505,6 +523,9 @@ let
       kind = node.authority.kind;
       coordinator_node_id = node.authority.coordinatorNodeId;
       tenant = node.authority.tenant;
+    } // lib.optionalAttrs (node.authority.kind == "customer_held") {
+      authorization_keys = node.authority.authorizationKeys;
+      max_validity_days = node.authority.maxValidityDays;
     };
   } // lib.optionalAttrs (node.lease != null) {
     lease = {
@@ -3251,6 +3272,16 @@ in
                       Hosts deployed after every other target.
                     '';
                   };
+                  releaseAuthorizationsDir = lib.mkOption {
+                    type = lib.types.nullOr lib.types.str;
+                    default = null;
+                    description = ''
+                      Absolute path to a local directory of customer-signed
+                      release authorization documents (`customer_held`
+                      targets). Coordinator scope only; at most 256 files of at
+                      most 1 MiB each.
+                    '';
+                  };
                   build = lib.mkOption {
                     type = lib.types.submodule {
                       options = {
@@ -3457,6 +3488,7 @@ in
                       "platform"
                       "coordinator"
                       "local_gitops"
+                      "customer_held"
                     ];
                     description = ''
                       Desired-state authority kind.
@@ -3466,7 +3498,8 @@ in
                     type = lib.types.nullOr nodeIdType;
                     default = null;
                     description = ''
-                      Coordinator NodeId when `kind = coordinator` (64 lowercase hex).
+                      Coordinator NodeId when `kind = coordinator` or
+                      `customer_held` (64 lowercase hex).
                     '';
                   };
                   tenant = lib.mkOption {
@@ -3474,6 +3507,22 @@ in
                     default = null;
                     description = ''
                       Tenant binding for platform authority.
+                    '';
+                  };
+                  authorizationKeys = lib.mkOption {
+                    type = lib.types.listOf nodeIdType;
+                    default = [ ];
+                    description = ''
+                      Customer authorization public keys (`2..=16` distinct
+                      Ed25519 keys) for `kind = customer_held`.
+                    '';
+                  };
+                  maxValidityDays = lib.mkOption {
+                    type = lib.types.nullOr (lib.types.ints.between 1 365);
+                    default = null;
+                    description = ''
+                      Local validity cap in days for `customer_held`; null
+                      leaves the Rust default of 30.
                     '';
                   };
                 };
@@ -3717,6 +3766,79 @@ in
       {
         assertion = node.gitops == null || !node.gitops.pull.enabled || node.transport.iroh.enabled;
         message = "options.nod.node.gitops.pull.enabled requires transport.iroh.enabled = true";
+      }
+      {
+        assertion = node.gitops == null || node.gitops.releaseAuthorizationsDir == null || lib.hasPrefix "/" node.gitops.releaseAuthorizationsDir;
+        message = "options.nod.node.gitops.releaseAuthorizationsDir must be an absolute path";
+      }
+      {
+        assertion = node.gitops == null || node.gitops.releaseAuthorizationsDir == null || gitopsHasScope;
+        message = "options.nod.node.gitops.releaseAuthorizationsDir requires a coordinator gitops scope";
+      }
+      {
+        assertion = !authorityCustomerHeld || (node.authority.coordinatorNodeId != null);
+        message = "options.nod.node.authority.kind = customer_held requires authority.coordinatorNodeId";
+      }
+      {
+        assertion = !authorityCustomerHeld || (builtins.length node.authority.authorizationKeys >= 2 && builtins.length node.authority.authorizationKeys <= 16);
+        message = "options.nod.node.authority.authorizationKeys requires 2..=16 keys in customer-held mode";
+      }
+      {
+        assertion = !authorityCustomerHeld || builtins.length (lib.unique node.authority.authorizationKeys) == builtins.length node.authority.authorizationKeys;
+        message = "options.nod.node.authority.authorizationKeys must be distinct";
+      }
+      {
+        assertion = !authorityCustomerHeld || !(builtins.elem node.authority.coordinatorNodeId node.authority.authorizationKeys)
+          && !(builtins.elem node.authority.coordinatorNodeId authorityAnchors);
+        message = "options.nod.node.authority.coordinatorNodeId must not overlap authorization keys, identity, trust anchors, peers or coordinator anchors in customer-held mode";
+      }
+      {
+        assertion = !authorityCustomerHeld || !(lib.any (key: builtins.elem key authorityAnchors) node.authority.authorizationKeys);
+        message = "options.nod.node.authority.authorizationKeys must not overlap identity, trust anchors, peers or coordinator anchors in customer-held mode";
+      }
+      {
+        assertion = !authorityCustomerHeld || node.enrollment.coordinatorNodeId == null || node.enrollment.coordinatorNodeId == node.authority.coordinatorNodeId;
+        message = "options.nod.node.enrollment.coordinatorNodeId must equal authority.coordinatorNodeId in customer-held mode";
+      }
+      {
+        assertion = !authorityCustomerHeld || node.policy.trustAnchors == [ ];
+        message = "options.nod.node.authority.kind = customer_held rejects policy.trustAnchors";
+      }
+      {
+        assertion = authorityCustomerHeld || (node.authority == null || (node.authority.authorizationKeys == [ ] && node.authority.maxValidityDays == null));
+        message = "options.nod.node.authority.authorizationKeys and maxValidityDays are only valid with authority.kind = customer_held";
+      }
+      {
+        assertion = !authorityCustomerHeld || (node.gitops != null && node.gitops.pull.enabled && !gitopsHasScope);
+        message = "options.nod.node.authority.kind = customer_held requires gitops.pull.enabled = true and no gitops coordinator scope";
+      }
+      {
+        assertion = !authorityCustomerHeld || !(builtins.elem "rollback" node.gitops.pull.actions);
+        message = "options.nod.node.authority.kind = customer_held rejects gitops.pull.actions rollback";
+      }
+      {
+        assertion = !authorityCustomerHeld || !node.integrations.reconcile;
+        message = "options.nod.node.authority.kind = customer_held rejects integrations.reconcile = true";
+      }
+      {
+        assertion = !authorityCustomerHeld || (!builderRoleEnabled && !(builtins.any (role: lib.toLower role == "builder") node.roles));
+        message = "options.nod.node.authority.kind = customer_held rejects builder configuration and builder roles";
+      }
+      {
+        assertion = !authorityCustomerHeld || (!node.store.serve.enabled && !(builtins.elem "store.serve" nodeCapabilitiesEnabled));
+        message = "options.nod.node.authority.kind = customer_held rejects store.serve configuration";
+      }
+      {
+        assertion = !authorityCustomerHeld || (builtins.elem "desired.gitops" nodeCapabilitiesEnabled
+          && builtins.elem "store.pull" nodeCapabilitiesEnabled
+          && builtins.elem "exec.health" nodeCapabilitiesEnabled
+          && builtins.elem "exec.status" nodeCapabilitiesEnabled
+          && builtins.elem "exec.activate" nodeCapabilitiesEnabled);
+        message = "options.nod.node.authority.kind = customer_held requires desired.gitops, store.pull, exec.health, exec.status and exec.activate capabilities";
+      }
+      {
+        assertion = !authorityCustomerHeld || !localRollbackEffective || builtins.elem "exec.rollback" nodeCapabilitiesEnabled;
+        message = "options.nod.node.authority.kind = customer_held with effective local rollback requires the exec.rollback capability";
       }
       {
         assertion = !storePullCapabilityEnabled || nodeIdentityConfigured;

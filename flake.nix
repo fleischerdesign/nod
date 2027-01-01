@@ -790,6 +790,69 @@
           };
         };
       });
+      customerHeldBase = {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+        };
+        nod.node = {
+          identity.nodeId = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+          transport.iroh.enabled = true;
+          capabilities.enabled = [ "store.pull" "exec.activate" "exec.rollback" "exec.health" "exec.status" ];
+          authority = {
+            kind = "customer_held";
+            coordinatorNodeId = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+            authorizationKeys = [
+              "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"
+              "8a875fff1eb38451577acd5afee405456568dd7c89e090863a0557bc7af49f17"
+            ];
+          };
+          gitops.pull = {
+            enabled = true;
+            actions = [ "switch" ];
+          };
+        };
+      };
+      moduleCustomerHeld = mkModuleConfig ({ ... }: customerHeldBase);
+      moduleCustomerHeldBadKeys = mkModuleConfig ({ ... }: lib.recursiveUpdate customerHeldBase {
+        nod.node.authority.authorizationKeys = [
+          "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"
+        ];
+      });
+      moduleCustomerHeldOverlap = mkModuleConfig ({ ... }: lib.recursiveUpdate customerHeldBase {
+        nod.node.authority.authorizationKeys = [
+          "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
+          "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"
+        ];
+      });
+      moduleCustomerHeldScope = mkModuleConfig ({ ... }: lib.recursiveUpdate customerHeldBase {
+        nod.node.gitops.targets = [ "target" ];
+      });
+      moduleCustomerHeldPolicy = mkModuleConfig ({ ... }: lib.recursiveUpdate customerHeldBase {
+        nod.node.policy.trustAnchors = [ "8a875fff1eb38451577acd5afee405456568dd7c89e090863a0557bc7af49f17" ];
+      });
+      moduleCustomerHeldWrongKindFields = mkModuleConfig ({ ... }: {
+        nod.daemon = {
+          enable = true;
+          package = nod;
+        };
+        nod.node = {
+          identity.nodeId = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+          transport.iroh.enabled = true;
+          capabilities.enabled = [ "store.pull" "exec.activate" "exec.rollback" "exec.health" "exec.status" ];
+          authority = {
+            kind = "local_gitops";
+            authorizationKeys = [
+              "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1"
+              "8a875fff1eb38451577acd5afee405456568dd7c89e090863a0557bc7af49f17"
+            ];
+          };
+          gitops.pull = {
+            enabled = true;
+            actions = [ "switch" ];
+          };
+        };
+      });
       moduleBuilderNoIdentity = mkModuleConfig ({ ... }: {
         nod.daemon = {
           enable = true;
@@ -1402,6 +1465,13 @@
         assert builtins.any (a: !a.assertion && a.message == "options.nod.node.capabilities.enabled store.pull requires node identity configuration") moduleStorePullNoIdentity.config.assertions;
         assert builtins.length (builtins.filter (a: !a.assertion) moduleStorePullNoIroh.config.assertions) == 1;
         assert builtins.any (a: !a.assertion && a.message == "options.nod.node.capabilities.enabled store.pull requires transport.iroh.enabled = true") moduleStorePullNoIroh.config.assertions;
+        assert builtins.length (builtins.filter (a: !a.assertion) moduleCustomerHeld.config.assertions) == 0;
+        assert moduleCustomerHeld.config.nod.node.gitops.pull.localRollback == null;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.authority.authorizationKeys requires 2..=16 keys in customer-held mode") moduleCustomerHeldBadKeys.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.authority.coordinatorNodeId must not overlap authorization keys, identity, trust anchors, peers or coordinator anchors in customer-held mode") moduleCustomerHeldOverlap.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.authority.kind = customer_held requires gitops.pull.enabled = true and no gitops coordinator scope") moduleCustomerHeldScope.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.authority.kind = customer_held rejects policy.trustAnchors") moduleCustomerHeldPolicy.config.assertions;
+        assert builtins.any (a: !a.assertion && a.message == "options.nod.node.authority.authorizationKeys and maxValidityDays are only valid with authority.kind = customer_held") moduleCustomerHeldWrongKindFields.config.assertions;
         assert builtins.length (builtins.filter (a: !a.assertion) moduleGitopsPullNoIdentity.config.assertions) == 2;
         assert builtins.any (a: !a.assertion && a.message == "options.nod.node.capabilities.enabled store.pull requires node identity configuration") moduleGitopsPullNoIdentity.config.assertions;
         assert builtins.any (a: !a.assertion && a.message == "options.nod.node.gitops.pull.enabled requires node identity configuration") moduleGitopsPullNoIdentity.config.assertions;
@@ -1587,6 +1657,7 @@
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert "gitops" not in d; assert "desired.gitops" not in d["capabilities"]["enabled"]; assert "reconcile" not in d["providers"]; assert d["integrations"]["reconcile"] is False and d["integrations"]["max_parallel"] == 2' ${moduleRuntimeOnly.config.environment.etc."nod/node.toml".source}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["gitops"]["pull"] == {"enabled":True,"actions":["switch","rollback"]}; assert d["authority"]["kind"] == "local_gitops"; assert "desired.gitops" in d["capabilities"]["enabled"]' ${modulePull.config.environment.etc."nod/node.toml".source}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["gitops"]["pull"] == {"enabled":True,"actions":["switch"],"local_rollback":True}' ${moduleDeviceProfilePull.config.environment.etc."nod/node.toml".source}
+          ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); a=d["authority"]; assert a["kind"]=="customer_held"; assert a["coordinator_node_id"]=="8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"; assert len(a["authorization_keys"])==2; assert "max_validity_days" not in a; assert d["gitops"]["pull"]=={"enabled":True,"actions":["switch"]}; assert "release_authorizations_dir" not in d["gitops"]; assert "desired.gitops" in d["capabilities"]["enabled"]' ${moduleCustomerHeld.config.environment.etc."nod/node.toml".source}
           ${pkgs.python3}/bin/python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["schema"]=="nod-health/v1"; hc=d["healthChecks"]; assert hc["settleSecs"]==20; assert hc["systemd"]["requiredUnits"]==["podman-app.service"]; assert hc["tcpPorts"]==[8080]; assert hc["httpProbes"]==[{"url":"http://127.0.0.1:8080/health","expectedStatus":200,"timeoutSecs":10}]; assert "origins" not in hc; assert d["origins"]=={"podman-app.service":"nod.deviceProfile.containers.app","http http://127.0.0.1:8080/health":"nod.deviceProfile.containers.app.health.http","tcp port 8080":"nod.deviceProfile.containers.app.health.tcpPort"}' ${moduleDeviceProfilePull.config.environment.etc."nod/health.json".source}
           ${pkgs.python3}/bin/python3 -c 'import sys,tomllib; d=tomllib.load(open(sys.argv[1],"rb")); assert d["integrations"]["reconcile"] is True' ${moduleProviderLoop.config.environment.etc."nod/node.toml".source}
           ! grep -qF -- '--flake' ${pkgs.writeText "nod-runtime-only-execstart" moduleRuntimeOnly.config.systemd.services.nod-daemon.serviceConfig.ExecStart}

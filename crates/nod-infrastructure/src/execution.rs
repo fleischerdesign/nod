@@ -818,11 +818,7 @@ impl LocalCapabilityHandler {
                     .gitops
                     .as_ref()
                     .is_some_and(|gitops| gitops.pull.enabled);
-                let local_rollback_enabled = self
-                    .node_config
-                    .gitops
-                    .as_ref()
-                    .is_some_and(|gitops| gitops.pull.local_rollback);
+                let local_rollback_enabled = self.node_config.local_rollback_effective();
                 let mut status = if let Some(store) = self.ctx.pull_permit_state() {
                     match store.load().await? {
                         Some(state) => state.status(enabled),
@@ -1914,7 +1910,7 @@ mod tests {
             pull: GitOpsPullConfig {
                 enabled: true,
                 actions: vec![nod_domain::node_config::GitOpsPullAction::Switch],
-                local_rollback: false,
+                local_rollback: Some(false),
             },
             ..Default::default()
         });
@@ -1922,6 +1918,8 @@ mod tests {
             kind: AuthorityKind::LocalGitops,
             coordinator_node_id: None,
             tenant: None,
+            authorization_keys: Vec::new(),
+            max_validity_days: None,
         });
         let capabilities = NodeCapabilitySet::builtin();
         let mut environment = CapabilityEnvironment {

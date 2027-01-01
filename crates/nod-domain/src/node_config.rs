@@ -187,6 +187,7 @@ impl NodeConfig {
         if let Some(authority) = &self.authority {
             authority.validate()?;
         }
+        self.validate_customer_held()?;
         if let Some(lease) = &self.lease {
             lease.validate()?;
         }
@@ -256,6 +257,11 @@ impl NodeConfig {
             if gitops.pull.enabled {
                 self.validate_pull_executor(gitops)?;
             }
+            if gitops.release_authorizations_dir.is_some() && !gitops.has_scope() {
+                return Err(NodError::config(
+                    "gitops.release_authorizations_dir requires a coordinator gitops scope",
+                ));
+            }
         }
 
         Ok(())
@@ -269,6 +275,172 @@ impl NodeConfig {
                 .enabled
                 .iter()
                 .any(|id| id.as_str() == crate::capability::builtin::BUILD_EXECUTE)
+    }
+
+    /// Whether `authority.kind = "customer_held"` is configured.
+    pub fn is_customer_held(&self) -> bool {
+        self.authority
+            .as_ref()
+            .is_some_and(|authority| authority.kind == AuthorityKind::CustomerHeld)
+    }
+
+    /// Effective `gitops.pull.local_rollback`: explicit value when set,
+    /// otherwise default true in customer-held mode and false otherwise
+    /// (the NixOS module materializes the device-profile default as explicit).
+    pub fn local_rollback_effective(&self) -> bool {
+        self.gitops
+            .as_ref()
+            .and_then(|gitops| gitops.pull.local_rollback)
+            .unwrap_or_else(|| self.is_customer_held())
+    }
+
+    fn validate_customer_held(&self) -> Result<(), NodError> {
+        let Some(authority) = &self.authority else {
+            return Ok(());
+        };
+        if authority.kind != AuthorityKind::CustomerHeld {
+            return Ok(());
+        }
+        let authority_coordinator = authority
+            .coordinator_node_id
+            .as_deref()
+            .map(NodeId::parse_hex)
+            .transpose()
+            .map_err(|error| NodError::config(format!("authority.coordinator_node_id: {error}")))?
+            .ok_or_else(|| {
+                NodError::config(
+                    "authority.kind = customer_held requires authority.coordinator_node_id",
+                )
+            })?;
+        let keys: Vec<NodeId> = authority
+            .authorization_keys
+            .iter()
+            .map(|value| {
+                NodeId::parse_hex(value).map_err(|error| {
+                    NodError::config(format!("authority.authorization_keys: {error}"))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+
+        // Rule 2 and 3: local identity and anchor/peer overlap checks.
+        let mut identities: Vec<(&str, NodeId)> = Vec::new();
+        if let Some(local) = self.pinned_node_id()? {
+            identities.push(("identity.node_id", local));
+        }
+        if let Some(local) = self
+            .identity
+            .node_id
+            .as_deref()
+            .map(NodeId::parse_hex)
+            .transpose()
+            .map_err(|error| NodError::config(format!("identity.node_id: {error}")))?
+        {
+            if !identities.iter().any(|(_, existing)| *existing == local) {
+                identities.push(("identity.node_id", local));
+            }
+        }
+        for anchor in self.trust_anchors()?.iter() {
+            identities.push(("trust.trust_anchors", *anchor));
+        }
+        for (name, peer) in &self.peers {
+            let id = peer
+                .node_id()
+                .map_err(|error| NodError::config(format!("peers.{name}.node_id: {error}")))?;
+            identities.push(("peers", id));
+        }
+        if let Some(anchor) = &self.enrollment.trust_anchor {
+            let id = NodeId::parse_hex(anchor)
+                .map_err(|error| NodError::config(format!("enrollment.trust_anchor: {error}")))?;
+            identities.push(("enrollment.trust_anchor", id));
+        }
+        if let Some(coordinator) = &self.coordinator {
+            if let Some(id) = coordinator.parsed_node_id()? {
+                identities.push(("coordinator.node_id", id));
+            }
+            if let Some(anchor) = &coordinator.trust_anchor {
+                let id = NodeId::parse_hex(anchor).map_err(|error| {
+                    NodError::config(format!("coordinator.trust_anchor: {error}"))
+                })?;
+                identities.push(("coordinator.trust_anchor", id));
+            }
+        }
+        if let Some(pin) = self.coordinator_node_id()? {
+            if pin != authority_coordinator {
+                return Err(NodError::config(
+                    "enrollment.coordinator_node_id must equal authority.coordinator_node_id in customer-held mode",
+                ));
+            }
+        }
+        for (field, id) in &identities {
+            if *id == authority_coordinator {
+                return Err(NodError::config(format!(
+                    "authority.coordinator_node_id must not equal {field} in customer-held mode"
+                )));
+            }
+            if keys.contains(id) {
+                return Err(NodError::config(format!(
+                    "authority.authorization_keys must not overlap {field} in customer-held mode"
+                )));
+            }
+        }
+        if keys.contains(&authority_coordinator) {
+            return Err(NodError::config(
+                "authority.coordinator_node_id must not be an authorization key in customer-held mode",
+            ));
+        }
+        if !self.policy.trust_anchors.is_empty() {
+            return Err(NodError::config(
+                "authority.kind = customer_held rejects non-empty policy.trust_anchors",
+            ));
+        }
+
+        // Rule 4: expose no remote path outside the closed list.
+        let Some(gitops) = &self.gitops else {
+            return Err(NodError::config(
+                "authority.kind = customer_held requires [gitops.pull] enabled",
+            ));
+        };
+        if gitops.has_scope() {
+            return Err(NodError::config(
+                "authority.kind = customer_held must not declare a local gitops coordinator scope",
+            ));
+        }
+        if !gitops.pull.enabled {
+            return Err(NodError::config(
+                "authority.kind = customer_held requires gitops.pull.enabled = true",
+            ));
+        }
+        if gitops.pull.actions.contains(&GitOpsPullAction::Rollback) {
+            return Err(NodError::config(
+                "authority.kind = customer_held rejects gitops.pull.actions rollback",
+            ));
+        }
+        if self.integrations.reconcile {
+            return Err(NodError::config(
+                "authority.kind = customer_held rejects integrations.reconcile = true",
+            ));
+        }
+        let is_builder_role = self
+            .roles
+            .iter()
+            .any(|role| role.eq_ignore_ascii_case("builder"));
+        if self.is_build_builder() || is_builder_role {
+            return Err(NodError::config(
+                "authority.kind = customer_held rejects builder configuration and builder roles",
+            ));
+        }
+        let store_serve_enabled = self
+            .capabilities
+            .enabled
+            .iter()
+            .any(|id| id.as_str() == crate::capability::builtin::STORE_SERVE)
+            || self.store.serve.enabled;
+        if store_serve_enabled {
+            return Err(NodError::config(
+                "authority.kind = customer_held rejects store serving (store.serve)",
+            ));
+        }
+        Ok(())
     }
 
     /// Role-aware `[build]` validation. A builder node requires `build.execute`,
@@ -346,7 +518,9 @@ impl NodeConfig {
         {
             required.push(crate::capability::builtin::EXEC_ACTIVATE);
         }
-        if gitops.pull.actions.contains(&GitOpsPullAction::Rollback) {
+        if gitops.pull.actions.contains(&GitOpsPullAction::Rollback)
+            || (self.is_customer_held() && self.local_rollback_effective())
+        {
             required.push(crate::capability::builtin::EXEC_ROLLBACK);
         }
         for capability in required {
@@ -420,8 +594,10 @@ impl NodeConfig {
         for peer in self.peers.values() {
             anchors.push(peer.node_id()?);
         }
-        if let Some(coordinator) = self.coordinator_node_id()? {
-            anchors.push(coordinator);
+        if !self.is_customer_held() {
+            if let Some(coordinator) = self.coordinator_node_id()? {
+                anchors.push(coordinator);
+            }
         }
         if let Some(anchor) = &self.enrollment.trust_anchor {
             let node_id = NodeId::parse_hex(anchor)
@@ -1771,6 +1947,10 @@ pub struct GitOpsConfig {
     /// Target-side pull permit worker configuration.
     #[serde(default)]
     pub pull: GitOpsPullConfig,
+    /// Coordinator-side directory of customer release authorization documents
+    /// (`customer_held` targets; coordinator scope only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_authorizations_dir: Option<PathBuf>,
 }
 
 impl Default for GitOpsConfig {
@@ -1801,6 +1981,7 @@ impl Default for GitOpsConfig {
             last_hosts: Vec::new(),
             build: GitOpsBuildConfig::default(),
             pull: GitOpsPullConfig::default(),
+            release_authorizations_dir: None,
         }
     }
 }
@@ -1942,6 +2123,9 @@ impl GitOpsConfig {
                 "gitops must declare a coordinator scope (targets/all/tag/role) or enable gitops.pull",
             ));
         }
+        if let Some(path) = &self.release_authorizations_dir {
+            validate_absolute_path("gitops.release_authorizations_dir", path)?;
+        }
         self.build.validate()?;
         self.pull.validate()?;
         Ok(())
@@ -2076,10 +2260,12 @@ pub struct GitOpsPullConfig {
     #[serde(default = "default_gitops_pull_actions")]
     pub actions: Vec<GitOpsPullAction>,
     /// Roll back to the captured running closure after a `Degraded`
-    /// post-activation verdict (ADR-098). Defaults false; the NixOS module
-    /// derives true when `nod.deviceProfile.enable` is set.
-    #[serde(default)]
-    pub local_rollback: bool,
+    /// post-activation verdict (ADR-098). `None` resolves through
+    /// [`NodeConfig::local_rollback_effective`]: true in customer-held mode,
+    /// otherwise false unless the NixOS module materialized the device-profile
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_rollback: Option<bool>,
 }
 
 fn default_gitops_pull_actions() -> Vec<GitOpsPullAction> {
@@ -2091,7 +2277,7 @@ impl Default for GitOpsPullConfig {
         Self {
             enabled: false,
             actions: default_gitops_pull_actions(),
-            local_rollback: false,
+            local_rollback: None,
         }
     }
 }
@@ -2113,6 +2299,13 @@ impl GitOpsPullConfig {
             }
         }
         Ok(())
+    }
+}
+
+impl GitOpsConfig {
+    /// Whether a coordinator scope is declared.
+    pub fn has_coordinator_scope(&self) -> bool {
+        self.has_scope()
     }
 }
 
@@ -2258,6 +2451,9 @@ pub enum AuthorityKind {
     Coordinator,
     /// Local GitOps is the authority.
     LocalGitops,
+    /// Customer-held deployment authorization (ADR-091): the coordinator only
+    /// schedules and delivers; the customer signs what may run.
+    CustomerHeld,
 }
 
 /// Desired-state authority configuration.
@@ -2266,21 +2462,34 @@ pub enum AuthorityKind {
 pub struct AuthorityConfig {
     /// Authority kind.
     pub kind: AuthorityKind,
-    /// Coordinator node id when `kind = coordinator`.
+    /// Coordinator node id when `kind = coordinator` or `customer_held`.
     #[serde(default)]
     pub coordinator_node_id: Option<String>,
     /// Tenant binding for platform authority.
     #[serde(default)]
     pub tenant: Option<String>,
+    /// Customer authorization public keys (`customer_held` only, 2..=16).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorization_keys: Vec<String>,
+    /// Local validity cap in days (`customer_held` only; `None` means 30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_validity_days: Option<u32>,
 }
 
 impl AuthorityConfig {
     fn validate(&self) -> Result<(), NodError> {
-        if self.kind == AuthorityKind::Coordinator {
+        if matches!(
+            self.kind,
+            AuthorityKind::Coordinator | AuthorityKind::CustomerHeld
+        ) {
             let node_id = self.coordinator_node_id.as_deref().ok_or_else(|| {
-                NodError::config(
-                    "authority.kind = coordinator requires authority.coordinator_node_id",
-                )
+                NodError::config(format!(
+                    "authority.kind = {} requires authority.coordinator_node_id",
+                    match self.kind {
+                        AuthorityKind::CustomerHeld => "customer_held",
+                        _ => "coordinator",
+                    }
+                ))
             })?;
             validate_node_id("authority.coordinator_node_id", node_id)?;
         } else if let Some(node_id) = &self.coordinator_node_id {
@@ -2289,7 +2498,58 @@ impl AuthorityConfig {
         if let Some(tenant) = &self.tenant {
             validate_token("authority.tenant", tenant)?;
         }
+        if self.kind != AuthorityKind::CustomerHeld {
+            if !self.authorization_keys.is_empty() {
+                return Err(NodError::config(
+                    "authority.authorization_keys is only valid with authority.kind = customer_held",
+                ));
+            }
+            if self.max_validity_days.is_some() {
+                return Err(NodError::config(
+                    "authority.max_validity_days is only valid with authority.kind = customer_held",
+                ));
+            }
+            return Ok(());
+        }
+        if !(2..=16).contains(&self.authorization_keys.len()) {
+            return Err(NodError::config(
+                "authority.authorization_keys requires 2..=16 distinct Ed25519 keys in customer-held mode",
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for key in &self.authorization_keys {
+            validate_node_id("authority.authorization_keys", key)?;
+            if !seen.insert(key.as_str()) {
+                return Err(NodError::config(
+                    "authority.authorization_keys contains a duplicate key",
+                ));
+            }
+        }
+        if let Some(days) = self.max_validity_days {
+            if !(1..=365).contains(&days) {
+                return Err(NodError::config(
+                    "authority.max_validity_days must be 1..=365",
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// Parsed customer authorization keys.
+    pub fn authorization_key_ids(&self) -> Result<Vec<NodeId>, NodError> {
+        self.authorization_keys
+            .iter()
+            .map(|value| {
+                NodeId::parse_hex(value).map_err(|error| {
+                    NodError::config(format!("authority.authorization_keys: {error}"))
+                })
+            })
+            .collect()
+    }
+
+    /// Effective local validity cap in days (default 30).
+    pub fn max_validity_days_effective(&self) -> u32 {
+        self.max_validity_days.unwrap_or(30)
     }
 }
 
@@ -3905,5 +4165,277 @@ mod nix_json_boundary_tests {
         let config = NodeConfig::parse("[build]\nadapters = [\"nix\"]\n").unwrap();
         assert_eq!(config.build.adapters.len(), 1);
         assert!(NodeConfig::parse("[build]\nadapters = []\n").is_ok());
+    }
+
+    #[derive(Deserialize)]
+    struct DiscoveredNode {
+        #[serde(
+            default,
+            deserialize_with = "crate::node_config::deserialize_nix_node_config"
+        )]
+        node: Option<NodeConfig>,
+    }
+
+    #[test]
+    fn discovery_local_rollback_null_and_missing_deserialize_to_none() {
+        for raw in [
+            r#"{"node":{"gitops":{"pull":{"enabled":true,"localRollback":null}}}}"#,
+            r#"{"node":{"gitops":{"pull":{"enabled":true}}}}"#,
+        ] {
+            let discovered: DiscoveredNode = serde_json::from_str(raw).unwrap();
+            let node = discovered.node.unwrap();
+            assert!(
+                node.gitops.as_ref().unwrap().pull.local_rollback.is_none(),
+                "{raw}"
+            );
+            assert!(!node.local_rollback_effective());
+        }
+        let false_value: DiscoveredNode = serde_json::from_str(
+            r#"{"node":{"gitops":{"pull":{"enabled":true,"localRollback":false}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            false_value
+                .node
+                .unwrap()
+                .gitops
+                .unwrap()
+                .pull
+                .local_rollback,
+            Some(false)
+        );
+    }
+
+    fn customer_keys() -> (NodeId, NodeId, String, String) {
+        let first = crate::identity::NodeKeypair::from_secret_bytes([41; 32]).node_id();
+        let second = crate::identity::NodeKeypair::from_secret_bytes([42; 32]).node_id();
+        (first, second, first.to_hex(), second.to_hex())
+    }
+
+    fn customer_base() -> String {
+        let local = crate::identity::NodeKeypair::from_secret_bytes([40; 32])
+            .node_id()
+            .to_hex();
+        let coordinator = crate::identity::NodeKeypair::from_secret_bytes([43; 32])
+            .node_id()
+            .to_hex();
+        let (_, _, key1, key2) = customer_keys();
+        format!(
+            r#"
+[identity]
+node_id = "{local}"
+
+[transport.iroh]
+enabled = true
+
+[capabilities]
+enabled = ["desired.gitops", "store.pull", "exec.activate", "exec.rollback", "exec.health", "exec.status"]
+
+[authority]
+kind = "customer_held"
+coordinator_node_id = "{coordinator}"
+authorization_keys = ["{key1}", "{key2}"]
+
+[gitops.pull]
+enabled = true
+actions = ["switch"]
+"#
+        )
+    }
+
+    #[test]
+    fn customer_held_config_accepts_valid_and_effective_defaults() {
+        let config = NodeConfig::parse(&customer_base()).unwrap();
+        let authority = config.authority.as_ref().unwrap();
+        assert_eq!(authority.kind, AuthorityKind::CustomerHeld);
+        assert_eq!(authority.max_validity_days_effective(), 30);
+        assert!(config.local_rollback_effective());
+        config.trust_anchors().unwrap();
+        // The delivery peer pin is not returned as a general trust anchor.
+        assert!(config.peer_trust_anchors().unwrap().is_empty());
+
+        let with_pin = customer_base().replace(
+            "[authority]",
+            &format!(
+                "[enrollment]\ncoordinator_node_id = \"{}\"\n\n[authority]",
+                crate::identity::NodeKeypair::from_secret_bytes([43; 32])
+                    .node_id()
+                    .to_hex()
+            ),
+        );
+        let pinned = NodeConfig::parse(&with_pin).unwrap();
+        assert!(pinned.peer_trust_anchors().unwrap().is_empty());
+
+        let explicit_false = customer_base().replace(
+            "actions = [\"switch\"]",
+            "actions = [\"switch\"]\nlocal_rollback = false",
+        );
+        let config = NodeConfig::parse(&explicit_false).unwrap();
+        assert!(!config.local_rollback_effective());
+        let no_rollback_capability = explicit_false.replace("\"exec.rollback\", ", "");
+        assert!(NodeConfig::parse(&no_rollback_capability).is_ok());
+        assert!(NodeConfig::parse(&customer_base().replace("\"exec.rollback\", ", "")).is_err());
+    }
+
+    #[test]
+    fn customer_held_config_rejects_rule_violations() {
+        let (_, _, key1, key2) = customer_keys();
+        let local = crate::identity::NodeKeypair::from_secret_bytes([40; 32])
+            .node_id()
+            .to_hex();
+        let coordinator = crate::identity::NodeKeypair::from_secret_bytes([43; 32])
+            .node_id()
+            .to_hex();
+        let third = crate::identity::NodeKeypair::from_secret_bytes([44; 32])
+            .node_id()
+            .to_hex();
+        let base = customer_base();
+        let invalid = [
+            // Rule 1: keys and coordinator.
+            base.replace(&format!("coordinator_node_id = \"{coordinator}\"\n"), ""),
+            base.replace(
+                &format!("[\"{key1}\", \"{key2}\"]"),
+                &format!("[\"{key1}\"]"),
+            ),
+            base.replace(
+                &format!("[\"{key1}\", \"{key2}\"]"),
+                &format!("[\"{key1}\", \"{key1}\"]"),
+            ),
+            base.replace(
+                &format!("[\"{key1}\", \"{key2}\"]"),
+                &format!(
+                    "[{}]",
+                    (50..67)
+                        .map(|seed| format!(
+                            "\"{}\"",
+                            crate::identity::NodeKeypair::from_secret_bytes([seed; 32])
+                                .node_id()
+                                .to_hex()
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ),
+            base.replace(
+                "kind = \"customer_held\"",
+                "kind = \"customer_held\"\nmax_validity_days = 0",
+            ),
+            base.replace(
+                "kind = \"customer_held\"",
+                "kind = \"customer_held\"\nmax_validity_days = 366",
+            ),
+            // Rule 2: coordinator overlaps.
+            base.replace(
+                &format!("authorization_keys = [\"{key1}\", \"{key2}\"]"),
+                &format!("authorization_keys = [\"{key1}\", \"{coordinator}\"]"),
+            ),
+            base.replace(
+                &format!("node_id = \"{local}\""),
+                &format!("node_id = \"{coordinator}\""),
+            ),
+            base.replace(
+                "[transport.iroh]",
+                &format!("[trust]\ntrust_anchors = [\"{coordinator}\"]\n\n[transport.iroh]"),
+            ),
+            base.replace(
+                "[transport.iroh]",
+                &format!("[peers.x]\nnode_id = \"{coordinator}\"\n\n[transport.iroh]"),
+            ),
+            base.replace(
+                "[authority]",
+                &format!("[enrollment]\ncoordinator_node_id = \"{key1}\"\n\n[authority]"),
+            ),
+            // Rule 3: keys overlap anchors/peers.
+            base.replace(
+                "[transport.iroh]",
+                &format!("[trust]\ntrust_anchors = [\"{key1}\"]\n\n[transport.iroh]"),
+            ),
+            base.replace(
+                "[transport.iroh]",
+                &format!("[peers.x]\nnode_id = \"{key1}\"\n\n[transport.iroh]"),
+            ),
+            // Rule 4: exposed paths.
+            base.replace(
+                "[gitops.pull]",
+                "[gitops]\ntargets = [\"target\"]\n\n[gitops.pull]",
+            ),
+            base.replace("enabled = true", "enabled = false"),
+            base.replace(
+                "actions = [\"switch\"]",
+                "actions = [\"switch\", \"rollback\"]",
+            ),
+            format!("{base}\n[integrations]\nreconcile = true\n"),
+            base.replace(
+                "[capabilities]",
+                "[capabilities]\n# build.execute is rejected",
+            )
+            .replace(
+                "enabled = [\"desired.gitops\"",
+                "enabled = [\"build.execute\", \"desired.gitops\"",
+            ),
+            format!("{base}\n[store.serve]\nenabled = true\n"),
+            base.replace(
+                "enabled = [\"desired.gitops\"",
+                "enabled = [\"store.serve\", \"desired.gitops\"",
+            ),
+            // Rule 5: customer-held fields with another kind.
+            base.replace("kind = \"customer_held\"", "kind = \"local_gitops\""),
+            // Rule 6: missing pull prerequisites.
+            base.replace("\"exec.health\", ", ""),
+            base.replace("\"exec.status\"", "\"exec.health\""),
+            base.replace("\"store.pull\", ", ""),
+            base.replace("enabled = [\"desired.gitops\", ", "enabled = ["),
+            // Rule 7: unknown fields.
+            base.replace("[authority]", "[authority]\nextra = true"),
+            base.replace(
+                "actions = [\"switch\"]",
+                "actions = [\"switch\"]\nextra = true",
+            ),
+            // Rule 8: policy trust anchors.
+            format!("{base}\n[policy]\ntrust_anchors = [\"{third}\"]\n"),
+        ];
+        for raw in invalid {
+            assert!(
+                NodeConfig::parse(&raw).is_err(),
+                "customer-held config unexpectedly accepted:\n{raw}"
+            );
+        }
+        // Other modes reject customer-held fields.
+        let other_mode = base
+            .replace("kind = \"customer_held\"", "kind = \"local_gitops\"")
+            .replace(&format!("coordinator_node_id = \"{coordinator}\"\n"), "")
+            .replace(
+                &format!("authorization_keys = [\"{key1}\", \"{key2}\"]\n"),
+                &format!("authorization_keys = [\"{key1}\", \"{key2}\"]\nmax_validity_days = 30\n"),
+            );
+        assert!(NodeConfig::parse(&other_mode).is_err());
+    }
+
+    #[test]
+    fn release_authorizations_dir_requires_coordinator_scope_and_absolute_path() {
+        let base = r#"
+[capabilities]
+enabled = ["desired.gitops"]
+[gitops]
+targets = ["target"]
+release_authorizations_dir = "/etc/nod/authorizations"
+"#;
+        let config = NodeConfig::parse(base).unwrap();
+        assert_eq!(
+            config
+                .gitops
+                .as_ref()
+                .unwrap()
+                .release_authorizations_dir
+                .as_deref(),
+            Some(std::path::Path::new("/etc/nod/authorizations"))
+        );
+        assert!(
+            NodeConfig::parse(&base.replace("targets = [\"target\"]", "targets = []\n")).is_err()
+        );
+        assert!(NodeConfig::parse(
+            &base.replace("/etc/nod/authorizations", "relative/authorizations")
+        )
+        .is_err());
     }
 }
