@@ -198,6 +198,9 @@ pub struct TomlConfigLayer {
     /// Optional relative intents directory (default `nod/intents`).
     #[serde(default)]
     pub intents_dir: Option<PathBuf>,
+    /// Plan-hash-bound apply gate setting (`off` default, `required`; CFG-4c E14).
+    #[serde(default)]
+    pub apply_gate: nod_domain::config_layer::ConfigApplyGate,
 }
 
 /// Validated configuration-layer settings.
@@ -207,6 +210,8 @@ pub struct ConfigLayerSettings {
     pub enabled: bool,
     /// Normalized relative intents-directory prefix.
     pub intents_dir: String,
+    /// Plan-hash-bound apply gate setting (CFG-4c E14).
+    pub apply_gate: nod_domain::config_layer::ConfigApplyGate,
 }
 
 impl Default for ConfigLayerSettings {
@@ -214,6 +219,7 @@ impl Default for ConfigLayerSettings {
         Self {
             enabled: false,
             intents_dir: "nod/intents".to_string(),
+            apply_gate: nod_domain::config_layer::ConfigApplyGate::Off,
         }
     }
 }
@@ -389,6 +395,7 @@ impl TomlConfigStore {
         ConfigLayerSettings {
             enabled: self.toml.config_layer.enabled,
             intents_dir,
+            apply_gate: self.toml.config_layer.apply_gate,
         }
     }
 
@@ -999,7 +1006,8 @@ check_changed_units = false
             store.config_layer(),
             ConfigLayerSettings {
                 enabled: false,
-                intents_dir: "nod/intents".to_string()
+                intents_dir: "nod/intents".to_string(),
+                apply_gate: nod_domain::config_layer::ConfigApplyGate::Off,
             }
         );
 
@@ -1012,7 +1020,8 @@ check_changed_units = false
             store.config_layer(),
             ConfigLayerSettings {
                 enabled: true,
-                intents_dir: "custom/intents".to_string()
+                intents_dir: "custom/intents".to_string(),
+                apply_gate: nod_domain::config_layer::ConfigApplyGate::Off,
             }
         );
 
@@ -1024,6 +1033,25 @@ check_changed_units = false
                 .intents_dir,
             "nod/intents"
         );
+        write_toml(
+            dir.path(),
+            "[config_layer]\nenabled = true\napply_gate = \"required\"\n",
+        );
+        assert_eq!(
+            TomlConfigStore::new(dir.path())
+                .unwrap()
+                .config_layer()
+                .apply_gate,
+            nod_domain::config_layer::ConfigApplyGate::Required
+        );
+        for raw in [
+            "[config_layer]\napply_gate = \"on\"\n",
+            "[config_layer]\napply_gate = true\n",
+            "[config_layer]\napply_gate = \"required\"\nunknown = 1\n",
+        ] {
+            write_toml(dir.path(), raw);
+            assert!(TomlConfigStore::new(dir.path()).is_err(), "{raw}");
+        }
     }
 
     #[test]

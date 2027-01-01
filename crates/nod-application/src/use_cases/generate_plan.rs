@@ -15,6 +15,7 @@ use crate::gitops_plan::{
     authority_epoch_for, authority_for_epoch, distribution_for, source_for,
     validate_depends_on_scope, waves_for,
 };
+use crate::use_cases::apply_gate::check_plan_apply_gate;
 use nod_domain::closure::{ClosureRequest, DeclaredClosure};
 use nod_domain::control::ScopeSummary;
 use nod_domain::errors::NodError;
@@ -108,6 +109,18 @@ impl GeneratePlanUseCase {
                 .into_iter()
                 .map(|result| (result.target, result.result))
                 .collect();
+        // E16: check the required apply gate after resolve_closures and before
+        // any target plan/build/transfer/activation.
+        let declared_for_gate: Vec<(String, String)> = hosts
+            .iter()
+            .map(|host| match declarations.get(&host.name) {
+                Some(Ok(declared)) => (host.name.clone(), declared.drv_path.display().to_string()),
+                _ => (host.name.clone(), String::new()),
+            })
+            .collect();
+        let config_gate =
+            check_plan_apply_gate(&self.ctx, flake_path, &declared_for_gate, &source_snapshot)
+                .await?;
         let mut declared_by_host: HashMap<String, DeclaredClosure> = HashMap::new();
         let mut targets = Vec::with_capacity(hosts.len());
         for host in &hosts {
@@ -312,6 +325,7 @@ impl GeneratePlanUseCase {
             authority: authority_for_epoch(self.ctx.node_config(), Some(authority_epoch)),
             distributed_build: distributed.summary,
             integrations: Vec::new(),
+            config_gate,
             plan_hash: String::new(),
         }
         .with_hash();

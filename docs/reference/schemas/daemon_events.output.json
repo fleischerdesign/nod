@@ -5302,6 +5302,17 @@
           },
           "type": "array"
         },
+        "config_gate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitOpsPlanConfigGate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional binding to a config gate record when\n`[config_layer] apply_gate = \"required\"` (CFG-4c E15). Omitted when the\ngate is off so plans and hashes stay byte-identical."
+        },
         "distributed_build": {
           "anyOf": [
             {
@@ -5372,6 +5383,33 @@
         "scope",
         "waves",
         "authority"
+      ],
+      "type": "object"
+    },
+    "GitOpsPlanConfigGate": {
+      "description": "Plan binding to a `config_gate` record (CFG-4c E15).",
+      "properties": {
+        "base_revision": {
+          "description": "Base commit the gate proved from.",
+          "type": "string"
+        },
+        "base_unverified": {
+          "description": "True when no rollout baseline existed to verify the base against;\nreported as `base_unverified`.",
+          "type": "boolean"
+        },
+        "gate_digest": {
+          "description": "Gate record digest (`sha256` hex).",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Revision commit the gate proved.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "gate_digest",
+        "base_revision",
+        "revision"
       ],
       "type": "object"
     },

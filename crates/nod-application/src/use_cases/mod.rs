@@ -2,6 +2,7 @@
 //! (ADR-001). These drive the pipeline; they never import Infrastructure.
 
 pub mod adopt;
+pub mod apply_gate;
 pub mod audit_log;
 pub mod boot_assessment;
 pub mod check_config;

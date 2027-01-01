@@ -1061,6 +1061,7 @@ mod tests {
             },
             distributed_build: None,
             integrations: Vec::new(),
+            config_gate: None,
             authority: GitOpsAuthority {
                 kind: Some("local_gitops".into()),
                 authority_epoch: Some(2),

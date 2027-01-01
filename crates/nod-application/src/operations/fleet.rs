@@ -25,6 +25,7 @@ use crate::operations::{
 };
 use crate::rollout::{RolloutPermitContext, RolloutRecorder};
 use crate::selection::{DefaultScope, TargetRequirement};
+use crate::use_cases::apply_gate::verify_resumed_apply_gate;
 use crate::use_cases::deploy_fleet::{DeployFleetUseCase, FleetSummary};
 use crate::use_cases::detect_drift::DetectDriftUseCase;
 use crate::use_cases::generate_plan::GeneratePlanUseCase;
@@ -738,7 +739,8 @@ pub async fn deploy_apply_inner(
     let needs_plan = permit.constraints.plan_required
         || input.plan_hash.is_some()
         || input.approval_id.is_some()
-        || distributed_build_enabled;
+        || distributed_build_enabled
+        || app.config_apply_gate() == nod_domain::config_layer::ConfigApplyGate::Required;
     let mut plan_bundle: Option<(DeploymentPlan, String)> = None;
     let mut rollout_resume: Option<GitOpsRolloutState> = None;
     let mut previous_rollout: Option<GitOpsRolloutState> = None;
@@ -830,6 +832,37 @@ pub async fn deploy_apply_inner(
                     store.reset().await?;
                 }
             }
+        }
+        if rollout_resume.is_some()
+            && app.config_apply_gate() == nod_domain::config_layer::ConfigApplyGate::Required
+        {
+            let gitops_plan = plan_bundle
+                .as_ref()
+                .and_then(|(plan, _)| plan.gitops_plan.as_ref())
+                .ok_or_else(|| {
+                    ApiError::from(NodError::config_layer(
+                        "config.apply_gate_missing",
+                        "resumed deployment plan has no GitOps plan snapshot; run `nod config gate --base <deployed>`",
+                    ))
+                })?;
+            let declared: Vec<(String, String)> = gitops_plan
+                .targets
+                .iter()
+                .filter_map(|target| {
+                    target
+                        .declared
+                        .as_ref()
+                        .map(|declared| (target.host.clone(), declared.drv_path.clone()))
+                })
+                .collect();
+            verify_resumed_apply_gate(
+                &app,
+                ctx.flake_path(),
+                gitops_plan.config_gate.as_ref(),
+                &gitops_plan.revision,
+                &declared,
+            )
+            .await?;
         }
         let computed_plan_hash = if needs_plan {
             plan_bundle.as_ref().map(|(_, hash)| hash.clone())

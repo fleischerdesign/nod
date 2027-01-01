@@ -552,7 +552,9 @@ fn production_with_config(
         ctx = governance.apply(ctx);
     }
     let features = FeatureSet::from_config_layer(config_layer_settings.enabled);
-    ctx = ctx.with_features(features);
+    ctx = ctx
+        .with_features(features)
+        .with_config_apply_gate(config_layer_settings.apply_gate);
     if config_layer_settings.enabled {
         let limits = EvalLimits::default();
         let redaction = RedactionRules::new(secret_globs);
@@ -2040,6 +2042,7 @@ effect = "allow"
             authority: GitOpsAuthority::default(),
             distributed_build: None,
             integrations: Vec::new(),
+            config_gate: None,
             plan_hash: String::new(),
         }
         .with_hash();

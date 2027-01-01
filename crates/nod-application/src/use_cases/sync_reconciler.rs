@@ -158,6 +158,12 @@ impl SyncReconcilerUseCase {
         Fut: std::future::Future<Output = Result<S, NodError>>,
         S: Into<HostSelection>,
     {
+        if self.ctx.config_apply_gate() == nod_domain::config_layer::ConfigApplyGate::Required {
+            return Err(NodError::config_layer(
+                "config.apply_gate_path_unsupported",
+                "the sync reconciler builds its own plan and does not support the required config apply gate; use fleet_plan/deploy_apply",
+            ));
+        }
         let cycle_id = cycle_id.unwrap_or_else(CycleId::generate);
         let cycle_started = Instant::now();
         let sink = self.ctx.event_sink();
@@ -1077,6 +1083,7 @@ impl SyncReconcilerUseCase {
             authority: authority_for_epoch(self.ctx.node_config(), Some(authority_epoch)),
             distributed_build: distributed.summary.clone(),
             integrations: integration_nodes,
+            config_gate: None,
             plan_hash: String::new(),
         }
         .with_hash();

@@ -378,6 +378,21 @@ pub struct GitOpsAuthority {
     pub tenant: Option<String>,
 }
 
+/// Plan binding to a `config_gate` record (CFG-4c E15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GitOpsPlanConfigGate {
+    /// Gate record digest (`sha256` hex).
+    pub gate_digest: String,
+    /// Base commit the gate proved from.
+    pub base_revision: String,
+    /// Revision commit the gate proved.
+    pub revision: String,
+    /// True when no rollout baseline existed to verify the base against;
+    /// reported as `base_unverified`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_unverified: bool,
+}
+
 /// Complete deterministic GitOps plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GitOpsPlan {
@@ -414,6 +429,11 @@ pub struct GitOpsPlan {
     /// so existing plans with no integrations keep identical plan hashes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub integrations: Vec<GitOpsIntegrationNode>,
+    /// Optional binding to a config gate record when
+    /// `[config_layer] apply_gate = "required"` (CFG-4c E15). Omitted when the
+    /// gate is off so plans and hashes stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_gate: Option<GitOpsPlanConfigGate>,
     /// Canonical deterministic plan hash (`sha256:<hex>`).
     #[serde(default)]
     pub plan_hash: String,
@@ -601,6 +621,7 @@ mod tests {
             },
             distributed_build: None,
             integrations: Vec::new(),
+            config_gate: None,
             authority: GitOpsAuthority {
                 kind: Some("local_gitops".into()),
                 authority_epoch: Some(1),
@@ -707,5 +728,81 @@ mod tests {
         let mut changed_policy = with_nodes.clone();
         changed_policy.integrations[0].failure_policy = IntegrationFailurePolicy::Continue;
         assert_ne!(changed_policy.with_hash().plan_hash, with_nodes.plan_hash);
+    }
+}
+
+#[cfg(test)]
+mod config_gate_hash_tests {
+    use super::*;
+
+    #[test]
+    fn optional_config_gate_is_omitted_and_changes_hash_when_present() {
+        let mut none = GitOpsPlan {
+            schema_version: GITOPS_PLAN_SCHEMA_VERSION,
+            action: "switch".into(),
+            revision: "rev".into(),
+            source: GitOpsSource {
+                remote: "origin".into(),
+                branch: "main".into(),
+                revision: "rev".into(),
+                source_path: "/nix/store/source".into(),
+                digest: None,
+                pinned: true,
+            },
+            scope: ScopeSummary {
+                targets: vec!["a".into()],
+                all: false,
+                tag: None,
+                role: None,
+            },
+            targets: Vec::new(),
+            build_groups: Vec::new(),
+            distribution: Vec::new(),
+            waves: GitOpsWaves {
+                strategy: "all".into(),
+                batch_size: 0,
+                concurrency: 1,
+                fail_fast: false,
+                auto_rollback: false,
+                canary_host: None,
+                canary_hold_secs: 0,
+                require_canary_healthy: false,
+                last_hosts: Vec::new(),
+                waves: Vec::new(),
+            },
+            authority: GitOpsAuthority::default(),
+            distributed_build: None,
+            integrations: Vec::new(),
+            config_gate: None,
+            plan_hash: String::new(),
+        }
+        .with_hash();
+        let value = serde_json::to_value(&none).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("config_gate"));
+        let gated_plan = {
+            let mut gated = none.clone();
+            gated.config_gate = Some(GitOpsPlanConfigGate {
+                gate_digest: "a".repeat(64),
+                base_revision: "base".into(),
+                revision: "rev".into(),
+                base_unverified: true,
+            });
+            gated.plan_hash.clear();
+            gated.with_hash()
+        };
+        assert_ne!(none.plan_hash, gated_plan.plan_hash);
+        let gated_value = serde_json::to_value(&gated_plan).unwrap();
+        assert_eq!(
+            gated_value["config_gate"]["gate_digest"],
+            serde_json::json!("a".repeat(64))
+        );
+        assert_eq!(
+            gated_value["config_gate"]["base_unverified"],
+            serde_json::json!(true)
+        );
+        // Re-normalizing off keeps the original hash.
+        none.config_gate = None;
+        none.plan_hash.clear();
+        assert_eq!(none.with_hash().plan_hash, none.with_hash().plan_hash);
     }
 }

@@ -117,6 +117,7 @@ pub struct AppContext {
     shutdown: Option<Arc<dyn ShutdownPort>>,
     features: crate::config_layer::FeatureSet,
     config_layer: Option<Arc<crate::config_layer::ConfigLayerService>>,
+    config_apply_gate: nod_domain::config_layer::ConfigApplyGate,
     enrollment_service: Option<Arc<crate::enrollment::EnrollmentService>>,
 }
 
@@ -185,6 +186,7 @@ impl AppContext {
             shutdown: None,
             features: crate::config_layer::FeatureSet::none(),
             config_layer: None,
+            config_apply_gate: nod_domain::config_layer::ConfigApplyGate::Off,
             enrollment_service: None,
         }
     }
@@ -1089,6 +1091,20 @@ impl AppContext {
     /// Resolves the configuration-layer service when bound.
     pub fn config_layer(&self) -> Option<Arc<crate::config_layer::ConfigLayerService>> {
         self.config_layer.clone()
+    }
+
+    /// Binds the `[config_layer] apply_gate` setting (CFG-4c E14).
+    pub fn with_config_apply_gate(
+        mut self,
+        apply_gate: nod_domain::config_layer::ConfigApplyGate,
+    ) -> Self {
+        self.config_apply_gate = apply_gate;
+        self
+    }
+
+    /// The configured apply-gate setting (default off).
+    pub fn config_apply_gate(&self) -> nod_domain::config_layer::ConfigApplyGate {
+        self.config_apply_gate
     }
 
     /// Binds the shared governance/state directory.

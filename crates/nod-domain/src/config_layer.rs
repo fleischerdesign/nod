@@ -1446,6 +1446,27 @@ pub struct BaseViewSummary {
     pub reason: Option<String>,
 }
 
+/// Apply-gate enablement (CFG-4c E14).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigApplyGate {
+    /// No apply gate is required (default).
+    #[default]
+    Off,
+    /// Plans and deploys require a matching `config_gate` record.
+    Required,
+}
+
+impl ConfigApplyGate {
+    /// Stable token (`off` / `required`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Required => "required",
+        }
+    }
+}
+
 /// Check depth: CFG-2 interactive default or CFG-3 full proof.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
