@@ -34,6 +34,20 @@
   invariants 3/4), not purely base evaluation. v1 intents/loader v1 stay
   byte-identical and readable; repositories migrate to v2 via `nod config
   init --upgrade`. No ADR-100 is created for this slice either.
+  **CFG-4c hand boundary and rollout slice is specified in spec §21 and
+  implemented off by default (2027-01-01)** (trigger: maintainer direction
+  2027-01-01, autonomous roadmap execution, own operations: existing nixfiles
+  fleet — recorded as maintainer direction, not as a verified need; nixfiles
+  use of adopt/release/detach or an apply gate is unverified). The lead
+  accepts under D5/D6: (a) the optional `GitOpsPlan.config_gate` field and
+  `.nod.toml [config_layer] apply_gate` key; (b) the D5 deviation
+  (derivation-diff attribution before building, with no second build
+  pipeline); (c) the §7.6 deviation (plan-hash-bound apply gate with
+  rollout/sync refusals). It adds adopt claim, the verified patch path,
+  release/detach handover, source-coupling-aware equivalence gates,
+  `config_gate` and the apply gate; v1/v2 intent bytes, ids, loader and
+  `ProposalDigest` stay unchanged. No ADR-100 is created for this slice
+  either.
 - **Date:** 2026-12-31 (revision 2; original 2026-12-30)
 - **Deciders:** maintainers
 - **Supersedes (writing model):** [ADR-094](094-intent-based-configuration-layer.md)

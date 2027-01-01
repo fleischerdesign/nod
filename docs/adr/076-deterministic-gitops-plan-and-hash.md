@@ -7,6 +7,15 @@
 - **Related:** ADR-075 (optional GitOps workers), ADR-077 (build placement and distribution), ADR-078 (rollout state/authority), ADR-079 (pull permits), [gitops-v2-model-and-plan.spec.md](../spec/gitops-v2-model-and-plan.spec.md), [deployment-pipeline.spec.md](../spec/deployment-pipeline.spec.md)
 
 
+> **Amended 2027-01-01 (CFG-4c, spec §21):** `GitOpsPlan` carries an
+> optional `config_gate: Option<{gate_digest, base_revision, revision}>`
+> field (`#[serde(default, skip_serializing_if = "Option::is_none")]`) when
+> `.nod.toml [config_layer] apply_gate = "required"`. With the gate off the
+> field is omitted and plans/hashes stay byte-identical; when present it is
+> part of the canonical plan hash, so approvals and customer-held release
+> authorizations cover the gate digest transitively. Schema version stays 2.
+> See [nix-configuration-layer spec §21](../spec/nix-configuration-layer.spec.md).
+>
 > **Amended 2026-12-27 (ADR-084):** `GitOpsPlan` schema version is 2.
 > Distribution source kinds are `target_existing`, `local_existing`,
 > `executor_serve`, `builder_store` (store closure from the builder),
