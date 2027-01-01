@@ -31,7 +31,8 @@ use crate::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOut
 use crate::operations::config::{
     ConfigCheckInput, ConfigCheckOutput, ConfigCommitInput, ConfigCommitOutput, ConfigExplainInput,
     ConfigExplainOutput, ConfigExportInput, ConfigExportOutput, ConfigFreezeInput,
-    ConfigFreezeOutput, ConfigInitInput, ConfigInitOutput, ConfigProposeInput, ConfigProposeOutput,
+    ConfigFreezeOutput, ConfigGateInput, ConfigGateOutput, ConfigInitInput, ConfigInitOutput,
+    ConfigProposeInput, ConfigProposeOutput,
 };
 use crate::operations::coordinator::{
     CoordinatorLeasesInput, CoordinatorLeasesOutput, CoordinatorNodesInput, CoordinatorNodesOutput,
@@ -1307,6 +1308,24 @@ define_catalog! {
         input_schema: || schema_of::<ConfigExportInput>(),
         output_schema: || envelope_schema::<ConfigExportOutput>(),
     }, handler: crate::operations::config::config_export, input: ConfigExportInput, output: ConfigExportOutput;
+    ConfigGate => "config_gate", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Gate configuration rollout",
+        description:
+        "Prove a committed base-to-revision change with levels 0-4, four-evaluation I3 attribution and a deterministic gate record.",
+        group: CapabilityGroup::Config,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: false,
+        required_node_capabilities: &["exec.eval"],
+        feature: Some(crate::config_layer::CONFIG_LAYER_FEATURE),
+        input_schema: || schema_of::<ConfigGateInput>(),
+        output_schema: || envelope_schema::<ConfigGateOutput>(),
+    }, handler: crate::operations::config::config_gate, input: ConfigGateInput, output: ConfigGateOutput;
     EnrollmentStatus => "enrollment_status", {
         approval: ApprovalTargetPolicy::unsupported(),
         title: "Enrollment status",
@@ -2228,14 +2247,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 76);
+        assert_eq!(entries.len(), 77);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 76);
+        assert_eq!(unique.len(), 77);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -2245,8 +2264,8 @@ mod tests {
         assert_eq!(enabled_specs(&default_features).len(), 69);
         assert_eq!(enabled_descriptors(&default_features).len(), 69);
         let enabled_features = crate::config_layer::FeatureSet::with_config_layer();
-        assert_eq!(enabled_specs(&enabled_features).len(), 76);
-        assert_eq!(enabled_descriptors(&enabled_features).len(), 76);
+        assert_eq!(enabled_specs(&enabled_features).len(), 77);
+        assert_eq!(enabled_descriptors(&enabled_features).len(), 77);
         assert!(!spec(CapabilityId::ConfigInit).mcp_exposed);
         assert!(!spec(CapabilityId::ConfigCommit).mcp_exposed);
         assert!(!spec(CapabilityId::ConfigFreeze).mcp_exposed);
@@ -2260,6 +2279,16 @@ mod tests {
         assert_eq!(
             Effect::StateChanging,
             spec(CapabilityId::ConfigFreeze).effect
+        );
+        assert!(!spec(CapabilityId::ConfigGate).mcp_exposed);
+        assert_eq!(Effect::StateChanging, spec(CapabilityId::ConfigGate).effect);
+        assert_eq!(
+            spec(CapabilityId::ConfigGate).feature,
+            Some(crate::config_layer::CONFIG_LAYER_FEATURE)
+        );
+        assert_eq!(
+            spec(CapabilityId::ConfigGate).approval,
+            ApprovalTargetPolicy::unsupported()
         );
         assert_eq!(
             spec(CapabilityId::ConfigCheck).feature,
@@ -2336,7 +2365,8 @@ mod tests {
                     && entry.id != CapabilityId::ConfigPropose
                     && entry.id != CapabilityId::ConfigInit
                     && entry.id != CapabilityId::ConfigCommit
-                    && entry.id != CapabilityId::ConfigFreeze,
+                    && entry.id != CapabilityId::ConfigFreeze
+                    && entry.id != CapabilityId::ConfigGate,
                 "unexpected mcp_exposed for {}",
                 entry.id
             );

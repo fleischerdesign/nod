@@ -1,0 +1,838 @@
+{
+  "$defs": {
+    "ClosureAttribution": {
+      "description": "I3 three-way closure attribution (A15).",
+      "oneOf": [
+        {
+          "description": "Base and candidate `drvPath` are equal.",
+          "properties": {
+            "kind": {
+              "const": "unchanged",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Candidate equals the loader-disabled control but differs from base.",
+          "properties": {
+            "kind": {
+              "const": "source_coupling",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Candidate differs from the control on a system with marker `[]`.",
+          "properties": {
+            "kind": {
+              "const": "cross_system_reference",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Closure difference attributed to hand-written content (CFG-4c E10).",
+          "properties": {
+            "kind": {
+              "const": "hand_change",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Closure difference attributed to an unintended intent effect (CFG-4c\nE10).",
+          "properties": {
+            "kind": {
+              "const": "unintended_effect",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProofReason",
+          "description": "Attribution could not be established.",
+          "properties": {
+            "kind": {
+              "const": "unevaluated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ConfigGateOutput": {
+      "description": "Output for `config_gate`.",
+      "properties": {
+        "report": {
+          "$ref": "#/$defs/GateReport",
+          "description": "The gate report."
+        }
+      },
+      "required": [
+        "report"
+      ],
+      "type": "object"
+    },
+    "ConfigPath": {
+      "description": "Serialized configuration path.",
+      "properties": {
+        "below": {
+          "default": [],
+          "description": "Value subpath; empty for an option path.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/ConfigPathKind",
+          "description": "`option` or `value`."
+        },
+        "option": {
+          "description": "Declared option segments.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "option"
+      ],
+      "type": "object"
+    },
+    "ConfigPathKind": {
+      "description": "Kind of configuration path.",
+      "oneOf": [
+        {
+          "const": "option",
+          "description": "Exact declared option path.",
+          "type": "string"
+        },
+        {
+          "const": "value",
+          "description": "Value path below a freeform/`attrsOf` leaf.",
+          "type": "string"
+        }
+      ]
+    },
+    "DependencyPath": {
+      "description": "A redacted dependency path from the root derivation to a root cause.",
+      "properties": {
+        "derivations": {
+          "description": "Derivation names from the top-level root to the root cause.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "derivations"
+      ],
+      "type": "object"
+    },
+    "DerivationRootCause": {
+      "description": "One redacted root cause in a changed derivation pair.",
+      "properties": {
+        "derivation": {
+          "description": "Derivation name (redacted).",
+          "type": "string"
+        },
+        "drv_path": {
+          "description": "Base derivation path (source path replaced with `<source>`).",
+          "type": "string"
+        },
+        "fields": {
+          "description": "Changed field names only: `builder`, `args`, `system`, `inputSrcs`,\n`inputDrvs`, `outputs` or `env:<KEY>` (never env values).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/RootCauseKind",
+          "description": "Whether the difference is source-path-only or content."
+        }
+      },
+      "required": [
+        "derivation",
+        "drv_path",
+        "fields",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "DriftFinding": {
+      "description": "Drift finding reported by check/propose (C14/C18); never blocks writes.",
+      "properties": {
+        "added": {
+          "default": [],
+          "description": "Added values/keys or selector systems.",
+          "items": true,
+          "type": "array"
+        },
+        "dropped_by_base": {
+          "default": [],
+          "description": "Removed snapshot elements/keys no longer present in the base.",
+          "items": true,
+          "type": "array"
+        },
+        "id": {
+          "description": "Intent id.",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Finding kind (`snapshot_stale` or `selector_drift`).",
+          "type": "string"
+        },
+        "removed": {
+          "default": [],
+          "description": "Removed selector systems.",
+          "items": true,
+          "type": "array"
+        },
+        "system": {
+          "description": "Affected system, for snapshot findings.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "type": "object"
+    },
+    "ErrorBody": {
+      "description": "Machine-readable error body carried by error envelopes.",
+      "properties": {
+        "code": {
+          "description": "Stable specific code; defaults to the kind string.",
+          "type": "string"
+        },
+        "details": {
+          "default": null,
+          "description": "Optional structured details."
+        },
+        "hint": {
+          "default": null,
+          "description": "Optional remediation hint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind",
+          "description": "Coarse error kind."
+        },
+        "message": {
+          "description": "Human-readable message.",
+          "type": "string"
+        },
+        "raw_detail": {
+          "default": null,
+          "description": "Bounded raw Nix output (last 16 KiB) for evaluation errors, kept as\ndetail instead of the primary message (ADR-098).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retryable": {
+          "description": "Whether retrying may succeed.",
+          "type": "boolean"
+        },
+        "setting": {
+          "default": null,
+          "description": "Setting path extracted from an evaluation/Nix error, when known\n(ADR-098).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "code",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "description": "Error envelope body.",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/ErrorBody",
+          "description": "Error details."
+        },
+        "ok": {
+          "const": false,
+          "description": "Always `false`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "error"
+      ],
+      "type": "object"
+    },
+    "ErrorKind": {
+      "description": "Stable error classification.",
+      "oneOf": [
+        {
+          "const": "invalid_input",
+          "description": "Request input is malformed or violates a scope rule.",
+          "type": "string"
+        },
+        {
+          "const": "config",
+          "description": "Configuration, flake metadata or target resolution failure.",
+          "type": "string"
+        },
+        {
+          "const": "evaluation",
+          "description": "Nix evaluation or build failure.",
+          "type": "string"
+        },
+        {
+          "const": "deployment",
+          "description": "Transfer, activation or rollback failure.",
+          "type": "string"
+        },
+        {
+          "const": "health_check",
+          "description": "Reachability or post-activation verification failure.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "Authentication or authorization failure.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "Secret verification or rekeying failure.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The operation refused to act before touching anything.",
+          "type": "string"
+        },
+        {
+          "const": "provider",
+          "description": "Provider protocol or execution failure.",
+          "type": "string"
+        },
+        {
+          "const": "rate_limited",
+          "description": "Provider rate limit.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "A required service or endpoint is unavailable.",
+          "type": "string"
+        },
+        {
+          "const": "busy",
+          "description": "A resource or service is temporarily busy.",
+          "type": "string"
+        },
+        {
+          "const": "not_found",
+          "description": "Requested target, cursor or resource was not found.",
+          "type": "string"
+        },
+        {
+          "const": "protocol",
+          "description": "Protocol or version incompatibility.",
+          "type": "string"
+        },
+        {
+          "const": "capability",
+          "description": "Capability unavailable, version mismatch or precondition failure.",
+          "type": "string"
+        },
+        {
+          "const": "transport",
+          "description": "Node transport unavailable, offline or protocol failure.",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "Concurrent or conflicting operation/authority state.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "Operation deadline elapsed.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "Invariant or unexpected internal failure.",
+          "type": "string"
+        }
+      ]
+    },
+    "GateAccepts": {
+      "additionalProperties": false,
+      "description": "Operator accepts recorded with a gate proof.",
+      "properties": {
+        "accept_cross_system": {
+          "default": [],
+          "description": "Systems accepted for cross-system references.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "accept_drift": {
+          "default": false,
+          "description": "Whether drift findings were accepted.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "GateDecision": {
+      "description": "Write-gate decision (A17).",
+      "properties": {
+        "blocking": {
+          "default": [],
+          "description": "Blocking proof failures; empty when satisfied.",
+          "items": {
+            "$ref": "#/$defs/ProofFailure"
+          },
+          "type": "array"
+        },
+        "required": {
+          "description": "Required gates evaluated for a CFG-3 write.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "satisfied": {
+          "description": "Whether every required gate is satisfied.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "required",
+        "satisfied"
+      ],
+      "type": "object"
+    },
+    "GateReport": {
+      "description": "`config_gate` report.",
+      "properties": {
+        "accepts": {
+          "$ref": "#/$defs/GateAccepts",
+          "description": "Accepts used."
+        },
+        "base_commit": {
+          "description": "Base commit id.",
+          "type": "string"
+        },
+        "base_tree": {
+          "description": "Base tree id.",
+          "type": "string"
+        },
+        "changed_ids": {
+          "default": [],
+          "description": "Changed intent ids.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "decision": {
+          "$ref": "#/$defs/GateDecision",
+          "description": "Gate decision."
+        },
+        "drift": {
+          "description": "Drift findings on the revision (blocking unless accepted).",
+          "items": {
+            "$ref": "#/$defs/DriftFinding"
+          },
+          "type": "array"
+        },
+        "environment_digest": {
+          "description": "Environment digest.",
+          "type": "string"
+        },
+        "gate_digest": {
+          "description": "Gate record digest when satisfied and recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "in_scope_systems": {
+          "default": [],
+          "description": "S: changed intent scope union.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "intent_set_digest": {
+          "description": "Revision intent-set digest.",
+          "type": "string"
+        },
+        "loader_digest": {
+          "default": null,
+          "description": "Loader digest.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "loader_version": {
+          "default": null,
+          "description": "Loader version marker.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lock_digest": {
+          "description": "`flake.lock` digest.",
+          "type": "string"
+        },
+        "recorded": {
+          "description": "Whether a gate record was written.",
+          "type": "boolean"
+        },
+        "revision_commit": {
+          "description": "Revision commit id.",
+          "type": "string"
+        },
+        "revision_tree": {
+          "description": "Revision tree id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "description": "Report schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "systems": {
+          "default": [],
+          "description": "Per-system gate rows.",
+          "items": {
+            "$ref": "#/$defs/GateSystemReport"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schema_version",
+        "recorded",
+        "base_commit",
+        "base_tree",
+        "revision_commit",
+        "revision_tree",
+        "lock_digest",
+        "environment_digest",
+        "intent_set_digest",
+        "accepts",
+        "decision"
+      ],
+      "type": "object"
+    },
+    "GateSystemReport": {
+      "description": "Per-system gate report row.",
+      "properties": {
+        "attribution": {
+          "$ref": "#/$defs/ClosureAttribution",
+          "description": "I3 attribution result."
+        },
+        "derivation_diff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SystemDerivationDiff"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Derivation-graph diff when the system was outside S and changed."
+        },
+        "drv_path": {
+          "default": null,
+          "description": "Revision toplevel drvPath when evaluated.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "in_scope": {
+          "description": "Whether the system was in S.",
+          "type": "boolean"
+        },
+        "system": {
+          "description": "System name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system",
+        "in_scope",
+        "attribution"
+      ],
+      "type": "object"
+    },
+    "ProofFailure": {
+      "description": "One proof failure.",
+      "properties": {
+        "code": {
+          "description": "Stable failure code slug.",
+          "type": "string"
+        },
+        "detail": {
+          "description": "Bounded detail.",
+          "type": "string"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigPath"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Affected path when applicable."
+        },
+        "system": {
+          "default": null,
+          "description": "Affected system name when applicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "ProofReason": {
+      "description": "Stable proof reason.",
+      "properties": {
+        "code": {
+          "description": "Stable reason code slug.",
+          "type": "string"
+        },
+        "detail": {
+          "default": null,
+          "description": "Optional bounded detail (never raw Nix error text as the primary\ncode).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "type": "object"
+    },
+    "RootCauseKind": {
+      "description": "Classification of a derivation root cause.",
+      "oneOf": [
+        {
+          "const": "source_path",
+          "description": "Difference disappears after substituting the base source path with the\ncandidate source path.",
+          "type": "string"
+        },
+        {
+          "const": "content",
+          "description": "Any other derivation content difference.",
+          "type": "string"
+        }
+      ]
+    },
+    "SuccessEnvelope": {
+      "description": "Success envelope body.",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/ConfigGateOutput",
+          "description": "Operation output."
+        },
+        "ok": {
+          "const": true,
+          "description": "Always `true`.",
+          "type": "boolean"
+        },
+        "operation": {
+          "description": "Operation id.",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "description": "Contract schema version.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "schema_version",
+        "ok",
+        "operation",
+        "data"
+      ],
+      "type": "object"
+    },
+    "SystemDerivationDiff": {
+      "description": "Per-system derivation-diff attribution result (E9).",
+      "oneOf": [
+        {
+          "description": "Root drvPaths are equal (no diff was needed).",
+          "properties": {
+            "kind": {
+              "const": "equal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "All root causes are source-path differences only.",
+          "properties": {
+            "kind": {
+              "const": "source_coupling_only",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "At least one content root cause was found.",
+          "properties": {
+            "dependency_paths": {
+              "description": "Paths from the root to root causes (bounded to\n[`MAX_DEPENDENCY_PATHS`] and depth [`MAX_DEPENDENCY_DEPTH`]).",
+              "items": {
+                "$ref": "#/$defs/DependencyPath"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "changed",
+              "type": "string"
+            },
+            "root_causes": {
+              "description": "Root causes (bounded to [`MAX_ROOT_CAUSES`]).",
+              "items": {
+                "$ref": "#/$defs/DerivationRootCause"
+              },
+              "type": "array"
+            },
+            "truncated": {
+              "default": false,
+              "description": "True when a reporting bound truncated results.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "root_causes",
+            "dependency_paths"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The derivation diff could not be proved.",
+          "properties": {
+            "kind": {
+              "const": "unprovable",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/ProofReason",
+              "description": "Stable proof reason (`derivation_unavailable` or\n`derivation_diff_bound_exceeded`)."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/SuccessEnvelope",
+      "description": "Successful result."
+    },
+    {
+      "$ref": "#/$defs/ErrorEnvelope",
+      "description": "Failed result."
+    }
+  ],
+  "description": "One machine-facing result envelope.",
+  "title": "Envelope",
+  "type": "object"
+}

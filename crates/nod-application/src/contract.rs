@@ -777,7 +777,24 @@ impl From<NodError> for ApiError {
                     | "config.selector_circular"
                     | "config.module_not_imported"
                     | "config.module_graph_unavailable"
-                    | "config.package_unavailable" => (ErrorKind::Refused, false),
+                    | "config.package_unavailable"
+                    | "config.adopt_collection_unsupported"
+                    | "config.adopt_priority_unsupported"
+                    | "config.adopt_not_hand_owned"
+                    | "config.adopt_value_unrepresentable"
+                    | "config.adopt_value_diverges"
+                    | "config.patch_path_refused"
+                    | "config.patch_does_not_apply"
+                    | "config.release_no_hand_definition"
+                    | "config.detach_no_hand_definition"
+                    | "config.apply_gate_dirty_checkout"
+                    | "config.apply_gate_missing"
+                    | "config.apply_gate_stale"
+                    | "config.apply_gate_drv_mismatch"
+                    | "config.apply_gate_target_unknown"
+                    | "config.apply_gate_base_mismatch"
+                    | "config.apply_gate_path_unsupported"
+                    | "config.gate_base_not_ancestor" => (ErrorKind::Refused, false),
                     "config.invalid_path"
                     | "config.ambiguous_option"
                     | "config.intent_invalid"
@@ -785,7 +802,9 @@ impl From<NodError> for ApiError {
                     | "config.op_mismatch"
                     | "config.value_type_mismatch"
                     | "config.refresh_not_applicable"
-                    | "config.branch_invalid" => (ErrorKind::InvalidInput, false),
+                    | "config.branch_invalid"
+                    | "config.patch_invalid"
+                    | "config.gate_base_invalid" => (ErrorKind::InvalidInput, false),
                     "config.option_not_found"
                     | "config.system_not_found"
                     | "config.no_systems"
@@ -1787,6 +1806,85 @@ mod tests {
                 false,
             ),
             ("config.package_unavailable", ErrorKind::Refused, 3, false),
+            (
+                "config.adopt_collection_unsupported",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            (
+                "config.adopt_priority_unsupported",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            ("config.adopt_not_hand_owned", ErrorKind::Refused, 3, false),
+            (
+                "config.adopt_value_unrepresentable",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            ("config.adopt_value_diverges", ErrorKind::Refused, 3, false),
+            ("config.patch_path_refused", ErrorKind::Refused, 3, false),
+            ("config.patch_invalid", ErrorKind::InvalidInput, 2, false),
+            ("config.patch_does_not_apply", ErrorKind::Refused, 3, false),
+            (
+                "config.release_no_hand_definition",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            (
+                "config.detach_no_hand_definition",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            (
+                "config.apply_gate_dirty_checkout",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            ("config.apply_gate_missing", ErrorKind::Refused, 3, false),
+            ("config.apply_gate_stale", ErrorKind::Refused, 3, false),
+            (
+                "config.apply_gate_drv_mismatch",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            (
+                "config.apply_gate_target_unknown",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            (
+                "config.apply_gate_base_mismatch",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            (
+                "config.apply_gate_path_unsupported",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            (
+                "config.gate_base_not_ancestor",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            (
+                "config.gate_base_invalid",
+                ErrorKind::InvalidInput,
+                2,
+                false,
+            ),
             (
                 "config.selector_inventory_unavailable",
                 ErrorKind::Capability,

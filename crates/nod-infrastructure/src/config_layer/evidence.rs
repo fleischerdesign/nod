@@ -13,12 +13,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use tokio::process::Command;
 
+use nod_domain::config_gate::{GateRecord, GATE_SCHEMA_VERSION};
 use nod_domain::config_workspace::{EvidenceRecord, EVIDENCE_SCHEMA_VERSION};
 use nod_domain::errors::NodError;
 use nod_domain::ports::config_layer::EvidenceStorePort;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_EVIDENCE_RECORDS: usize = 64;
+const MAX_GATE_RECORDS: usize = 64;
 
 /// File-backed evidence cache bound to a repository's Git common directory.
 pub struct GitEvidenceStore {
@@ -64,7 +66,7 @@ impl GitEvidenceStore {
         })
     }
 
-    async fn evidence_dir(&self, repo: &Path) -> Result<PathBuf, NodError> {
+    async fn common_dir(&self, repo: &Path) -> Result<PathBuf, NodError> {
         let output = self
             .git_output(repo, &["rev-parse", "--is-inside-work-tree"])
             .await?;
@@ -96,7 +98,19 @@ impl GitEvidenceStore {
         } else {
             repo.join(path)
         };
-        Ok(common_dir.join("nod-config").join("evidence"))
+        Ok(common_dir)
+    }
+
+    async fn subdir(&self, repo: &Path, name: &str) -> Result<PathBuf, NodError> {
+        Ok(self.common_dir(repo).await?.join("nod-config").join(name))
+    }
+
+    async fn evidence_dir(&self, repo: &Path) -> Result<PathBuf, NodError> {
+        self.subdir(repo, "evidence").await
+    }
+
+    async fn gates_dir(&self, repo: &Path) -> Result<PathBuf, NodError> {
+        self.subdir(repo, "gates").await
     }
 
     fn validate_digest(digest: &str) -> Result<(), NodError> {
@@ -196,14 +210,14 @@ impl GitEvidenceStore {
         Ok(record)
     }
 
-    fn prune(dir: &Path) -> Result<(), NodError> {
+    fn prune_records(dir: &Path, limit: usize, label: &str) -> Result<(), NodError> {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 return Err(NodError::config_layer(
                     "config.write_failed",
-                    format!("cannot read evidence directory: {error}"),
+                    format!("cannot read {label} directory: {error}"),
                 ))
             }
         };
@@ -219,11 +233,11 @@ impl GitEvidenceStore {
             let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
             files.push((modified, name, entry.path()));
         }
-        if files.len() <= MAX_EVIDENCE_RECORDS {
+        if files.len() <= limit {
             return Ok(());
         }
         files.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-        let remove_count = files.len() - MAX_EVIDENCE_RECORDS;
+        let remove_count = files.len() - limit;
         for (_, _, path) in files.into_iter().take(remove_count) {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -231,12 +245,41 @@ impl GitEvidenceStore {
                 Err(error) => {
                     return Err(NodError::config_layer(
                         "config.write_failed",
-                        format!("cannot prune evidence record: {error}"),
+                        format!("cannot prune {label}: {error}"),
                     ))
                 }
             }
         }
         Ok(())
+    }
+
+    fn prune(dir: &Path) -> Result<(), NodError> {
+        Self::prune_records(dir, MAX_EVIDENCE_RECORDS, "evidence record")
+    }
+
+    fn parse_gate_record(raw: &[u8], name: &str) -> Result<GateRecord, NodError> {
+        let record: GateRecord = serde_json::from_slice(raw).map_err(|error| {
+            NodError::config_layer(
+                "config.intent_invalid",
+                format!("gate record `{name}` is invalid: {error}"),
+            )
+        })?;
+        if record.schema_version != GATE_SCHEMA_VERSION {
+            return Err(NodError::config_layer(
+                "config.intent_invalid",
+                format!(
+                    "gate record `{name}` has unsupported schema_version {}",
+                    record.schema_version
+                ),
+            ));
+        }
+        if !record.verify_digest() {
+            return Err(NodError::config_layer(
+                "config.intent_invalid",
+                format!("gate record `{name}` digest does not match its content"),
+            ));
+        }
+        Ok(record)
     }
 }
 
@@ -324,12 +367,109 @@ impl EvidenceStorePort for GitEvidenceStore {
         });
         Ok(records.into_iter().next())
     }
+
+    async fn put_gate(&self, repo: &Path, record: &GateRecord) -> Result<(), NodError> {
+        if record.schema_version != GATE_SCHEMA_VERSION {
+            return Err(NodError::config_layer(
+                "config.intent_invalid",
+                "gate record schema_version must be 1",
+            ));
+        }
+        Self::validate_digest(&record.gate_digest)?;
+        if record.gate_digest.len() != 64 {
+            return Err(NodError::config_layer(
+                "config.intent_invalid",
+                "gate digest must be 64 lowercase hex characters",
+            ));
+        }
+        if !record.verify_digest() {
+            return Err(NodError::config_layer(
+                "config.intent_invalid",
+                "gate record digest does not match its content",
+            ));
+        }
+        let dir = self.gates_dir(repo).await?;
+        let path = Self::record_path(&dir, &record.gate_digest);
+        let mut bytes = serde_json::to_vec_pretty(record).map_err(|error| {
+            NodError::config_layer(
+                "config.write_failed",
+                format!("cannot serialize gate record: {error}"),
+            )
+        })?;
+        bytes.push(b'\n');
+        Self::atomic_write(&path, &bytes).map_err(|error| {
+            NodError::config_layer(
+                "config.write_failed",
+                format!("cannot write gate record: {error}"),
+            )
+        })?;
+        Self::prune_records(&dir, MAX_GATE_RECORDS, "gate record")?;
+        Ok(())
+    }
+
+    async fn get_gate(&self, repo: &Path, digest: &str) -> Result<Option<GateRecord>, NodError> {
+        Self::validate_digest(digest)?;
+        let dir = self.gates_dir(repo).await?;
+        let path = Self::record_path(&dir, digest);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let record = Self::parse_gate_record(&bytes, digest)?;
+                if record.gate_digest != digest {
+                    return Err(NodError::config_layer(
+                        "config.intent_invalid",
+                        "gate record digest does not match its file name",
+                    ));
+                }
+                Ok(Some(record))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(NodError::config_layer(
+                "config.repository_unsupported",
+                format!("cannot read gate record: {error}"),
+            )),
+        }
+    }
+
+    async fn list_gates(&self, repo: &Path) -> Result<Vec<GateRecord>, NodError> {
+        let dir = self.gates_dir(repo).await?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(NodError::config_layer(
+                    "config.repository_unsupported",
+                    format!("cannot read gates directory: {error}"),
+                ))
+            }
+        };
+        let mut records = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            if let Ok(record) = Self::parse_gate_record(&bytes, &name) {
+                records.push(record);
+            }
+        }
+        records.sort_by(|left, right| {
+            right
+                .created
+                .cmp(&left.created)
+                .then_with(|| right.gate_digest.cmp(&left.gate_digest))
+        });
+        Ok(records)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nod_domain::config_intent::GateDecision;
+    use nod_domain::config_gate::{GateAccepts, GateSystemRecord};
+    use nod_domain::config_intent::{ClosureAttribution, GateDecision};
     use nod_domain::time::now;
 
     fn git(repo: &Path, args: &[&str]) {
@@ -446,5 +586,135 @@ mod tests {
         assert_eq!(files.len(), 64);
         let latest = store.latest(repo).await.unwrap().unwrap();
         assert_eq!(latest.proposal_digest, format!("{:064x}", 65u32));
+    }
+
+    fn gate_record(seed: u32) -> GateRecord {
+        GateRecord {
+            schema_version: GATE_SCHEMA_VERSION,
+            base_commit: format!("{seed:040x}"),
+            base_tree: "tree-base".into(),
+            revision_commit: format!("{:040x}", seed + 1),
+            revision_tree: "tree-revision".into(),
+            loader_version: Some("2".into()),
+            loader_digest: Some("loader".into()),
+            lock_digest: "lock".into(),
+            environment_digest: "env".into(),
+            intent_set_digest: format!("set-{seed}"),
+            changed_ids: vec!["set-opt".into()],
+            in_scope_systems: vec!["alpha".into()],
+            systems: vec![GateSystemRecord {
+                system: "alpha".into(),
+                drv_path: Some(format!("/nix/store/{seed:032}-alpha.drv")),
+                in_scope: true,
+                attribution: ClosureAttribution::Unchanged,
+            }],
+            accepts: GateAccepts::default(),
+            decision: GateDecision {
+                required: vec!["schema_syntax".into()],
+                satisfied: true,
+                blocking: Vec::new(),
+            },
+            created: now(),
+            actor: "user:test".into(),
+            gate_digest: String::new(),
+        }
+        .stamped()
+    }
+
+    #[tokio::test]
+    async fn gate_store_permissions_roundtrip_determinism_and_tamper() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        let store = GitEvidenceStore::new();
+        let record = gate_record(1);
+        assert_eq!(record.gate_digest.len(), 64);
+        assert_eq!(record.gate_digest, record.compute_gate_digest());
+        // Digest excludes created/actor.
+        let mut copy = record.clone();
+        copy.created = now();
+        copy.actor = "user:other".into();
+        assert_eq!(record.gate_digest, copy.compute_gate_digest());
+
+        assert!(store
+            .get_gate(repo, &record.gate_digest)
+            .await
+            .unwrap()
+            .is_none());
+        store.put_gate(repo, &record).await.unwrap();
+        let gates_dir = repo.join(".git/nod-config/gates");
+        let dir_mode = std::fs::metadata(&gates_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let path = gates_dir.join(format!("{}.json", record.gate_digest));
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let leftovers: Vec<_> = std::fs::read_dir(&gates_dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty());
+        let loaded = store
+            .get_gate(repo, &record.gate_digest)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, record);
+        assert_eq!(store.list_gates(repo).await.unwrap().len(), 1);
+        assert_eq!(
+            store.latest_gate(repo).await.unwrap().unwrap().gate_digest,
+            record.gate_digest
+        );
+        // Tampering with the record fails digest validation on put.
+        let mut tampered = record.clone();
+        tampered.base_tree = "tampered".into();
+        assert!(matches!(
+            store.put_gate(repo, &tampered).await,
+            Err(NodError::ConfigLayer { ref code, .. }) if code == "config.intent_invalid"
+        ));
+        // Tampering with the stored file fails get.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        bytes = text.replacen("tree-base", "tree-evil", 1).into_bytes();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            store.get_gate(repo, &record.gate_digest).await,
+            Err(NodError::ConfigLayer { ref code, .. }) if code == "config.intent_invalid"
+        ));
+        assert!(matches!(
+            store.get_gate(repo, "../escape").await,
+            Err(NodError::ConfigLayer { ref code, .. }) if code == "config.intent_invalid"
+        ));
+    }
+
+    #[tokio::test]
+    async fn gate_store_prunes_to_newest_64_and_latest_is_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_repo(repo);
+        let store = GitEvidenceStore::new();
+        let mut created = std::time::SystemTime::UNIX_EPOCH;
+        let mut last_digest = String::new();
+        for index in 0..66u32 {
+            let mut rec = gate_record(index);
+            created += std::time::Duration::from_secs(1);
+            rec.created = chrono::DateTime::<chrono::Utc>::from(created);
+            last_digest = rec.gate_digest.clone();
+            store.put_gate(repo, &rec).await.unwrap();
+            let path = repo
+                .join(".git/nod-config/gates")
+                .join(format!("{}.json", rec.gate_digest));
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(created).unwrap();
+        }
+        let files: Vec<_> = std::fs::read_dir(repo.join(".git/nod-config/gates"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+            .collect();
+        assert_eq!(files.len(), 64);
+        let latest = store.latest_gate(repo).await.unwrap().unwrap();
+        assert_eq!(latest.gate_digest, last_digest);
+        assert_eq!(latest.base_commit, format!("{:040x}", 65u32));
     }
 }

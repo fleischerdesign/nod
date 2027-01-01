@@ -12,6 +12,7 @@ pub mod cli_policy;
 pub mod config;
 pub mod config_check;
 pub mod config_explain;
+pub mod config_gate;
 pub mod config_lifecycle;
 pub mod config_path;
 pub mod config_propose;

@@ -18,6 +18,7 @@ pub mod explain_config;
 pub mod export_config;
 pub mod export_inventory;
 pub mod freeze_config;
+pub mod gate_config;
 pub mod generate_iso;
 pub mod generate_plan;
 pub mod health_check;

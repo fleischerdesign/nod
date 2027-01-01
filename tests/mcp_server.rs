@@ -1201,6 +1201,6 @@ async fn mcp_config_feature_gate_off_and_on_lists_without_exposing_disabled_tool
         panic!("expected text resource");
     };
     let catalog: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(catalog.as_array().unwrap().len(), 76);
+    assert_eq!(catalog.as_array().unwrap().len(), 77);
     client.cancel().await.unwrap();
 }

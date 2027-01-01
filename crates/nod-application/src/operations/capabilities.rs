@@ -54,7 +54,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(enabled.operations.len(), 76);
+        assert_eq!(enabled.operations.len(), 77);
+        assert_eq!(enabled.operations[67].id, CapabilityId::ConfigGate);
         assert_eq!(enabled.operations[62].id, CapabilityId::ConfigPropose);
         assert_eq!(enabled.operations[63].id, CapabilityId::ConfigInit);
         assert_eq!(enabled.operations[64].id, CapabilityId::ConfigCommit);

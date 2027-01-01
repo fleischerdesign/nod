@@ -1305,6 +1305,29 @@ async fn run(
         }
         Commands::Config {
             command:
+                Some(ConfigCommands::Gate {
+                    base,
+                    revision,
+                    accept_cross_system,
+                    accept_drift,
+                    flake,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let input = nod::application::operations::config::ConfigGateInput {
+                base,
+                revision,
+                accept_cross_system,
+                accept_drift,
+            };
+            let code = nod::commands::config_gate::execute(ctx, input, output).await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
                 Some(ConfigCommands::Export {
                     system,
                     out,

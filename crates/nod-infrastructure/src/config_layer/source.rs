@@ -223,6 +223,38 @@ impl SourceFetchPort for GitSourceFetch {
         })
     }
 
+    async fn is_ancestor(
+        &self,
+        repo: &Path,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, NodError> {
+        if ancestor.trim().is_empty()
+            || descendant.trim().is_empty()
+            || ancestor.starts_with('-')
+            || descendant.starts_with('-')
+        {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                "invalid revision for ancestry check",
+            ));
+        }
+        let output = self
+            .git_raw(repo, &["merge-base", "--is-ancestor", ancestor, descendant])
+            .await?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(NodError::config_layer(
+                "config.repository_unsupported",
+                format!(
+                    "git merge-base failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            )),
+        }
+    }
+
     async fn working_tree_source(&self, repo: &Path) -> Result<SourceState, NodError> {
         if !self.is_git_repo(repo).await {
             let snapshot = self

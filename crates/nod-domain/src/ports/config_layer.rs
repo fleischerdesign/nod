@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
+use crate::config_gate::GateRecord;
 use crate::config_intent::{IntentSet, IntentWrite, RestoreReport, WriteReceipt};
 use crate::config_layer::{
     EvalCacheKey, EvalEnvironment, EvalRequest, LoaderFileDetection, Observation, SourceState,
@@ -197,6 +198,20 @@ pub trait SourceFetchPort: Send + Sync {
     /// Resolves an immutable, pinned base snapshot for a revision.
     async fn source_at_revision(&self, repo: &Path, rev: &str) -> Result<SourceState, NodError>;
 
+    /// Whether `ancestor` is an ancestor of `descendant` in the local Git
+    /// repository (CFG-4c E11).
+    async fn is_ancestor(
+        &self,
+        _repo: &Path,
+        _ancestor: &str,
+        _descendant: &str,
+    ) -> Result<bool, NodError> {
+        Err(NodError::config_layer(
+            "config.repository_unsupported",
+            "source resolver does not support ancestry checks",
+        ))
+    }
+
     /// Resolves the candidate working-tree source state (tracked edits only;
     /// untracked files counted but never included).
     async fn working_tree_source(&self, repo: &Path) -> Result<SourceState, NodError>;
@@ -359,6 +374,30 @@ pub trait EvidenceStorePort: Send + Sync {
     /// Returns the newest evidence record, when any exists.
     async fn latest(&self, _repo: &Path) -> Result<Option<EvidenceRecord>, NodError> {
         Ok(None)
+    }
+
+    /// Writes one gate record atomically under
+    /// `<git-common-dir>/nod-config/gates` (CFG-4c E13).
+    async fn put_gate(&self, _repo: &Path, _record: &GateRecord) -> Result<(), NodError> {
+        Err(NodError::config_layer(
+            "config.repository_unsupported",
+            "evidence store does not support gate records",
+        ))
+    }
+
+    /// Loads one gate record by its digest.
+    async fn get_gate(&self, _repo: &Path, _digest: &str) -> Result<Option<GateRecord>, NodError> {
+        Ok(None)
+    }
+
+    /// Lists gate records newest-first.
+    async fn list_gates(&self, _repo: &Path) -> Result<Vec<GateRecord>, NodError> {
+        Ok(Vec::new())
+    }
+
+    /// Returns the newest gate record, when any exists.
+    async fn latest_gate(&self, repo: &Path) -> Result<Option<GateRecord>, NodError> {
+        Ok(self.list_gates(repo).await?.into_iter().next())
     }
 }
 

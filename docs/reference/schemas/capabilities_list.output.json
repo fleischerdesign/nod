@@ -276,6 +276,7 @@
         "config_commit",
         "config_freeze",
         "config_export",
+        "config_gate",
         "enrollment_status",
         "enrollment_tokens",
         "enrollment_devices",

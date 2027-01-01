@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `config_gate`.",
+  "properties": {
+    "accept_cross_system": {
+      "description": "Systems whose cross-system references are accepted.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "accept_drift": {
+      "default": false,
+      "description": "Accept drift findings on the revision.",
+      "type": "boolean"
+    },
+    "base": {
+      "description": "Base revision (must be an ancestor of the revision).",
+      "type": "string"
+    },
+    "revision": {
+      "default": null,
+      "description": "Revision to prove; defaults to `HEAD`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "base"
+  ],
+  "title": "ConfigGateInput",
+  "type": "object"
+}

@@ -251,6 +251,10 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
             ..
         } => already_catalog(CapabilityId::ConfigFreeze),
         Commands::Config {
+            command: Some(ConfigCommands::Gate { .. }),
+            ..
+        } => already_catalog(CapabilityId::ConfigGate),
+        Commands::Config {
             command: Some(ConfigCommands::Export { .. }),
             ..
         } => already_catalog(CapabilityId::ConfigExport),

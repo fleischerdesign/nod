@@ -8,9 +8,11 @@ use crate::catalog::CapabilityId;
 use crate::contract::ApiError;
 use crate::operations::OperationsContext;
 use crate::use_cases::{
-    check_config, commit_config, explain_config, export_config, freeze_config, init_config,
+    check_config, commit_config, explain_config, export_config, freeze_config, gate_config,
+    init_config,
     propose_config::{self, ProposeChange, RemoveChange},
 };
+use nod_domain::config_gate::GateReport;
 use nod_domain::config_intent::{
     derive_id_v2, required_schema_version, validate_document, IntentDocument, IntentId, IntentOp,
     IntentScope, IntentValue, ModuleRef, ProposeReport, Selector, INTENT_SCHEMA_V2,
@@ -720,4 +722,71 @@ pub async fn config_export(
     )
     .await?;
     Ok(ConfigExportOutput { report })
+}
+
+/// Input for `config_gate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigGateInput {
+    /// Base revision (must be an ancestor of the revision).
+    pub base: String,
+    /// Revision to prove; defaults to `HEAD`.
+    #[serde(default)]
+    pub revision: Option<String>,
+    /// Systems whose cross-system references are accepted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accept_cross_system: Vec<String>,
+    /// Accept drift findings on the revision.
+    #[serde(default)]
+    pub accept_drift: bool,
+}
+
+/// Output for `config_gate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigGateOutput {
+    /// The gate report.
+    pub report: GateReport,
+}
+
+/// Runs `config_gate`.
+pub async fn config_gate(
+    ctx: &OperationsContext,
+    input: ConfigGateInput,
+) -> Result<ConfigGateOutput, ApiError> {
+    if !ctx.features().config_layer_enabled() {
+        return Err(feature_error());
+    }
+    authorize_config(ctx, CapabilityId::ConfigGate.as_str())?;
+    if input.base.trim().is_empty() || input.base.trim().starts_with('-') {
+        return Err(NodError::config_layer(
+            "config.gate_base_invalid",
+            "base must be a non-empty revision not starting with `-`",
+        )
+        .into());
+    }
+    if let Some(revision) = input.revision.as_deref() {
+        if revision.trim().is_empty() || revision.trim().starts_with('-') {
+            return Err(NodError::config_layer(
+                "config.gate_base_invalid",
+                "revision must be a non-empty revision not starting with `-`",
+            )
+            .into());
+        }
+    }
+    let service = ctx.config_layer()?;
+    let inventory = crate::operations::discover_hosts(ctx).await.ok();
+    let report = gate_config::execute(
+        &service,
+        gate_config::GateRequest {
+            repo: ctx.flake_path().to_path_buf(),
+            base: input.base,
+            revision: input.revision,
+            accept_cross_system: input.accept_cross_system,
+            accept_drift: input.accept_drift,
+            actor: actor_label(ctx),
+            inventory,
+        },
+    )
+    .await?;
+    Ok(ConfigGateOutput { report })
 }

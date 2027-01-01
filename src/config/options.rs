@@ -475,6 +475,24 @@ pub enum ConfigCommands {
         #[arg(long, default_value = ".")]
         flake: String,
     },
+    /// Prove a committed base-to-revision configuration change and write a deterministic gate record (experimental, off by default)
+    Gate {
+        /// Base Git revision (must be an ancestor of the revision)
+        #[arg(long, value_name = "REV")]
+        base: String,
+        /// Revision to prove (default HEAD)
+        #[arg(long, value_name = "REV")]
+        revision: Option<String>,
+        /// Accept cross-system references on this system (repeatable or multiple values)
+        #[arg(long = "accept-cross-system", value_name = "SYSTEM", num_args = 1.., action = clap::ArgAction::Append)]
+        accept_cross_system: Vec<String>,
+        /// Accept drift findings on the revision
+        #[arg(long)]
+        accept_drift: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+    },
     /// Export the intent set as frozen standalone Nix, read-only (experimental, off by default)
     Export {
         /// Render only this system

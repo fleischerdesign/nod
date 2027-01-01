@@ -199,6 +199,32 @@
           "type": "object"
         },
         {
+          "description": "Closure difference attributed to hand-written content (CFG-4c E10).",
+          "properties": {
+            "kind": {
+              "const": "hand_change",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Closure difference attributed to an unintended intent effect (CFG-4c\nE10).",
+          "properties": {
+            "kind": {
+              "const": "unintended_effect",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "$ref": "#/$defs/ProofReason",
           "description": "Attribution could not be established.",
           "properties": {
@@ -390,6 +416,53 @@
           "type": "string"
         }
       ]
+    },
+    "DependencyPath": {
+      "description": "A redacted dependency path from the root derivation to a root cause.",
+      "properties": {
+        "derivations": {
+          "description": "Derivation names from the top-level root to the root cause.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "derivations"
+      ],
+      "type": "object"
+    },
+    "DerivationRootCause": {
+      "description": "One redacted root cause in a changed derivation pair.",
+      "properties": {
+        "derivation": {
+          "description": "Derivation name (redacted).",
+          "type": "string"
+        },
+        "drv_path": {
+          "description": "Base derivation path (source path replaced with `<source>`).",
+          "type": "string"
+        },
+        "fields": {
+          "description": "Changed field names only: `builder`, `args`, `system`, `inputSrcs`,\n`inputDrvs`, `outputs` or `env:<KEY>` (never env values).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/RootCauseKind",
+          "description": "Whether the difference is source-path-only or content."
+        }
+      },
+      "required": [
+        "derivation",
+        "drv_path",
+        "fields",
+        "kind"
+      ],
+      "type": "object"
     },
     "DerivedState": {
       "description": "Derived state of one path per system.",
@@ -1346,6 +1419,21 @@
       ],
       "type": "object"
     },
+    "RootCauseKind": {
+      "description": "Classification of a derivation root cause.",
+      "oneOf": [
+        {
+          "const": "source_path",
+          "description": "Difference disappears after substituting the base source path with the\ncandidate source path.",
+          "type": "string"
+        },
+        {
+          "const": "content",
+          "description": "Any other derivation content difference.",
+          "type": "string"
+        }
+      ]
+    },
     "SourceSummary": {
       "description": "Wire summary of one source side.",
       "properties": {
@@ -1475,6 +1563,17 @@
           },
           "type": "array"
         },
+        "derivation_diff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SystemDerivationDiff"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per-system derivation-graph diff attribution (out-of-scope systems\nwhose drvPath changed, full depth; CFG-4c E9/E10)."
+        },
         "full_system": {
           "anyOf": [
             {
@@ -1518,6 +1617,89 @@
         "proof"
       ],
       "type": "object"
+    },
+    "SystemDerivationDiff": {
+      "description": "Per-system derivation-diff attribution result (E9).",
+      "oneOf": [
+        {
+          "description": "Root drvPaths are equal (no diff was needed).",
+          "properties": {
+            "kind": {
+              "const": "equal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "All root causes are source-path differences only.",
+          "properties": {
+            "kind": {
+              "const": "source_coupling_only",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "At least one content root cause was found.",
+          "properties": {
+            "dependency_paths": {
+              "description": "Paths from the root to root causes (bounded to\n[`MAX_DEPENDENCY_PATHS`] and depth [`MAX_DEPENDENCY_DEPTH`]).",
+              "items": {
+                "$ref": "#/$defs/DependencyPath"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "changed",
+              "type": "string"
+            },
+            "root_causes": {
+              "description": "Root causes (bounded to [`MAX_ROOT_CAUSES`]).",
+              "items": {
+                "$ref": "#/$defs/DerivationRootCause"
+              },
+              "type": "array"
+            },
+            "truncated": {
+              "default": false,
+              "description": "True when a reporting bound truncated results.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "root_causes",
+            "dependency_paths"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The derivation diff could not be proved.",
+          "properties": {
+            "kind": {
+              "const": "unprovable",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/ProofReason",
+              "description": "Stable proof reason (`derivation_unavailable` or\n`derivation_diff_bound_exceeded`)."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "SystemRef": {
       "description": "Reference to one discovered system.",
