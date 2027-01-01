@@ -497,7 +497,7 @@ nix develop -c cargo test --release -p nod-infrastructure \
     and `checks.intent-existing-repo` evaluated/built successfully.
   - VM check: `nix build --no-link --offline
     'git+file:///home/philipp/dev/nod#checks.x86_64-linux.vm-config-intents'`
-    passed on committed `HEAD`; test script finished in **28.58 s** (180 s
+    passed on committed `HEAD`; test script finished in **26.03 s** (180 s
     budget) with all phases passed (intent-built toplevel equals hand drvPath,
     container health/env/port/volume, no nod package in closure).
   - `nix eval --raw --offline
