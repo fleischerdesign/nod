@@ -91,6 +91,7 @@ root in the Nix dev shell unless noted.
 | Documentation handoff (7.2.1 transport fixes, ADR-095 and implementation roadmap) | New ADR-095 Proposed (intent-compiled configuration overlays; supersedes ADR-094 in-place writing model, check/evidence retained), updated ADR-094/spec update note, living `implementation-roadmap.md`, product plan P4/P4a/spec cross-links, README configuration-layer entry and stray-backtick fix, architecture overview ADR-094/095 + roadmap links, parked document-hygiene disposition for Proposed ADRs 029/030/031, CHANGELOG 7.2.1 notes and this matrix | `docs/adr/095-intent-compiled-configuration-overlays.md`, `docs/adr/{094,029,030,031}-*.md`, `docs/architecture/{implementation-roadmap,roadmap,overview,product-plan}.md`, `docs/spec/nix-configuration-layer.spec.md`, `README.md`, `CHANGELOG.md`, `docs/verification-matrix.md` |
 
 | CFG-2 read-only config check/explain (off by default) | Off-by-default `[config_layer]` gate; paired base/candidate observations; states effective/default/already-set/overrules-hand/shadowed/conflicting/invalid/unprovable; I2 explicit-scope check; deferred I3/level 4; honest not_evaluated/unprovable; no writes/lock/build/daemon/audit; redaction; explain waterfall/reach/ValuePath; catalog/MCP/schema/CLI contract | `crates/nod-domain/src/config_layer.rs`, `crates/nod-domain/tests/config_layer_properties.rs`, `crates/nod-application/src/operations/config.rs`, `crates/nod-application/tests/config_layer_service.rs`, `crates/nod-infrastructure/src/config_layer/*`, `crates/nod-infrastructure/tests/config_layer_integration.rs`, `tests/{config_cli,cli_contract,mcp_server,schema_snapshots}.rs`, `docs/reference/schemas/config_{check,explain}.{input,output}.json` |
+| CFG-3 greenfield intent compiler (off by default) | Canonical loader v1 (`_file` ownership, per-system dispatch, base view, `set`/`add`/`override`/`retract` mapping, apply-preserved values, fail-closed fixtures) and byte-identical template copy; embedded `device-container` template (anchor, loader, intents, `.nod.toml`, starter host); pure domain intent schema/canonical bytes/id determinism/claims/admissibility/attribution/gate/digest property tests; loader digest detection; NixOS base view (`base_view: true`), `highestPrio`/admissibility/closure queries; renderer; Git intent workspace flock/atomic write/fsync/rename/update-index/exact restore/symlink/ignored/dirty/concurrency refusals; `config_propose` state machine outcomes/refusal codes/feature gate/policy-and-approval before write/no audit; `config_check --full` levels 0–4 with three-way I3 attribution and level 4 assertions/warnings; catalog/CLI/schema contracts and MCP exclusion; `vm-config-intents` (intent-built toplevel equals hand `drvPath`, container serves intent env/port/volume persistence/health required, nod package absent) | `nix/intent-loader/v1.nix`, `templates/device-container/`, `crates/nod-domain/src/{config_intent,config_layer}.rs`, `crates/nod-domain/tests/config_layer_properties.rs`, `crates/nod-application/src/{use_cases/propose_config,use_cases/check_config,config_layer,operations/config,catalog}.rs`, `crates/nod-application/tests/{config_layer_service,config_propose_service}.rs`, `crates/nod-infrastructure/src/config_layer/*`, `crates/nod-infrastructure/tests/config_layer_integration.rs`, `tests/{intent-loader-check.nix,config_cli,cli_contract,mcp_server,schema_snapshots}.rs`, `tests/nixos/vm-config-intents.nix`, `docs/reference/schemas/config_*`, `flake.nix` |
 
 ## Quality gate and recorded evidence
 
@@ -354,11 +355,52 @@ nix develop -c cargo test --release -p nod-infrastructure \
   - `git diff --check` passed. No NodeConfig/NixOS module change; per spec
     §17.10 no VM, module-eval or `nix build` was required for CFG-2.
   - Residuals (recorded in spec §17 status note and roadmap CFG-2 resolution):
-    NixOS adapter `base_view: false` (effective nod definitions unprovable
-    `hand_under_override_unverified` until CFG-4), Nix option metadata has no
-    per-definition priority, level-1 minimal `id`/`scope.systems` scan only,
-    no-path inventory bounded by the operation budget, opaque evaluator
-    failures mapped without error-text parsing, I3/level 4 deferred.
+    NixOS adapter `base_view: false` in CFG-2 (superseded by CFG-3 A7:
+    `base_view: true` with anchor base view when `nod.intents.enable` exists),
+    Nix option metadata has no per-definition priority, level-1 minimal
+    `id`/`scope.systems` scan only, no-path inventory bounded by the operation
+    budget, opaque evaluator failures mapped without error-text parsing,
+    I3/level 4 deferred in default interactive checks (CFG-3 `--full`
+    evaluates them).
+- **CFG-3 greenfield intent compiler (2027-01-01, local `develop`, run on
+  `mob-nb-01`)**:
+  - `cargo fmt --all -- --check` passed; `cargo clippy --workspace
+    --all-targets -- -D warnings` passed.
+  - Full workspace tests isolated with bubblewrap (`--bind / / --tmpfs
+    /etc/nod --bind /tmp/opencode/nod-state /var/lib/nod --dev /dev --proc
+    /proc`) because host `/etc/nod` and root-owned `/var/lib/nod` cannot be
+    used: `cargo test --workspace --quiet` exited 0 with all test binaries
+    passing, including `config_propose_service` 5/5, `config_cli` 6/6,
+    `nod-application` 527 passed/1 ignored, schema snapshot tests 1+1 and the
+    new infrastructure integration tests.
+  - Real-Nix ignored fixture tests:
+    `cargo test -p nod-infrastructure --test config_layer_integration
+    real_nix_cfg3 -- --ignored` passed (3 passed, 0 failed; 6.60 s): loader
+    admissibility/closure/base view, untracked intent no false mismatch, and
+    full-check levels/attribution (`source_coupling`,
+    `cross_system_reference`, `overrules_hand`).
+  - Schema snapshots: `UPDATE_SCHEMAS=1 cargo test --test schema_snapshots`
+    generated `config_propose.{input,output}.json` and updated
+    `config_check.{input,output}.json`, `config_explain.output.json` and
+    additive `capabilities_list.output.json`; the non-update snapshot test
+    passed.
+  - `nix build --no-link .#checks.x86_64-linux.intent-loader
+    .#checks.x86_64-linux.module-eval` passed (loader v1 conformance fixtures,
+    template/loader byte equality, template/hand `drvPath` equality;
+    module-eval).
+  - `nix build --no-link .#checks.x86_64-linux.vm-config-intents` passed
+    (test script finished in 21.64 s, `globalTimeout = 180`; one offline node,
+    no registry and no nod package; intent-built toplevel `drvPath` equals the
+    hand-written equivalent; container serves with intent env and bound port
+    8080, volume counter persists across `podman kill`, health unit required,
+    nod package absent from closure). The first cold build took 9m24s; the VM
+    script itself took 21.64 s.
+  - `git diff --check` passed.
+  - Residuals: recorded in roadmap CFG-3 resolution and spec §18 status note
+    (in-scope option diffs/brings and I3 dependency paths deferred, literal
+    values in the world-readable Nix store, staged drafts without commit or
+    journal, existing-repository overlays/selectors/HM/darwin/exclude-module
+    are CFG-4+).
 - **7.2.1 release gate and five-host rollout (2026-12-31, `mob-nb-01` / fleet)**:
   - Release commit `ef2a0d233ab1ca19f4ea06b434327abe009fedcf` (`v7.2.1`, tag and
     GitHub release verified). Standard gate at exact commit: fmt, clippy

@@ -300,8 +300,10 @@
   compose), no IPv6 bind addresses or arbitrary host paths/devices/privileges,
   no image pruning, no nod-delivered credentials, no Podman native
   `--health-cmd`/container logs, rollback does not restore application data,
-  no configuration/profile generation or forms (CFG-3/M3.1), no
-  reproducibility claim.
+  no generated forms/UI or existing-repository intent overlays (CFG-4/CFG-5;
+  the off-by-default CFG-3 `device-container` template and intent compiler
+  cover greenfield hand-written `nod.deviceProfile`), no reproducibility
+  claim.
 - M2.4 (ADR-098) adds the NixOS health mapping and `/etc/nod/health.json`
   (`nod-health/v1`) contract, the settle window and post-switch counter
   sample, `gitops.pull.local_rollback` automatic device-local rollback with
@@ -657,10 +659,12 @@ against 7.1.1 and the split between this repository and the hosted service:
   claim)
 - [Nix configuration layer](../spec/nix-configuration-layer.spec.md)
   ([ADR-095](../adr/095-intent-compiled-configuration-overlays.md), **accepted
-  revision 2 with CFG-1 conditions 2026-12-31; CFG-1 spike complete, CFG-2
-  implementation contract complete, implementation pending** — typed intent
-  data + vendored loader/anchor, paired evaluation proof, hand-written Nix
-  first-class; in-place writing model from
+  revision 2 with CFG-1 conditions 2026-12-31; CFG-1 spike complete; CFG-2
+  read-only `config_check`/`config_explain` and CFG-3 greenfield intent
+  compiler (`device-container` template, loader v1, `config_propose`,
+  `config_check --full`, `vm-config-intents`) implemented off by default;
+  CFG-4+ pending** — typed intent data + vendored loader/anchor, paired
+  evaluation proof, hand-written Nix first-class; in-place writing model from
   [ADR-094](../adr/094-intent-based-configuration-layer.md) superseded,
   check/evidence direction retained)
 

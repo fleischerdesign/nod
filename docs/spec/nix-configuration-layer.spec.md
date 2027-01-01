@@ -1,4 +1,4 @@
-# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 contract drafted)
+# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 implemented)
 
 > **Status:** Accepted — ADR-095 revision 2 accepted with conditions
 > (2026-12-31); CFG-1 spike complete with outcome **GO with conditions**
@@ -6,12 +6,14 @@
 > (2026-12-31):** §17 domain/application/infrastructure slice, `nod config
 > check|explain`, catalog operations/schemas, feature gate and tests landed;
 > see §17 status note for residuals and additive implementation details.
-> **CFG-3 implementation contract accepted 2027-01-01 (§18):** greenfield
-> intent compiler (device-container template, loader v1, `config_propose`,
-> `nod config set|add|override|retract|propose`, `config_check --full`),
-> off by default behind `[config_layer]`; §18 A1–A22 are normative for the
-> CFG-3 slice.
-> **Date:** 2026-12-31 (CFG-3 contract §18 added 2027-01-01)
+> **CFG-3 implemented (off by default) on `develop` (2027-01-01):** greenfield
+> intent compiler (§18; `device-container` template, loader v1,
+> `config_propose`, `nod config set|add|override|retract|propose`,
+> `config_check --full`) landed with domain/application/infrastructure/CLI/
+> catalog/schema tests, `checks.intent-loader` and the `vm-config-intents` VM
+> check; §18 A1–A22 are normative for the slice and its status note records
+> additive implementation details and residuals.
+> **Date:** 2026-12-31 (CFG-3 contract §18 added and implemented 2027-01-01)
 > **Revision:** CFG-0 deep-design revision 2 + CFG-1 spike results. This
 > document and [ADR-095](../adr/095-intent-compiled-configuration-overlays.md)
 > replace the earlier intent-compiled overlay draft (generated Nix modules
@@ -2245,8 +2247,9 @@ IDs are stable for the roadmap and later specs.
 > method and coverage metadata helpers; `SourceFetchPort` adds a defaulted
 > `scan_intents` method for the minimal level-1 scan; `Observation` variants
 > and `SystemCheckReport` carry optional already-redacted `RawDetail` fields to
-> deliver `--raw`; the NixOS adapter reports `base_view: false` in CFG-2
-> (anchor base view is CFG-4), exposes no per-definition priority metadata
+> deliver `--raw`; the NixOS adapter reported `base_view: false` in CFG-2
+> (CFG-3 A7 supersedes this: `base_view: true` with anchor base view when
+> `nod.intents.enable` exists), exposes no per-definition priority metadata
 > unless present, and maps opaque evaluator failures without parsing error
 > text; I3/level 4 remain deferred. Existing 60 operation schemas are unchanged
 > except the additive `config` group enum value and two operation ids in
@@ -3254,12 +3257,24 @@ written by this contract.
 
 ## 18. CFG-3 implementation contract — greenfield intent compiler
 
-> **Status:** implementation contract accepted 2027-01-01 (CFG-3); the
-> greenfield slice is implemented off by default behind `.nod.toml
-> [config_layer] enabled = true`. A1–A22 are normative for this slice.
-> CFG-4 extends the same model only where explicitly stated; §17 remains the
-> CFG-2 baseline and interactive `config_check`/`config_explain` behavior is
-> preserved.
+> **Status:** implemented (2027-01-01) on `develop` as the bounded CFG-3
+> greenfield slice, off by default behind `.nod.toml [config_layer]
+> enabled = true`. A1–A22 remain normative; implementation notes and
+> residuals: the canonical loader lives at `nix/intent-loader/v1.nix`
+> (byte-identical template copy) and accepts the optional `intentsDir`
+> argument for fixture conformance; the loader emits modules in reverse
+> sorted-id order so equal `add` order ties are deterministic by id (A8); the
+> NixOS adapter base view disables the loader through `extendModules` only
+> when the anchor exposes `nod.intents.enable` (A7); full check evaluates
+> level 4 for all discovered systems while the CFG-3 write gate requires
+> in-scope level 4 and I2/I3 attribution remains reported (out-of-scope I3
+> never blocks the CFG-3 write gate, A17); `config_propose` reports
+> `option_diff_deferred` and `cross_system_dependency_path_unavailable`
+> coverage limitations rather than in-scope effect lists or dependency paths
+> (A15/A18). `config_check` without `--full` preserves CFG-2 interactive
+> behavior. CFG-4 extends the same model only where explicitly stated; §17
+> remains the CFG-2 baseline and interactive `config_check`/`config_explain`
+> behavior is preserved.
 
 ### 18.1 Scope, trigger and non-goals
 

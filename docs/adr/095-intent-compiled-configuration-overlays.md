@@ -4,11 +4,12 @@
   [specification §11.4](../spec/nix-configuration-layer.spec.md#114-cfg-1-outcome-summary-and-gochangereject-recommendation)).
   Accepted 2026-12-31 by maintainer direction after CFG-1 outcome "GO with
   conditions". CFG-2 (read-only `config_check`/`config_explain`) is implemented
-  off by default; the CFG-3 greenfield intent compiler implementation contract
-  (intent schema v1, loader v1, `device-container` template, `config_propose`,
-  `config_check --full`, D5/A16 `SystemClosure` deviation) is accepted in
-  [specification §18](../spec/nix-configuration-layer.spec.md)
-  (2027-01-01) and is being implemented slice by slice.
+  off by default. **CFG-3 greenfield intent compiler is implemented off by
+  default (2027-01-01)** as specified in
+  [specification §18](../spec/nix-configuration-layer.spec.md): intent schema
+  v1, loader v1, `device-container` template, `config_propose`,
+  `config_check --full`, and the D5/A16 typed `SystemClosure` deviation; see
+  the spec §18 status note and verification matrix for detail and residuals.
 - **Date:** 2026-12-31 (revision 2; original 2026-12-30)
 - **Deciders:** maintainers
 - **Supersedes (writing model):** [ADR-094](094-intent-based-configuration-layer.md)
@@ -409,7 +410,9 @@ intent, marker and `drvPath` comparison for the five hosts.
 - **CFG-2:** read-only `check` (any hand/intent/agent/update change) and
   `explain` on paired evaluation; Entrance A and agents; no intent required.
 - **CFG-3:** greenfield intent compiler (templates, device profiles, container
-  systems); same artifacts anchor + loader + intents.
+  systems); same artifacts anchor + loader + intents. **Implemented
+  2027-01-01** off by default (spec §18; `device-container` template, loader
+  v1, `config_propose`, `config_check --full`, `vm-config-intents`).
 - **CFG-4:** existing-repository intent compiler: loader/anchor or overlay
   repo, repo-own option preference, conflicts/overrides, adopt/detach, commit,
   proof, rollout, undo, export/freeze.

@@ -11,6 +11,45 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **Greenfield intent compiler (CFG-3, off by default)**: adds experimental
+  CFG-3 behind `.nod.toml [config_layer] enabled = true`: the built-in
+  `device-container` template (`nod init --template device-container`, flake
+  `templates.device-container`), canonical pure-Nix `nix/intent-loader/v1.nix`
+  with a byte-identical template copy, schema v1 fail-closed intent loading
+  over `nod/intents/<id>.json`, and loader options `nod.intents.{enable,
+  applied,loaderVersion,system}`; a pure intent domain model (deterministic
+  ids, canonical JSON, claims, admissibility, closure attribution, write gate,
+  `ProposalDigest`); additive typed surface queries (`LoaderInfo`,
+  `Admissibility`, `SystemClosure`) with NixOS base view (`base_view: true`)
+  and `highestPrio`; Nix preview renderer; and a Git intent workspace (`flock`
+  on `<git-common-dir>/nod-config.lock`, atomic temp/fsync/0644/rename writes,
+  exact `git update-index` staging and byte/index restore, symlink, ignored,
+  dirty and concurrency refusals). Adds state-changing catalog operation
+  `config_propose` (Idempotent, open-world, long-running, scope `None`,
+  `mcp_exposed: false`) and CLI `nod config set|add|override|retract|propose`
+  (JSON or `--str`, `--on`, `--reason`, `--id`, `--order`, `--dry-run`,
+  `--flake`, `--surface`) plus `config_check --full` (levels 0–4:
+  snapshot-path schema/loader level 1, three-way I3 attribution, level 4
+  toplevel/assertions/warnings with `closure_timeout_secs = 300`), full
+  `config.*` error mapping and policy v1 fail-closed/feature checks before any
+  write (no audit record, no commit; dry-run/gate-fail restores exactly).
+  With the gate off all configuration commands return
+  `config.feature_disabled` (exit 2) and counts stay 69 catalog/67 MCP/35
+  read-only; with it on: 72 catalog/69 MCP/37 read-only, with `config_propose`
+  CLI/catalog only. New/extended schema snapshots:
+  `config_propose.{input,output}.json`, `config_check.{input,output}.json`,
+  `config_explain.output.json` and additive `capabilities_list.output.json`.
+  Proof includes pure loader `checks.intent-loader`, domain/application/
+  infrastructure tests (including real-Git and ignored real-Nix fixtures for
+  levels 0–4), CLI/MCP/schema contracts, CLI/application refusal and policy
+  tests, and the offline `vm-config-intents` NixOS VM check (intent-built
+  toplevel `drvPath` equals hand equivalent; container serves intent env,
+  bound port, persistent volume and required health unit; no nod package in
+  closure; 21.64 s test script under a 180 s budget). No NodeConfig option or
+  `.nod.toml` key added; literal values land in the world-readable Nix store
+  (secrets use runtime path fields and are refused in literals). Generated
+  forms/UI, existing-repository overlays and selectors are deferred
+  (CFG-4/CFG-5).
 - **Customer-held deployment authority (ADR-091 core implementation,
   unreleased)**: adds opt-in `authority.kind = "customer_held"` separating
   coordinator scheduling from customer authorization. Strict node config and

@@ -216,8 +216,10 @@ No CLI, catalog, MCP, daemon or protocol/schema changes are part of M2.3.
   - no nod-delivered credential storage (no sops/agenix integration in core);
   - no container health mapping, automatic rollback, restart-loop health
     verdict, offline rollout catch-up or readable Nix-error rewriting (M2.4);
-  - no configuration generation, UI forms or profile resolution for accepted
-    enrollment devices (CFG-3/M3.1); the enrollment `profile` reference
+  - no generated forms/UI, existing-repository intent overlays or enrollment
+    profile resolution (CFG-4/CFG-5); the off-by-default CFG-3
+    `device-container` template and intent compiler cover greenfield intent
+    data over `nod.deviceProfile`, while the enrollment `profile` reference
     remains opaque;
   - no bit-for-bit image reproducibility claim.
 - Compatibility: `nod.deviceProfile` is an opt-in NixOS option surface; a future

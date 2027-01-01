@@ -97,7 +97,7 @@ section's notes; it is never implied to be implemented.
 | Decision blockers | `DEC-1`/`DEC-2` resolved 2026-12-31 (ADR-091/092 accepted, specs complete); `DEC-6` screenless row resolved 2026-12-31 (M2.2) and profile spec-level questions resolved 2026-12-31 (M2.3, ADR-097; other rows remain open); `DEC-3`, `DEC-4` open; `DEC-5` resolved by CFG-0 |
 | Next sequence | `M1.1`/`M1.2`/`M1.3`/`M2.1`/`M2.2`/`M2.3`/`M2.4` done/recent; `M3` next in the product sequence (UI/hosted demo, physical hardware, validation) |
 | Committed sequence | `M2.1`/`M2.2`/`M2.3`/`M2.4` done/recent; `M3` → `M4` → `M5` (`Later`; gated by decisions and earlier milestones) |
-| Parallel planning track | `CFG-0` done; `CFG-1` done/recent (spike + GO with conditions); ADR-095 revision 2 **accepted with conditions 2026-12-31**; `CFG-2` done/recent (read-only `config_check`/`config_explain` implemented off by default with tests/docs); `CFG-3`–`CFG-7` parked |
+| Parallel planning track | `CFG-0` done; `CFG-1` done/recent (spike + GO with conditions); ADR-095 revision 2 **accepted with conditions 2026-12-31**; `CFG-2` done/recent (read-only `config_check`/`config_explain` implemented off by default with tests/docs); `CFG-3` done/recent (greenfield intent compiler: loader v1, `device-container` template, `config_propose`, `config_check --full`, VM, tests/docs); `CFG-4`–`CFG-7` parked |
 | Parked / limits | `AUG-1`–`AUG-19`, `LIM-1`–`LIM-9` (not active work) |
 
 ## 1. Now — in flight (7.2.1 residual cleanup and docs)
@@ -711,18 +711,21 @@ ADR-095 revision 2 is **Accepted with conditions** (2026-12-31) after CFG-1
 outcome "GO with conditions"; the specification is accepted and the full CFG-1
 per-repo/risk record is in spec §11.3/§11.4. This track is separate from M1–M5
 per the product plan: `CFG-1` needed nothing from M1–M3 and does not block the
-device demo. **CFG-2 is implemented** (maintainer need recorded as trigger 2026-12-31):
-the read-only `config_check`/`config_explain` slice is implemented off by
-default behind `.nod.toml [config_layer]` with typed proof levels, tests,
-schemas and docs; conditions from §11.4 remain binding for later slices.
-`CFG-3`–`CFG-7` stay parked/on trigger.
+device demo. **CFG-2 is implemented** (maintainer need recorded as trigger
+2026-12-31): the read-only `config_check`/`config_explain` slice is implemented
+off by default behind `.nod.toml [config_layer]` with typed proof levels,
+tests, schemas and docs. **CFG-3 is implemented** (2027-01-01): the greenfield
+intent compiler (`device-container` template, canonical loader v1, intent
+domain/workspace, `config_propose`, `config_check --full`, CLI/catalog/schemas
+and `vm-config-intents`) is off by default behind the same gate.
+`CFG-4`–`CFG-7` stay parked/on trigger.
 
 | ID | Status | Outcome | Depends on | Proof / done when | Source | Owner |
 |---|---|---|---|---|---|---|
 | `CFG-0` | `Done/recent` | Deep design review + use cases/edge cases (`DEC-5` scope); rewrite spec; decide ADR-095 disposition | None; completed 2026-12-31 | CFG-0 design review recorded: ADR-095 revision 2 with D1–D8, rewritten spec with domain/ports, coexistence/single-truth model, U1–U5 use cases, full edge-case register, WP1–WP12 work packages, spike gates R1–R9; proposed amendments to ADR-016/051/063/071; no code claimed | [ADR-095](../adr/095-intent-compiled-configuration-overlays.md); [spec](../spec/nix-configuration-layer.spec.md); [ADR-094](../adr/094-intent-based-configuration-layer.md) | core nod |
 | `CFG-1` | `Done/recent` | Phase 0 throwaway spike (no production code) against the nine evidence repositories (including `nixfiles`); per-repo report including failures (no averages); go/change/reject gate | `CFG-0` done; maintainer go-ahead; needs nothing from M1–M3 | Kill gates R1–R4 before implementation: R1 anchor/overlay works on every repo or design change; R2 zero false "proven" on ~20 trap cases vs hand ground truth; R3 source-coupling attribution for I3; R4 paired-eval p95 ≤ 10 s warm for ≤5 systems, ≤2 GB RSS (>30 s → model change). R5–R9 shape spec: loader vs generated Nix, metadata coverage/RSS, committed surfaces (inputs/HM/darwin/devshells/non-flake/flake outputs; completeness matrix §5.2), shadow-detection 100 %, repo-own PostgreSQL "brings". First experiment R1+R3 on `nixfiles` scratch copy: **passed 2026-12-31** (marker exact on 5/5; drvPaths identical 5/5 incl. no-op intent commit; full drvPath warm 12–29 s/host; IFD bootstrap finding). R2 trap cases **passed without false "proven"** (15 synthetic cases + exclude-module/F3 probes + nixfiles PostgreSQL/assertion/already-set cases; findings: explicit list order required, cross-system reference attribution, force-target conflict detection; log spec §11.3). R1/R3 all nine evidence repos complete: **R1 passed 9/9 with caveats** (anchor site per output builder/independently wired area — Mic92 HM second site, NixOS/infra four areas; hidden systems via project expression — jakehamilton 6 hidden NixOS; CppNix `pipe-operators` evaluator — mightyiam; overlay-repo mode not needed; standalone HM not wired in this pass), **R3 source coupling 4/9 repos** (Misterio77/Mic92/hlissner 100 %, jakehamilton 25 % of evaluable; 0 % in nixfiles/mightyiam/mitchellh/NixOS/infra/ryan4yin), closure-diff attribution + control commit separated every changed case → I3 must always attribute; partial cases (private inputs, cross-arch IFD, upstream errors) `not_evaluated`/`unprovable`. R2 ~21 cases no false "proven" incl. `apply` transformation case. R4 partial: nixfiles warm paired scope-5 = 7.26–7.28 s / ≤239 MB (within proposed interactive budget), scope-1 1.45–1.65 s; cross-repo warm query 0.61–1.13 s / 210–272 MB; full toplevel 12–29 s/host warm; `nod plan` comparison blocked by missing node identity key and other full-scope p95 open. R6 partial: 8 repos 16,292–17,670 option leaves, warm walk 0.83–1.14 s / 211–329 MB, structured coverage high (mightyiam 1,021 unspecified; nixfiles freeform ~100/17,670); jakehamilton hidden + `valueMeta` availability open. R9: nixfiles feature brings PostgreSQL+backup, drvPath=hand; upstream-only leaves backup false; resolver/ranking implementation open. R7 complete in scratch: darwin anchors/markers across 5 repos; non-flake project-expression adapter (raw non-flake `nixos-rebuild` bypass rule documented); nested HM per-user mount via static adapter handle (sharedModules only host-scoped); inputs literal edit+lock identical across Lix/CppNix, must use `--no-update-lock-file`, relative path inputs flavour-divergent, sub-flake overlay root works only via pinned non-relative base; flake outputs option-driven package + block formatter (apps/formatter/templates hand/block with output wiring); devshell block equal drvPath + byte-identical print-dev-env + working `nix develop`; `tryEval` missed missing-attribute errors. R8 hand-under-override detected via paired base eval. R9 upstream-only option leaves backup false vs repo feature brings PostgreSQL+backup; ranking implementation open. R5 loader matched hand/generated Nix across 15 R2 cases; D1 retained. **Spike outcome: GO with conditions (spec §11.4); ADR-095 revision 2 accepted with these conditions 2026-12-31 by maintainer direction; CFG-2 active.** Residuals tracked in CFG-2/spec: R4 `nod plan` comparison/remaining p95, R6 jakehamilton hidden/valueMeta, R7 policy choices, R9 resolver/ranking. Thresholds are maintainer proposals. | [ADR-095 § Delivery phases](../adr/095-intent-compiled-configuration-overlays.md); [spec § 11](../spec/nix-configuration-layer.spec.md#11-cfg-0--cfg-1-spike-risks-experiments-and-kill-gates) | core nod |
 | `CFG-2` | `Done/recent` | Phase 1 read-only `config_check`/`config_explain`: structure-independent, no intent file; paired base/candidate evaluation; NixOS flake surface; off by default behind strict `.nod.toml [config_layer]` | `CFG-1` done; ADR-095 accepted 2026-12-31; trigger: maintainer need 2026-12-31 | Implemented slice: domain types/pure state derivation/proof aggregation/redaction; application use cases/fake-adapter tests; infrastructure Nix CLI typed evaluator, read-only source snapshots, NixOS surface adapter, local bounds/redaction; CLI `nod config check|explain`, catalog ops `config_check`/`config_explain` (ReadOnly, group Config, feature `config_layer`), policy v1 allow/deny with `require_approval` fail-closed, MCP tools only when enabled (default counts 60/59/30 preserved; enabled 62/61/32), four committed schema snapshots; docs/guidance/matrix updated; fake-nix contract tests plus bounded real-Nix fixture test. No NodeConfig/NixOS module change. | [ADR-095 Phase 1](../adr/095-intent-compiled-configuration-overlays.md); [spec §17](../spec/nix-configuration-layer.spec.md) | core nod |
-| `CFG-3` | `Parked / on trigger` | Phase 2a greenfield intent compiler: profiles/templates/container systems (P2/P3/device entrance); same artifacts as CFG-4 (anchor + loader + intent data); first compiler slice before existing-repo overlays; must not block the demo | `CFG-2` or accepted plan; trigger rule | Typed intent data → anchor/loader → proof levels 0–4 for in-scope systems with no unintended diffs; plain build works without nod; tests/VM; docs | [ADR-095 Phase 2a](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
+| `CFG-3` | `Done/recent` | Phase 2a greenfield intent compiler: profiles/templates/container systems (P2/P3/device entrance); same artifacts as CFG-4 (anchor + loader + intent data); first compiler slice before existing-repo overlays; must not block the demo | `CFG-2` or accepted plan; trigger rule | Implemented slice (2027-01-01, off by default): canonical loader v1 + byte-identical template copy, `templates/device-container/` and flake `templates.device-container`/`checks.intent-loader`; pure domain intent model/admissibility/gate/digest; typed `LoaderInfo`/`Admissibility`/`SystemClosure` queries, NixOS adapter base view (`base_view: true`, `highestPrio`), loader digest detection, renderer and Git intent workspace (flock, atomic write/fsync/rename, exact stage/restore, refusals); `config_check --full` levels 0–4 with three-way I3 attribution and level 4 toplevel/assertions/warnings; `config_propose` catalog op and CLI `nod config set|add|override|retract|propose` (state-changing, policy v1 fail-closed, no audit, all `config.*` codes), schema snapshots; `vm-config-intents` (intent-built toplevel `drvPath` equals hand equivalent; container serves env/port/volume/health; nod package absent; 21.64 s script, 180 s budget); docs/matrix. Plain builds work without nod via the template loader. | [ADR-095 Phase 2a](../adr/095-intent-compiled-configuration-overlays.md); [spec §18](../spec/nix-configuration-layer.spec.md) | core nod |
 | `CFG-4` | `Parked / on trigger` | Phase 2b existing-repository intent compiler: repo-own option preference, intent data + vendored loader/anchor or overlay-repo mode (no committed generated Nix), proof/conflicts/overrides, adopt/detach/release, commit/rollout/undo, export/freeze | `CFG-3`, `CFG-1` evidence (R1–R4 killed); trigger rule | Reviewable Git diff to customer repo; repo stays buildable without nod; plain `nix build` includes intents; conflict/shadowed/forced handling; export/freeze standalone Nix; undo tested | [ADR-095 § 2–6](../adr/095-intent-compiled-configuration-overlays.md); [spec § 7](../spec/nix-configuration-layer.spec.md#7-architecture-and-operating-principles) | core nod |
 | `CFG-5` | `Parked / on trigger` | Phase 3 forms/interfaces/policy/service integration: generated forms UI/CLI/MCP over typed operations; Policy v2 on resolved option paths/surfaces/systems; proposal/plan-hash approvals; secret references only; service tenant integration; customer Git canonical | `CFG-3`/`CFG-4`; accepted plan; trigger rule | Same typed proposal from all surfaces; policy v2/approval/audit tests; no secret values; service DB drafts/caches only; docs/schemas | [ADR-095 § 7](../adr/095-intent-compiled-configuration-overlays.md); [spec § 7.9/7.11](../spec/nix-configuration-layer.spec.md#79-policy-governance-security-and-signing-d8) | core nod + separate service repo |
 | `CFG-6` | `Parked / on trigger` | Phase 4 building blocks: descriptor contract, conformance tests, versioned registry, provenance/signing, compatibility, curated trust | `CFG-4`; trigger rule | Block declares options as parameter interface; descriptor/version/conformance tests; registry/provenance/signing/compatibility/trust documented and tested | [ADR-095 § 7 / Phase 4](../adr/095-intent-compiled-configuration-overlays.md) | core nod |
@@ -748,20 +751,59 @@ additive `config` group / two operation ids in
 `SurfaceAdapterPort::query_base_view`, `SourceFetchPort::scan_intents` and
 optional `raw` fields on `Observation` option/value/inventory and
 `SystemCheckReport` carry already-redacted raw detail without changing the
-specified wire names. Deliberate CFG-2 residuals: the NixOS adapter reports
-`base_view: false` (anchor base-view authoring is CFG-4), so effective
-nod-owned candidate definitions are `unprovable(hand_under_override_unverified)`
-until then; Nix options do not expose per-definition priority metadata, so
-priorities/strength are `null`/`unknown` unless metadata is present and
-conflict/shadow detection relies on structured definition metadata plus the
-targeted value probe; the minimal level-1 scan covers `id`/`scope.systems`
-only (full schema/loader is CFG-4); `OptionInventory` `include_values` is a
-hint and no-path check queries each inventoried option under the operation
-budget (large repositories can honestly hit `timeout`); opaque Nix errors are
-mapped to `evaluation_failed` without parsing error text (structured
+specified wire names. Deliberate CFG-2 residuals: the NixOS adapter
+reported `base_view: false` in CFG-2 (CFG-3 A7 now reports `base_view: true`
+and evaluates the anchor base view when `nod.intents.enable` exists); Nix
+options do not expose per-definition priority metadata, so priorities/strength
+are `null`/`unknown` unless metadata is present and conflict/shadow detection
+relies on structured definition metadata plus the targeted value probe (CFG-3
+A3 reads `highestPrio` where available); the minimal CFG-2 level-1 scan covers
+`id`/`scope.systems` only (full schema/loader validation is implemented by
+CFG-3 full check and writes); `OptionInventory` `include_values` is a hint and
+no-path check queries each inventoried option under the operation budget
+(large repositories can honestly hit `timeout`); opaque Nix errors are mapped
+to `evaluation_failed` without parsing error text (structured
 `impure`/`ifd_unavailable`/`evaluator_incompatible` remain available for
 structured preconditions); I3 closure proof and level 4 full systems remain
-always deferred. CFG-3–CFG-7 remain parked/on trigger.
+deferred in the default interactive check (CFG-3 `--full` evaluates them).
+
+CFG-3 resolution and residuals: the greenfield intent compiler landed on
+`develop` (2027-01-01), off by default behind `.nod.toml [config_layer]
+enabled = true`. It adds the canonical loader v1 and template copy
+(`nix/intent-loader/v1.nix`, `templates/device-container/`), embedded
+`device-container` template output, `checks.intent-loader` (pure loader
+conformance including `_file` origins, per-system dispatch, base view and
+template/hand `drvPath` equality), the domain intent model/admissibility/gate/
+digest, additive typed surface queries (`LoaderInfo`, `Admissibility`,
+`SystemClosure`, base-view wrapper), NixOS adapter implementation
+(`base_view: true`, `highestPrio`), renderer preview, Git intent workspace
+(flock on `<git-common-dir>/nod-config.lock`, atomic temp/fsync/0644/rename
+writes, exact `git update-index` staging and byte/index restore, symlink/
+ignored/dirty/concurrency refusals), full-depth `config_check --full`
+(schema level 1 from the evaluated snapshot path, three-way I3 attribution
+with `source_coupling`/`cross_system_reference`, level 4
+`drvPath`/assertions/warnings with `closure_timeout_secs = 300`), and
+state-changing `config_propose` (CLI `nod config set|add|override|retract|
+propose`, levels 0–4, gate A17, dry-run/revert, `ProposalDigest`, catalog op
+with `mcp_exposed: false`, policy v1 fail-closed, no audit). Catalog counts:
+69 default (67 MCP, 35 read-only) unchanged; with the gate enabled 72
+catalog operations, 69 MCP tools, 37 read-only tools (`config_propose` is
+CLI/catalog only). Schemas: new `config_propose.{input,output}.json`, extended
+`config_check.{input,output}.json`/`config_explain.output.json` and additive
+`capabilities_list.output.json`. Proof: workspace tests (domain/property,
+application fake service covering outcomes/refusal codes/policy/feature gate,
+infrastructure real-Git and ignored real-Nix fixture levels 0–4, CLI/MCP/
+schema contracts), `checks.intent-loader`, `checks.module-eval`,
+`vm-config-intents` and docs. Deliberate residuals: in-scope effects/brings
+are deferred (`option_diff_deferred` coverage limitation), I3 dependency paths
+are not computed (`cross_system_dependency_path_unavailable`), value kinds
+other than `literal`, anchors in existing repositories, selectors/HM/darwin/
+exclude-module belong to CFG-4+, writes stage working-tree drafts without
+commit/branch/PR creation, and a crash mid-write leaves staged drafts (no
+journal). `config_propose` requires layout v1 (`nod/intents`; otherwise
+`config.layout_unsupported`), scans literal values for secrets, and documents
+that literals are stored in the world-readable Nix store.
+CFG-4–CFG-7 remain parked/on trigger.
 
 ### Post-spike feature ideas (candidates, not committed; `IDEA-*`)
 

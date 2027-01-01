@@ -22,10 +22,13 @@ UPDATE_SCHEMAS=1 cargo test --test schema_snapshots
 ```
 
 The schema snapshot test fails if a committed file differs from the generated
-schema. CFG-2 adds committed snapshots for `config_check` and `config_explain`
-inputs/outputs; `capabilities_list.output.json` gains the additive `config`
-group and the two operation ids when the gate is enabled, while the other
-existing operation schemas stay unchanged.
+schema. CFG-2 added committed snapshots for `config_check` and
+`config_explain` inputs/outputs; CFG-3 adds
+`config_propose.{input,output}.json`, extends `config_check` schemas
+(`depth`, per-system `attribution`/`full_system`, `closure_timeout_secs`) and
+`config_explain.output.json`; `capabilities_list.output.json` gains the
+additive `config` group and the three operation ids when the gate is enabled,
+while the other existing operation schemas stay unchanged.
 
 ## Project configuration (`.nod.toml`)
 
@@ -42,7 +45,7 @@ are not accepted.
 | `[integrations.<name>]` | required `command` (provider adapter executable); optional `settings`, `desired`, `apply`, `interval_secs`, `timeout_secs`, `order`, `env`, `env_files`, `policy`, `depends_on`, `failure_policy` (`abort` default or `continue`), `runs_on` (hostname placement); retired `[providers.<name>]` is rejected naming `integrations` |
 | `[secrets.backends.<id>]` | optional `detection_paths`, `secret_globs`, `check_command`, `rekey_command`, `env`, `settings` |
 | `[runtime]` | optional `flake`, `state_dir`, `log`, `json` |
-| `[config_layer]` | CFG-2 read-only configuration-layer gate: `enabled` (default `false`), optional `intents_dir` (relative path, default `nod/intents`; absolute paths, `..` and dot-only paths are rejected; unknown keys are config errors). This is the only CFG-2 gate; there is no NodeConfig or NixOS module option in CFG-2. |
+| `[config_layer]` | Configuration-layer gate (CFG-2/CFG-3): `enabled` (default `false`), optional `intents_dir` (relative path, default `nod/intents`; absolute paths, `..` and dot-only paths are rejected; unknown keys are config errors). This is the only contract gate; there is no NodeConfig or NixOS module option that enables it. CFG-3 writes require layout v1 `intents_dir = "nod/intents"`. |
 
 Granular `build`/`rollout`/`health_checks`/`hooks` keys mirror the NixOS
 `options.nod.*` surface (camelCase in flake `config.nod` metadata and
@@ -61,10 +64,12 @@ absence only for `intermittent` hosts; always-on offline/missing/stale hosts
 and any observed defect block verification and rollback verification (ADR-090).
 `gone_after_secs` remains only a status label and probe-memory threshold.
 
-### Read-only configuration layer (`[config_layer]`, CFG-2)
+### Configuration layer (`[config_layer]`, CFG-2 read-only and CFG-3 greenfield intents)
 
-CFG-2 adds two read-only operations, `config_check` and `config_explain`, gated
-off by default behind the strict `.nod.toml` section:
+CFG-2 adds two read-only operations, `config_check` and `config_explain`, and
+CFG-3 adds the state-changing `config_propose` operation and full-depth
+`config_check --full`, all gated off by default behind the strict `.nod.toml`
+section:
 
 ```toml
 [config_layer]
@@ -74,29 +79,45 @@ intents_dir = "nod/intents"     # optional; relative, non-empty, no `..`
 
 `intents_dir` is the ownership prefix used to classify definitions as nod-owned
 against hand-written Nix; no path is hardcoded in domain or application code.
-With the flag off, `nod config check`/`nod config explain` return
-`config.feature_disabled` (exit 2) before any evaluation, and the catalog/MCP
-surface omits the two operations (default surface is 69 catalog operations,
-67 MCP tools and 35 read-only tools; enabled adds two operations/tools: 71
-catalog operations, 69 MCP tools and 37 read-only tools). `nod config` bare and
-`nod check` (the repository quality gate) are unchanged. There is no CLI flag,
-environment variable, JSON input field or NixOS module/NodeConfig key that
-enables CFG-2.
+With the flag off, `nod config check`/`explain` and the CFG-3 commands return
+`config.feature_disabled` (exit 2) before any evaluation or write, and the
+catalog/MCP surface omits the three operations (default surface is 69 catalog
+operations, 67 MCP tools and 35 read-only tools; enabling adds `config_check`
+and `config_explain` as read-only MCP tools plus `config_propose` as a
+state-changing CLI/catalog-only operation: 72 catalog operations, 69 MCP tools
+and 37 read-only tools). `nod config` bare and `nod check` (the repository
+quality gate) are unchanged. There is no CLI flag, environment variable, JSON
+input field or NixOS module/NodeConfig key that enables the configuration
+layer.
 
 CLI (under the existing `nod config` command):
 
 ```text
 nod config check [--flake PATH] [--base REV] [--on SYSTEM] [--path OPTION]...
-                 [--surface ID] [--raw]
+                 [--surface ID] [--raw] [--full]
 nod config explain <OPTION> [--flake PATH] [--base REV] [--on SYSTEM]
                   [--surface ID] [--raw]
+nod config set|add|override <OPTION> <JSON|--str VALUE> --on SYSTEM...
+                  --reason TEXT [--id ID] [--order N] [--dry-run]
+                  [--flake PATH] [--surface ID]
+nod config retract <ID> --reason TEXT [--dry-run] [--flake PATH]
+                  [--surface ID]
+nod config propose --file FILE [--dry-run] [--flake PATH] [--surface ID]
 ```
+
+`nod init --template device-container` (or `nix flake init -t
+<nod>#device-container`) creates a greenfield layout-v1 repository with an
+anchor in `flake.nix`, the canonical loader at `nod/loader.nix`,
+`nod/intents/.gitkeep`, a starter host and `.nod.toml [config_layer] enabled =
+true`.
 
 `config_check` compares the base Git commit (default `HEAD`, resolved with
 `<rev>^{commit}`, no implicit merge-base, no fetch) with the candidate working
 tree (tracked/staged edits only; untracked files are counted but never
 included) on the NixOS flake surface. A clean tree at the same commit as
-`--base` returns `status: no_changes` without evaluating options. Base snapshots
+`--base` returns `status: no_changes` without evaluating options. The input
+carries `depth` (`interactive` default preserves CFG-2 behavior; `full` runs
+the CFG-3 proof levels below). Base snapshots
 must be pinned/materializable through the read-only snapshot path; failures
 are `config.base_unavailable` (exit 2), never a fallback to evaluating the
 checkout as base. Every Nix invocation passes `--no-update-lock-file`,
@@ -130,29 +151,142 @@ and definition metadata (`effective_sole`, `effective_merged`,
 `effective_default`, `already_set`, `overrules_hand`, `shadowed`,
 `conflicting`, `invalid`, `unprovable`); I2 target-path isolation only with an
 explicit `--on` scope (`not_evaluated(no_explicit_scope)` otherwise);
-I3 closure proof and level 4 full systems are always `not_evaluated` with
-deferred reasons and excluded from the overall status. Base-view capability is
-part of the port contract; the NixOS adapter reports `base_view: false` in
-CFG-2 (anchor base-view authoring is CFG-4), so effective nod-owned candidate
-definitions are `unprovable(hand_under_override_unverified)` rather than
-proven. A paired base evaluation failure keeps candidate observations visible
-and marks paired states `unprovable(base_evaluation_failed)`. Raw detail is
+I3 closure proof and level 4 full systems are `not_evaluated` with deferred
+reasons and excluded from the overall status in interactive (default) mode;
+`--full` evaluates them for CFG-3. Base-view capability is part of the port
+contract; the NixOS adapter reports `base_view: true` (CFG-3 A7) and disables
+the loader through `extendModules` when the anchor exposes
+`nod.intents.enable` (otherwise the base view falls back to the candidate),
+retiring the CFG-2 `hand_under_override_unverified` residual on anchors with
+the loader option. A paired base evaluation failure keeps candidate
+observations visible and marks paired states
+`unprovable(base_evaluation_failed)`. Raw detail is
 opt-in (`--raw`) and redacted before leaving infrastructure (configured
 `[secrets.backends.<id>].secret_globs` plus conservative credential/token/
 private-key/password/URL-userinfo patterns); redaction failure fails closed
 (`config.secret_redaction_failed`, exit 3 for explain) and never emits bytes.
 
 Policy v1 allow/deny applies by catalog capability (`config_check`,
-`config_explain`) with an empty host list (host-scoped rules never match);
-`require_approval` fails closed with `policy.approval_required` (exit 3) and
-consumes no approval. No audit entries, events, approval records or evidence
-are written. Exit codes: check 0 for `proven`/`no_changes`, 1 for report
-`failed`/`unprovable`/`not_evaluated` (the success envelope still prints),
-2 invalid/config/not found/feature disabled, 3 refused/unsupported policy or
-surface, 4 unavailable/timeout/incompatibility; explain 0 when a report is
-returned (including per-system `unprovable`), 2/3/4 as above, 1 when no report
-can be returned. `--json-stream` is rejected with `invalid_input` (exit 2)
-because neither operation declares streaming events.
+`config_explain`, `config_propose`) with an empty host list (host-scoped rules
+never match); `require_approval` fails closed with `policy.approval_required`
+(exit 3) and consumes no approval. No audit entries, events, approval records
+or evidence are written. Exit codes: check 0 for `proven`/`no_changes`, 1 for
+report `failed`/`unprovable`/`not_evaluated` (the success envelope still
+prints), 2 invalid/config/not found/feature disabled, 3 refused/unsupported
+policy or surface, 4 unavailable/timeout/incompatibility; explain 0 when a
+report is returned (including per-system `unprovable`), 2/3/4 as above, 1
+when no report can be returned. `--json-stream` is rejected with
+`invalid_input` (exit 2) because these operations do not declare streaming
+events.
+
+### Greenfield intent compiler (CFG-3)
+
+CFG-3 covers greenfield repositories whose anchor and loader were written by
+nod. Layout v1 is fixed: `nod/loader.nix` (canonical loader v1 byte-identical
+to `nix/intent-loader/v1.nix`), `nod/intents/<id>.json` and
+`nod/intents/.gitkeep`; writes require `intents_dir = "nod/intents"`
+(otherwise `config.layout_unsupported`, exit 3). The loader is pure Nix (no
+nod flake input), validates schema v1 fail-closed (exact fields, non-empty
+sorted unique `scope.systems`, `surface = "nixos"`, literal values, reason
+1–500 nonblank bytes, add-only `order` 0..10000, `provenance.template`,
+reserved `nod.intents.*` path refusal, lowercase id file names; dot entries
+are ignored, other entries/subdirectories throw), declares read-only options
+`nod.intents.{applied,loaderVersion,system}` plus `nod.intents.enable`
+(default true; base view forces it false through `extendModules` when the
+anchor exposes the option), and emits one module per applicable intent with
+`_file = "nod/intents/<file>"`. A missing loader is `config.anchor_missing`
+(exit 3); a modified/different loader is `config.loader_unrecognized`
+(`unprovable(loader_modified)` in full checks).
+
+Operations: `set` is a plain definition at priority 100 for scalars and
+submodule records; `add` is `mkOrder` (default 1500, optional `order`) on
+lists with equal-order ties sorted by id, or a plain definition on `attrsOf`;
+`override` is `mkForce` at priority 50; `retract` deletes the intent file.
+`set` on a list or `attrsOf` collection and `add` on a scalar or submodule
+record are refused (`config.op_mismatch`). At most one `set`/`override` per
+(surface, path, system) is allowed; multiple `add`s are allowed
+(`config.duplicate_claim`). Default ids are deterministic
+`<op>-<slug(path)>-<8 hex>`.
+
+`config_propose` input is strict `{changes:[{op,path,value?,systems,id?,
+order?}], reason, dry_run, surface?}` (`deny_unknown_fields`); values are
+literal `{kind:"literal", data}` (`config.value_kind_unsupported` otherwise),
+and each change's systems are explicit, non-empty, sorted and unique. The CLI
+sorts/deduplicates repeated `--on` values; JSON proposal files must already
+be canonical. Output is a `ProposeReport` with `schema_version`, `outcome`
+(`kept`/`dry_run`/`reverted`/`no_change`), per-change id/op/path/systems/
+file/file_action/digest, `intent_set_digest`, `proposal_digest`,
+`loader{version,digest}`, full `check`, `preview{nix,redacted}`,
+`gate{required,satisfied,blocking}` and `index{staged,restored}`.
+
+`config_propose` is a state-changing, idempotent, open-world, long-running
+catalog operation in group `config`, visible in the catalog and CLI but not on
+MCP (`mcp_exposed: false`). It authorizes by capability with an empty host
+list like CFG-2; host-scoped rules and `require_approval` fail closed
+(`policy.denied`/`policy.approval_required`, exit 3) before any write. No nod
+audit record is written in CFG-3: Git history plus intent `actor`/`reason` are
+the trail.
+
+Write model: take `flock` on `<git-common-dir>/nod-config.lock` (mode 0600);
+pre-write refusals run on the pre-write evaluation P: highest priority ≤ 50
+for `set`/`override` → `config.locked_by_hand`, `< 100` for `set` →
+`config.shadowed_by_hand`, undeclared path → `config.option_not_found`, failed
+type check → `config.value_type_mismatch`, reserved path →
+`config.reserved_path`, literal values matching secret patterns →
+`config.secret_value_refused`, target path with unstaged edits
+`config.intent_dirty`, gitignored path `config.intents_ignored`, missing repo
+adapter `config.repository_unsupported`. Writes are atomic temporary files in
+the same directory (fsync, chmod 0644, rename; symlinks and paths outside the
+repository refused), exactly the touched paths are staged with
+`git update-index --add --remove`, then the post-write candidate Q is checked
+and the write gate decides kept/reverted. `dry_run` and gate failure restore
+each path's prior bytes and index entry (or force-remove new paths); write or
+restore failures report `config.write_failed`/`config.restore_failed` (naming
+exact paths/blobs) and concurrent edits to other workspace paths report
+`config.concurrent_modification`. No commit is created. Literal values are
+rendered into the preview and land in the world-readable Nix store; secrets
+must use runtime paths (`passwordFile` etc.) and are refused in literal
+values.
+
+Proof levels (CFG-3 `config_check --full` and every `config_propose`):
+level 0 schema/claims validation of intents read from the evaluated snapshot
+path, loader detection (`loaderVersion == "1"` + embedded digest;
+`loader_modified` otherwise), read-only lock preflight, admissibility on P and
+secret scan; level 1 marker on Q equals the expected ids and
+`nod.intents.system` equals the system name while base-view V reports `[]`
+(`anchor_system_mismatch` on mismatch); level 2 paired P/Q/V states with
+`add` base-element preservation (`add_dropped_base_elements`); I2 target
+paths unchanged P→Q on out-of-scope systems (`no_out_of_scope_systems` when
+none); I3 three-way B(P)/C(Q)/V `drvPath` attribution per out-of-scope system
+(`source_coupling`, `cross_system_reference`, `unchanged`,
+`closure_evaluation_failed` unprovable; dependency paths are not computed and
+reported as the `cross_system_dependency_path_unavailable` coverage
+limitation); level 4 evaluates Q toplevel `drvPath` for every discovered
+system and lists failed assertions/warnings (`assertion_failed` fails,
+`closure_evaluation_failed` is unprovable). The CFG-3 write gate requires
+levels 0, 1, 2 proven, I2 proven or vacuous (`no_out_of_scope_systems`/
+`no_explicit_scope`), and level 4 proven on in-scope systems; out-of-scope I3
+attribution is reported and not blocking until CFG-4 apply. Any failed,
+unprovable or timed-out required check reverts; in-scope option
+diffs/effects/brings are deferred as the `option_diff_deferred` coverage
+limitation.
+
+Outcomes and exit codes: `kept`/`dry_run`/`no_change` exit 0 (the report is
+the success envelope); `reverted` exits 1 with the success envelope and
+report; invalid input/not found/config errors (schema/claims/path/value/type/
+duplicate/op mismatch/missing intent, unsupported repository, gitignored path)
+exit 2; refused/policy errors (missing anchor, unrecognized loader, layout,
+hand shadow, secret literal, dirty path, system selection) exit 3; evaluation
+timeout (retryable), workspace lock busy (retryable) and concurrent
+modification (retryable) exit 4; write/restore internal failure exits 1.
+`EvalLimits.closure_timeout_secs` defaults to 300 s and the proposal total
+timeout is 900 s. New `config.*` codes: `anchor_missing`,
+`loader_unrecognized`, `intent_invalid`, `intent_not_found`,
+`duplicate_claim`, `op_mismatch`, `value_kind_unsupported`,
+`value_type_mismatch`, `locked_by_hand`, `shadowed_by_hand`, `reserved_path`,
+`secret_value_refused`, `intent_dirty`, `intents_ignored`,
+`layout_unsupported`, `repository_unsupported`, `concurrent_modification`,
+`workspace_locked`, `write_failed`, `restore_failed`.
 
 ### GitOps runtime, plan, build placement and distribution
 
@@ -829,7 +963,10 @@ mirror) shared with `tests/fixtures/device-profile.nod.json`. Limits:
 `x86_64-linux` proof, no Docker/rootless/compose, no IPv6 bind addresses,
 arbitrary host paths/devices/privileges or image pruning, no Podman native
 `--health-cmd` or container log capture, rollback does not restore application
-data, no config generation/forms (CFG-3/M3.1), no reproducibility claim.
+data, no generated forms/UI or existing-repository intent overlays
+(CFG-4/CFG-5; the off-by-default CFG-3 `device-container` template and
+intent compiler cover greenfield hand-written `nod.deviceProfile`), no
+reproducibility claim.
 Contract and proof:
 [device-images-and-profiles.spec.md](../spec/device-images-and-profiles.spec.md),
 [ADR-097](../adr/097-device-profile-module.md) and
@@ -1057,11 +1194,13 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
 - 69 catalog operations by default, documented and described by `nod
   capabilities --json` and `docs/reference/schemas/`; enabling `[config_layer]
   enabled = true` adds the two read-only CFG-2 operations `config_check` and
-  `config_explain` (71 catalog operations, 69 MCP tools, 37 read-only tools
-  under `--read-only`). With the gate off MCP exposes 67 tools (all except
-  `capabilities_list` and the credential-returning `enrollment_token_issue`),
-  35 read-only tools under `--read-only`; no shell/exec/SSH/repl/dashboard
-  tools, no MCP Tasks, no HTTP/SSE transport. GitOps
+  `config_explain` plus the state-changing CLI/catalog-only CFG-3 operation
+  `config_propose` (72 catalog operations, 69 MCP tools, 37 read-only tools
+  under `--read-only`; `config_propose` is not an MCP tool). With the gate off
+  MCP exposes 67 tools (all except `capabilities_list` and the
+  credential-returning `enrollment_token_issue`), 35 read-only tools under
+  `--read-only`; no shell/exec/SSH/repl/dashboard tools, no MCP Tasks, no
+  HTTP/SSE transport. GitOps
   operations include `sync_status`, `pull_status` (local target pull queue/
   latest result; CLI `nod sync pull-status`), `sync_plan`/`sync_apply`
   (return `plan_hash` + optional `gitops_plan`), `fleet_plan` (returns

@@ -25,8 +25,10 @@
 > configuration layer (ADR-094 superseded writing model; ADR-095 revision 2
 > accepted with CFG-1 conditions 2026-12-31: typed intent data + vendored
 > loader/anchor, paired evaluation proof, hand-written Nix first-class; CFG-1
-> spike complete, CFG-2 read-only `check`/`explain` implemented off by
-> default), the self-installing device image layout v1 (`nod.deviceImage`,
+> spike complete, CFG-2 read-only `check`/`explain` and CFG-3 greenfield
+> intent compiler (`device-container` template, loader v1, `config_propose`,
+> `config_check --full`, `vm-config-intents`) implemented off by default), the
+> self-installing device image layout v1 (`nod.deviceImage`,
 > M2.1, ADR-096; public trust material only, no private keys/tokens), remote
 > enrollment (M2.2, ADR-092), the device-profile NixOS module
 > (`nod.deviceProfile`, M2.3, ADR-097; digest-pinned Podman container profile,

@@ -179,7 +179,9 @@ and the nod package is not in `nix-store -qR /run/current-system`.
 `x86_64-linux` is the tested platform. No compose/multi-file orchestration, no
 rootless Podman, no Docker, no IPv6 port addresses, no arbitrary host paths,
 devices, privileges or capabilities, no image pruning, no nod-delivered
-credentials, no configuration generation/forms (CFG-3/M3.1; enrollment
+credentials, no generated forms/UI or existing-repository intent overlays
+(CFG-4/CFG-5; the off-by-default CFG-3 `device-container` template/intent
+compiler covers greenfield hand-written `nod.deviceProfile`, while enrollment
 `profile` remains an opaque reference) and no bit-for-bit reproducibility
 claim. Registry mirrors/layout rewriting are not profile features; the fully
 qualified image name is used as given. Container health, automatic local
@@ -595,8 +597,10 @@ carries `enrollmentPin`.
    scan). Phase 3b implements installer seed validation/copy (seeded P1
    medium in `vm-image-install`, pure seed checks in `device-image-plan`) and
    the remote enrollment flow in `vm-enrollment`; phase 2a adds the profile
-   module and `vm-device-profile` in M2.3, while the full UI/config-generation
-   demo follows in CFG-3/M3.
+   module and `vm-device-profile` in M2.3; the CFG-3 greenfield
+   `device-container` template and intent compiler land off by default (loader
+   v1, `config_propose`, `config_check --full`, `vm-config-intents`), while
+   the full UI/generated-forms demo follows in M3/CFG-5.
 4. **Hardware:** the full demo on the reference device; no reference hardware
    is selected by phase 2a (it is validated in QEMU on `x86_64-linux`).
 

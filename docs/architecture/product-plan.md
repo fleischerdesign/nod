@@ -196,7 +196,9 @@ claim implementation:
 4. [Nix configuration layer](../spec/nix-configuration-layer.spec.md) — change
    any typed part of a Nix configuration without writing code. **ADR-095
    revision 2 Accepted with CFG-1 conditions; CFG-1 spike complete; CFG-2
-   implementation contract complete, implementation pending.**
+   read-only `config_check`/`config_explain` and CFG-3 greenfield intent
+   compiler (`device-container` template, loader v1, `config_propose`,
+   `config_check --full`) implemented off by default; CFG-4+ pending.**
 
 Design decisions for the first two are accepted in
 [ADR-091](../adr/091-customer-held-deployment-authorization.md) and
@@ -266,8 +268,9 @@ after M5. Trust, field reliability and feedback take calendar time that faster
 implementation does not shorten.
 
 The [Nix configuration layer](../spec/nix-configuration-layer.spec.md) is a
-separate track. Its spike and read-only *explain* slice need nothing from M1–M3.
-Its later slices replace demo-specific forms where they are ready in time.
+separate track. Its CFG-1 spike, CFG-2 read-only *explain* slice and CFG-3
+greenfield intent compiler need nothing from M1–M3. Its later slices replace
+demo-specific forms where they are ready in time.
 
 A feature outside this sequence starts only if the maintainers need it in their
 own operations, two prospective users raise the problem independently, or a

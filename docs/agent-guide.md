@@ -181,11 +181,13 @@ via ADR-090 (no intermediate activation).
 Limits: `x86_64-linux` proof, rootful Podman only, no compose/rootless/Docker,
 no IPv6 bind addresses or arbitrary host paths/devices/privileges, no image
 pruning, no Podman native `--health-cmd` or container logs, rollback does not
-restore application data, no configuration/profile generation or forms
-(CFG-3/M3.1), no reproducibility claim; `vm-device-profile` is the offline
-two-node proof (TLS registry, digest pinning, archive mode, secret leak
-checks) and `vm-device-health-rollback` is the M2.4 health/rollback/offline
-proof.
+restore application data, no generated forms/UI or existing-repository
+overlays (CFG-4/CFG-5; the off-by-default CFG-3 `device-container` template
+and intent compiler target hand-written `nod.deviceProfile`), no
+reproducibility claim; `vm-device-profile` is the offline two-node proof (TLS
+registry, digest pinning, archive mode, secret leak checks),
+`vm-device-health-rollback` is the M2.4 health/rollback/offline proof and
+`vm-config-intents` proves the greenfield intent build.
 
 Configuration is strict; unknown fields, aliases and legacy names are
 rejected:
@@ -531,18 +533,20 @@ The v1 catalog contains **69 operations**: `capabilities_list`, `fleet_status`,
 MCP tools; 35 read-only with `--read-only`; 18 declare `streaming_events:
 true` including `build_plan`). Enabling the off-by-default `[config_layer]`
 gate adds the two read-only CFG-2 operations `config_check` and
-`config_explain` (71 catalog operations, 69 MCP tools, 37 read-only tools with
-`--read-only`); with the gate off those operations and tools are absent and
-the counts above are unchanged.
+`config_explain` and the state-changing CLI/catalog-only CFG-3 operation
+`config_propose` (72 catalog operations, 69 MCP tools, 37 read-only tools with
+`--read-only`; `config_propose` is not exposed on MCP); with the gate off
+those operations and tools are absent and the counts above are unchanged.
 `open_world` is true for operations that may interact with external entities —
 node peers, Nix builds or the store, provider APIs or remote daemon endpoints —
 and false for purely local metadata, audit, approval-request or coordinator
 snapshot operations.
 
-## Read-only configuration layer (`nod config check` / `explain`, CFG-2)
+## Configuration layer (`nod config check` / `explain` / `set` / `add` / `override` / `retract` / `propose`, CFG-2/CFG-3)
 
-CFG-2 is an experimental read-only surface, **off by default**, enabled only
-by strict project configuration in `.nod.toml`:
+CFG-2 read-only check/explain and the CFG-3 greenfield intent compiler are an
+experimental surface, **off by default**, enabled only by strict project
+configuration in `.nod.toml`:
 
 ```toml
 [config_layer]
@@ -554,18 +558,27 @@ Unknown keys under `[config_layer]` are configuration errors (exit 2).
 There is no CLI flag, environment variable, JSON input field, NodeConfig field
 or NixOS module option that enables it; `.nod.toml` is the only gate. With the
 gate off, `nod config check` and `nod config explain` return
-`config.feature_disabled` (exit 2) before any evaluation, and the catalog/MCP
-surface omits `config_check` and `config_explain`. `nod config` bare and
-`nod check` (repository quality gate) are unaffected. The slice needs no
-daemon, node config, intent file or anchor.
+`config.feature_disabled` (exit 2) before any evaluation or write, and the
+catalog/MCP surface omits `config_check`, `config_explain` and
+`config_propose`. `nod config` bare and `nod check` (repository quality gate)
+are unaffected. CFG-2 check/explain needs no daemon, node config, intent file
+or anchor; CFG-3 writes need a greenfield layout-v1 repository
+(`nod/loader.nix`, `nod/intents/<id>.json`, `.gitkeep`) such as the
+`device-container` template (`nod init --template device-container`).
 
 Commands and catalog operations:
 
 ```text
 nod config check [--flake PATH] [--base REV] [--on SYSTEM] [--path OPTION]...
-                 [--surface ID] [--raw]
+                 [--surface ID] [--raw] [--full]
 nod config explain <OPTION> [--flake PATH] [--base REV] [--on SYSTEM]
                   [--surface ID] [--raw]
+nod config set|add|override <OPTION> <JSON|--str VALUE> --on SYSTEM...
+                  --reason TEXT [--id ID] [--order N] [--dry-run]
+                  [--flake PATH] [--surface ID]
+nod config retract <ID> --reason TEXT [--dry-run] [--flake PATH]
+                  [--surface ID]
+nod config propose --file FILE [--dry-run] [--flake PATH] [--surface ID]
 ```
 
 - `config_check` (ReadOnly, no fleet host scope, pure/idempotent, open-world,
@@ -608,15 +621,17 @@ nod config explain <OPTION> [--flake PATH] [--base REV] [--on SYSTEM]
   Missing origin metadata never guesses files or priorities. Missing base
   view with effective nod-owned definitions is
   `unprovable(hand_under_override_unverified)` rather than proven; the NixOS
-  adapter reports `base_view: false` in CFG-2 (anchor base view is CFG-4).
+  adapter reports `base_view: true` (CFG-3 A7) and disables the loader through
+  `extendModules` when the anchor exposes `nod.intents.enable`.
 - Proof levels: level 0 schema/syntax + read-only lock preflight; level 1
   structural marker only when the surface reports `structural_marker` and the
   marker option is present (`not_evaluated(no_anchor)` when absent; unreadable
   minimal intent id/scope scan yields `not_evaluated(intent_schema_deferred)`,
   never proven); level 2 paired values/definitions; I2 target-path isolation
   only with explicit `--on` (`not_evaluated(no_explicit_scope)` otherwise);
-  I3 closure proof and level 4 full systems are always `not_evaluated` with
-  deferred reasons and excluded from the overall status.
+  I3 closure proof and level 4 full systems are `not_evaluated` with deferred
+  reasons and excluded from the overall status in interactive (default) mode;
+  `--full` evaluates them for CFG-3.
 - No writes or effect authority: CFG-2 never writes/deletes repository files,
   never updates `flake.lock`, moves Git refs/index/worktree, builds, activates,
   writes nod state/cache/audit, or opens a daemon/socket. Every Nix invocation
@@ -641,10 +656,90 @@ nod config explain <OPTION> [--flake PATH] [--base REV] [--on SYSTEM]
   with `operation` `config_check` or `config_explain`; `--json-stream` is
   rejected with `invalid_input` (exit 2).
 - Governance: policy v1 allow/deny applies by capability (`config_check`,
-  `config_explain`) with an empty host list (host-scoped rules never match);
-  `require_approval` fails closed with `policy.approval_required` (exit 3) and
-  consumes no approval. No audit/event/evidence record is written. Policy v2
-  option-path/surface rules, approvals and audit are CFG-5+.
+  `config_explain`, `config_propose`) with an empty host list (host-scoped
+  rules never match); `require_approval` fails closed with
+  `policy.approval_required` (exit 3) and consumes no approval. No
+  audit/event/evidence record is written. Policy v2 option-path/surface rules,
+  approvals and audit are CFG-5+.
+
+### Greenfield intent compiler (CFG-3)
+
+CFG-3 writes typed intents into greenfield layout-v1 repositories, proves the
+change at levels 0–4, and keeps or reverts it. It needs no daemon and writes no
+nod state.
+
+- Layout v1: `nod/loader.nix` (canonical loader v1; missing →
+  `config.anchor_missing`, modified → `config.loader_unrecognized` /
+  `unprovable(loader_modified)`), `nod/intents/<id>.json`,
+  `nod/intents/.gitkeep`; writes require `intents_dir = "nod/intents"`
+  (`config.layout_unsupported`). Intents are schema v1 (exact fields; literal
+  `{kind:"literal",data}` only; explicit non-empty sorted unique
+  `scope.systems`; `surface: "nixos"`; reason 1–500 nonblank bytes; optional
+  add-only `order` 0..10000; optional `provenance.template`; reserved
+  `nod.intents.*` rejected). Default id is deterministic
+  `<op>-<slug(path)>-<8 hex>`.
+- Operations: `set` plain priority 100 (scalars/records only), `add` `mkOrder`
+  default 1500 (order option; list ties sorted by id) or plain definition on
+  `attrsOf`, `override` `mkForce` priority 50, `retract` deletes the file.
+  `set` on a list/attrs collection or `add` on scalar/record →
+  `config.op_mismatch`; one `set`/`override` per (surface,path,system), many
+  `add`s (`config.duplicate_claim`).
+- Commands (all return `config.feature_disabled` exit 2 before any work when
+  `[config_layer] enabled = false`):
+  `nod config set|add|override <OPTION> <JSON|--str VALUE> --on SYSTEM...
+  --reason TEXT [--id ID] [--order N] [--dry-run] [--flake PATH]
+  [--surface ID]`, `nod config retract <ID> --reason TEXT [--dry-run]`, and
+  `nod config propose --file FILE [--dry-run]`. JSON file shape:
+  `{changes:[{op,path,value?,systems,id?,order?}],reason,dry_run?,surface?}`
+  (`deny_unknown_fields`). CLI `set|add|override` accept a JSON literal or
+  `--str`; CLI sorts/dedups `--on`; JSON files must already be sorted/unique.
+- `config_propose` is catalog operation `config_propose` (StateChanging,
+  Idempotent, open-world, long-running, scope `None`, required capability
+  `exec.eval`, feature `config_layer`, `mcp_exposed: false`; CLI/catalog only,
+  already enforced by the operation). Policy v1 allow/deny uses an empty host
+  list (`config_propose` capability); host-scoped rules and
+  `require_approval` fail closed before any write; no nod audit record is
+  written (Git history plus intent `actor`/`reason` are the trail).
+- Refusals before write on pre-write evaluation P: highest priority ≤ 50
+  (`set`/`override`) → `config.locked_by_hand`; `< 100` (`set`) →
+  `config.shadowed_by_hand`; undeclared path → `config.option_not_found`;
+  failed type check → `config.value_type_mismatch`; reserved path →
+  `config.reserved_path`; literal value matching secret patterns →
+  `config.secret_value_refused`; unstaged edits on a target →
+  `config.intent_dirty`; gitignored target → `config.intents_ignored`; non-Git
+  or missing repo adapter → `config.repository_unsupported`; symlinks and
+  paths outside the repository are refused.
+- Write model: `flock` on `<git-common-dir>/nod-config.lock` (0600); atomic
+  temp write/fsync/0644/rename; stage exactly touched paths with
+  `git update-index --add --remove`; evaluate candidate Q and run the write
+  gate; keep when satisfied, otherwise/dry-run restore exact prior bytes and
+  index entries. No commit/branch/PR. Concurrent edits to other paths →
+  `config.concurrent_modification` (exit 4, retryable); busy lock →
+  `config.workspace_locked` (exit 4, retryable); write/restore failures →
+  `config.write_failed`/`config.restore_failed` (exit 1; message names exact
+  paths/blobs). Literal values enter the preview and the world-readable Nix
+  store; use runtime path fields such as `passwordFile` for secrets.
+- Outcomes/exit codes: `kept`, `dry_run`, `no_change` exit 0; `reverted` exits
+  1 with a success envelope and report; invalid input 2; policy/refusal 3;
+  timeout/workspace lock/concurrency 4. Report fields: `outcome`, `changes`
+  (id/op/path/systems/file/file_action/digest), `intent_set_digest`,
+  `proposal_digest`, `loader`, full `check`, `preview{nix,redacted}`,
+  `gate{required,satisfied,blocking}`, `index{staged,restored}`.
+- `config_check --full` and `config_propose` proof: level 0 schema/claims/
+  loader/lock/admissibility/secret scan; level 1 marker on Q = expected ids
+  and `nod.intents.system` = system name, base-view V = `[]`
+  (`anchor_system_mismatch`); level 2 paired P/Q/V states and add preservation
+  (`add_dropped_base_elements`); I2 target paths unchanged on out-of-scope
+  systems (`no_out_of_scope_systems`); I3 three-way B(P)/C(Q)/V attribution
+  per out-of-scope system (`source_coupling`, `cross_system_reference`,
+  `unchanged`, `closure_evaluation_failed` unprovable; dependency paths not
+  computed → `cross_system_dependency_path_unavailable`); level 4 Q toplevel
+  `drvPath` for every discovered system plus failed assertions/warnings
+  (`assertion_failed` fails, `closure_evaluation_failed` unprovable). Write
+  gate requires levels 0–2 proven, I2 proven or vacuous, and level 4 proven on
+  in-scope systems; any fail/unprovable/timeout reverts. Out-of-scope I3 is
+  reported and not blocking until CFG-4. In-scope option diffs/effects/brings
+  are deferred (`option_diff_deferred` coverage limitation).
 
 ## Output contract
 
@@ -1779,8 +1874,9 @@ global flags):
   read-only tools). `build_cancel` is destructive/open approval. Catalog is
   69 operations, 67 MCP tools, 35 read-only tools, 18 streaming operations
   (`build_plan`, `sync_rollback`) by default; enabling `[config_layer]` adds
-  the two read-only CFG-2 operations `config_check`/`config_explain` (71
-  operations, 69 MCP tools, 37 read-only). `--node-config` binds the configured `state.root` for
+  the two read-only CFG-2 operations `config_check`/`config_explain` and the
+  CLI/catalog-only CFG-3 `config_propose` (72 operations, 69 MCP tools, 37
+  read-only). `--node-config` binds the configured `state.root` for
   build/store/artifact CLI paths rather than relying on the ambient default
   state.
 
@@ -2344,7 +2440,8 @@ daemon `auth.resolve`; caller-supplied `state_dir` input fields are ignored.
 - **Tools**: all catalog operations except `capabilities_list` and the
   credential-returning `enrollment_token_issue` (67 tools; 35 remain with
   `--read-only`; with `[config_layer]` enabled the CFG-2 read-only tools
-  `config_check` and `config_explain` are added: 69 tools, 37 read-only),
+  `config_check` and `config_explain` are added: 69 tools, 37 read-only;
+  CFG-3 `config_propose` is not an MCP tool),
   in deterministic order, with the operation id as the tool name. Direct calls
   to the CFG-2 tools while the gate is off return an error envelope with
   `config.feature_disabled`. `capabilities_list` is not a tool: calling it returns an
