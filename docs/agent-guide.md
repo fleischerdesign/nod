@@ -592,10 +592,11 @@ node peers, Nix builds or the store, provider APIs or remote daemon endpoints �
 and false for purely local metadata, audit, approval-request or coordinator
 snapshot operations.
 
-## Configuration layer (`nod config check` / `explain` / `init` / `set|add|override|retract|propose` / `commit` / `undo` / `export` / `freeze`, CFG-2/CFG-3/CFG-4a)
+## Configuration layer (`nod config check` / `explain` / `init` / `set|add|override|remove|exclude-module|refresh|retract|propose` / `commit` / `undo` / `export` / `freeze`, CFG-2/CFG-3/CFG-4a/CFG-4b)
 
-CFG-2 read-only check/explain, the CFG-3 greenfield intent compiler and the
-CFG-4a existing-repository intent compiler are an experimental surface,
+CFG-2 read-only check/explain, the CFG-3 greenfield intent compiler, the
+CFG-4a existing-repository intent compiler and the CFG-4b intent schema
+v2/loader v2 slice are an experimental surface,
 **off by default**, enabled only by strict project configuration in
 `.nod.toml`:
 
@@ -627,15 +628,24 @@ nod config check [--flake PATH] [--base REV] [--on SYSTEM] [--path OPTION]...
                  [--surface ID] [--raw] [--full]
 nod config explain <OPTION> [--flake PATH] [--base REV] [--on SYSTEM]
                   [--surface ID] [--raw]
-nod config set|add|override <OPTION> <JSON|--str VALUE> --on SYSTEM...
-                  --reason TEXT [--id ID] [--order N] [--dry-run]
+nod config set|add|override <OPTION> <JSON|--str VALUE|--package ATTR...>
+                  (--on SYSTEM... | --all | --tag TAG | --role ROLE)
+                  --reason TEXT [--id ID] [--order N] [--freeze] [--dry-run]
                   [--flake PATH] [--surface ID]
+nod config remove <OPTION> <JSON>... (--on SYSTEM... | --all | --tag TAG | --role ROLE)
+                  --freeze --reason TEXT [--keys] [--id ID] [--dry-run]
+                  [--flake PATH] [--surface ID]
+nod config exclude-module <PATH> [--modules-path]
+                  (--on SYSTEM... | --all | --tag TAG | --role ROLE)
+                  --reason TEXT [--confirm-fallout] [--id ID] [--dry-run]
+                  [--flake PATH] [--surface ID]
+nod config refresh <ID>... --reason TEXT [--dry-run] [--flake PATH] [--surface ID]
 nod config retract <ID> --reason TEXT [--dry-run] [--flake PATH]
                   [--surface ID]
 nod config propose --file FILE [--dry-run] [--flake PATH] [--surface ID]
-nod config set|add|override ... --commit [--branch [NAME]]
+nod config set|add|override|remove|exclude-module ... --commit [--branch [NAME]]
 nod config retract <ID> --reason TEXT --commit [--branch [NAME]]
-nod config init [--verify] [--base REV] [--dry-run] [--flake PATH]
+nod config init [--verify] [--upgrade] [--base REV] [--dry-run] [--flake PATH]
 nod config commit [--proposal DIGEST] [--branch [NAME]] [--message TEXT]
                   [--reprove] [--flake PATH]
 nod config undo [REV] --reason TEXT [--dry-run] [--flake PATH]
@@ -814,13 +824,15 @@ or inserts an anchor. The flake root must equal the Git toplevel. The anchor
 is one hand-placed import per builder (`(import <rel>/nod/loader.nix { system
 = <name>; })`; literal, builder argument, genAttrs/mapAttrs attr name, or an
 output-level `extendModules` mapping) and is valid only from evaluation
-(`LoaderInfo` present/version `1`/canonical digest/system name/base-view
-marker `[]`), producing per-system anchor states and repository coverage
+(`LoaderInfo` present/version `1` or `2` matching detected loader file/canonical
+digest/system name/base-view marker `[]`), producing per-system anchor states
+and repository coverage
 `unanchored|partial|complete`. Every non-init write requires complete coverage
 (`config.anchor_incomplete`, exit 3).
 
-- `nod config init [--verify] [--base REV] [--dry-run]`: scaffolds only
-  `nod/loader.nix` and `nod/intents/.gitkeep` (A13 write model) or verifies
+- `nod config init [--verify] [--upgrade] [--base REV] [--dry-run]`: scaffolds
+  only `nod/loader.nix` (canonical loader v2; `--upgrade` with equivalence
+  gate) and `nod/intents/.gitkeep` (A13 write model) or verifies
   read-only coverage/inert proof (marker `[]` on C and V, drvPath C == V;
   B != C warns `anchor_edit_changed_closure` with both paths). Refusals:
   modified loader `config.loader_unrecognized`, non-intent entries in
@@ -880,7 +892,123 @@ marker `[]`), producing per-system anchor states and repository coverage
   --base <deployed-rev>`; no apply gate in 4a). Limits: freeze fails on
   source-coupled repos; verify warning is not attributed; no
   push/PR/forge/apply gate/audit; crash mid-write leaves staged drafts; only
-  the NixOS flake surface is supported; CFG-4b/c/d deferred.
+  the NixOS flake surface is supported; CFG-4b is implemented above; CFG-4c/d
+  remain deferred.
+
+### Intent schema v2, loader v2 and CFG-4b (experimental, off by default)
+
+CFG-4b is one loader bump holding four features; the normative contract is
+[spec §20](../spec/nix-configuration-layer.spec.md#20-cfg-4b-implementation-contract--intent-schema-v2-and-loader-v2)
+(no ADR-100). v1 intents and loader v1 stay byte-identical and readable.
+`nod` writes `schema_version: 2` only when a document uses a v2 feature
+(`exclude-module`, `module`, `freeze`, `scope.selector`, or
+`kind:"package"`); otherwise v1 bytes are unchanged. Loader v2
+(`nix/intent-loader/v2.nix`; template copy byte-identical) accepts schema 1
+under exact v1 rules and schema 2, keeps the same `nod.intents.*` options
+(`loaderVersion` `"2"`) and static dispatch by `scope.systems`, resolves
+`package` attrs only from the system's own `pkgs` (`lib.isDerivation`
+required, missing/non-derivation throws naming file and attr), and imports
+exclusion modules only outside the base view (`specialArgs
+nodIntentsBaseView = true`; base view also forces `nod.intents.enable =
+false`). Loader file detection recognizes canonical v1 and v2 digests and
+requires the evaluated version to match the detected file version.
+
+- **Upgrade:** `nod config init --upgrade [--dry-run]` (`config_init
+  {upgrade:true}`) writes only `nod/loader.nix` v2 bytes and gates on B14
+  equivalence (every discovered system's toplevel drvPath and failed
+  assertions equal P/Q); mismatch reverts with `upgrade_drv_mismatch` (+
+  `source_coupling_suspected` when a system has no intents). Modified loader
+  → `loader_unrecognized`; frozen → `layout_frozen`; already v2 →
+  `no_change`; missing → `anchor_missing`. Fresh `init` writes v2; plain
+  `init` on canonical v1 returns `no_change` with warning
+  `loader_upgrade_available`. A v1 loader refuses any change that would write
+  a v2 document before locking with `config.loader_upgrade_required` (exit 3;
+  hint `nod config init --upgrade`). Undo of an upgrade commit is
+  `undo_unsupported` like init.
+- **Exclusion:** `nod config exclude-module <PATH> [--modules-path] ...`
+  (`op:"exclude-module"`, `module:{kind,path}`) supports `repo_path` (path
+  segments `[A-Za-z0-9._+-]+` joined by `/`, no `.`/`..`, no leading `/`, ≤255
+  bytes, not starting `nod/` (`reserved_path`), tracked in P) and
+  `modules_path` (string key relative to `modulesPath`). One exclusion per
+  (surface,kind,path,system) (`duplicate_claim`). Pre-write P base view
+  requires the module graph and the key (`config.module_graph_unavailable` or
+  `config.module_not_imported`, exit 3). Level 2 requires Q
+  `graph.disabled=true` and V `false` (`exclusion_ineffective`); I2 checks
+  out-of-scope key status P→Q. Fallout reports removed module files (≤256 +
+  truncated) and removed option paths present on V absent on Q (≤64 + count);
+  non-empty fallout (any removed option or >1 removed module) blocks
+  `fallout_unconfirmed` and reverts unless `--confirm-fallout`
+  (`confirm_fallout`) is given. Nothing about confirmation is stored in the
+  intent.
+- **Snapshot override / freeze / remove:** a new `override` on a List/Attrs
+  collection requires `freeze` (`config.freeze_ack_required`, exit 3, CLI
+  `--freeze`); an existing v1 collection override is grandfathered.
+  `freeze{base_digest,removed?}` holds the SHA-256 of canonical compact JSON
+  of the base-view value at P; non-JSON gives `snapshot_unrepresentable`,
+  differing in-scope digests give `snapshot_base_diverges` (split per
+  system). The loader validates the field only; output remains `mkForce data`
+  priority 50. `nod config remove <OPTION> <JSON>... --freeze` (`op:"remove"`,
+  `elements` for lists, `keys` for attrsets) computes base minus removed
+  (list drops every JSON-equal occurrence preserving order; attrset deletes
+  keys), returns `snapshot_element_absent` (exit 2) for missing items, and
+  stores an `override` with `freeze{base_digest,removed}`. Package lists are
+  refused for override/remove (`value_kind_unsupported`, exit 3, deferred).
+  `check --full` and proposals recompute snapshots and report
+  `snapshot_stale` drift (`added[]`, `dropped_by_base[]`) without blocking
+  writes; `check --full` exits 1 when drift is non-empty.
+- **Selectors and refresh:** selector flags `--all`, `--tag T`, `--role R`
+  (tag+role AND) are exclusive with `--on`. The selector is stored as written
+  in `scope.selector` and resolved against fleet inventory from
+  `operations::discover_hosts(ctx)` (flake `config.nod` labels + `.nod.toml`
+  cascade) via `TargetSelection`; resolved sorted unique systems are stored
+  in `scope.systems` and recorded in proposal digest/evidence. Empty result
+  `config.selector_empty` (exit 2); discovered system missing from inventory
+  `config.selector_inventory_unavailable` (exit 4, retryable); inventory-only
+  hosts add coverage limitation `selector_inventory_only_hosts`. Selector ids
+  hash `{op,path|module,selector}` without systems. While the resulting set
+  has a selector intent, any intent writing `nod.tags`, `nod.roles` or
+  `nod.node.roles` is refused `config.selector_circular` (exit 3); touching a
+  selector re-resolves on Q and blocks `selector_resolution_unstable` on
+  difference. `nod config refresh <ID>... --reason TEXT` (`propose
+  {refresh:[ids]}`, exclusive with changes/undo) re-resolves selectors and
+  recomputes remove snapshots without changing ids; `refresh_not_applicable`
+  (exit 2) when an id has neither. `check --full` reports `selector_drift`
+  findings and exits 1 when drift is non-empty; selector intents do not follow
+  label changes until refresh.
+- **Package values:** `--package ATTR` (repeatable for `add`; one for
+  `set`/`override`) or JSON `value:{kind:"package",data:{attr:[…]}|[{attr:[…]}…]}`;
+  each attr has 1–16 segments `^[A-Za-z_][A-Za-z0-9_'+-]*$`, none starting
+  `__`. Resolved only from the system's own `pkgs` module argument
+  (repo-pinned nixpkgs/overlays/config; no flake inputs/fetchers/IFD/code).
+  Admission: missing attr `config.package_not_found` (exit 2); drvPath
+  throws/non-derivation `package_unavailable` (exit 3); then `type.check` on
+  resolved derivation(s). Level 2 compares drvPaths via
+  `SurfaceQuery::PackageValue` without building (`.drv` only): scalar
+  equality; lists every expected present plus V multiset contained in Q
+  (`package_mismatch`, `package_not_derivation`). Preview/frozen render
+  `pkgs."seg"."seg"`; frozen package modules request `pkgs`.
+- **Frozen/export:** header stays `# nod frozen module v1` with the same call
+  interface; exclusions render `disabledModules = [ (../. + "/<p>") ]`
+  (`repo_path`) or `[ "<p>" ]` (`modules_path`); package values render
+  `pkgs."seg"` under `({ lib, pkgs, ... }: …)`; selector intents render whose
+  stored systems (snapshot semantics; preview adds a second selector comment
+  line). Export and freeze share the renderer.
+- **Errors/exit codes:** new exit 2: `snapshot_element_absent`,
+  `selector_empty`, `refresh_not_applicable`, `package_not_found`; exit 3:
+  `loader_upgrade_required`, `freeze_ack_required`, `snapshot_base_diverges`,
+  `snapshot_unrepresentable`, `selector_circular`, `module_not_imported`,
+  `module_graph_unavailable`, `package_unavailable`; exit 4 retryable:
+  `selector_inventory_unavailable`. New proof reasons: `exclusion_ineffective`,
+  `module_graph_unavailable`, `fallout_unconfirmed`,
+  `selector_resolution_unstable`, `snapshot_stale`, `selector_drift`,
+  `package_mismatch`, `package_not_derivation`, `upgrade_drv_mismatch`.
+  Catalog ids/counts are unchanged; policy v1 is unchanged and has no
+  exclude-module distinction (no audit record yet). Limits: upgrade refuses
+  source-coupled repositories; exclusion requires `evalModules.graph`;
+  lazy-trees path-key identity is untested; exclusion by module key, package
+  refs into flake inputs/outputs, package-list override/remove, name-glob/
+  group/include-exclude selectors, secret/block/template/default kinds,
+  HM/darwin, CFG-4c/CFG-4d and push/PR/forge remain deferred.
 
 ## Output contract
 

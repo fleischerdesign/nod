@@ -1,4 +1,4 @@
-# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 implemented; CFG-4a implemented; CFG-4b in progress)
+# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 implemented; CFG-4a implemented; CFG-4b implemented)
 
 > **Status:** Accepted — ADR-095 revision 2 accepted with conditions
 > (2026-12-31); CFG-1 spike complete with outcome **GO with conditions**
@@ -13,12 +13,14 @@
 > catalog/schema tests, `checks.intent-loader` and the `vm-config-intents` VM
 > check; §18 A1–A22 are normative for the slice and its status note records
 > additive implementation details and residuals.
-> **CFG-4b contract (off by default) on `develop` (2027-01-01):** intent
+> **CFG-4b implemented (off by default) on `develop` (2027-01-01):** intent
 > schema v2 + loader v2 migration contract §20 (C1–C24; exclude-module,
 > snapshot override/remove with freeze acknowledgment, stored selectors,
-> package kind) is normative and in progress; trigger: maintainer direction
+> package kind) is normative and implemented; trigger: maintainer direction
 > 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles
-> fleet). No ADR-100.
+> fleet; nixfiles need for tags/packages/exclusions not separately verified).
+> v1 intents and loader v1 stay byte-identical; `config init --upgrade`
+> migrates by equal drvPath. No ADR-100.
 > **Date:** 2026-12-31 (CFG-3 contract §18 added and implemented 2027-01-01; CFG-4b contract §20 added 2027-01-01)
 > **Revision:** CFG-0 deep-design revision 2 + CFG-1 spike results. This
 > document and [ADR-095](../adr/095-intent-compiled-configuration-overlays.md)
@@ -1936,7 +1938,7 @@ CFG-1 spike gates pass.
 - nix-darwin `extendModules`: `nix eval --json <darwin-flake>#darwinConfigurations.<h> --apply 'c: c ? extendModules'` on a darwin repo (e.g. Mic92/dotfiles, jakehamilton/config).
 - `valueMeta` availability per nixpkgs version across the 9 repos.
 - F6 error cause with raw message (rerun without `tryEval`).
-- `disabledModules` with repo-relative path from an intent module (probe Misterio77/nix-config with one feature file). **CFG-4b:** loader v2 emits `disabledModules` keys as repo-root path values for `repo_path` and strings for `modules_path`; proven in `checks.intent-loader-v2` against pinned nixpkgs; path-key identity on CppNix lazy trees remains unverified.
+- `disabledModules` with repo-relative path from an intent module (probe Misterio77/nix-config with one feature file). **CFG-4b:** loader v2 emits `disabledModules` keys as repo-root path values for `repo_path` and strings for `modules_path`; proven in `checks.intent-loader-v2`, `checks.intent-existing-repo-v2` and the ignored real-Nix v2 e2e with path-valued module lists against pinned nixpkgs; path-key identity on CppNix lazy trees remains unverified.
 - Base view through anchor (`nodBase` output vs loader toggle) and `nix flake check` behaviour. **CFG-4b:** base view uses `extendModules { specialArgs = { nodIntentsBaseView = true; }; modules = [ ({ lib, ... }: { nod.intents.enable = lib.mkForce false; }) ]; }`; the flag reaches module args in pure evaluation and turns exclusions off at import time (verified in `checks.intent-loader-v2`).
 - Relative-path sub-flake inputs on Lix 2.95 and current CppNix.
 - `tryEval` coverage of type errors on Lix vs CppNix.
@@ -3658,7 +3660,7 @@ definitions under an override need `nod config check --full` in CI (F3).
 > `nod/intents/`) and loader v1 bytes/digest are unchanged; no migration is
 > performed by CFG-4a. CFG-4b (intent schema v2 + loader v2: exclude-module,
 > snapshot override/freeze ack, role/tag/all selectors stored as written,
-> package kind) is specified in §20 and in progress; CFG-4c (hand
+> package kind) is specified in §20 and implemented off by default; CFG-4c (hand
 > boundary/rollout: adopt claim, release via verified patch
 > path, detach, derivation-diff attribution, apply gate bound to plan hash)
 > and CFG-4d (repo-own option preference/brings R9 and in-scope option diff
@@ -3962,8 +3964,8 @@ test --test schema_snapshots`.
 
 ## 20. CFG-4b implementation contract — intent schema v2 and loader v2
 
-> **Status:** implementation in progress on `develop` (2027-01-01), off by
-> default behind `.nod.toml [config_layer] enabled = true`. Trigger:
+> **Status:** implemented on `develop` (2027-01-01), off by default behind
+> `.nod.toml [config_layer] enabled = true`. Trigger:
 > **maintainer direction 2027-01-01 (autonomous roadmap execution; own
 > operations: existing nixfiles fleet)** — recorded as maintainer direction,
 > not as verified user need (nixfiles need for tags, packages or exclusions is

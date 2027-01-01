@@ -94,6 +94,7 @@ root in the Nix dev shell unless noted.
 | CFG-2 read-only config check/explain (off by default) | Off-by-default `[config_layer]` gate; paired base/candidate observations; states effective/default/already-set/overrules-hand/shadowed/conflicting/invalid/unprovable; I2 explicit-scope check; deferred I3/level 4; honest not_evaluated/unprovable; no writes/lock/build/daemon/audit; redaction; explain waterfall/reach/ValuePath; catalog/MCP/schema/CLI contract | `crates/nod-domain/src/config_layer.rs`, `crates/nod-domain/tests/config_layer_properties.rs`, `crates/nod-application/src/operations/config.rs`, `crates/nod-application/tests/config_layer_service.rs`, `crates/nod-infrastructure/src/config_layer/*`, `crates/nod-infrastructure/tests/config_layer_integration.rs`, `tests/{config_cli,cli_contract,mcp_server,schema_snapshots}.rs`, `docs/reference/schemas/config_{check,explain}.{input,output}.json` |
 | CFG-3 greenfield intent compiler (off by default) | Canonical loader v1 (`_file` ownership, per-system dispatch, base view, `set`/`add`/`override`/`retract` mapping, apply-preserved values, fail-closed fixtures) and byte-identical template copy; embedded `device-container` template (anchor, loader, intents, `.nod.toml`, starter host); pure domain intent schema/canonical bytes/id determinism/claims/admissibility/attribution/gate/digest property tests; loader digest detection; NixOS base view (`base_view: true`), `highestPrio`/admissibility/closure queries; renderer; Git intent workspace flock/atomic write/fsync/rename/update-index/exact restore/symlink/ignored/dirty/concurrency refusals; `config_propose` state machine outcomes/refusal codes/feature gate/policy-and-approval before write/no audit; `config_check --full` levels 0–4 with three-way I3 attribution and level 4 assertions/warnings; catalog/CLI/schema contracts and MCP exclusion; `vm-config-intents` (intent-built toplevel equals hand `drvPath`, container serves intent env/port/volume persistence/health required, nod package absent) | `nix/intent-loader/v1.nix`, `templates/device-container/`, `crates/nod-domain/src/{config_intent,config_layer}.rs`, `crates/nod-domain/tests/config_layer_properties.rs`, `crates/nod-application/src/{use_cases/propose_config,use_cases/check_config,config_layer,operations/config,catalog}.rs`, `crates/nod-application/tests/{config_layer_service,config_propose_service}.rs`, `crates/nod-infrastructure/src/config_layer/*`, `crates/nod-infrastructure/tests/config_layer_integration.rs`, `tests/{intent-loader-check.nix,config_cli,cli_contract,mcp_server,schema_snapshots}.rs`, `tests/nixos/vm-config-intents.nix`, `docs/reference/schemas/config_*`, `flake.nix` |
 | CFG-4a existing-repository intent compiler (off by default) | Evaluation-derived anchor coverage (`anchored`/`missing`/`system_mismatch`/`loader_modified`/`unevaluated`, repo `unanchored`/`partial`/`complete`), `NodPath` allowlist, frozen-module renderer and golden fixture bytes, `invert_commit` truth table, branch grammar, commit-message trailer stability, equivalence-gate monotonicity, committability; pure domain tests; apply fakes for every new refusal code/policy-before-write/feature-off, init idempotence/verify, propose coverage/evidence/undo, commit head binding/tree mismatch/reprove/crash recovery/branch/secret scan, freeze revert/source_coupling, export redaction/refusals; real-Git commit/CAS/restore byte+index exactness/signing gpg stub/`diff-tree -z` odd names/evidence 0700+0600+newest-64; pure Nix `checks.intent-existing-repo` (host table, shared builder anchor argument, scanned modules, cross-system reference, marker/values, intent==hand drvPath, committed frozen fixture==intent drvPath, conflict/override-vs-mkForce/half-anchored failures, no nod flake input); ignored real-Nix e2e (init → anchor edit → verify → shadowed/locked/conflict refusals → combined set/add/override propose → evidence commit → plain `nix eval` at committed revision with nod absent from PATH == hand → undo+commit → reapply → export == frozen file → freeze drvPath equality → unchanged `flake.lock`; 15.59 s warm) | `crates/nod-domain/src/{config_workspace,config_layer,config_intent}.rs`, `crates/nod-domain/src/ports/config_layer.rs`, `crates/nod-application/src/{use_cases/{init_config,commit_config,freeze_config,export_config,propose_config,config_support},operations/config,catalog,config_layer}.rs`, `crates/nod-application/tests/{config_existing_repo_service,config_propose_service}.rs`, `crates/nod-infrastructure/src/config_layer/{intent_repo,evidence,render,loader,nixos}.rs`, `crates/nod-infrastructure/tests/{config_layer_integration,config_existing_repo_e2e}.rs`, `tests/{intent-existing-repo-check.nix,fixtures/intent-existing-repo,config_cli,mcp_server,schema_snapshots}.rs`, `docs/reference/schemas/config_*`, `flake.nix` |
+| CFG-4b intent schema v2 + loader v2 (off by default) | v1 bytes/loader v1 unchanged; schema v2 superset with lowest-version writing, canonical bytes and v1 id stability; loader v2 schema 1/2 validation, base-view `nodIntentsBaseView` flag, package `pkgs` resolution, `disabledModules` keys; `config init --upgrade` equivalence gate and refusals; exclude-module path grammar/claims/module-graph pre-write/level-2+I2/fallout confirmation; snapshot override freeze digest/divergence/unrepresentable and `remove` (lists/attrs, missing element); selector resolution via inventory/`.nod.toml` cascade, circular refusal, refresh and drift; package admission/level-2 drvPath proof and package-list override/remove refusal; frozen/export rendering for exclusions/packages/selectors; new error/proof codes and exit mappings; CLI flags/commands/catalog counts unchanged/schema snapshots; pure Nix `checks.intent-loader-v2` + `checks.intent-existing-repo-v2`; ignored real-Nix v2 e2e; `vm-config-intents` re-run | `nix/intent-loader/v2.nix`, `templates/device-container/nod/loader.nix`, `crates/nod-domain/src/{config_intent,config_workspace,config_layer,ports/config_layer}.rs`, `crates/nod-application/src/{use_cases/{propose_config,check_config,init_config,config_support},operations/config,catalog,contract}.rs`, `crates/nod-infrastructure/src/config_layer/{loader,nixos,evaluation,render,source,intent_repo}.rs`, `crates/nod-infrastructure/tests/{config_v2_e2e,config_existing_repo_e2e,config_layer_integration}.rs`, `tests/{intent-loader-v2-check.nix,intent-existing-repo-v2-check.nix,intent-loader-check.nix,intent-existing-repo-check.nix,fixtures/intent-loader-v2,fixtures/intent-existing-repo-v2,config_cli,schema_snapshots}.rs`, `flake.nix`, `docs/reference/schemas/config_*`, `src/{config/options.rs,commands/config_propose.rs,commands/config_check.rs,commands/cli_policy.rs,main.rs}` |
 
 ## Quality gate and recorded evidence
 
@@ -454,6 +455,68 @@ nix develop -c cargo test --release -p nod-infrastructure \
     boundary/rollout) and CFG-4d (repo-own preference/in-scope diff) remain
     parked/on trigger. Catalog counts: 69 default/67 MCP/35 read-only
     unchanged; gate enabled 76 catalog/70 MCP/38 read-only.
+- **CFG-4b intent schema v2 + loader v2 (2027-01-01, local `develop`, run on `mob-nb-01`, Lix 2.95.4)**:
+  - `cargo fmt --all -- --check`, `git diff --check` and
+    `cargo clippy --workspace --all-targets --offline -- -D warnings` passed.
+  - Rust tests: `cargo test -p nod-domain --lib` **505 passed** (including new
+    v2 golden/canonical/ids/snapshot/claim/selector/package/drift/gate tests),
+    `config_intent_properties` **5 passed** and `config_layer_properties`
+    **7 passed**; `cargo test -p nod-application --lib` **536 passed**;
+    `config_existing_repo_service` **13 passed** (adds loader-upgrade
+    equivalence/refusals, v2 exclusion/fallout/module-graph, snapshot
+    override/remove/selector/refresh, package admission error tests) and
+    `config_propose_service` **5 passed**; `cargo test -p nod-infrastructure
+    --lib` **457 passed**; `config_layer_integration` **3 passed/4 ignored**;
+    `cargo test -p nod --test config_cli` **6/6**, `cli_contract` **22/22**,
+    `mcp_server` **11/11**, `schema_snapshots` **2/2** (after
+    `UPDATE_SCHEMAS=1`; CLI/MCP tests run under private user/mount namespace
+    masking host `/etc/nod` and `/var/lib/nod`, as in CFG-4a).
+  - Ignored real-Nix e2e: `cargo test -p nod-infrastructure --test
+    config_v2_e2e --offline -- --ignored --nocapture` **1/1 passed in 37.07 s
+    warm** (300 s budget): v1 loader fixture upgraded with `init --upgrade`
+    and equal P/Q drvPaths; exclude-module unconfirmed fallout reverted with
+    `optRemoved` reported, confirmed exclusion kept/committed; snapshot
+    remove + tag-tag selector + package add kept/committed; package-list
+    remove refused `value_kind_unsupported`; selector refreshed after host
+    tag move from alpha to beta and committed; plain `nix eval` drvPaths with
+    nodless PATH equal the hand-written equivalent for both systems; export
+    bytes equal freeze output; post-freeze drvPaths equal hand; `flake.lock`
+    unchanged. Existing `config_existing_repo_e2e` re-run **1/1 passed in
+    19.71 s** (v1 intents under upgraded v2 loader flow unchanged).
+  - Pure Nix checks (temporary git snapshot, no `builtins.getFlake` on the
+    checkout): `checks.intent-loader-v2` (v1 intents under v2, repo_path
+    top-level/nested exclusion, base-view exclusions restored, hand
+    `enable=false` marker, modules_path exclusion, missing/nod path throws,
+    freeze validation, selector validation/dispatch independence, package
+    fixture via `_module.args.pkgs` with missing/non-derivation failures,
+    unknown kind/schema 3 failures, v2 bytes equal template copy, template
+    device v1-intents same drvPath under v1/v2), `checks.intent-existing-repo-v2`
+    (real `nixosSystem` path identity, stored selector systems, frozen v2
+    fixture equal intent build, no nod flake input), `checks.intent-loader`
+    and `checks.intent-existing-repo` evaluated/built successfully.
+  - VM check: `nix build --no-link --offline
+    'git+file:///tmp/opencode/nod-check#checks.x86_64-linux.vm-config-intents'`
+    passed; test script finished in **31.36 s** (180 s budget) with all
+    phases passed (intent-built toplevel equals hand drvPath, container
+    health/env/port/volume, no nod package in closure).
+  - Unverified/deferred: optional nixfiles 5-host propose/register timing not
+    run; `checks.module-eval` not rerun (no NodeConfig/NixOS module/`.nod.toml`
+    change); CppNix lazy-trees `repo_path` path-key identity untested; full
+    workspace test suite was not completed on this constrained host (the
+    listed library/property/service/integration/config/CLI/MCP/schema suites
+    ran and passed; a full `cargo test --workspace` run was interrupted after
+    long incremental test-crate compilation). Host `/etc/nod/node.toml` pins
+    an identity without a readable key; CLI tests require the namespace mask
+    used above.
+  - Limits: upgrade refuses source-coupled repositories; exclusions require
+    `evalModules.graph`; module-key exclusion, package refs into flake
+    inputs/outputs, package-list override/remove, name-glob/group/include-
+    exclude selectors, secret/block/template/default kinds, HM/darwin,
+    CFG-4c/CFG-4d and push/PR/forge/apply gate remain deferred; selector
+    intents do not follow label changes until `refresh` (CI `check --full`
+    reports drift); policy v1 unchanged and cannot distinguish
+    exclude-module; no audit record.
+
 - **Base/runtime update path and boot assessment (2027-01-01, local
   `develop`, run on `mob-nb-01`)**:
   - `cargo fmt --all -- --check` and `git diff --check` passed.

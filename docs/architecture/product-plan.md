@@ -201,9 +201,11 @@ claim implementation:
    revision 2 Accepted with CFG-1 conditions; CFG-1 spike complete; CFG-2
    read-only `config_check`/`config_explain` and CFG-3 greenfield intent
    compiler (`device-container` template, loader v1, `config_propose`,
-   `config_check --full`) and CFG-4a existing-repository intent compiler
+   `config_check --full`), CFG-4a existing-repository intent compiler
    (init/verify, coverage, propose evidence/undo, local commit/undo,
-   freeze/export) implemented off by default; CFG-4b+ pending.**
+   freeze/export) and CFG-4b schema/loader v2 (exclude-module, snapshot
+   remove/freeze, selectors/refresh, package kind, `init --upgrade`)
+   implemented off by default; CFG-4c/4d and CFG-5+ pending.**
 
 Design decisions for the first two are accepted in
 [ADR-091](../adr/091-customer-held-deployment-authorization.md) and

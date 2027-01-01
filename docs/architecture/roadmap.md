@@ -304,11 +304,12 @@
   compose), no IPv6 bind addresses or arbitrary host paths/devices/privileges,
   no image pruning, no nod-delivered credentials, no Podman native
   `--health-cmd`/container logs, rollback does not restore application data,
-  no generated forms/UI or existing-repository overlays beyond CFG-4a
-  (CFG-4b–CFG-4d/CFG-5; the off-by-default CFG-4a existing-repository slice
-  is implemented; the off-by-default CFG-3 `device-container` template and intent compiler
-  cover greenfield hand-written `nod.deviceProfile`), no reproducibility
-  claim.
+  no generated forms/UI or existing-repository overlays beyond the
+  off-by-default CFG-4a/CFG-4b existing-repository slices (CFG-4c–CFG-4d and
+  CFG-5; CFG-4b adds schema/loader v2, exclude-module, snapshot
+  remove/freeze, selectors/refresh and package kind; the off-by-default CFG-3
+  `device-container` template and intent compiler cover greenfield
+  hand-written `nod.deviceProfile`), no reproducibility claim.
 - M2.4 (ADR-098) adds the NixOS health mapping and `/etc/nod/health.json`
   (`nod-health/v1`) contract, the settle window and post-switch counter
   sample, `gitops.pull.local_rollback` automatic device-local rollback with
@@ -723,10 +724,12 @@ against 7.1.1 and the split between this repository and the hosted service:
 - [Nix configuration layer](../spec/nix-configuration-layer.spec.md)
   ([ADR-095](../adr/095-intent-compiled-configuration-overlays.md), **accepted
   revision 2 with CFG-1 conditions 2026-12-31; CFG-1 spike complete; CFG-2
-  read-only `config_check`/`config_explain` and CFG-3 greenfield intent
+  read-only `config_check`/`config_explain`, CFG-3 greenfield intent
   compiler (`device-container` template, loader v1, `config_propose`,
-  `config_check --full`, `vm-config-intents`) implemented off by default;
-  CFG-4+ pending** — typed intent data + vendored loader/anchor, paired
+  `config_check --full`, `vm-config-intents`), CFG-4a existing-repository
+  compiler and CFG-4b schema/loader v2 (exclude-module, snapshot
+  remove/freeze, selectors/refresh, package kind, `init --upgrade`)
+  implemented off by default; CFG-4c/4d pending** — typed intent data + vendored loader/anchor, paired
   evaluation proof, hand-written Nix first-class; in-place writing model from
   [ADR-094](../adr/094-intent-based-configuration-layer.md) superseded,
   check/evidence direction retained)

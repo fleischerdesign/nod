@@ -33,7 +33,12 @@ CFG-4a adds `config_init.{input,output}.json`,
 `config_export.{input,output}.json`, adds `undo` to
 `config_propose.input.json` and `evidence`/`undo_of` to
 `config_propose.output.json`, and updates `capabilities_list.output.json`;
-all other existing operation schemas stay unchanged.
+all other existing operation schemas stay unchanged. CFG-4b updates
+`config_propose.{input,output}.json` (module/elements/keys/selector/freeze/
+confirm_fallout/refresh, fallout/drift/selector_resolutions),
+`config_init.input.json` (`upgrade`), `config_check.output.json` (`drift`) and
+`config_propose.output.json` (v2 loader versions/package/exclusion fields);
+catalog ids, counts and `capabilities_list.output.json` stay unchanged.
 
 ## Project configuration (`.nod.toml`)
 
@@ -69,12 +74,13 @@ absence only for `intermittent` hosts; always-on offline/missing/stale hosts
 and any observed defect block verification and rollback verification (ADR-090).
 `gone_after_secs` remains only a status label and probe-memory threshold.
 
-### Configuration layer (`[config_layer]`, CFG-2 read-only, CFG-3 greenfield intents, CFG-4a existing-repository intents)
+### Configuration layer (`[config_layer]`, CFG-2 read-only, CFG-3 greenfield intents, CFG-4a/4b existing-repository intents)
 
 CFG-2 adds two read-only operations, `config_check` and `config_explain`,
 CFG-3 adds the state-changing `config_propose` operation and full-depth
 `config_check --full`, and CFG-4a adds `config_init`, `config_commit`,
-`config_freeze` (state-changing) and `config_export` (read-only), all gated
+`config_freeze` (state-changing) and `config_export` (read-only), and CFG-4b
+extends the same commands with schema v2/loader v2 changes, all gated
 off by default behind the strict `.nod.toml` section:
 
 ```toml
@@ -321,14 +327,16 @@ builder (literal, builder argument such as a shared `mk-system.nix` hostname,
 or an attr name from `genAttrs`/`mapAttrs`; an output-level `extendModules`
 mapping is also allowed) — `(import <rel>/nod/loader.nix { system = <name>;
 })`; `config_init` returns guidance text and never edits hand Nix. Anchor
-validity comes only from evaluation (`LoaderInfo` present, version `1`,
-canonical digest, matching system name, base-view marker `[]`), yielding
+validity comes only from evaluation (`LoaderInfo` present, version `1` or `2`
+matching the detected canonical loader file, canonical digest, matching system
+name, base-view marker `[]`), yielding
 per-system `anchored|missing|system_mismatch|loader_modified|unevaluated` and
 repository coverage `unanchored|partial|complete`. Every non-init write
 requires `complete` before writing (`config.anchor_incomplete`, exit 3).
 
-`config_init` (`nod config init [--verify] [--base REV] [--dry-run]`) writes
-only `nod/loader.nix` (canonical loader v1 bytes) and `nod/intents/.gitkeep`
+`config_init` (`nod config init [--verify] [--upgrade] [--base REV] [--dry-run]`) writes
+only `nod/loader.nix` (canonical loader v2 bytes; CFG-4b; `--upgrade` upgrades
+v1 bytes after equivalence) and `nod/intents/.gitkeep`
 with the A13 write model (flock, atomic write, exact staging, restore).
 Refusals: modified loader `config.loader_unrecognized`; non-intent entries in
 `nod/intents` `config.layout_unsupported`; canonical loader already present
@@ -440,9 +448,168 @@ set `GIT_TERMINAL_PROMPT=0`, use `--` before pathspecs, and refuse branch
 names starting with `-`. Honest limits: freeze refuses source-coupled repos
 (4/9 CFG-1 evidence repos); `--verify` cannot attribute source coupling
 versus plumbing; no apply gate/push/PR/forge; no audit record; a crash
-mid-write leaves staged drafts; CFG-4b (schema/loader v2),
-CFG-4c (hand boundary/rollout) and CFG-4d (repo-own preference/in-scope diff)
-are not implemented.
+mid-write leaves staged drafts; CFG-4b (schema/loader v2) is implemented
+off by default below; CFG-4c (hand boundary/rollout) and CFG-4d (repo-own
+preference/in-scope diff) are not implemented.
+
+### Intent schema v2, loader v2 and CFG-4b changes
+
+CFG-4b is one slice with one loader bump (trigger: maintainer direction
+2027-01-01, autonomous roadmap execution: own operations existing nixfiles
+fleet; the fleet's need for tags/packages/exclusions was not separately
+verified). The normative contract is
+[spec §20](../spec/nix-configuration-layer.spec.md#20-cfg-4b-implementation-contract--intent-schema-v2-and-loader-v2);
+no ADR-100 is created.
+
+- **Schema v2 (superset of v1):** `schema_version: 2` is written only when a
+  document uses `op:"exclude-module"`, `module`, `freeze`,
+  `scope.selector` or `value.kind:"package"`; otherwise v1 bytes stay
+  identical. Canonical JSON (sorted keys, 2-space indent, LF, trailing
+  newline, mode 0644) and v1 ids are unchanged. Unknown fields fail closed in
+  Rust and the loader. `scope.selector` stores as written
+  `{"all":true}|{"tag":...}|{"role":...}|{"tag":...,"role":...}`; resolved
+  sorted unique systems are stored in `scope.systems` and the loader
+  validates selector shape only (static dispatch stays by
+  `scope.systems`). A selector intent id hashes `{op,path|module,selector}`
+  without systems, so resolution/refresh keeps it stable.
+- **Loader v2:** `nix/intent-loader/v2.nix` (embedded digest; template
+  `templates/device-container/nod/loader.nix` is byte-identical) accepts
+  schema 1 under the exact v1 rules and schema 2; the option set is identical
+  (`nod.intents.{enable,applied,loaderVersion="2",system}`). Definition
+  modules keep `_file = "nod/intents/<file>"` ownership and static per-system
+  dispatch; package modules request `pkgs` and resolve attr paths via explicit
+  `hasAttr` + `lib.isDerivation` (missing/non-derivation throws naming file
+  and attr). Exclusion modules emit
+  `{ _file = "nod/intents/<file>"; disabledModules = [ … ]; }`: `repo_path`
+  keys are `repoRoot + "/<path>"` path values (nonexistent paths fail closed;
+  `nod/` prefix refused), `modules_path` keys are strings relative to
+  `modulesPath`. `applied` is the sorted union of definition ids (when
+  enabled) and exclusion ids when not in the base view; a hand
+  `enable=false` still shows active exclusions. The base view is
+  `cfg.extendModules { specialArgs = { nodIntentsBaseView = true; }; modules =
+  [ ({ lib, ... }: { nod.intents.enable = lib.mkForce false; }) ]; }` for both
+  loader versions; `nodIntentsBaseView` is a reserved `specialArgs` name.
+  Loader detection recognizes canonical v1 and v2 digests with the version;
+  coverage requires evaluated `loaderVersion` to equal the detected file
+  version.
+- **Upgrade (`config_init {upgrade:true}` / `nod config init --upgrade`):**
+  writes only `nod/loader.nix` v2 bytes using the A13 write model and gates
+  on B14 equivalence: every discovered system's toplevel drvPath and failed
+  assertions at Q equal P, else reverts with `upgrade_drv_mismatch` (plus
+  `source_coupling_suspected` when a system has no intents). Modified loader
+  `loader_unrecognized`, frozen `layout_frozen`, already v2 `no_change`;
+  missing loader for `--upgrade` is `anchor_missing`. Fresh `init` writes v2.
+  Plain `init` on canonical v1 returns `no_change` with warning
+  `loader_upgrade_available`. Undo of an upgrade commit is
+  `undo_unsupported` like init (use Git revert plus check).
+- **Exclude-module:** change `{op:"exclude-module", module:{kind:"repo_path"|
+  "modules_path", path}, scope}`; `module.path` segments match
+  `[A-Za-z0-9._+-]+` joined by `/` with no `.`/`..`, no leading `/`, ≤255
+  bytes; `repo_path` must not start `nod/` (`config.reserved_path`) and must
+  be tracked in P (`path_tracked`), and the loader additionally requires the
+  path to exist for `repo_path`. At most one exclusion per
+  (surface,kind,path,system) (`config.duplicate_claim`). Pre-write on P base
+  view: a missing/failed module graph is `config.module_graph_unavailable`
+  (exit 3); a missing key on an in-scope system is
+  `config.module_not_imported` (exit 3). Level 2 requires Q key
+  `disabled=true`, V (base view) `false`, else
+  `failed{exclusion_ineffective}`; I2 also compares out-of-scope key status
+  P→Q. Fallout reports `removed_modules` (files under disabled nodes ≤256 +
+  truncated flag) and `removed_options` (paths present on V and absent on Q
+  ≤64 + total count); non-empty fallout (`removed_options_count > 0` or >1
+  removed module) blocks as `fallout_unconfirmed` and reverts unless
+  `confirm_fallout` (`--confirm-fallout`) is set. Fallout is not stored in
+  the intent.
+- **Snapshot override, `freeze` and `remove`:** a schema v2 `override` on a
+  List/Attrs collection requires `freeze` unless it is an unchanged
+  grandfathered v1 document: `{"base_digest":"<64 lowercase hex>","removed"?:
+  [...]}`. `base_digest` is SHA-256 of canonical compact JSON of the base-view
+  value at P; non-serializable base values give
+  `config.snapshot_unrepresentable` (exit 3), differing digests across
+  in-scope systems give `config.snapshot_base_diverges` (exit 3; split per
+  system), and missing `freeze` on a new collection override gives
+  `config.freeze_ack_required` (exit 3; `--freeze`). The loader only validates
+  the field; output stays `mkForce data` at priority 50. `op:"remove"` takes
+  `elements` (lists) or `keys` (attrsets) with `freeze:true`; nod computes
+  `base minus removed` (lists drop every JSON-equal occurrence preserving
+  order; attrsets delete keys), returns `config.snapshot_element_absent`
+  (exit 2) for missing items, and stores an `override` with
+  `freeze{base_digest,removed}`. `remove` on package lists is deferred and
+  refused `config.value_kind_unsupported` (exit 3). `check --full` and
+  proposals recompute snapshots and report `snapshot_stale` drift findings
+  (`added[]`, `dropped_by_base[]`) without blocking writes; `check --full`
+  exits 1 when drift is non-empty.
+- **Selectors and refresh:** `scope.selector` shape `{all:true}|{tag}|{role}|
+  {tag,role}` (AND per ADR-006); `all` cannot combine with tag/role; tag is
+  non-empty without whitespace/control chars; role follows
+  `validate_role_labels`. Resolution uses fleet inventory from
+  `operations::discover_hosts(ctx)` (flake `config.nod` labels plus the
+  `.nod.toml` cascade), `TargetSelection::select`, intersection with
+  discovered config-layer systems. Empty result `config.selector_empty`
+  (exit 2); a discovered system missing from inventory
+  `config.selector_inventory_unavailable` (exit 4, retryable); inventory-only
+  hosts add coverage limitation `selector_inventory_only_hosts`. Resolution
+  is recorded in `ProposalDigest.resolved_scope`, proposal
+  `selector_resolutions`, and evidence. While the resulting intent set
+  contains any selector intent, any intent writing `nod.tags`, `nod.roles` or
+  `nod.node.roles` is refused `config.selector_circular` (exit 3); writing a
+  selector intent re-resolves on Q and blocks `selector_resolution_unstable`
+  on difference. `config_propose` accepts `refresh:[ids]` (exclusive with
+  `changes`/`undo`; `nod config refresh <ID>… --reason TEXT`), re-resolving
+  selectors and recomputing remove snapshots; ids without selector or remove
+  snapshot give `config.refresh_not_applicable` (exit 2). `check --full`
+  reports `selector_drift` findings and exits 1 when drift is non-empty.
+- **Package value kind:** `value:{kind:"package", data:{attr:[…]}|
+  [{attr:[…]}…]}`; each attr has 1–16 segments matching
+  `[A-Za-z_][A-Za-z0-9_'+-]*`, none starting `__`. `set`/`override` take one
+  package, `add` a list. Admission resolves via `cfg._module.args.pkgs`:
+  missing attr `config.package_not_found` (exit 2); drvPath throws/non-
+  derivation `config.package_unavailable` (exit 3); then
+  `type.check` on resolved derivation(s). `override`/`remove` on package
+  lists is refused `config.value_kind_unsupported` (exit 3). The loader
+  resolves packages from the system's own `pkgs` module argument only (no
+  flake inputs/fetchers/IFD, no code stored). Level 2 compares drvPaths via
+  `SurfaceQuery::PackageValue` (writes `.drv` files only, builds nothing):
+  scalar equality, lists require every expected present and V multiset
+  contained in Q, with proof reasons `package_mismatch` /
+  `package_not_derivation`. Preview and frozen modules render
+  `pkgs."seg"."seg"`; package modules in the frozen output request
+  `({ lib, pkgs, ... }: …)`.
+- **Frozen/export and drift:** frozen header stays `# nod frozen module v1`
+  and the same call interface; exclusions render as
+  `({ lib, ... }: { disabledModules = [ (../. + "/<p>") ]; })` for
+  `repo_path` or `[ "<p>" ]` for `modules_path`; package values render
+  `pkgs."seg"` with a module function requesting `pkgs`; selector intents
+  render their stored `scope.systems` (snapshot semantics; preview adds a
+  second selector comment line). Preview/excluded/frozen output follows
+  these shapes; export and freeze continue to share one renderer. Drift
+  findings (`snapshot_stale`, `selector_drift`) are reported but never block
+  the write gate for touched intents.
+- **Errors/exit codes:** new exit-2 codes `snapshot_element_absent`
+  (`config.snapshot_element_absent`), `selector_empty`,
+  `refresh_not_applicable`, `package_not_found`; new exit-3 codes
+  `loader_upgrade_required` (hint `nod config init --upgrade`),
+  `freeze_ack_required` (hint `--freeze`), `snapshot_base_diverges`,
+  `snapshot_unrepresentable`, `selector_circular`, `module_not_imported`,
+  `module_graph_unavailable`, `package_unavailable`; exit-4 retryable
+  `selector_inventory_unavailable`. Proof reasons add `exclusion_ineffective`,
+  `module_graph_unavailable`, `fallout_unconfirmed`,
+  `selector_resolution_unstable`, `snapshot_stale`, `selector_drift`,
+  `package_mismatch`, `package_not_derivation`, `upgrade_drv_mismatch`.
+  `config_propose`/`config_init`/`config_check`/`config_export` catalog ids and
+  counts are unchanged; a v1-loader repository refuses any change that would
+  produce a v2 document before locking with `loader_upgrade_required`.
+- **Policy and limits:** policy v1 is unchanged and has no exclude-module
+  distinction; Git trailers and evidence remain the trail (no audit record).
+  Honest limits: upgrade refuses source-coupled repositories (P/Q drvPath or
+  assertion mismatch); exclusion requires `evalModules.graph`; `repo_path`
+  path-key identity on CppNix lazy trees is unverified (pure check and real
+  e2e use path-valued modules); module-key exclusion, package references into
+  flake inputs/outputs, package-list override/remove, name-glob/group/
+  include-exclude selectors, secret/block/template/default kinds, HM/darwin,
+  push/PR/forge/apply gate (CFG-4c) and repo-own preference/in-scope diff
+  (CFG-4d) are deferred; selector intents do not follow label changes until
+  `refresh` but CI `check --full` reports selector drift.
 
 ### GitOps runtime, plan, build placement and distribution
 
@@ -1407,10 +1574,12 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
   capabilities --json` and `docs/reference/schemas/`; enabling `[config_layer]
   enabled = true` adds the read-only CFG-2 operations `config_check` and
   `config_explain`, read-only CFG-4a `config_export`, and the state-changing
-  CLI/catalog-only CFG-3/CFG-4a operations `config_propose`, `config_init`,
+  CLI/catalog-only CFG-3/CFG-4a/CFG-4b operations `config_propose`, `config_init`,
   `config_commit` and `config_freeze` (76 catalog operations, 70 MCP tools, 38
   read-only tools under `--read-only`; `config_propose`/`config_init`/
-  `config_commit`/`config_freeze` are not MCP tools). With the gate off
+  `config_commit`/`config_freeze` are not MCP tools; CFG-4b's
+  `exclude-module`/`remove`/`refresh` and `init --upgrade` reuse those catalog
+  operations without changing ids or counts). With the gate off
   MCP exposes 67 tools (all except `capabilities_list` and the
   credential-returning `enrollment_token_issue`), 35 read-only tools under
   `--read-only`; no shell/exec/SSH/repl/dashboard tools, no MCP Tasks, no

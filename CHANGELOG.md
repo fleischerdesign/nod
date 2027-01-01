@@ -145,6 +145,37 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   drafts; optional nixfiles 5-host timing not measured; CFG-4b (schema/loader
   v2), CFG-4c (hand boundary/rollout) and CFG-4d (repo-own preference/in-scope
   diff) remain parked/on trigger.
+- **Intent schema v2, loader v2 and existing-repository changes (CFG-4b, off
+  by default)**: adds one loader bump carrying `exclude-module` by `repo_path`
+  or `modules_path` (module-graph proof, `exclusion_ineffective`/I2,
+  removed modules/options fallout and `--confirm-fallout`), snapshot
+  `override` with `freeze{base_digest,removed?}` acknowledgment and typed
+  `remove` (`--freeze`, missing element refusal, drift), stored
+  `all`/`tag`/`role` selectors resolved from fleet inventory (`.nod.toml`
+  cascade) into `scope.systems`, circular-label refusal, `refresh` and
+  `check --full` selector/snapshot drift, and the `package` value kind
+  resolved from the system's own `pkgs` (`--package`, admission/level-2
+  drvPath proof, frozen/preview `pkgs."seg"` rendering). v1 intents and loader
+  v1 stay byte-identical; schema v2 is written only when a v2 feature is used;
+  loader v2 accepts schema 1 and schema 2 with the same `nod.intents.*`
+  options and static dispatch; the base view uses reserved `specialArgs`
+  `nodIntentsBaseView` plus `enable=false`. `config_init --upgrade` writes
+  only `nod/loader.nix` v2 bytes after P/Q drvPath/assertion equivalence
+  (fresh init writes v2; plain init on v1 reports `no_change` with
+  `loader_upgrade_available`); a v1 loader refuses v2-producing proposals
+  before locking with `config.loader_upgrade_required`. New commands
+  `nod config exclude-module`, `remove`, `refresh` and selector/freeze/package
+  flags reuse the existing catalog operations without changing ids or counts
+  (69/67/35 default, 76/70/38 enabled); policy v1 unchanged; no
+  NodeConfig/NixOS module/`.nod.toml` changes. Contract: spec §20 C1–C24 (no
+  ADR-100); ADR-095/ADR-063 status notes record v1/v2 coexistence and the
+  selector/base-view refinements. Proof: domain/application/infrastructure/CLI
+  tests, schema snapshots, pure Nix `intent-loader-v2`/`intent-existing-repo-v2`,
+  ignored real-Nix v2 e2e, and re-run `intent-loader`/`intent-existing-repo`/
+  `module-eval`/`vm-config-intents`. Limits: upgrade refuses source-coupled
+  repos, exclusion needs `evalModules.graph`, lazy-trees path-key identity is
+  untested, package-list override/remove and module-key exclusion are
+  deferred, selectors need `refresh` after label changes.
 - **Customer-held deployment authority (ADR-091 core implementation,
   unreleased)**: adds opt-in `authority.kind = "customer_held"` separating
   coordinator scheduling from customer authorization. Strict node config and

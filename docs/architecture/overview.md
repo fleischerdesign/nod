@@ -29,7 +29,9 @@
 > intent compiler (`device-container` template, loader v1, `config_propose`,
 > `config_check --full`, `vm-config-intents`) and CFG-4a existing-repository
 > intent compiler (`config_init`/verify, evidence/commit/undo, freeze/export,
-> `checks.intent-existing-repo`) implemented off by default), the
+> `checks.intent-existing-repo`) and CFG-4b intent schema v2/loader v2
+> (exclude-module, snapshot remove/freeze, selectors/refresh, package kind,
+> `init --upgrade`) implemented off by default), the
 > self-installing device image layout v1 (`nod.deviceImage`,
 > M2.1, ADR-096; public trust material only, no private keys/tokens), remote
 > enrollment (M2.2, ADR-092), the device-profile NixOS module
