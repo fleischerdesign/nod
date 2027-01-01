@@ -1558,8 +1558,16 @@ impl DeployerPort for LocalDeployer {
 
     async fn reboot(&self, host: &HostEntity) -> Result<(), NodError> {
         tracing::info!(host = %host.name, "Initiating local system reboot...");
-        let status = Command::new("sudo")
-            .args(["systemctl", "reboot"])
+        // The daemon commonly runs as root; use the resolved systemctl path
+        // directly and fall back to sudo only for unprivileged callers.
+        let program = self
+            .environment
+            .systemctl
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "systemctl".to_string());
+        let status = privileged(&program, running_as_root())
+            .arg("reboot")
             .status()
             .await;
         if status.is_err() || !status.unwrap().success() {

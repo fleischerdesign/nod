@@ -376,6 +376,7 @@ impl PullPermitWorker {
         let mut health: Option<HealthVerdict> = None;
         let mut findings: Vec<HealthFinding> = Vec::new();
         let mut local_rollback_outcome: Option<LocalRollbackOutcome> = None;
+        let mut activated_previous_closure: Option<String> = None;
         let mut stage = "authorization".to_string();
         let rollback_enabled = self.local_rollback_enabled();
         let mut rollback_state: Option<LocalRollbackState> = None;
@@ -492,6 +493,9 @@ impl PullPermitWorker {
                         && entry.target_closure == permit.expected_closure
                 })
                 .cloned();
+            if let Some(entry) = &existing_inflight {
+                activated_previous_closure = entry.previous_closure.clone();
+            }
             if failure.is_none() && existing_inflight.is_none() {
                 if let Err(error) = self.acquire_closure(permit).await {
                     failure = Some(error);
@@ -662,6 +666,7 @@ impl PullPermitWorker {
                         } else {
                             self.current_closure(permit).await
                         };
+                        activated_previous_closure = previous_closure.clone();
                         if let Some(state) = rollback_state.as_mut() {
                             state.in_flight = Some(LocalRollbackInFlight {
                                 permit_id: permit.permit_id.clone(),
@@ -774,6 +779,26 @@ impl PullPermitWorker {
                         tracing::warn!(%error, "failed to clear local rollback in-flight state");
                     }
                 }
+            }
+        }
+
+        if failure.is_none()
+            && permit.action == GitOpsPullAction::Switch
+            && matches!(health, Some(HealthVerdict::Healthy))
+        {
+            match crate::use_cases::boot_assessment::record_awaiting_reboot_and_reboot(
+                &self.ctx,
+                Some(&permit.permit_id),
+                &permit.expected_closure,
+                activated_previous_closure.as_deref(),
+            )
+            .await
+            {
+                Ok(true) => {
+                    stage = "verification".into();
+                }
+                Ok(false) => {}
+                Err(error) => failure = Some(PullFailure::from_error("activation", error)),
             }
         }
 

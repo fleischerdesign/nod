@@ -18,12 +18,19 @@ use nod_domain::artifact::ArtifactHash;
 use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::boot_assessment::{
     boot_assessment_status as build_status, boot_change_pending, classify_boot_snapshot,
-    BootAssessmentClassification, BootAssessmentOutcome, BootAssessmentOutcomeKind,
+    AwaitingReboot, BootAssessmentClassification, BootAssessmentOutcome, BootAssessmentOutcomeKind,
     BootAssessmentState, BootAssessmentStatus, BOOT_FALLBACK_REASON,
 };
 use nod_domain::capability::{builtin, NodeCapabilityId};
 use nod_domain::errors::NodError;
 use nod_domain::event::Event;
+use nod_domain::health::HealthVerdict;
+use nod_domain::host::HostEntity;
+use nod_domain::local_rollback::{
+    LocalRollbackInFlight, LocalRollbackOutcome, LocalRollbackStage, LocalRollbackStatus,
+    REASON_ROLLBACK_UNHEALTHY,
+};
+use nod_domain::node_config::GitOpsPullAction;
 use nod_domain::ports::capability_executor::{CapabilityExecutorPort, CapabilityRequest};
 use nod_domain::time::now;
 use nod_domain::trust::Principal;
@@ -173,6 +180,52 @@ pub async fn reconcile_boot_assessment(
         }));
     }
 
+    let mut activated_closure = None;
+    if let Some(awaiting) = state.awaiting_reboot.clone() {
+        let booted_target = matches!(
+            classification,
+            BootAssessmentClassification::Consistent | BootAssessmentClassification::PendingBless
+        ) && snapshot.booted_closure.as_deref()
+            == Some(awaiting.target_closure.as_str());
+        if booted_target {
+            state.push_outcome(BootAssessmentOutcome {
+                outcome: BootAssessmentOutcomeKind::BootVerified,
+                target_closure: Some(awaiting.target_closure.clone()),
+                booted_closure: snapshot.booted_closure.clone(),
+                reason_code: None,
+                detail: None,
+                at: now(),
+            });
+            state.awaiting_reboot = None;
+            state_port.save(&state).await?;
+            drop(deployment_lock);
+            let hostname = ctx.system().hostname();
+            let host = if hostname.is_empty() {
+                "localhost".to_string()
+            } else {
+                hostname
+            };
+            match observe_health_via_executor(ctx, executor, &host).await {
+                Ok(verdict) if verdict.is_failure() => {
+                    if rollback_after_boot_health_failure(ctx, executor, &awaiting, &host, &verdict)
+                        .await?
+                    {
+                        activated_closure = awaiting.previous_closure.clone();
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "boot assessment health observation after reboot failed");
+                }
+            }
+            return Ok(Some(BootAssessmentReconcileResult {
+                classification,
+                boot_change_pending: change_pending,
+                recorded_fallback: false,
+                activated_closure,
+            }));
+        }
+    }
     drop(deployment_lock);
     Ok(Some(BootAssessmentReconcileResult {
         classification,
@@ -180,6 +233,181 @@ pub async fn reconcile_boot_assessment(
         recorded_fallback: false,
         activated_closure: None,
     }))
+}
+
+/// Records `awaiting_reboot` and reboots through the deployer reboot port when
+/// the target closure's boot assessment contract opts in
+/// (`rebootAfterBootChange`) and the newly active profile changes kernel,
+/// initrd or kernel parameters relative to the booted system.
+pub async fn record_awaiting_reboot_and_reboot(
+    ctx: &AppContext,
+    permit_id: Option<&str>,
+    target_closure: &str,
+    previous_closure: Option<&str>,
+) -> Result<bool, NodError> {
+    let Some(loader) = ctx.boot_loader() else {
+        return Ok(false);
+    };
+    let Some(contract) = loader.contract(Some(target_closure)).await? else {
+        return Ok(false);
+    };
+    if !contract.enabled || !contract.reboot_after_boot_change {
+        return Ok(false);
+    }
+    let snapshot = loader.snapshot().await?;
+    if !boot_change_pending(&snapshot) {
+        return Ok(false);
+    }
+    let state_port = ctx
+        .boot_assessment_state()
+        .ok_or_else(|| NodError::missing_binding("BootAssessmentStatePort"))?;
+    let mut state = state_port.load().await?.unwrap_or_default();
+    state.awaiting_reboot = Some(AwaitingReboot {
+        permit_id: permit_id.map(str::to_string),
+        target_closure: target_closure.to_string(),
+        previous_closure: previous_closure.map(str::to_string),
+        requested_at: now(),
+    });
+    state_port.save(&state).await?;
+
+    let hostname = ctx.system().hostname();
+    let host_name = if hostname.is_empty() {
+        "localhost".to_string()
+    } else {
+        hostname
+    };
+    let host = HostEntity::new(host_name, "local", true);
+    ctx.local_deployer().reboot(&host).await?;
+    Ok(true)
+}
+
+async fn observe_health_via_executor(
+    ctx: &AppContext,
+    executor: &Arc<dyn CapabilityExecutorPort>,
+    host: &str,
+) -> Result<HealthVerdict, NodError> {
+    let actor = ctx.actor().unwrap_or_default();
+    let request = CapabilityRequest::new(
+        NodeCapabilityId::parse(builtin::EXEC_HEALTH)
+            .map_err(|error| NodError::config(error.to_string()))?,
+        host.to_string(),
+        json!({ "host": host }),
+    )
+    .with_actor_chain(vec![Principal::from_actor(&actor)]);
+    let result = executor.execute_capability(request, None).await?;
+    let health = result.result.get("health").cloned().ok_or_else(|| {
+        NodError::capability(
+            "capability.precondition",
+            "exec.health returned no health verdict",
+        )
+    })?;
+    serde_json::from_value(health).map_err(|error| {
+        NodError::capability(
+            "capability.precondition",
+            format!("exec.health returned an invalid verdict: {error}"),
+        )
+    })
+}
+
+async fn rollback_after_boot_health_failure(
+    ctx: &AppContext,
+    executor: &Arc<dyn CapabilityExecutorPort>,
+    awaiting: &AwaitingReboot,
+    host: &str,
+    verdict: &HealthVerdict,
+) -> Result<bool, NodError> {
+    let Some(previous) = awaiting.previous_closure.as_deref() else {
+        return Ok(false);
+    };
+    let rollback_port = ctx
+        .local_rollback_state()
+        .ok_or_else(|| NodError::missing_binding("LocalRollbackStatePort"))?;
+    let permit_id = awaiting
+        .permit_id
+        .clone()
+        .unwrap_or_else(|| "boot-assessment".to_string());
+    let mut rollback = rollback_port.load().await?.unwrap_or_default();
+    rollback.quarantine_closure(&awaiting.target_closure);
+    rollback.in_flight = Some(LocalRollbackInFlight {
+        permit_id: permit_id.clone(),
+        target_host: host.to_string(),
+        action: GitOpsPullAction::Switch,
+        target_closure: awaiting.target_closure.clone(),
+        previous_closure: Some(previous.to_string()),
+        stage: LocalRollbackStage::RollingBack,
+        health: Some(verdict.clone()),
+        started_at: now(),
+    });
+    rollback_port.save(&rollback).await?;
+
+    let actor = ctx.actor().unwrap_or_default();
+    let key = format!(
+        "boot-assessment:rollback:{}",
+        &ArtifactHash::of_bytes(previous.as_bytes()).to_hex()[..16]
+    );
+    let mut request = CapabilityRequest::new(
+        NodeCapabilityId::parse(builtin::EXEC_ACTIVATE)
+            .map_err(|error| NodError::config(error.to_string()))?,
+        host.to_string(),
+        json!({
+            "host": host,
+            "closure": previous,
+            "action": "switch",
+            "verbose": false,
+        }),
+    )
+    .with_idempotency_key(key.clone())
+    .with_actor_chain(vec![Principal::from_actor(&actor)]);
+    request.operation_id = key;
+    let activation = executor.execute_capability(request, None).await;
+    let restored = activation
+        .as_ref()
+        .ok()
+        .and_then(|result| result.result.get("health").cloned())
+        .and_then(|health| serde_json::from_value::<HealthVerdict>(health).ok());
+    let (status, reason_code, detail) = match (&activation, &restored) {
+        (Err(error), _) => (
+            LocalRollbackStatus::Failed,
+            Some("gitops.local_rollback_failed".to_string()),
+            Some(error.to_string()),
+        ),
+        (Ok(_), Some(verdict)) if verdict.is_failure() => (
+            LocalRollbackStatus::RollbackUnhealthy,
+            Some(REASON_ROLLBACK_UNHEALTHY.to_string()),
+            Some(format!("restored closure {previous} is still degraded")),
+        ),
+        _ => (LocalRollbackStatus::Succeeded, None, None),
+    };
+    let outcome = LocalRollbackOutcome {
+        permit_id: permit_id.clone(),
+        status,
+        previous_closure: Some(previous.to_string()),
+        reason_code: reason_code.clone(),
+        detail,
+        finished_at: now(),
+    };
+    rollback.push_outcome(outcome.clone());
+    if let Some(entry) = rollback.in_flight.as_mut() {
+        entry.stage = LocalRollbackStage::Done;
+    }
+    rollback_port.save(&rollback).await?;
+    if let Some(sink) = ctx.event_sink() {
+        sink.emit(Event::PullLocalRollback {
+            permit_id: permit_id.clone(),
+            target: host.to_string(),
+            outcome: status.as_str().to_string(),
+            reason_code,
+        });
+    }
+    if let Ok(store) = ctx.audit_store() {
+        let entry = AuditEntry::new(host.to_string(), AuditOperation::rollback(), "rolled_back")
+            .with_capability("boot.assessment")
+            .with_detail(format!(
+                "boot assessment reboot health rollback reason=boot_health_failed permit={permit_id} previous={previous}"
+            ));
+        let _ = store.record(entry).await;
+    }
+    Ok(true)
 }
 
 async fn activate_booted_closure(
@@ -411,6 +639,7 @@ mod tests {
     struct RecordingExecutor {
         requests: Mutex<Vec<CapabilityRequest>>,
         fail: Mutex<bool>,
+        health: Mutex<Option<HealthVerdict>>,
     }
 
     #[async_trait]
@@ -420,18 +649,83 @@ mod tests {
             request: CapabilityRequest,
             _progress: Option<nod_domain::ports::capability_executor::CapabilityProgressCallback>,
         ) -> Result<CapabilityResult, NodError> {
+            let capability = request.capability.as_str().to_string();
             self.requests.lock().unwrap().push(request);
             if *self.fail.lock().unwrap() {
                 return Err(NodError::deployment("simulated activation interruption"));
             }
+            let result = match capability.as_str() {
+                builtin::EXEC_HEALTH => json!({
+                    "health": self.health.lock().unwrap().clone().unwrap_or(HealthVerdict::Healthy),
+                    "findings": [],
+                }),
+                builtin::EXEC_ACTIVATE => json!({
+                    "health": HealthVerdict::Healthy,
+                    "findings": [],
+                }),
+                _ => json!({}),
+            };
             Ok(CapabilityResult {
-                result: json!({}),
+                result,
                 duration_ms: Some(1),
             })
         }
         fn descriptor(&self) -> NodeDescriptor {
             NodeDescriptor::default()
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingDeployer {
+        reboots: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl DeployerPort for RecordingDeployer {
+        async fn check_reachability(&self, _: &HostEntity) -> Result<bool, NodError> {
+            Ok(true)
+        }
+        async fn current_closure(&self, _: &HostEntity) -> Result<Option<PathBuf>, NodError> {
+            Ok(None)
+        }
+        async fn deploy_and_activate(
+            &self,
+            _: &HostEntity,
+            _: &std::path::Path,
+            _: &str,
+            _: bool,
+        ) -> Result<DeploymentReport, NodError> {
+            Ok(DeploymentReport::healthy())
+        }
+        async fn rollback(&self, _: &HostEntity) -> Result<(), NodError> {
+            Ok(())
+        }
+        async fn reboot(&self, host: &HostEntity) -> Result<(), NodError> {
+            self.reboots.lock().unwrap().push(host.name.clone());
+            Ok(())
+        }
+    }
+
+    fn build_context_with_deployer(
+        loader: FakeBootLoader,
+        state: Arc<MemoryStateStore>,
+        rollback: Arc<MemoryRollbackStore>,
+        events: Arc<RecordingEvents>,
+        audit: Arc<RecordingAudit>,
+        deployer: Arc<dyn DeployerPort>,
+    ) -> AppContext {
+        AppContext::new(Arc::new(NoopEvaluator), deployer.clone(), deployer)
+            .with_actor(nod_domain::actor::Actor {
+                uid: 0,
+                user: "root".into(),
+                groups: Vec::new(),
+                agent: None,
+            })
+            .with_boot_loader(Arc::new(loader))
+            .with_boot_assessment_state(state)
+            .with_local_rollback_state(rollback)
+            .with_event_sink(events)
+            .with_audit_store(audit)
     }
 
     fn contract(enabled: bool) -> BootAssessmentContract {
@@ -782,6 +1076,253 @@ mod tests {
             assert_eq!(
                 status.last_outcome.unwrap().outcome,
                 BootAssessmentOutcomeKind::BootFallback
+            );
+        });
+    }
+
+    fn reboot_contract(enabled_reboot: bool) -> BootAssessmentContract {
+        BootAssessmentContract {
+            schema: BOOT_ASSESSMENT_CONTRACT_SCHEMA.into(),
+            enabled: true,
+            tries: 2,
+            required_units: vec!["nod-daemon.service".into()],
+            settle_secs: 30,
+            reboot_after_boot_change: enabled_reboot,
+        }
+    }
+
+    #[test]
+    fn reboot_after_boot_change_records_awaiting_and_reboots_only_when_opted_in() {
+        runtime().block_on(async {
+            let loader = FakeBootLoader {
+                snapshot: fallback_snapshot(),
+                contract: Some(reboot_contract(true)),
+                layout: None,
+                mounted: MountedLayout::default(),
+            };
+            let state = Arc::new(MemoryStateStore::default());
+            let rollback = Arc::new(MemoryRollbackStore::default());
+            let events = Arc::new(RecordingEvents::default());
+            let audit = Arc::new(RecordingAudit::default());
+            let deployer = Arc::new(RecordingDeployer::default());
+            let ctx = build_context_with_deployer(
+                loader,
+                state.clone(),
+                rollback.clone(),
+                events.clone(),
+                audit.clone(),
+                deployer.clone(),
+            );
+            assert!(record_awaiting_reboot_and_reboot(
+                &ctx,
+                Some("permit-1"),
+                PROFILE,
+                Some(BOOTED),
+            )
+            .await
+            .unwrap());
+            let saved = state.load().await.unwrap().unwrap();
+            let awaiting = saved.awaiting_reboot.unwrap();
+            assert_eq!(awaiting.permit_id.as_deref(), Some("permit-1"));
+            assert_eq!(awaiting.target_closure, PROFILE);
+            assert_eq!(awaiting.previous_closure.as_deref(), Some(BOOTED));
+            assert_eq!(deployer.reboots.lock().unwrap().as_slice(), ["localhost"]);
+
+            // Opt-in false: no awaiting_reboot and no reboot.
+            let state_off = Arc::new(MemoryStateStore::default());
+            let deployer_off = Arc::new(RecordingDeployer::default());
+            let loader_off = FakeBootLoader {
+                snapshot: fallback_snapshot(),
+                contract: Some(reboot_contract(false)),
+                layout: None,
+                mounted: MountedLayout::default(),
+            };
+            let ctx_off = build_context_with_deployer(
+                loader_off,
+                state_off.clone(),
+                rollback.clone(),
+                events.clone(),
+                audit.clone(),
+                deployer_off.clone(),
+            );
+            assert!(!record_awaiting_reboot_and_reboot(
+                &ctx_off,
+                Some("permit-1"),
+                PROFILE,
+                Some(BOOTED),
+            )
+            .await
+            .unwrap());
+            assert!(state_off
+                .load()
+                .await
+                .unwrap()
+                .is_none_or(|state| state.awaiting_reboot.is_none()));
+            assert!(deployer_off.reboots.lock().unwrap().is_empty());
+
+            // No boot-relevant change: no awaiting_reboot and no reboot.
+            let state_same = Arc::new(MemoryStateStore::default());
+            let deployer_same = Arc::new(RecordingDeployer::default());
+            let mut same_snapshot = fallback_snapshot();
+            same_snapshot.current_bootspec = same_snapshot.booted_bootspec.clone();
+            let loader_same = FakeBootLoader {
+                snapshot: same_snapshot,
+                contract: Some(reboot_contract(true)),
+                layout: None,
+                mounted: MountedLayout::default(),
+            };
+            let ctx_same = build_context_with_deployer(
+                loader_same,
+                state_same.clone(),
+                rollback,
+                events,
+                audit,
+                deployer_same.clone(),
+            );
+            assert!(!record_awaiting_reboot_and_reboot(
+                &ctx_same,
+                Some("permit-1"),
+                PROFILE,
+                Some(BOOTED),
+            )
+            .await
+            .unwrap());
+            assert!(state_same
+                .load()
+                .await
+                .unwrap()
+                .is_none_or(|state| state.awaiting_reboot.is_none()));
+            assert!(deployer_same.reboots.lock().unwrap().is_empty());
+        });
+    }
+
+    fn booted_after_reboot_snapshot() -> BootLoaderSnapshot {
+        BootLoaderSnapshot {
+            booted_closure: Some(PROFILE.into()),
+            profile_closure: Some(PROFILE.into()),
+            entries: vec![LoaderEntry {
+                name: format!("nixos-{HASH_B}+1-1.conf"),
+                init: Some(format!("{PROFILE}/init")),
+            }],
+            loader_boot_count_path: None,
+            booted_bootspec: Some(BootSpec {
+                kernel: "/nix/store/k2".into(),
+                initrd: "/nix/store/i1".into(),
+                kernel_params: vec!["quiet".into()],
+            }),
+            current_bootspec: Some(BootSpec {
+                kernel: "/nix/store/k2".into(),
+                initrd: "/nix/store/i1".into(),
+                kernel_params: vec!["quiet".into()],
+            }),
+        }
+    }
+
+    fn awaiting_state() -> BootAssessmentState {
+        let mut state = BootAssessmentState::new();
+        state.awaiting_reboot = Some(AwaitingReboot {
+            permit_id: Some("permit-1".into()),
+            target_closure: PROFILE.into(),
+            previous_closure: Some(BOOTED.into()),
+            requested_at: nod_domain::time::from_unix_secs(10),
+        });
+        state
+    }
+
+    #[test]
+    fn reconciler_records_boot_verified_after_reboot_and_observes_health() {
+        runtime().block_on(async {
+            let loader = FakeBootLoader {
+                snapshot: booted_after_reboot_snapshot(),
+                contract: Some(contract(true)),
+                layout: None,
+                mounted: MountedLayout::default(),
+            };
+            let state = Arc::new(MemoryStateStore::default());
+            state.save(&awaiting_state()).await.unwrap();
+            let rollback = Arc::new(MemoryRollbackStore::default());
+            let events = Arc::new(RecordingEvents::default());
+            let audit = Arc::new(RecordingAudit::default());
+            let executor = Arc::new(RecordingExecutor::default());
+            let ctx = build_context(loader, state.clone(), rollback, events, audit);
+            let executor_port: Arc<dyn CapabilityExecutorPort> = executor.clone();
+            let result = reconcile_boot_assessment(&ctx, &executor_port)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                result.classification,
+                BootAssessmentClassification::PendingBless
+            );
+            assert!(!result.recorded_fallback);
+            assert!(result.activated_closure.is_none());
+            let saved = state.load().await.unwrap().unwrap();
+            assert!(saved.awaiting_reboot.is_none());
+            let outcome = saved.last_outcome().unwrap();
+            assert_eq!(outcome.outcome, BootAssessmentOutcomeKind::BootVerified);
+            assert_eq!(outcome.target_closure.as_deref(), Some(PROFILE));
+            let requests = executor.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].capability.as_str(), builtin::EXEC_HEALTH);
+        });
+    }
+
+    #[test]
+    fn reconciler_rolls_back_when_health_is_degraded_after_reboot() {
+        runtime().block_on(async {
+            let loader = FakeBootLoader {
+                snapshot: booted_after_reboot_snapshot(),
+                contract: Some(contract(true)),
+                layout: None,
+                mounted: MountedLayout::default(),
+            };
+            let state = Arc::new(MemoryStateStore::default());
+            state.save(&awaiting_state()).await.unwrap();
+            let rollback = Arc::new(MemoryRollbackStore::default());
+            let events = Arc::new(RecordingEvents::default());
+            let audit = Arc::new(RecordingAudit::default());
+            let executor = Arc::new(RecordingExecutor::default());
+            *executor.health.lock().unwrap() = Some(HealthVerdict::Degraded {
+                problems: vec!["podman-web.service".into()],
+            });
+            let ctx = build_context(loader, state.clone(), rollback.clone(), events.clone(), audit.clone());
+            let executor_port: Arc<dyn CapabilityExecutorPort> = executor.clone();
+            let result = reconcile_boot_assessment(&ctx, &executor_port)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.activated_closure.as_deref(), Some(BOOTED));
+            let rollback_state = rollback.load().await.unwrap().unwrap();
+            assert!(rollback_state.is_quarantined(PROFILE));
+            let outcome = rollback_state.outcomes.last().unwrap();
+            assert_eq!(outcome.status, LocalRollbackStatus::Succeeded);
+            assert_eq!(outcome.previous_closure.as_deref(), Some(BOOTED));
+            {
+                let requests = executor.requests.lock().unwrap();
+                assert_eq!(requests.len(), 2);
+                assert_eq!(requests[0].capability.as_str(), builtin::EXEC_HEALTH);
+                assert_eq!(requests[1].capability.as_str(), builtin::EXEC_ACTIVATE);
+                assert_eq!(requests[1].arguments["closure"], BOOTED);
+                assert_eq!(requests[1].arguments["action"], "switch");
+            }
+            assert!(events
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, Event::PullLocalRollback { outcome, .. } if outcome == "succeeded")));
+            assert!(audit
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.operation == AuditOperation::rollback()
+                    && entry.detail.as_deref().unwrap_or("").contains("boot_health_failed")));
+            let saved = state.load().await.unwrap().unwrap();
+            assert!(saved.awaiting_reboot.is_none());
+            assert_eq!(
+                saved.last_outcome().unwrap().outcome,
+                BootAssessmentOutcomeKind::BootVerified
             );
         });
     }
