@@ -1,0 +1,23 @@
+{
+  "actor": "user:fixture",
+  "id": "add-optlist",
+  "op": "add",
+  "order": 1500,
+  "path": [
+    "optList"
+  ],
+  "reason": "existing repo fixture add list",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "alpha"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": [
+      "intent"
+    ],
+    "kind": "literal"
+  }
+}

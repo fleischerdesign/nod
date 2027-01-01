@@ -1,0 +1,21 @@
+{
+  "actor": "user:fixture",
+  "id": "set-optscalar",
+  "op": "set",
+  "path": [
+    "optScalar"
+  ],
+  "reason": "existing repo fixture set scalar",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "alpha",
+      "beta"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": "intent",
+    "kind": "literal"
+  }
+}

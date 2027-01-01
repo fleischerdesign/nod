@@ -1967,6 +1967,10 @@
           nodModule = self.nixosModules.default;
         };
 
+        intent-existing-repo = import ./tests/intent-existing-repo-check.nix {
+          inherit pkgs lib;
+        };
+
         device-image-plan = pkgs.runCommand "nod-device-image-plan" {
           nativeBuildInputs = [
             pkgs.bash

@@ -1,0 +1,20 @@
+{
+  "actor": "user:fixture",
+  "id": "set-optbool-conflict",
+  "op": "set",
+  "path": [
+    "optBool"
+  ],
+  "reason": "existing repo fixture conflict",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "alpha"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": true,
+    "kind": "literal"
+  }
+}

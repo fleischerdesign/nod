@@ -1,0 +1,20 @@
+{
+  "actor": "user:fixture",
+  "id": "override-optscalar",
+  "op": "override",
+  "path": [
+    "optScalar"
+  ],
+  "reason": "existing repo fixture override vs hand force",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "alpha"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": "intent",
+    "kind": "literal"
+  }
+}

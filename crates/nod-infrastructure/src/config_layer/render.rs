@@ -297,6 +297,27 @@ in
     }
 
     #[test]
+    fn frozen_module_fixture_matches_renderer_output() {
+        let mut set = IntentSet::new();
+        for raw in [
+            include_str!(
+                "../../../../tests/fixtures/intent-existing-repo/intents/add-optlist.json"
+            ),
+            include_str!(
+                "../../../../tests/fixtures/intent-existing-repo/intents/set-optbool.json"
+            ),
+            include_str!(
+                "../../../../tests/fixtures/intent-existing-repo/intents/set-optscalar.json"
+            ),
+        ] {
+            set.set_document(IntentDocument::from_json_str(raw).unwrap());
+        }
+        let rendered = render_frozen_module(&set, &["alpha".to_string(), "beta".to_string()]);
+        let fixture = include_str!("../../../../tests/fixtures/intent-existing-repo/frozen.nix");
+        assert_eq!(rendered, fixture);
+    }
+
+    #[test]
     fn frozen_module_empty_set_still_declares_systems() {
         let rendered = render_frozen_module(&IntentSet::new(), &["device".to_string()]);
         assert!(rendered.contains("\"device\" = [\n    ];"));

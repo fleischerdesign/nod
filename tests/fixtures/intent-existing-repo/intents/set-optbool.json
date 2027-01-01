@@ -1,0 +1,20 @@
+{
+  "actor": "user:fixture",
+  "id": "set-optbool",
+  "op": "set",
+  "path": [
+    "optBool"
+  ],
+  "reason": "existing repo fixture set bool",
+  "schema_version": 1,
+  "scope": {
+    "systems": [
+      "alpha"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": true,
+    "kind": "literal"
+  }
+}
