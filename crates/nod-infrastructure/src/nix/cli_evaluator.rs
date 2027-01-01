@@ -174,7 +174,7 @@ impl NixCliEvaluator {
         let _ = flake_path;
         let name = Self::nix_escape(name);
         format!(
-            "x: let n = if x ? nod then x.nod else {{}}; node = if n ? node then n.node else {{}}; roleLists = (if n ? roles && builtins.isList n.roles then map toString n.roles else []) ++ (if node ? roles && builtins.isList node.roles then map toString node.roles else []); roles = roleLists; in {{ peerEndpoint = if n ? peerEndpoint then n.peerEndpoint else (if x ? networking && x.networking ? hostName then x.networking.hostName else \"{name}\"); nodeId = if n ? nodeId then n.nodeId else null; expectedCapabilities = if n ? expectedCapabilities && builtins.isList n.expectedCapabilities then map toString n.expectedCapabilities else []; roles = roles; tags = if n ? tags && builtins.isList n.tags then map toString n.tags else []; nod = if x ? nod then x.nod else null; }}",
+            "x: let n = if x ? nod then x.nod else {{}}; node = if n ? node then n.node else {{}}; roleLists = (if n ? roles && builtins.isList n.roles then map toString n.roles else []) ++ (if node ? roles && builtins.isList node.roles then map toString node.roles else []); roles = roleLists; in {{ peerEndpoint = if n ? peerEndpoint then n.peerEndpoint else (if x ? networking && x.networking ? hostName then x.networking.hostName else \"{name}\"); nodeId = if n ? nodeId then n.nodeId else null; expectedCapabilities = if n ? expectedCapabilities && builtins.isList n.expectedCapabilities then map toString n.expectedCapabilities else []; roles = roles; tags = if n ? tags && builtins.isList n.tags then map toString n.tags else []; nod = if x ? nod && x.nod ? build then x.nod else null; }}",
         )
     }
 
@@ -317,11 +317,11 @@ impl NixCliEvaluator {
     /// Builds the single-batch `--apply` lambda that extracts the metadata for
     /// all host configurations in one `nix eval` invocation.
     fn build_batch_meta_expr() -> &'static str {
-        "configs: builtins.mapAttrs (name: host: let x = host.config; n = if x ? nod then x.nod else {}; node = if n ? node then n.node else {}; roleLists = (if n ? roles && builtins.isList n.roles then map toString n.roles else []) ++ (if node ? roles && builtins.isList node.roles then map toString node.roles else []); roles = roleLists; in { peerEndpoint = if n ? peerEndpoint then n.peerEndpoint else (if x ? networking && x.networking ? hostName then x.networking.hostName else name); nodeId = if n ? nodeId then n.nodeId else null; expectedCapabilities = if n ? expectedCapabilities && builtins.isList n.expectedCapabilities then map toString n.expectedCapabilities else []; roles = roles; tags = if n ? tags && builtins.isList n.tags then map toString n.tags else []; closureAttr = \"#nixosConfigurations.${name}.config.system.build.toplevel\"; nod = if x ? nod then x.nod else null; }) configs"
+        "configs: builtins.mapAttrs (name: host: let x = host.config; n = if x ? nod then x.nod else {}; node = if n ? node then n.node else {}; roleLists = (if n ? roles && builtins.isList n.roles then map toString n.roles else []) ++ (if node ? roles && builtins.isList node.roles then map toString node.roles else []); roles = roleLists; in { peerEndpoint = if n ? peerEndpoint then n.peerEndpoint else (if x ? networking && x.networking ? hostName then x.networking.hostName else name); nodeId = if n ? nodeId then n.nodeId else null; expectedCapabilities = if n ? expectedCapabilities && builtins.isList n.expectedCapabilities then map toString n.expectedCapabilities else []; roles = roles; tags = if n ? tags && builtins.isList n.tags then map toString n.tags else []; closureAttr = \"#nixosConfigurations.${name}.config.system.build.toplevel\"; nod = if x ? nod && x.nod ? build then x.nod else null; }) configs"
     }
 
     fn build_batch_nod_targets_expr() -> &'static str {
-        "targets: builtins.mapAttrs (name: t: let isDrv = builtins.isAttrs t && t ? type && t.type == \"derivation\"; meta = if isDrv then {} else t; n = if meta ? nod then meta.nod else {}; node = if n ? node then n.node else {}; roleLists = (if meta ? roles && builtins.isList meta.roles then map toString meta.roles else []) ++ (if n ? roles && builtins.isList n.roles then map toString n.roles else []) ++ (if node ? roles && builtins.isList node.roles then map toString node.roles else []); roles = roleLists; in { peerEndpoint = if meta ? peerEndpoint then meta.peerEndpoint else if n ? peerEndpoint then n.peerEndpoint else \"127.0.0.1\"; nodeId = if n ? nodeId then n.nodeId else null; expectedCapabilities = if n ? expectedCapabilities && builtins.isList n.expectedCapabilities then map toString n.expectedCapabilities else []; roles = roles; tags = if meta ? tags && builtins.isList meta.tags then map toString meta.tags else []; closureAttr = if isDrv then \"#nodTargets.${name}\" else if meta ? package then \"#nodTargets.${name}.package\" else null; nod = if meta ? nod then meta.nod else null; }) (if builtins.isAttrs targets then targets else {})"
+        "targets: builtins.mapAttrs (name: t: let isDrv = builtins.isAttrs t && t ? type && t.type == \"derivation\"; meta = if isDrv then {} else t; n = if meta ? nod then meta.nod else {}; node = if n ? node then n.node else {}; roleLists = (if meta ? roles && builtins.isList meta.roles then map toString meta.roles else []) ++ (if n ? roles && builtins.isList n.roles then map toString n.roles else []) ++ (if node ? roles && builtins.isList node.roles then map toString node.roles else []); roles = roleLists; in { peerEndpoint = if meta ? peerEndpoint then meta.peerEndpoint else if n ? peerEndpoint then n.peerEndpoint else \"127.0.0.1\"; nodeId = if n ? nodeId then n.nodeId else null; expectedCapabilities = if n ? expectedCapabilities && builtins.isList n.expectedCapabilities then map toString n.expectedCapabilities else []; roles = roles; tags = if meta ? tags && builtins.isList meta.tags then map toString meta.tags else []; closureAttr = if isDrv then \"#nodTargets.${name}\" else if meta ? package then \"#nodTargets.${name}.package\" else null; nod = if meta ? nod && meta.nod ? build then meta.nod else null; }) (if builtins.isAttrs targets then targets else {})"
     }
 
     /// Evaluates all host metadata across the fleet. First attempts a single-batch
@@ -1805,6 +1805,15 @@ mod tests {
         );
         assert_eq!(node.artifacts.max_parallel_pulls, 4);
         assert!(node.identity_enabled());
+    }
+
+    #[test]
+    fn discovery_meta_projection_guards_nod_without_build() {
+        let expr = NixCliEvaluator::build_meta_expr(Path::new("/repo"), "device");
+        assert!(
+            expr.contains("nod = if x ? nod && x.nod ? build then x.nod else null;"),
+            "projection must require build before emitting config.nod: {expr}"
+        );
     }
 
     #[test]

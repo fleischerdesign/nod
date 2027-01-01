@@ -778,7 +778,6 @@ pub async fn execute(
     let (structural_global, structural_by_system) = evaluate_structural(
         service,
         surface.as_ref(),
-        &request.repo,
         &candidate_state,
         &candidate_by_name,
         &env,
@@ -1019,7 +1018,6 @@ fn lock_unusable_report(
 async fn evaluate_structural(
     service: &ConfigLayerService,
     surface: &dyn SurfaceAdapterPort,
-    repo: &Path,
     candidate_source: &SourceState,
     candidate_systems: &BTreeMap<String, SystemRef>,
     env: &EvalEnvironment,
@@ -1033,7 +1031,13 @@ async fn evaluate_structural(
         }
         return Ok((ProofResult::not_evaluated(reason::NO_ANCHOR), by_system));
     }
-    let scan = match service.source_fetch.scan_intents(repo).await {
+    // A2: read expected ids from the evaluated candidate snapshot, not the
+    // checkout, so untracked intent files cannot cause a false mismatch.
+    let scan = match service
+        .source_fetch
+        .scan_intents(&candidate_source.snapshot.source_path)
+        .await
+    {
         Ok(Some(scan)) => Some(scan),
         Ok(None) | Err(_) => None,
     };

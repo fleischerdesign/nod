@@ -611,6 +611,11 @@ pub struct NodConfig {
     /// Device profile container options (off by default).
     #[serde(default)]
     pub device_profile: DeviceProfileConfig,
+    /// Loader marker options exposed by the vendored intent loader (off by
+    /// default when no loader is wired). Strict mirror so discovery accepts
+    /// loader-bearing hosts without breaking on unknown fields (CFG-3 A1).
+    #[serde(default)]
+    pub intents: IntentsConfig,
     /// Node runtime configuration when the flake embeds `nod.node`.
     #[serde(
         default,
@@ -623,6 +628,43 @@ impl NodConfig {
     /// Validates the host role labels (open, trimmed, bounded, no controls).
     pub fn validated_roles(&self) -> Result<Vec<String>, crate::errors::NodError> {
         crate::host::validate_role_labels(&self.roles)
+    }
+}
+
+/// `options.nod.intents` marker mirror exposed by the vendored intent loader
+/// (loader v1, CFG-3 A1). Strict camelCase; unknown fields are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IntentsConfig {
+    /// Whether this loader instance applies intents (default true).
+    #[serde(default = "default_intents_enable")]
+    pub enable: bool,
+    /// Sorted applied intent ids for this system (`[]` when disabled).
+    #[serde(default)]
+    pub applied: Vec<String>,
+    /// Loader version marker (`"1"` for loader v1).
+    #[serde(default = "default_intents_loader_version")]
+    pub loader_version: String,
+    /// Static system name this loader instance was anchored for.
+    pub system: String,
+}
+
+fn default_intents_enable() -> bool {
+    true
+}
+
+fn default_intents_loader_version() -> String {
+    "1".to_string()
+}
+
+impl Default for IntentsConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            applied: Vec::new(),
+            loader_version: default_intents_loader_version(),
+            system: String::new(),
+        }
     }
 }
 
@@ -1058,6 +1100,45 @@ mod tests {
 
     const DEVICE_PROFILE_FIXTURE: &str =
         include_str!("../../../tests/fixtures/device-profile.nod.json");
+
+    #[test]
+    fn nod_config_accepts_loader_intents_marker_with_build() {
+        let nod = serde_json::from_str::<NodConfig>(
+            r#"{
+              "build": {},
+              "rollout": {},
+              "healthChecks": {"systemd": {}},
+              "hooks": {},
+              "intents": {
+                "enable": true,
+                "applied": ["set-a-01234567", "add-b-89abcdef"],
+                "loaderVersion": "1",
+                "system": "device"
+              }
+            }"#,
+        )
+        .unwrap();
+        assert!(nod.intents.enable);
+        assert_eq!(nod.intents.applied.len(), 2);
+        assert_eq!(nod.intents.loader_version, "1");
+        assert_eq!(nod.intents.system, "device");
+    }
+
+    #[test]
+    fn nod_config_with_intents_without_build_is_rejected_so_projection_guards_it() {
+        // The loader alone contributes `config.nod.intents`, without the nod
+        // module's `build`/`rollout`/etc. surfaces. Discovery must project
+        // `null` in that case (A1); parsing the bare marker still fails
+        // strict NodConfig validation instead of producing a partial config.
+        assert!(serde_json::from_str::<NodConfig>(
+            r#"{"intents":{"enable":true,"applied":[],"loaderVersion":"1","system":"device"}}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<NodConfig>(
+            r#"{"build":{},"rollout":{},"healthChecks":{"systemd":{}},"hooks":{},"intents":{"enable":true,"applied":[],"loaderVersion":"1","system":"device","unknown":1}}"#
+        )
+        .is_err());
+    }
 
     #[test]
     fn device_profile_fixture_round_trips_through_nod_config() {

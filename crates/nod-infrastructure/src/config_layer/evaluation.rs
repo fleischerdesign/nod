@@ -895,7 +895,10 @@ in {{
   valueExists = valR.found;
   definitions = map defJson defs;
   originAvailable = originAvailable;
-  effectivePriority = null;
+  effectivePriority =
+    if optPresent && optR.value ? highestPrio && builtins.isInt optR.value.highestPrio
+    then optR.value.highestPrio
+    else null;
 }}"#
     )
 }
@@ -1006,6 +1009,7 @@ mod tests {
         assert!(lambda.contains("\"a\\\"b\" \"c\""));
         assert!(lambda.contains("--") || true);
         assert!(lambda.contains("definitionsWithLocations"));
+        assert!(lambda.contains("highestPrio"));
         let value = ValuePath::new(path, vec!["k".to_string()]).unwrap();
         let lambda = option_lambda(&value.option, Some(&value), true);
         assert!(lambda.contains("\"a\\\"b\" \"c\" \"k\""));
