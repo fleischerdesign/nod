@@ -18,6 +18,22 @@
   hand-owned `nod/loader.nix` call interface instead of removing
   loader/anchor; recorded in spec §19). No ADR-100 is created for this
   slice.
+  **CFG-4b intent schema v2 + loader v2 slice is specified in spec §20 and
+  implemented off by default (2027-01-01)** (trigger: maintainer direction
+  2027-01-01, autonomous roadmap execution, own operations: existing nixfiles
+  fleet): exclude-module (`repo_path`/`modules_path`), snapshot override with
+  freeze acknowledgment and `remove`, stored `all`/`tag`/`role` selectors and
+  `package` value kind, in one loader bump with `init --upgrade` proven by
+  drvPath equivalence. Two refinements are recorded (C24): (a) selector
+  resolution is stored in `scope.systems` when the proposal is built and the
+  loader validates the selector shape only, stricter than the original §4
+  wording; (b) the base view switches exclusions off through the reserved
+  `specialArgs` flag `nodIntentsBaseView` (plus `nod.intents.enable` false)
+  instead of an option toggle, and selector resolution input comes from host
+  inventory (flake `config.nod` labels plus `.nod.toml` cascade per AGENTS
+  invariants 3/4), not purely base evaluation. v1 intents/loader v1 stay
+  byte-identical and readable; repositories migrate to v2 via `nod config
+  init --upgrade`. No ADR-100 is created for this slice either.
 - **Date:** 2026-12-31 (revision 2; original 2026-12-30)
 - **Deciders:** maintainers
 - **Supersedes (writing model):** [ADR-094](094-intent-based-configuration-layer.md)

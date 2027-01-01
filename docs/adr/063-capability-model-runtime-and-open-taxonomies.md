@@ -14,11 +14,16 @@
 > Intent schema v1 (`schema_version: 1`) and loader v1 (`nod/loader.nix`,
 > `loaderVersion: "1"`) are the first schema-versioned repository-canonical
 > artifacts; CFG-4 fields arrive through schema v2 with a reviewable
-> migration. Service/nod state still follows the one-current-schema rule; no
-> compatibility shim is implied for node state or config files. See
+> migration. **CFG-4b (2027-01-01):** intent schema v1/v2 and loader v1/v2
+> coexist in the same repository family: v1 documents and loader v1 stay
+> byte-identical and readable; v2 is a superset accepted by loader v2, and a
+> repository upgrades through `nod config init --upgrade` (a reviewable commit
+> proven by equal drvPaths), never by rewriting v1 files. Service/nod state
+> still follows the one-current-schema rule; no compatibility shim is implied
+> for node state or config files. See
 > [ADR-095 revision 2](095-intent-compiled-configuration-overlays.md) D7 and
 > [nix-configuration-layer.spec.md](../spec/nix-configuration-layer.spec.md)
-> §18.
+> §18 and §20.
 
 - **Status:** Accepted — **amended by ADR-084 (Store-Path Distribution)**
 - **Date:** 2026-12-23
