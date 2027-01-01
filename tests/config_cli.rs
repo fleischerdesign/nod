@@ -209,6 +209,19 @@ fn config_commands_are_off_by_default_and_do_not_spawn_nix() {
             "--flake",
             flake,
         ],
+        vec!["--json", "config", "init", "--flake", flake],
+        vec!["--json", "config", "init", "--verify", "--flake", flake],
+        vec!["--json", "config", "commit", "--flake", flake],
+        vec![
+            "--json", "config", "undo", "--reason", "probe", "--flake", flake,
+        ],
+        vec!["--json", "config", "export", "--flake", flake],
+        vec![
+            "--json", "config", "export", "--system", "alpha", "--flake", flake,
+        ],
+        vec![
+            "--json", "config", "freeze", "--reason", "probe", "--flake", flake,
+        ],
     ] {
         let output = run_with_env(dir.path(), &fake, &args, None);
         assert_eq!(output.status.code(), Some(2), "args: {args:?}");
@@ -687,16 +700,32 @@ fn capabilities_catalog_counts_follow_config_layer_gate() {
     );
     let value = stdout_json(&output);
     let operations = value["data"]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 72);
+    assert_eq!(operations.len(), 76);
     assert_eq!(operations[60]["id"], "config_check");
     assert_eq!(operations[61]["id"], "config_explain");
     assert_eq!(operations[62]["id"], "config_propose");
+    assert_eq!(operations[63]["id"], "config_init");
+    assert_eq!(operations[64]["id"], "config_commit");
+    assert_eq!(operations[65]["id"], "config_freeze");
+    assert_eq!(operations[66]["id"], "config_export");
     assert_eq!(operations[62]["effect"], "state_changing");
     assert_eq!(operations[62]["mcp_exposed"], false);
     assert_eq!(operations[60]["group"], "config");
     assert_eq!(operations[60]["effect"], "read_only");
     assert_eq!(
         operations[60]["annotations"]["read_only_hint"],
+        Value::Bool(true)
+    );
+    for index in [62usize, 63, 64, 65] {
+        assert_eq!(operations[index]["group"], "config");
+        assert_eq!(operations[index]["effect"], "state_changing");
+        assert_eq!(operations[index]["mcp_exposed"], false);
+    }
+    assert_eq!(operations[66]["group"], "config");
+    assert_eq!(operations[66]["effect"], "read_only");
+    assert_eq!(operations[66]["mcp_exposed"], true);
+    assert_eq!(
+        operations[66]["annotations"]["read_only_hint"],
         Value::Bool(true)
     );
 

@@ -54,8 +54,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(enabled.operations.len(), 72);
+        assert_eq!(enabled.operations.len(), 76);
         assert_eq!(enabled.operations[62].id, CapabilityId::ConfigPropose);
+        assert_eq!(enabled.operations[63].id, CapabilityId::ConfigInit);
+        assert_eq!(enabled.operations[64].id, CapabilityId::ConfigCommit);
+        assert_eq!(enabled.operations[65].id, CapabilityId::ConfigFreeze);
+        assert_eq!(enabled.operations[66].id, CapabilityId::ConfigExport);
         assert_eq!(enabled.operations[60].id, CapabilityId::ConfigCheck);
         assert_eq!(enabled.operations[61].id, CapabilityId::ConfigExplain);
         assert_eq!(output.operations[0].id, CapabilityId::CapabilitiesList);

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `config_freeze`.",
+  "properties": {
+    "dry_run": {
+      "default": false,
+      "description": "Prove and restore instead of keeping the frozen module.",
+      "type": "boolean"
+    },
+    "reason": {
+      "description": "Human reason (1..500 bytes).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "reason"
+  ],
+  "title": "ConfigFreezeInput",
+  "type": "object"
+}

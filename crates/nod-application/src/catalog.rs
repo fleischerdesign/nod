@@ -29,8 +29,9 @@ use crate::operations::cache::{
 };
 use crate::operations::capabilities::{CapabilitiesListInput, CapabilitiesListOutput};
 use crate::operations::config::{
-    ConfigCheckInput, ConfigCheckOutput, ConfigExplainInput, ConfigExplainOutput,
-    ConfigProposeInput, ConfigProposeOutput,
+    ConfigCheckInput, ConfigCheckOutput, ConfigCommitInput, ConfigCommitOutput, ConfigExplainInput,
+    ConfigExplainOutput, ConfigExportInput, ConfigExportOutput, ConfigFreezeInput,
+    ConfigFreezeOutput, ConfigInitInput, ConfigInitOutput, ConfigProposeInput, ConfigProposeOutput,
 };
 use crate::operations::coordinator::{
     CoordinatorLeasesInput, CoordinatorLeasesOutput, CoordinatorNodesInput, CoordinatorNodesOutput,
@@ -1234,6 +1235,78 @@ define_catalog! {
         input_schema: || schema_of::<ConfigProposeInput>(),
         output_schema: || envelope_schema::<ConfigProposeOutput>(),
     }, handler: crate::operations::config::config_propose, input: ConfigProposeInput, output: ConfigProposeOutput;
+    ConfigInit => "config_init", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Initialize configuration layer layout",
+        description:
+        "Scaffold nod-owned layout v1 files (loader and .gitkeep) or verify anchor coverage and inert proof read-only.",
+        group: CapabilityGroup::Config,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Idempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: false,
+        required_node_capabilities: &["exec.eval"],
+        feature: Some(crate::config_layer::CONFIG_LAYER_FEATURE),
+        input_schema: || schema_of::<ConfigInitInput>(),
+        output_schema: || envelope_schema::<ConfigInitOutput>(),
+    }, handler: crate::operations::config::config_init, input: ConfigInitInput, output: ConfigInitOutput;
+    ConfigCommit => "config_commit", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Commit configuration intent proposal",
+        description:
+        "Commit a proved intent proposal through local Git compare-and-set, optionally create a branch or reprove the working tree.",
+        group: CapabilityGroup::Config,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: false,
+        required_node_capabilities: &["exec.eval"],
+        feature: Some(crate::config_layer::CONFIG_LAYER_FEATURE),
+        input_schema: || schema_of::<ConfigCommitInput>(),
+        output_schema: || envelope_schema::<ConfigCommitOutput>(),
+    }, handler: crate::operations::config::config_commit, input: ConfigCommitInput, output: ConfigCommitOutput;
+    ConfigFreeze => "config_freeze", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Freeze configuration intents",
+        description:
+        "Render intents into the hand-owned frozen standalone module and delete intent files after drvPath/assertion equivalence proof.",
+        group: CapabilityGroup::Config,
+        effect: Effect::StateChanging,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::NonIdempotent,
+        open_world: true,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: false,
+        required_node_capabilities: &["exec.eval"],
+        feature: Some(crate::config_layer::CONFIG_LAYER_FEATURE),
+        input_schema: || schema_of::<ConfigFreezeInput>(),
+        output_schema: || envelope_schema::<ConfigFreezeOutput>(),
+    }, handler: crate::operations::config::config_freeze, input: ConfigFreezeInput, output: ConfigFreezeOutput;
+    ConfigExport => "config_export", {
+        approval: ApprovalTargetPolicy::unsupported(),
+        title: "Export configuration intents as Nix",
+        description:
+        "Render the frozen standalone module format from the snapshot intent set read-only, redacted, optionally writing an output file.",
+        group: CapabilityGroup::Config,
+        effect: Effect::ReadOnly,
+        scope: ScopeRequirement::None,
+        idempotency: Idempotency::Pure,
+        open_world: true,
+        long_running: true,
+        streaming_events: false,
+        mcp_exposed: true,
+        required_node_capabilities: &["exec.eval"],
+        feature: Some(crate::config_layer::CONFIG_LAYER_FEATURE),
+        input_schema: || schema_of::<ConfigExportInput>(),
+        output_schema: || envelope_schema::<ConfigExportOutput>(),
+    }, handler: crate::operations::config::config_export, input: ConfigExportInput, output: ConfigExportOutput;
     EnrollmentStatus => "enrollment_status", {
         approval: ApprovalTargetPolicy::unsupported(),
         title: "Enrollment status",
@@ -2155,14 +2228,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_in_deterministic_order() {
         let entries = catalog();
-        assert_eq!(entries.len(), 72);
+        assert_eq!(entries.len(), 76);
         let ids: Vec<CapabilityId> = entries.iter().map(|entry| entry.id).collect();
         assert_eq!(
             ids,
             catalog().iter().map(|entry| entry.id).collect::<Vec<_>>()
         );
         let unique: HashSet<CapabilityId> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), 72);
+        assert_eq!(unique.len(), 76);
 
         let first = serde_json::to_string(&descriptors()).unwrap();
         let second = serde_json::to_string(&descriptors()).unwrap();
@@ -2172,8 +2245,22 @@ mod tests {
         assert_eq!(enabled_specs(&default_features).len(), 69);
         assert_eq!(enabled_descriptors(&default_features).len(), 69);
         let enabled_features = crate::config_layer::FeatureSet::with_config_layer();
-        assert_eq!(enabled_specs(&enabled_features).len(), 72);
-        assert_eq!(enabled_descriptors(&enabled_features).len(), 72);
+        assert_eq!(enabled_specs(&enabled_features).len(), 76);
+        assert_eq!(enabled_descriptors(&enabled_features).len(), 76);
+        assert!(!spec(CapabilityId::ConfigInit).mcp_exposed);
+        assert!(!spec(CapabilityId::ConfigCommit).mcp_exposed);
+        assert!(!spec(CapabilityId::ConfigFreeze).mcp_exposed);
+        assert!(spec(CapabilityId::ConfigExport).mcp_exposed);
+        assert_eq!(Effect::ReadOnly, spec(CapabilityId::ConfigExport).effect);
+        assert_eq!(Effect::StateChanging, spec(CapabilityId::ConfigInit).effect);
+        assert_eq!(
+            Effect::StateChanging,
+            spec(CapabilityId::ConfigCommit).effect
+        );
+        assert_eq!(
+            Effect::StateChanging,
+            spec(CapabilityId::ConfigFreeze).effect
+        );
         assert_eq!(
             spec(CapabilityId::ConfigCheck).feature,
             Some(crate::config_layer::CONFIG_LAYER_FEATURE)
@@ -2246,14 +2333,17 @@ mod tests {
                 entry.mcp_exposed,
                 entry.id != CapabilityId::CapabilitiesList
                     && entry.id != CapabilityId::EnrollmentTokenIssue
-                    && entry.id != CapabilityId::ConfigPropose,
+                    && entry.id != CapabilityId::ConfigPropose
+                    && entry.id != CapabilityId::ConfigInit
+                    && entry.id != CapabilityId::ConfigCommit
+                    && entry.id != CapabilityId::ConfigFreeze,
                 "unexpected mcp_exposed for {}",
                 entry.id
             );
         }
         assert_eq!(
             catalog().iter().filter(|entry| entry.mcp_exposed).count(),
-            69
+            70
         );
         assert_eq!(
             enabled_specs(&crate::config_layer::FeatureSet::none())
@@ -2267,7 +2357,7 @@ mod tests {
                 .into_iter()
                 .filter(|entry| entry.mcp_exposed)
                 .count(),
-            69
+            70
         );
         assert!(!spec(CapabilityId::EnrollmentTokenIssue).mcp_exposed);
         for id in [

@@ -1165,7 +1165,7 @@ async fn mcp_config_feature_gate_off_and_on_lists_without_exposing_disabled_tool
     )
     .await;
     let tools = client.list_tools(None).await.unwrap();
-    assert_eq!(tools.tools.len(), 37);
+    assert_eq!(tools.tools.len(), 38);
     let check = tools
         .tools
         .iter()
@@ -1185,6 +1185,14 @@ async fn mcp_config_feature_gate_off_and_on_lists_without_exposing_disabled_tool
         explain.annotations.as_ref().unwrap().read_only_hint,
         Some(true)
     );
+    assert!(
+        tools.tools.iter().any(|tool| tool.name == "config_export"),
+        "config_export exposed when enabled"
+    );
+    assert!(!tools.tools.iter().any(|tool| matches!(
+        tool.name.as_ref(),
+        "config_init" | "config_commit" | "config_freeze"
+    )));
     let capabilities = client
         .read_resource(ReadResourceRequestParams::new("nod://capabilities"))
         .await
@@ -1193,6 +1201,6 @@ async fn mcp_config_feature_gate_off_and_on_lists_without_exposing_disabled_tool
         panic!("expected text resource");
     };
     let catalog: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(catalog.as_array().unwrap().len(), 72);
+    assert_eq!(catalog.as_array().unwrap().len(), 76);
     client.cancel().await.unwrap();
 }

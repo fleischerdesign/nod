@@ -8,7 +8,8 @@ use serde_json::Value;
 use crate::application::catalog::CapabilityId;
 use crate::application::contract::ApiError;
 use crate::application::operations::config::{
-    config_propose, ConfigProposeInput, ProposeChangeInput, ProposeOp,
+    config_commit, config_propose, ConfigCommitInput, ConfigProposeInput, ProposeChangeInput,
+    ProposeOp,
 };
 use crate::application::operations::OperationsContext;
 use crate::commands::output::OutputOptions;
@@ -39,6 +40,7 @@ pub async fn execute_intent(
         })?,
         (None, Some(text)) => Value::String(text.to_string()),
     };
+    validate_commit_flags(args.commit, args.branch.as_deref(), args.dry_run)?;
     let path = crate::commands::config_path::parse_option_path(&args.option)?;
     let mut systems = args.systems;
     systems.sort();
@@ -57,18 +59,38 @@ pub async fn execute_intent(
         surface: args.surface,
         undo: None,
     };
-    run(ctx, input, output).await
+    run(ctx, input, args.commit, args.branch, output).await
+}
+
+fn validate_commit_flags(
+    commit: bool,
+    branch: Option<&str>,
+    dry_run: bool,
+) -> Result<(), ApiError> {
+    if branch.is_some() && !commit {
+        return Err(ApiError::invalid_input("--branch requires --commit"));
+    }
+    if commit && dry_run {
+        return Err(ApiError::invalid_input(
+            "--commit cannot be combined with --dry-run",
+        ));
+    }
+    Ok(())
 }
 
 /// Executes `nod config retract`.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_retract(
     ctx: OperationsContext,
     id: String,
     reason: String,
     dry_run: bool,
     surface: Option<String>,
+    commit: bool,
+    branch: Option<String>,
     output: &OutputOptions,
 ) -> Result<u8, ApiError> {
+    validate_commit_flags(commit, branch.as_deref(), dry_run)?;
     let input = ConfigProposeInput {
         changes: vec![ProposeChangeInput {
             op: ProposeOp::Retract,
@@ -83,15 +105,18 @@ pub async fn execute_retract(
         surface,
         undo: None,
     };
-    run(ctx, input, output).await
+    run(ctx, input, commit, branch, output).await
 }
 
 /// Executes `nod config propose --file`.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_propose_file(
     ctx: OperationsContext,
     file: PathBuf,
     dry_run: bool,
     surface: Option<String>,
+    commit: bool,
+    branch: Option<String>,
     output: &OutputOptions,
 ) -> Result<u8, ApiError> {
     let raw = std::fs::read_to_string(&file).map_err(|error| {
@@ -112,15 +137,37 @@ pub async fn execute_propose_file(
     if surface.is_some() {
         input.surface = surface;
     }
-    run(ctx, input, output).await
+    validate_commit_flags(commit, branch.as_deref(), input.dry_run)?;
+    run(ctx, input, commit, branch, output).await
 }
 
 async fn run(
     ctx: OperationsContext,
     input: ConfigProposeInput,
+    commit: bool,
+    branch: Option<String>,
     output: &OutputOptions,
 ) -> Result<u8, ApiError> {
     let result = config_propose(&ctx, input).await?;
+    if commit && result.report.outcome == ProposeOutcome::Kept {
+        let committed = config_commit(
+            &ctx,
+            ConfigCommitInput {
+                proposal_digest: Some(result.report.proposal_digest.as_str().to_string()),
+                branch,
+                message: None,
+                reprove: false,
+            },
+        )
+        .await?;
+        if output.is_machine() {
+            output.emit_success(CapabilityId::ConfigCommit.as_str(), &committed)?;
+        } else {
+            render_report(&result.report);
+            crate::commands::config_lifecycle::render_commit(&committed.report);
+        }
+        return Ok(0);
+    }
     if output.is_machine() {
         output.emit_success(CapabilityId::ConfigPropose.as_str(), &result)?;
     } else {

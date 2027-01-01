@@ -1096,6 +1096,8 @@ async fn run(
                     dry_run,
                     flake,
                     surface,
+                    commit,
+                    branch,
                 }),
             ..
         } => {
@@ -1103,7 +1105,7 @@ async fn run(
             let app = governance.production(&flake_path)?;
             let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
             let code = nod::commands::config_propose::execute_retract(
-                ctx, id, reason, dry_run, surface, output,
+                ctx, id, reason, dry_run, surface, commit, branch, output,
             )
             .await?;
             return Ok(code);
@@ -1115,6 +1117,8 @@ async fn run(
                     dry_run,
                     flake,
                     surface,
+                    commit,
+                    branch,
                 }),
             ..
         } => {
@@ -1126,9 +1130,117 @@ async fn run(
                 PathBuf::from(file),
                 dry_run,
                 surface,
+                commit,
+                branch,
                 output,
             )
             .await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
+                Some(ConfigCommands::Init {
+                    verify,
+                    base,
+                    dry_run,
+                    flake,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let input = nod::application::operations::config::ConfigInitInput {
+                verify,
+                base,
+                dry_run,
+            };
+            let code = nod::commands::config_lifecycle::execute_init(ctx, input, output).await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
+                Some(ConfigCommands::Commit {
+                    proposal,
+                    branch,
+                    message,
+                    reprove,
+                    flake,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let input = nod::application::operations::config::ConfigCommitInput {
+                proposal_digest: proposal,
+                branch,
+                message,
+                reprove,
+            };
+            let code = nod::commands::config_lifecycle::execute_commit(ctx, input, output).await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
+                Some(ConfigCommands::Undo {
+                    rev,
+                    reason,
+                    dry_run,
+                    flake,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let input = nod::application::operations::config::ConfigProposeInput {
+                changes: Vec::new(),
+                reason,
+                dry_run,
+                surface: None,
+                undo: Some(nod::application::operations::config::UndoInput {
+                    commit: rev.unwrap_or_else(|| "HEAD".to_string()),
+                }),
+            };
+            let code = nod::commands::config_lifecycle::execute_undo(ctx, input, output).await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
+                Some(ConfigCommands::Export {
+                    system,
+                    out,
+                    force,
+                    flake,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let input = nod::application::operations::config::ConfigExportInput {
+                system,
+                out: out.map(|path| path.display().to_string()),
+                force,
+            };
+            let code = nod::commands::config_lifecycle::execute_export(ctx, input, output).await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
+                Some(ConfigCommands::Freeze {
+                    reason,
+                    dry_run,
+                    flake,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let input = nod::application::operations::config::ConfigFreezeInput { reason, dry_run };
+            let code = nod::commands::config_lifecycle::execute_freeze(ctx, input, output).await?;
             return Ok(code);
         }
         Commands::Config {

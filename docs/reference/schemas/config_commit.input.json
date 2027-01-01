@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `config_commit`.",
+  "properties": {
+    "branch": {
+      "default": null,
+      "description": "Target branch: omitted commits to the current branch; an empty string\ncreates `nod/<12 hex digest>`; a name creates that branch selectively.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "message": {
+      "default": null,
+      "description": "Commit subject (1..72 characters); default describes the operation.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "proposal_digest": {
+      "default": null,
+      "description": "Proposal digest to commit; omitted uses the latest evidence record.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reprove": {
+      "default": false,
+      "description": "Re-prove the working tree when no evidence record exists.",
+      "type": "boolean"
+    }
+  },
+  "title": "ConfigCommitInput",
+  "type": "object"
+}

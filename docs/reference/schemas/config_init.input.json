@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `config_init`.",
+  "properties": {
+    "base": {
+      "default": null,
+      "description": "Base revision for `--verify` (defaults to HEAD).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "dry_run": {
+      "default": false,
+      "description": "Prove and restore instead of keeping the scaffold.",
+      "type": "boolean"
+    },
+    "verify": {
+      "default": false,
+      "description": "Read-only verify mode: report coverage and inert proof (B6).",
+      "type": "boolean"
+    }
+  },
+  "title": "ConfigInitInput",
+  "type": "object"
+}

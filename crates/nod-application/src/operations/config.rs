@@ -443,7 +443,7 @@ pub async fn config_init(
     if !ctx.features().config_layer_enabled() {
         return Err(feature_error());
     }
-    authorize_config(ctx, "config_init")?;
+    authorize_config(ctx, CapabilityId::ConfigInit.as_str())?;
     let service = ctx.config_layer()?;
     let report = init_config::execute(
         &service,
@@ -466,7 +466,7 @@ pub async fn config_commit(
     if !ctx.features().config_layer_enabled() {
         return Err(feature_error());
     }
-    authorize_config(ctx, "config_commit")?;
+    authorize_config(ctx, CapabilityId::ConfigCommit.as_str())?;
     let service = ctx.config_layer()?;
     let report = commit_config::execute(
         &service,
@@ -491,7 +491,7 @@ pub async fn config_freeze(
     if !ctx.features().config_layer_enabled() {
         return Err(feature_error());
     }
-    authorize_config(ctx, "config_freeze")?;
+    authorize_config(ctx, CapabilityId::ConfigFreeze.as_str())?;
     if input.reason.trim().is_empty() || input.reason.len() > 500 {
         return Err(proposal_input_error(
             "reason must be 1..500 bytes and not blank",
@@ -518,7 +518,7 @@ pub async fn config_export(
     if !ctx.features().config_layer_enabled() {
         return Err(feature_error());
     }
-    authorize_config(ctx, "config_export")?;
+    authorize_config(ctx, CapabilityId::ConfigExport.as_str())?;
     let service = ctx.config_layer()?;
     if let Some(system) = &input.system {
         if system.trim().is_empty() {

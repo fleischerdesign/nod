@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Input for `config_export`.",
+  "properties": {
+    "force": {
+      "default": false,
+      "description": "Overwrite an existing output file.",
+      "type": "boolean"
+    },
+    "out": {
+      "default": null,
+      "description": "Optional output path (refused under `nod/`; existing files need `force`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "system": {
+      "default": null,
+      "description": "Optional single system to render.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "ConfigExportInput",
+  "type": "object"
+}

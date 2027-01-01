@@ -200,6 +200,14 @@ pub struct ConfigIntentArgs {
     /// Surface id (omitted selects the registered surface)
     #[arg(long)]
     pub surface: Option<String>,
+
+    /// Commit the kept proposal in the same invocation (two operations, two authorizations)
+    #[arg(long)]
+    pub commit: bool,
+
+    /// Branch for --commit (omitted value creates nod/<12 hex digest>)
+    #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
+    pub branch: Option<String>,
 }
 
 /// Subcommands under the existing `nod config` operational configuration command.
@@ -260,6 +268,12 @@ pub enum ConfigCommands {
         /// Surface id (omitted selects the registered surface)
         #[arg(long)]
         surface: Option<String>,
+        /// Commit the kept proposal in the same invocation (two operations, two authorizations)
+        #[arg(long)]
+        commit: bool,
+        /// Branch for --commit (omitted value creates nod/<12 hex digest>)
+        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
+        branch: Option<String>,
     },
     /// Propose a change set from a JSON file (experimental, off by default)
     Propose {
@@ -275,6 +289,86 @@ pub enum ConfigCommands {
         /// Surface id (omitted selects the registered surface)
         #[arg(long)]
         surface: Option<String>,
+        /// Commit the kept proposal in the same invocation (two operations, two authorizations)
+        #[arg(long)]
+        commit: bool,
+        /// Branch for --commit (omitted value creates nod/<12 hex digest>)
+        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
+        branch: Option<String>,
+    },
+    /// Initialize the nod layout in an existing repository or verify anchor coverage (experimental, off by default)
+    Init {
+        /// Read-only verify mode: report coverage and inert proof
+        #[arg(long)]
+        verify: bool,
+        /// Base Git revision for --verify (default HEAD)
+        #[arg(long)]
+        base: Option<String>,
+        /// Prove and restore instead of keeping the scaffold
+        #[arg(long)]
+        dry_run: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+    },
+    /// Commit a proved proposal or reprove the working tree (experimental, off by default)
+    Commit {
+        /// Proposal digest to commit (omitted uses the latest evidence record)
+        #[arg(long, value_name = "DIGEST")]
+        proposal: Option<String>,
+        /// Target branch (omitted value creates nod/<12 hex digest>; omitted flag commits to the current branch)
+        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
+        branch: Option<String>,
+        /// Commit subject (1..72 characters)
+        #[arg(long, value_name = "TEXT")]
+        message: Option<String>,
+        /// Re-prove the working tree when no evidence record exists
+        #[arg(long)]
+        reprove: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+    },
+    /// Undo one intent-only commit through the proposal pipeline (experimental, off by default)
+    Undo {
+        /// Commit revision to undo (default HEAD)
+        rev: Option<String>,
+        /// Human reason for the change (required)
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Prove and restore instead of keeping the staged change
+        #[arg(long)]
+        dry_run: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+    },
+    /// Export the intent set as frozen standalone Nix, read-only (experimental, off by default)
+    Export {
+        /// Render only this system
+        #[arg(long, value_name = "SYSTEM")]
+        system: Option<String>,
+        /// Write rendered Nix to a file (refused under nod/)
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Overwrite an existing output file
+        #[arg(long)]
+        force: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+    },
+    /// Freeze intents into a hand-owned standalone module (experimental, off by default)
+    Freeze {
+        /// Human reason for the freeze (required)
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Prove and restore instead of keeping the frozen module
+        #[arg(long)]
+        dry_run: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
     },
     /// Explain one exact option or value path on discovered systems (experimental, off by default)
     Explain {

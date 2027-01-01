@@ -230,10 +230,27 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
                     | ConfigCommands::Add { .. }
                     | ConfigCommands::Override { .. }
                     | ConfigCommands::Retract { .. }
-                    | ConfigCommands::Propose { .. },
+                    | ConfigCommands::Propose { .. }
+                    | ConfigCommands::Undo { .. },
                 ),
             ..
         } => already_catalog(CapabilityId::ConfigPropose),
+        Commands::Config {
+            command: Some(ConfigCommands::Init { .. }),
+            ..
+        } => already_catalog(CapabilityId::ConfigInit),
+        Commands::Config {
+            command: Some(ConfigCommands::Commit { .. }),
+            ..
+        } => already_catalog(CapabilityId::ConfigCommit),
+        Commands::Config {
+            command: Some(ConfigCommands::Freeze { .. }),
+            ..
+        } => already_catalog(CapabilityId::ConfigFreeze),
+        Commands::Config {
+            command: Some(ConfigCommands::Export { .. }),
+            ..
+        } => already_catalog(CapabilityId::ConfigExport),
         Commands::Config { command: None, .. } => cli_op(cli_ops::CONFIG, None),
         Commands::Store {
             command: StoreCommands::Optimize { .. },

@@ -41,8 +41,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(enabled["operations"].as_array().unwrap().len(), 72);
+        assert_eq!(enabled["operations"].as_array().unwrap().len(), 76);
         assert_eq!(enabled["operations"][62]["id"], "config_propose");
+        assert_eq!(enabled["operations"][63]["id"], "config_init");
+        assert_eq!(enabled["operations"][64]["id"], "config_commit");
+        assert_eq!(enabled["operations"][65]["id"], "config_freeze");
+        assert_eq!(enabled["operations"][66]["id"], "config_export");
         assert_eq!(enabled["operations"][60]["id"], "config_check");
     }
 
