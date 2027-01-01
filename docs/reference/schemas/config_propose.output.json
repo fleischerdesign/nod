@@ -75,6 +75,13 @@
           "$ref": "#/$defs/CoverageSummary",
           "description": "Coverage summary."
         },
+        "drift": {
+          "description": "CFG-4b drift findings (snapshot stale / selector drift); do not block\nwrites for touched intents but fail `config_check --full` when present.",
+          "items": {
+            "$ref": "#/$defs/DriftFinding"
+          },
+          "type": "array"
+        },
         "environment": {
           "$ref": "#/$defs/EvalEnvironment",
           "description": "Evaluator environment."
@@ -554,6 +561,50 @@
         }
       ]
     },
+    "DriftFinding": {
+      "description": "Drift finding reported by check/propose (C14/C18); never blocks writes.",
+      "properties": {
+        "added": {
+          "default": [],
+          "description": "Added values/keys or selector systems.",
+          "items": true,
+          "type": "array"
+        },
+        "dropped_by_base": {
+          "default": [],
+          "description": "Removed snapshot elements/keys no longer present in the base.",
+          "items": true,
+          "type": "array"
+        },
+        "id": {
+          "description": "Intent id.",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Finding kind (`snapshot_stale` or `selector_drift`).",
+          "type": "string"
+        },
+        "removed": {
+          "default": [],
+          "description": "Removed selector systems.",
+          "items": true,
+          "type": "array"
+        },
+        "system": {
+          "description": "Affected system, for snapshot findings.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "type": "object"
+    },
     "ErrorBody": {
       "description": "Machine-readable error body carried by error envelopes.",
       "properties": {
@@ -896,6 +947,63 @@
       ],
       "type": "object"
     },
+    "ExclusionFallout": {
+      "description": "One exclusion fallout report (C10/C11).",
+      "properties": {
+        "id": {
+          "description": "Exclusion intent id.",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "type": "string"
+        },
+        "module": {
+          "$ref": "#/$defs/ModuleRef",
+          "description": "Excluded module reference."
+        },
+        "removed_modules": {
+          "default": [],
+          "description": "Module files removed under disabled nodes (bounded).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "removed_modules_truncated": {
+          "default": false,
+          "description": "Whether the removed module list was truncated.",
+          "type": "boolean"
+        },
+        "removed_options": {
+          "default": [],
+          "description": "Option paths present in the base view and absent in the candidate (bounded).",
+          "items": {
+            "description": "Non-empty option path segments.",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "removed_options_count": {
+          "default": 0,
+          "description": "Total number of removed options.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "removed_options_truncated": {
+          "default": false,
+          "description": "Whether the removed options list was truncated.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "module"
+      ],
+      "type": "object"
+    },
     "FileAction": {
       "description": "Net file action for one intent file.",
       "oneOf": [
@@ -1033,6 +1141,40 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "ModuleKind": {
+      "description": "Module reference kinds supported by `exclude-module` (CFG-4b C9).",
+      "oneOf": [
+        {
+          "const": "repo_path",
+          "description": "Repository-relative path (becomes a path value under the repo root).",
+          "type": "string"
+        },
+        {
+          "const": "modules_path",
+          "description": "Module name relative to `modulesPath` (string key).",
+          "type": "string"
+        }
+      ]
+    },
+    "ModuleRef": {
+      "additionalProperties": false,
+      "description": "Module reference stored by an `exclude-module` intent.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ModuleKind",
+          "description": "Reference kind."
+        },
+        "path": {
+          "description": "Safe relative module path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "path"
+      ],
       "type": "object"
     },
     "ObservationSummary": {
@@ -1421,20 +1563,34 @@
           "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
           "type": "string"
         },
+        "module": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModuleRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Module reference (exclude-module)."
+        },
         "op": {
-          "description": "Operation token (`set`, `add`, `override` or `retract`).",
+          "description": "Operation token (`set`, `add`, `override`, `exclude-module` or `retract`).",
           "type": "string"
         },
         "path": {
-          "description": "Option path segments.",
+          "description": "Option path segments (set/add/override).",
           "items": {
             "type": "string"
           },
           "minItems": 1,
-          "type": "array"
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "systems": {
-          "description": "Explicit system scope.",
+          "description": "Explicit/resolved system scope.",
           "items": {
             "type": "string"
           },
@@ -1444,7 +1600,6 @@
       "required": [
         "id",
         "op",
-        "path",
         "systems",
         "file",
         "file_action",
@@ -1478,7 +1633,7 @@
       ]
     },
     "ProposeReport": {
-      "description": "Complete proposal report (spec §18 DTOs).",
+      "description": "Complete proposal report (spec §18 DTOs + CFG-4b extensions).",
       "properties": {
         "changes": {
           "description": "Requested changes in input order.",
@@ -1491,6 +1646,13 @@
           "$ref": "#/$defs/CheckReport",
           "description": "Full check report proving the attempted change."
         },
+        "drift": {
+          "description": "CFG-4b: drift findings reported (non-blocking for touched intents).",
+          "items": {
+            "$ref": "#/$defs/DriftFinding"
+          },
+          "type": "array"
+        },
         "evidence": {
           "$ref": "#/$defs/EvidenceSummary",
           "default": {
@@ -1499,9 +1661,16 @@
           },
           "description": "CFG-4a evidence summary: recorded/committable flags and reason."
         },
+        "fallout": {
+          "description": "CFG-4b: exclusion fallout reports for this proposal.",
+          "items": {
+            "$ref": "#/$defs/ExclusionFallout"
+          },
+          "type": "array"
+        },
         "gate": {
           "$ref": "#/$defs/GateDecision",
-          "description": "Write gate decision (A17)."
+          "description": "Write gate decision (A17 + CFG-4b extras)."
         },
         "index": {
           "$ref": "#/$defs/IndexSummary",
@@ -1532,6 +1701,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "selector_resolutions": {
+          "description": "CFG-4b: selector resolutions recorded for this proposal.",
+          "items": {
+            "$ref": "#/$defs/SelectorResolution"
+          },
+          "type": "array"
         },
         "undo_of": {
           "description": "CFG-4a: commit revision undone by this proposal, when `undo` was used.",
@@ -1583,6 +1759,46 @@
         "text",
         "redacted",
         "truncated"
+      ],
+      "type": "object"
+    },
+    "SelectorResolution": {
+      "description": "Resolution of one stored selector into explicit systems (C16).",
+      "properties": {
+        "id": {
+          "description": "Intent id.",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "type": "string"
+        },
+        "selector": {
+          "additionalProperties": false,
+          "description": "Stored selector.",
+          "properties": {
+            "all": {
+              "const": true,
+              "type": "boolean"
+            },
+            "role": {
+              "type": "string"
+            },
+            "tag": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "systems": {
+          "description": "Resolved sorted unique systems.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "selector",
+        "systems"
       ],
       "type": "object"
     },

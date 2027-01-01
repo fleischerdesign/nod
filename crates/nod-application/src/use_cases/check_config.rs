@@ -13,18 +13,22 @@ use crate::config_layer::{
     RawAccumulator,
 };
 use crate::contract::ApiError;
+use crate::selection::TargetSelection;
 use nod_domain::config_intent::{
-    attribute_closure, check_claims, expected_markers, is_reserved_path, validate_document,
-    verify_add_preserved, ClosureAttribution, Collection, IntentDocument, IntentOp, IntentSet,
+    attribute_closure, check_claims, drift_findings, expected_markers, is_reserved_path,
+    validate_document, verify_add_preserved, ClosureAttribution, Collection, DriftFinding,
+    IntentDocument, IntentId, IntentOp, IntentSet, IntentValue, ModuleRef, Selector,
 };
 use nod_domain::config_layer::{
     reason, BaseViewSummary, ChangeKind, CheckDepth, CheckReport, CheckStatus, ConfigPath,
-    ConfigPathKind, DerivedState, EvalEnvironment, EvalLimits, FullSystemReport, Observation,
-    ObservationSummary, OptionDescriptor, OptionPath, PathChange, ProofFailure, ProofLevels,
-    ProofReason, ProofResult, RawDetail, SourceState, SourceSummary, SurfaceCapabilities,
-    SurfaceQuery, SystemCheckReport, SystemRef, UntrackedSummary, CONFIG_LAYER_SCHEMA_VERSION,
+    ConfigPathKind, DerivedState, EvalEnvironment, EvalLimits, FullSystemReport, ModuleGraphEntry,
+    Observation, ObservationSummary, OptionDescriptor, OptionPath, PackageValueObservation,
+    PathChange, ProofFailure, ProofLevels, ProofReason, ProofResult, RawDetail, SourceState,
+    SourceSummary, SurfaceCapabilities, SurfaceQuery, SystemCheckReport, SystemRef,
+    UntrackedSummary, CONFIG_LAYER_SCHEMA_VERSION,
 };
 use nod_domain::errors::NodError;
+use nod_domain::host::HostEntity;
 use nod_domain::ports::config_layer::SurfaceAdapterPort;
 
 /// Request for `config_check`.
@@ -47,6 +51,8 @@ pub struct CheckRequest {
     pub base_source: Option<SourceState>,
     /// Optional resolved in-scope systems (proposal scope, full depth).
     pub scope_systems: Option<Vec<String>>,
+    /// Optional fleet inventory for selector drift resolution (CFG-4b C18).
+    pub inventory: Option<Vec<HostEntity>>,
 }
 
 struct EvaluatedPath {
@@ -672,6 +678,7 @@ pub async fn execute(
             coverage,
             proof,
             systems: Vec::new(),
+            drift: Vec::new(),
         });
     }
 
@@ -723,32 +730,36 @@ pub async fn execute(
                     if let Err(error) = validate_document(document) {
                         level0_failures.push(proof_failure_from_error(&error, None, None));
                     }
-                    if is_reserved_path(&document.path, &reserved) {
-                        level0_failures.push(ProofFailure {
-                            code: "config.reserved_path".to_string(),
-                            detail: format!(
-                                "intent `{}` writes reserved path `{}`",
-                                document.id,
-                                document.path.display_dotted()
-                            ),
-                            system: None,
-                            path: Some(ConfigPath::option(document.path.clone())),
-                        });
-                    }
-                    if service
-                        .redaction_rules()
-                        .value_contains_secret_in_values(document.value.data())
-                    {
-                        level0_failures.push(ProofFailure {
-                            code: "config.secret_value_refused".to_string(),
-                            detail: format!(
-                                "intent `{}` value for `{}` looks secret",
-                                document.id,
-                                document.path.display_dotted()
-                            ),
-                            system: None,
-                            path: Some(ConfigPath::option(document.path.clone())),
-                        });
+                    if let Some(path) = &document.path {
+                        if is_reserved_path(path, &reserved) {
+                            level0_failures.push(ProofFailure {
+                                code: "config.reserved_path".to_string(),
+                                detail: format!(
+                                    "intent `{}` writes reserved path `{}`",
+                                    document.id,
+                                    path.display_dotted()
+                                ),
+                                system: None,
+                                path: Some(ConfigPath::option(path.clone())),
+                            });
+                        }
+                        if let Some(value) = &document.value {
+                            if service
+                                .redaction_rules()
+                                .value_contains_secret_in_values(value.data())
+                            {
+                                level0_failures.push(ProofFailure {
+                                    code: "config.secret_value_refused".to_string(),
+                                    detail: format!(
+                                        "intent `{}` value for `{}` looks secret",
+                                        document.id,
+                                        path.display_dotted()
+                                    ),
+                                    system: None,
+                                    path: Some(ConfigPath::option(path.clone())),
+                                });
+                            }
+                        }
                     }
                 }
                 if let Err(error) = check_claims(&set, &reserved) {
@@ -876,7 +887,14 @@ pub async fn execute(
             let add_documents: Vec<IntentDocument> = intent_set
                 .iter()
                 .map(|(_, document)| document.clone())
-                .filter(|document| document.op == IntentOp::Add)
+                .filter(|document| {
+                    document.op == IntentOp::Add
+                        && matches!(
+                            document.value,
+                            Some(nod_domain::config_intent::IntentValue::Literal(_))
+                        )
+                        && document.path.is_some()
+                })
                 .collect();
             for outcome in &mut outcomes {
                 let system_name = outcome.system.name.clone();
@@ -889,9 +907,12 @@ pub async fn execute(
                     {
                         continue;
                     }
+                    let Some(document_path) = document.path.as_ref() else {
+                        continue;
+                    };
                     let Some(evaluated) = outcome.paths.iter().find(|evaluated| {
                         evaluated.change.path.kind == ConfigPathKind::Option
-                            && evaluated.change.path.option == document.path
+                            && &evaluated.change.path.option == document_path
                     }) else {
                         continue;
                     };
@@ -918,10 +939,10 @@ pub async fn execute(
                             detail: format!(
                                 "add intent `{}` on `{}` dropped base elements or keys",
                                 document.id,
-                                document.path.display_dotted()
+                                document_path.display_dotted()
                             ),
                             system: Some(system_name.clone()),
-                            path: Some(ConfigPath::option(document.path.clone())),
+                            path: Some(ConfigPath::option(document_path.clone())),
                         };
                         push_outcome_value_failure(outcome, failure);
                     }
@@ -961,6 +982,27 @@ pub async fn execute(
             .unwrap_or_else(|| ProofResult::not_evaluated(reason::NO_ANCHOR));
     }
 
+    if request.depth == CheckDepth::Full {
+        if let Some(intent_set) = &full_intent_set {
+            let extra = evaluate_intent_level2(
+                service,
+                surface.as_ref(),
+                &candidate_state,
+                &candidate_by_name,
+                &env,
+                deadline,
+                intent_set,
+            )
+            .await?;
+            for outcome in &mut outcomes {
+                if let Some(failures) = extra.get(&outcome.system.name) {
+                    for failure in failures {
+                        push_outcome_value_failure(outcome, failure.clone());
+                    }
+                }
+            }
+        }
+    }
     let mut level2_failures = Vec::new();
     let mut level2_reasons = Vec::new();
     for outcome in &outcomes {
@@ -1026,7 +1068,33 @@ pub async fn execute(
     let mut full_system_proofs: BTreeMap<String, ProofResult> = BTreeMap::new();
     let mut cross_reference_seen = false;
     let (isolation_target_path, isolation_closure, full_systems) = if full {
-        let isolation_target_path = evaluate_isolation_full(&request, &outcomes, &full_scope_set);
+        let mut isolation_target_path =
+            evaluate_isolation_full(&request, &outcomes, &full_scope_set);
+        if let Some(intent_set) = &full_intent_set {
+            let extra = evaluate_exclusion_isolation(
+                service,
+                surface.as_ref(),
+                &base_state,
+                &candidate_state,
+                &candidate_by_name,
+                &full_scope_set,
+                &env,
+                deadline,
+                intent_set,
+            )
+            .await?;
+            if !extra.is_empty() {
+                isolation_target_path = match isolation_target_path {
+                    ProofResult::Failed { mut failures } => {
+                        failures.extend(extra);
+                        ProofResult::Failed { failures }
+                    }
+                    ProofResult::Proven
+                    | ProofResult::Unprovable { .. }
+                    | ProofResult::NotEvaluated { .. } => ProofResult::Failed { failures: extra },
+                };
+            }
+        }
         let (isolation_closure, attributions, cross_reference) = evaluate_closure_isolation(
             service,
             surface.as_ref(),
@@ -1156,6 +1224,25 @@ pub async fn execute(
         coverage.limitations.sort();
         coverage.limitations.dedup();
     }
+    let drift = if request.depth == CheckDepth::Full {
+        match &full_intent_set {
+            Some(intent_set) => compute_full_drift(
+                service,
+                surface.as_ref(),
+                &candidate_state,
+                &candidate_by_name,
+                &env,
+                deadline,
+                intent_set,
+                request.inventory.as_deref(),
+            )
+            .await
+            .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     Ok(CheckReport {
         schema_version: CONFIG_LAYER_SCHEMA_VERSION,
         status,
@@ -1175,6 +1262,7 @@ pub async fn execute(
         coverage,
         proof,
         systems: system_reports,
+        drift,
     })
 }
 
@@ -1397,10 +1485,23 @@ async fn evaluate_structural_full(
                 });
             }
         }
-        if loader.version.as_deref() != Some("1") {
+        let detected_version = match surface.loader_file_detection(candidate_source) {
+            nod_domain::config_layer::LoaderFileDetection::Canonical { version, .. } => {
+                Some(version)
+            }
+            _ => None,
+        };
+        let version_supported = matches!(loader.version.as_deref(), Some("1") | Some("2"));
+        let version_matches = detected_version
+            .as_deref()
+            .is_none_or(|version| loader.version.as_deref() == Some(version));
+        if !version_supported || !version_matches {
             system_failures.push(ProofFailure {
                 code: reason::LOADER_UNRECOGNIZED.to_string(),
-                detail: format!("unsupported loader version {:?}", loader.version),
+                detail: format!(
+                    "unsupported loader version {:?} (detected file version {:?})",
+                    loader.version, detected_version
+                ),
                 system: Some(name.clone()),
                 path: None,
             });
@@ -1938,6 +2039,7 @@ fn lock_unusable_report(
         coverage,
         proof,
         systems: Vec::new(),
+        drift: Vec::new(),
     }
 }
 
@@ -2217,4 +2319,413 @@ fn evaluate_isolation(request: &CheckRequest, outcomes: &[SystemOutcome]) -> Pro
     } else {
         ProofResult::Proven
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_module_entry(
+    service: &ConfigLayerService,
+    surface: &dyn SurfaceAdapterPort,
+    source: &SourceState,
+    system: &SystemRef,
+    module: &ModuleRef,
+    env: &EvalEnvironment,
+    deadline: Instant,
+    base_view: bool,
+) -> Result<ModuleGraphEntry, ProofFailure> {
+    let query = SurfaceQuery::ModuleGraph {
+        modules: vec![module.clone()],
+    };
+    let future = if base_view {
+        surface.query_base_view(source, system, &query, env, false)
+    } else {
+        surface.query(source, system, &query, env, false)
+    };
+    match bounded_query(future, deadline, service.limits.query_timeout_secs).await {
+        Ok(Observation::ModuleGraph(observation)) => observation
+            .entries
+            .into_iter()
+            .find(|entry| entry.module == *module)
+            .ok_or_else(|| ProofFailure {
+                code: reason::MODULE_GRAPH_UNAVAILABLE.to_string(),
+                detail: "module graph observation did not contain the requested module".to_string(),
+                system: Some(system.name.clone()),
+                path: None,
+            }),
+        Ok(_) => Err(ProofFailure {
+            code: reason::MODULE_GRAPH_UNAVAILABLE.to_string(),
+            detail: "adapter returned a non-module-graph observation".to_string(),
+            system: Some(system.name.clone()),
+            path: None,
+        }),
+        Err(_) => Err(ProofFailure {
+            code: reason::MODULE_GRAPH_UNAVAILABLE.to_string(),
+            detail: "module graph is unavailable on the evaluated system".to_string(),
+            system: Some(system.name.clone()),
+            path: None,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_package_value(
+    service: &ConfigLayerService,
+    surface: &dyn SurfaceAdapterPort,
+    source: &SourceState,
+    system: &SystemRef,
+    path: &OptionPath,
+    env: &EvalEnvironment,
+    deadline: Instant,
+    base_view: bool,
+) -> Result<PackageValueObservation, ProofFailure> {
+    let query = SurfaceQuery::PackageValue { path: path.clone() };
+    let future = if base_view {
+        surface.query_base_view(source, system, &query, env, false)
+    } else {
+        surface.query(source, system, &query, env, false)
+    };
+    match bounded_query(future, deadline, service.limits.query_timeout_secs).await {
+        Ok(Observation::PackageValue(observation)) => Ok(observation),
+        Ok(_) => Err(ProofFailure {
+            code: reason::PACKAGE_MISMATCH.to_string(),
+            detail: "adapter returned a non-package observation".to_string(),
+            system: Some(system.name.clone()),
+            path: Some(ConfigPath::option(path.clone())),
+        }),
+        Err(_) => Err(ProofFailure {
+            code: reason::PACKAGE_MISMATCH.to_string(),
+            detail: "package value query failed".to_string(),
+            system: Some(system.name.clone()),
+            path: Some(ConfigPath::option(path.clone())),
+        }),
+    }
+}
+
+async fn evaluate_intent_level2(
+    service: &ConfigLayerService,
+    surface: &dyn SurfaceAdapterPort,
+    candidate_source: &SourceState,
+    systems: &BTreeMap<String, SystemRef>,
+    env: &EvalEnvironment,
+    deadline: Instant,
+    intent_set: &IntentSet,
+) -> Result<BTreeMap<String, Vec<ProofFailure>>, ApiError> {
+    let mut failures_by_system: BTreeMap<String, Vec<ProofFailure>> = BTreeMap::new();
+    for (name, system) in systems {
+        let mut failures = Vec::new();
+        for document in intent_set.documents.values() {
+            if !document.scope.systems.iter().any(|scope| scope == name) {
+                continue;
+            }
+            if document.op == IntentOp::ExcludeModule {
+                let Some(module) = &document.module else {
+                    continue;
+                };
+                let q = query_module_entry(
+                    service,
+                    surface,
+                    candidate_source,
+                    system,
+                    module,
+                    env,
+                    deadline,
+                    false,
+                )
+                .await;
+                let v = query_module_entry(
+                    service,
+                    surface,
+                    candidate_source,
+                    system,
+                    module,
+                    env,
+                    deadline,
+                    true,
+                )
+                .await;
+                match (q, v) {
+                    (Ok(q), Ok(v)) => {
+                        if !q.present || !q.disabled || !v.present || v.disabled {
+                            failures.push(ProofFailure {
+                                code: reason::EXCLUSION_INEFFECTIVE.to_string(),
+                                detail: format!(
+                                    "module `{}:{}` candidate disabled={} base-view disabled={}",
+                                    module.kind.as_str(),
+                                    module.path,
+                                    q.disabled,
+                                    v.disabled
+                                ),
+                                system: Some(name.clone()),
+                                path: None,
+                            });
+                        }
+                    }
+                    (Err(failure), _) | (_, Err(failure)) => failures.push(failure),
+                }
+                continue;
+            }
+            if let Some(IntentValue::Package(package)) = &document.value {
+                let Some(path) = &document.path else {
+                    continue;
+                };
+                let q = query_package_value(
+                    service,
+                    surface,
+                    candidate_source,
+                    system,
+                    path,
+                    env,
+                    deadline,
+                    false,
+                )
+                .await;
+                let v = query_package_value(
+                    service,
+                    surface,
+                    candidate_source,
+                    system,
+                    path,
+                    env,
+                    deadline,
+                    true,
+                )
+                .await;
+                let (q, v) = match (q, v) {
+                    (Ok(q), Ok(v)) => (q, v),
+                    (Err(failure), _) | (_, Err(failure)) => {
+                        failures.push(failure);
+                        continue;
+                    }
+                };
+                if let Some(expected_error) = &q.expected_error {
+                    failures.push(ProofFailure {
+                        code: if expected_error == "not_derivation" {
+                            reason::PACKAGE_NOT_DERIVATION.to_string()
+                        } else {
+                            reason::PACKAGE_MISMATCH.to_string()
+                        },
+                        detail: format!(
+                            "expected package `{}` could not be resolved: {expected_error}",
+                            package
+                                .attrs()
+                                .iter()
+                                .map(|attr| attr.join("."))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        ),
+                        system: Some(name.clone()),
+                        path: Some(ConfigPath::option(path.clone())),
+                    });
+                    continue;
+                }
+                let mismatch = if q.expected_is_list {
+                    if !q.is_list {
+                        true
+                    } else {
+                        let expected_missing = q.expected_drv_paths.iter().any(|expected| {
+                            let needed = q
+                                .expected_drv_paths
+                                .iter()
+                                .filter(|candidate| *candidate == expected)
+                                .count();
+                            let present = q
+                                .drv_paths
+                                .iter()
+                                .filter(|candidate| *candidate == expected)
+                                .count();
+                            present < needed
+                        });
+                        let base =
+                            Value::Array(v.drv_paths.iter().cloned().map(Value::String).collect());
+                        let candidate =
+                            Value::Array(q.drv_paths.iter().cloned().map(Value::String).collect());
+                        expected_missing
+                            || !verify_add_preserved(Some(&base), &candidate, Collection::List)
+                    }
+                } else {
+                    q.drv_paths.len() != 1
+                        || q.expected_drv_paths.len() != 1
+                        || q.drv_paths != q.expected_drv_paths
+                };
+                if mismatch {
+                    failures.push(ProofFailure {
+                        code: reason::PACKAGE_MISMATCH.to_string(),
+                        detail: format!(
+                            "package value at `{}` does not match expected drvPath(s) on `{name}`",
+                            path.display_dotted()
+                        ),
+                        system: Some(name.clone()),
+                        path: Some(ConfigPath::option(path.clone())),
+                    });
+                }
+            }
+        }
+        if !failures.is_empty() {
+            failures_by_system.insert(name.clone(), failures);
+        }
+    }
+    Ok(failures_by_system)
+}
+
+fn resolve_selector_for_drift(
+    selector: &Selector,
+    inventory: &[HostEntity],
+    systems: &BTreeMap<String, SystemRef>,
+) -> Vec<String> {
+    let selected = TargetSelection::select(
+        inventory.to_vec(),
+        None,
+        selector.tag.as_deref(),
+        selector.role.as_deref(),
+        selector.all,
+        "",
+    );
+    let mut names: Vec<String> = selected
+        .into_iter()
+        .map(|host| host.name)
+        .filter(|name| systems.contains_key(name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compute_full_drift(
+    service: &ConfigLayerService,
+    surface: &dyn SurfaceAdapterPort,
+    candidate_source: &SourceState,
+    systems: &BTreeMap<String, SystemRef>,
+    env: &EvalEnvironment,
+    deadline: Instant,
+    intent_set: &IntentSet,
+    inventory: Option<&[HostEntity]>,
+) -> Result<Vec<DriftFinding>, ApiError> {
+    let mut resolved: BTreeMap<IntentId, Vec<String>> = BTreeMap::new();
+    if let Some(inventory) = inventory {
+        for document in intent_set.documents.values() {
+            if let Some(selector) = &document.scope.selector {
+                resolved.insert(
+                    document.id.clone(),
+                    resolve_selector_for_drift(selector, inventory, systems),
+                );
+            }
+        }
+    }
+    let mut bases: BTreeMap<(IntentId, String), Value> = BTreeMap::new();
+    for document in intent_set.documents.values() {
+        if document.freeze.is_none() {
+            continue;
+        }
+        let Some(path) = &document.path else {
+            continue;
+        };
+        for (name, system) in systems {
+            if !document.scope.systems.iter().any(|scope| scope == name) {
+                continue;
+            }
+            let query = SurfaceQuery::Option {
+                path: path.clone(),
+                include_descriptor: false,
+                include_definitions: false,
+            };
+            let Ok(Observation::Option { observation, .. }) = bounded_query(
+                surface.query_base_view(candidate_source, system, &query, env, false),
+                deadline,
+                service.limits.query_timeout_secs,
+            )
+            .await
+            else {
+                continue;
+            };
+            if let Some(value) = observation.value.json_value() {
+                bases.insert((document.id.clone(), name.clone()), value.clone());
+            }
+        }
+    }
+    Ok(drift_findings(intent_set, &resolved, &bases))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_exclusion_isolation(
+    service: &ConfigLayerService,
+    surface: &dyn SurfaceAdapterPort,
+    base_source: &SourceState,
+    candidate_source: &SourceState,
+    systems: &BTreeMap<String, SystemRef>,
+    scope: &BTreeSet<String>,
+    env: &EvalEnvironment,
+    deadline: Instant,
+    intent_set: &IntentSet,
+) -> Result<Vec<ProofFailure>, ApiError> {
+    let out_of_scope: Vec<&SystemRef> = systems
+        .iter()
+        .filter(|(name, _)| !scope.contains(*name))
+        .map(|(_, system)| system)
+        .collect();
+    if out_of_scope.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut failures = Vec::new();
+    for document in intent_set.documents.values() {
+        if document.op != IntentOp::ExcludeModule {
+            continue;
+        }
+        let Some(module) = &document.module else {
+            continue;
+        };
+        for system in &out_of_scope {
+            if document
+                .scope
+                .systems
+                .iter()
+                .any(|name| name == &system.name)
+            {
+                continue;
+            }
+            let query = SurfaceQuery::ModuleGraph {
+                modules: vec![module.clone()],
+            };
+            let before = bounded_query(
+                surface.query(base_source, system, &query, env, false),
+                deadline,
+                service.limits.query_timeout_secs,
+            )
+            .await;
+            let after = bounded_query(
+                surface.query(candidate_source, system, &query, env, false),
+                deadline,
+                service.limits.query_timeout_secs,
+            )
+            .await;
+            let entry_of = |result: Result<Observation, NodError>| match result {
+                Ok(Observation::ModuleGraph(graph)) => graph
+                    .entries
+                    .into_iter()
+                    .find(|entry| entry.module == *module)
+                    .map(|entry| (entry.present, entry.disabled)),
+                _ => None,
+            };
+            match (entry_of(before), entry_of(after)) {
+                (Some(before), Some(after)) if before == after => {}
+                (Some(_), Some(_)) => failures.push(ProofFailure {
+                    code: "changed_out_of_scope".to_string(),
+                    detail: format!(
+                        "module `{}:{}` status changed on out-of-scope system '{}'",
+                        module.kind.as_str(),
+                        module.path,
+                        system.name
+                    ),
+                    system: Some(system.name.clone()),
+                    path: None,
+                }),
+                _ => failures.push(ProofFailure {
+                    code: reason::MODULE_GRAPH_UNAVAILABLE.to_string(),
+                    detail: "module graph is unavailable on an out-of-scope system".to_string(),
+                    system: Some(system.name.clone()),
+                    path: None,
+                }),
+            }
+        }
+    }
+    Ok(failures)
 }

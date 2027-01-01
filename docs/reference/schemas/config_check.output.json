@@ -75,6 +75,13 @@
           "$ref": "#/$defs/CoverageSummary",
           "description": "Coverage summary."
         },
+        "drift": {
+          "description": "CFG-4b drift findings (snapshot stale / selector drift); do not block\nwrites for touched intents but fail `config_check --full` when present.",
+          "items": {
+            "$ref": "#/$defs/DriftFinding"
+          },
+          "type": "array"
+        },
         "environment": {
           "$ref": "#/$defs/EvalEnvironment",
           "description": "Evaluator environment."
@@ -553,6 +560,50 @@
           "type": "object"
         }
       ]
+    },
+    "DriftFinding": {
+      "description": "Drift finding reported by check/propose (C14/C18); never blocks writes.",
+      "properties": {
+        "added": {
+          "default": [],
+          "description": "Added values/keys or selector systems.",
+          "items": true,
+          "type": "array"
+        },
+        "dropped_by_base": {
+          "default": [],
+          "description": "Removed snapshot elements/keys no longer present in the base.",
+          "items": true,
+          "type": "array"
+        },
+        "id": {
+          "description": "Intent id.",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Finding kind (`snapshot_stale` or `selector_drift`).",
+          "type": "string"
+        },
+        "removed": {
+          "default": [],
+          "description": "Removed selector systems.",
+          "items": true,
+          "type": "array"
+        },
+        "system": {
+          "description": "Affected system, for snapshot findings.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "type": "object"
     },
     "ErrorBody": {
       "description": "Machine-readable error body carried by error envelopes.",

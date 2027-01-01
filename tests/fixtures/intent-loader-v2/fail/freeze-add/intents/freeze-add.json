@@ -1,0 +1,1 @@
+{"actor":"user:test","id":"freeze-add","op":"add","path":["optList"],"reason":"test","schema_version":2,"scope":{"systems":["device"]},"surface":"nixos","value":{"kind":"literal","data":["x"]},"freeze":{"base_digest":"0000000000000000000000000000000000000000000000000000000000000000"}}

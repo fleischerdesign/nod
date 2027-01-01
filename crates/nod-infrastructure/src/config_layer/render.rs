@@ -6,7 +6,9 @@
 
 use serde_json::Value;
 
-use nod_domain::config_intent::{IntentDocument, IntentOp, IntentSet};
+use nod_domain::config_intent::{
+    canonical_compact_value, IntentDocument, IntentOp, IntentSet, IntentValue, ModuleRef,
+};
 
 use super::evaluation::quote_nix_string;
 
@@ -85,31 +87,94 @@ fn render_path(segments: &[String]) -> String {
         .join(".")
 }
 
-fn render_definition(document: &IntentDocument) -> String {
-    let path = render_path(document.path.segments());
-    let data = document.value.data();
-    let value = match document.op {
-        IntentOp::Set => render_nix_value(data),
-        IntentOp::Override => format!("lib.mkForce {}", render_nix_value(data)),
-        IntentOp::Add => {
-            if data.is_array() {
-                format!(
-                    "lib.mkOrder {} {}",
-                    document.order.unwrap_or(1500),
-                    render_nix_value(data)
-                )
-            } else {
-                render_nix_value(data)
-            }
-        }
-    };
-    format!("{path} = {value};")
+fn render_package_ref(attr: &[String]) -> String {
+    let mut out = String::from("pkgs");
+    for segment in attr {
+        out.push('.');
+        out.push_str(&quote_nix_string(segment));
+    }
+    out
 }
 
-/// Renders the frozen standalone module format (CFG-4a B12) covering the
-/// given systems. The output keeps the loader call interface
+fn requires_pkgs(document: &IntentDocument) -> bool {
+    matches!(document.value, Some(IntentValue::Package(_)))
+}
+
+fn render_value_for_document(document: &IntentDocument) -> String {
+    match &document.value {
+        Some(IntentValue::Literal(data)) => render_nix_value(data),
+        Some(IntentValue::Package(package)) => {
+            if package.is_list() {
+                format!(
+                    "[ {} ]",
+                    package
+                        .attrs()
+                        .iter()
+                        .map(|attr| render_package_ref(attr))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            } else {
+                package
+                    .attrs()
+                    .first()
+                    .map(|attr| render_package_ref(attr))
+                    .unwrap_or_else(|| "null".to_string())
+            }
+        }
+        None => "null".to_string(),
+    }
+}
+
+fn render_definition(document: &IntentDocument) -> Option<String> {
+    let path = render_path(
+        document
+            .path
+            .as_ref()
+            .map(|path| path.segments())
+            .unwrap_or(&[]),
+    );
+    let value_expr = render_value_for_document(document);
+    let value = match document.op {
+        IntentOp::Set => value_expr,
+        IntentOp::Override => format!("lib.mkForce {value_expr}"),
+        IntentOp::Add => {
+            let list_add = match &document.value {
+                Some(IntentValue::Literal(data)) => data.is_array(),
+                Some(IntentValue::Package(package)) => package.is_list(),
+                None => false,
+            };
+            if list_add {
+                format!(
+                    "lib.mkOrder {} {value_expr}",
+                    document.order.unwrap_or(1500)
+                )
+            } else {
+                value_expr
+            }
+        }
+        IntentOp::ExcludeModule => return None,
+    };
+    Some(format!("{path} = {value};"))
+}
+
+fn render_disabled_modules(module: &ModuleRef) -> String {
+    let key = match module.kind {
+        nod_domain::config_intent::ModuleKind::RepoPath => {
+            format!(
+                "(../. + {})",
+                quote_nix_string(&format!("/{}", module.path))
+            )
+        }
+        nod_domain::config_intent::ModuleKind::ModulesPath => quote_nix_string(&module.path),
+    };
+    format!("disabledModules = [ {key} ];")
+}
+
+/// Renders the frozen standalone module format (CFG-4a B12, CFG-4b C23)
+/// covering the given systems. The output keeps the loader call interface
 /// (`{ system, ... }:`), contains one module per applicable intent in reverse
-/// sorted-id order (as loader v1), has no `mkIf enable` and declares no
+/// sorted-id order (as loader), has no `mkIf enable` and declares no
 /// `nod.intents` options. Deterministic for a given set and system list.
 pub fn render_frozen_module(intent_set: &IntentSet, systems: &[String]) -> String {
     use super::loader::FROZEN_MODULE_HEADER;
@@ -132,10 +197,29 @@ pub fn render_frozen_module(intent_set: &IntentSet, systems: &[String]) -> Strin
             .filter(|document| document.scope.systems.iter().any(|name| name == system))
             .collect();
         for document in applicable {
-            out.push_str(&format!(
-                "      ({{ lib, ... }}: {{ config = {{ {} }}; }})\n",
-                render_definition(document)
-            ));
+            if document.op == IntentOp::ExcludeModule {
+                if let Some(module) = &document.module {
+                    out.push_str(&format!(
+                        "      ({{ lib, ... }}: {{ {} }})\n",
+                        render_disabled_modules(module)
+                    ));
+                }
+                continue;
+            }
+            let Some(definition) = render_definition(document) else {
+                continue;
+            };
+            if requires_pkgs(document) {
+                out.push_str(&format!(
+                    "      ({{ lib, pkgs, ... }}: {{ config = {{ {} }}; }})\n",
+                    definition
+                ));
+            } else {
+                out.push_str(&format!(
+                    "      ({{ lib, ... }}: {{ config = {{ {} }}; }})\n",
+                    definition
+                ));
+            }
         }
         out.push_str("    ];\n");
     }
@@ -148,28 +232,76 @@ pub fn render_frozen_module(intent_set: &IntentSet, systems: &[String]) -> Strin
 /// Renders the applicable intent set for one system as a readable Nix module
 /// preview. Output is deterministic (ids sorted, keys sorted).
 pub fn render_intent_set(intent_set: &IntentSet, system: &str) -> String {
-    let mut out = String::new();
-    out.push_str("# nod intent preview (loader v1; not committed)\n");
-    out.push_str(&format!("# system: {}\n", quote_nix_string(system)));
-    out.push_str("{ lib, ... }:\n");
-    out.push_str("{\n");
     let applicable: Vec<&IntentDocument> = intent_set
         .documents
         .values()
         .filter(|document| document.scope.systems.iter().any(|name| name == system))
         .collect();
-    if applicable.is_empty() {
+    let any_package = applicable.iter().any(|document| requires_pkgs(document));
+    let mut out = String::new();
+    out.push_str("# nod intent preview (loader v2; not committed)\n");
+    out.push_str(&format!("# system: {}\n", quote_nix_string(system)));
+    if any_package {
+        out.push_str("{ lib, pkgs, ... }:\n");
+    } else {
+        out.push_str("{ lib, ... }:\n");
+    }
+    out.push_str("{\n");
+    let exclusions: Vec<&IntentDocument> = applicable
+        .iter()
+        .copied()
+        .filter(|document| document.op == IntentOp::ExcludeModule)
+        .collect();
+    if !exclusions.is_empty() {
+        out.push_str("  imports = [\n");
+        for document in &exclusions {
+            if let Some(module) = &document.module {
+                out.push_str(&format!(
+                    "    # {}: exclude-module {}:{}\n",
+                    document.id,
+                    module.kind.as_str(),
+                    module.path
+                ));
+                out.push_str(&format!(
+                    "    ({{ lib, ... }}: {{ {} }})\n",
+                    render_disabled_modules(module)
+                ));
+            }
+        }
+        out.push_str("  ];\n");
+    }
+    let definitions: Vec<&IntentDocument> = applicable
+        .iter()
+        .copied()
+        .filter(|document| document.op != IntentOp::ExcludeModule)
+        .collect();
+    if definitions.is_empty() {
         out.push_str("  config = lib.mkMerge [ ];\n");
     } else {
         out.push_str("  config = lib.mkMerge [\n");
-        for document in applicable {
+        for document in definitions {
+            let target = document
+                .path
+                .as_ref()
+                .map(|path| path.display_dotted())
+                .unwrap_or_default();
             out.push_str(&format!(
                 "    # {}: {} {}\n",
                 document.id,
                 document.op.as_str(),
-                document.path.display_dotted()
+                target
             ));
-            out.push_str(&format!("    {{ {} }}\n", render_definition(document)));
+            if let Some(selector) = &document.scope.selector {
+                let selector_value = canonical_compact_value(&selector.to_value());
+                out.push_str(&format!(
+                    "    # selector: {} resolved={}\n",
+                    selector_value,
+                    document.scope.systems.join(",")
+                ));
+            }
+            if let Some(definition) = render_definition(document) {
+                out.push_str(&format!("    {{ {definition} }}\n"));
+            }
         }
         out.push_str("  ];\n");
     }
@@ -195,16 +327,16 @@ mod tests {
             schema_version: 1,
             id: IntentId::parse(id).unwrap(),
             surface: "nixos".to_string(),
-            scope: IntentScope {
-                systems: vec![system.to_string()],
-            },
-            path: OptionPath::new(path.iter().map(|segment| segment.to_string())).unwrap(),
+            scope: IntentScope::new(vec![system.to_string()]),
+            path: Some(OptionPath::new(path.iter().map(|segment| segment.to_string())).unwrap()),
             op,
-            value: IntentValue::literal(data),
+            value: Some(IntentValue::literal(data)),
             reason: "preview test".to_string(),
             actor: "user:test".to_string(),
             order,
             provenance: None,
+            module: None,
+            freeze: None,
         }
     }
 
@@ -248,7 +380,7 @@ mod tests {
     #[test]
     fn preview_renders_sorted_readable_nix_for_one_system() {
         let rendered = render_intent_set(&set(), "device");
-        let expected = r#"# nod intent preview (loader v1; not committed)
+        let expected = r#"# nod intent preview (loader v2; not committed)
 # system: "device"
 { lib, ... }:
 {

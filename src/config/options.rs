@@ -173,9 +173,29 @@ pub struct ConfigIntentArgs {
     #[arg(long = "str", value_name = "VALUE")]
     pub str_value: Option<String>,
 
-    /// Target system name (repeatable or multiple values)
-    #[arg(long = "on", value_name = "SYSTEM", required = true, num_args = 1.., action = clap::ArgAction::Append)]
+    /// Target system name (repeatable or multiple values); exclusive with selector flags
+    #[arg(long = "on", value_name = "SYSTEM", num_args = 1.., action = clap::ArgAction::Append)]
     pub systems: Vec<String>,
+
+    /// Select every host in the fleet inventory (selector stored as all)
+    #[arg(long)]
+    pub all: bool,
+
+    /// Select hosts carrying this tag (selector stored as written)
+    #[arg(long, value_name = "TAG")]
+    pub tag: Option<String>,
+
+    /// Select hosts with this role (selector stored as written)
+    #[arg(long, value_name = "ROLE")]
+    pub role: Option<String>,
+
+    /// Freeze acknowledgment for collection override (see docs; distinct from config freeze)
+    #[arg(long)]
+    pub freeze: bool,
+
+    /// Package attribute path (repeatable for add list of packages; resolved from system pkgs)
+    #[arg(long = "package", value_name = "ATTR", action = clap::ArgAction::Append)]
+    pub package: Vec<String>,
 
     /// Human reason for the change (required)
     #[arg(long, value_name = "TEXT")]
@@ -252,6 +272,115 @@ pub enum ConfigCommands {
         #[command(flatten)]
         args: ConfigIntentArgs,
     },
+    /// Propose an exclude-module intent for a repository or modulesPath module (experimental, off by default)
+    ExcludeModule {
+        /// Module path (repository-relative for repo_path, or relative to modulesPath)
+        path: String,
+        /// Treat the path as relative to modulesPath (string key)
+        #[arg(long)]
+        modules_path: bool,
+        /// Target system name (repeatable); exclusive with selector flags
+        #[arg(long = "on", value_name = "SYSTEM", num_args = 1.., action = clap::ArgAction::Append)]
+        systems: Vec<String>,
+        /// Select every host in the fleet inventory
+        #[arg(long)]
+        all: bool,
+        /// Select hosts carrying this tag
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+        /// Select hosts with this role
+        #[arg(long, value_name = "ROLE")]
+        role: Option<String>,
+        /// Human reason for the change (required)
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Confirm non-empty exclusion fallout
+        #[arg(long)]
+        confirm_fallout: bool,
+        /// Explicit intent id (default is deterministic)
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Prove and restore instead of keeping the staged change
+        #[arg(long)]
+        dry_run: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Surface id (omitted selects the registered surface)
+        #[arg(long)]
+        surface: Option<String>,
+        /// Commit the kept proposal in the same invocation (two operations, two authorizations)
+        #[arg(long)]
+        commit: bool,
+        /// Branch for --commit (omitted value creates nod/<12 hex digest>)
+        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
+        branch: Option<String>,
+    },
+    /// Propose a snapshot remove override (list elements or attrset keys) with freeze acknowledgment (experimental, off by default)
+    Remove {
+        /// Option path (dotted with optional quoted segments)
+        option: String,
+        /// JSON values to remove (list elements), or keys with --keys
+        #[arg(value_name = "JSON", required = true, num_args = 1..)]
+        values: Vec<String>,
+        /// Treat positional values as attrset keys (raw or JSON strings)
+        #[arg(long)]
+        keys: bool,
+        /// Target system name (repeatable); exclusive with selector flags
+        #[arg(long = "on", value_name = "SYSTEM", num_args = 1.., action = clap::ArgAction::Append)]
+        systems: Vec<String>,
+        /// Select every host in the fleet inventory
+        #[arg(long)]
+        all: bool,
+        /// Select hosts carrying this tag
+        #[arg(long, value_name = "TAG")]
+        tag: Option<String>,
+        /// Select hosts with this role
+        #[arg(long, value_name = "ROLE")]
+        role: Option<String>,
+        /// Freeze acknowledgment (required for remove)
+        #[arg(long)]
+        freeze: bool,
+        /// Human reason for the change (required)
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Explicit intent id (default is deterministic)
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
+        /// Prove and restore instead of keeping the staged change
+        #[arg(long)]
+        dry_run: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Surface id (omitted selects the registered surface)
+        #[arg(long)]
+        surface: Option<String>,
+        /// Commit the kept proposal in the same invocation (two operations, two authorizations)
+        #[arg(long)]
+        commit: bool,
+        /// Branch for --commit (omitted value creates nod/<12 hex digest>)
+        #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
+        branch: Option<String>,
+    },
+    /// Re-resolve selector systems and recompute remove snapshots for existing intents (experimental, off by default)
+    Refresh {
+        /// Intent ids to refresh
+        #[arg(value_name = "ID", required = true, num_args = 1..)]
+        ids: Vec<String>,
+        /// Human reason for the change (required)
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+        /// Prove and restore instead of keeping the staged change
+        #[arg(long)]
+        dry_run: bool,
+        /// Flake root
+        #[arg(long, default_value = ".")]
+        flake: String,
+        /// Surface id (omitted selects the registered surface)
+        #[arg(long)]
+        surface: Option<String>,
+    },
     /// Retract an existing intent file by id (experimental, off by default)
     Retract {
         /// Intent id to delete
@@ -301,6 +430,9 @@ pub enum ConfigCommands {
         /// Read-only verify mode: report coverage and inert proof
         #[arg(long)]
         verify: bool,
+        /// Upgrade canonical loader v1 to v2 (writes only nod/loader.nix after equivalence proof)
+        #[arg(long)]
+        upgrade: bool,
         /// Base Git revision for --verify (default HEAD)
         #[arg(long)]
         base: Option<String>,

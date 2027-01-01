@@ -1,0 +1,1 @@
+{"actor":"user:test","id":"package-missing","op":"set","path":["optPkg"],"reason":"test","schema_version":2,"scope":{"systems":["device"]},"surface":"nixos","value":{"kind":"package","data":{"attr":["missing"]}}}

@@ -1,9 +1,61 @@
 {
   "$defs": {
+    "ModuleKind": {
+      "description": "Module reference kinds supported by `exclude-module` (CFG-4b C9).",
+      "oneOf": [
+        {
+          "const": "repo_path",
+          "description": "Repository-relative path (becomes a path value under the repo root).",
+          "type": "string"
+        },
+        {
+          "const": "modules_path",
+          "description": "Module name relative to `modulesPath` (string key).",
+          "type": "string"
+        }
+      ]
+    },
+    "ModuleRef": {
+      "additionalProperties": false,
+      "description": "Module reference stored by an `exclude-module` intent.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ModuleKind",
+          "description": "Reference kind."
+        },
+        "path": {
+          "description": "Safe relative module path.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "path"
+      ],
+      "type": "object"
+    },
     "ProposeChangeInput": {
       "additionalProperties": false,
       "description": "One requested change in `config_propose`.",
       "properties": {
+        "confirm_fallout": {
+          "default": false,
+          "description": "Confirm non-empty exclusion fallout (C11).",
+          "type": "boolean"
+        },
+        "elements": {
+          "description": "List elements to remove for remove (C14).",
+          "items": true,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "freeze": {
+          "default": false,
+          "description": "Freeze acknowledgment for collection override (C12/C13) or remove (C14).",
+          "type": "boolean"
+        },
         "id": {
           "default": null,
           "description": "Optional explicit intent id (required for retract).",
@@ -11,6 +63,27 @@
             "string",
             "null"
           ]
+        },
+        "keys": {
+          "description": "Attrset keys to remove for remove (C14).",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "module": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModuleRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Module reference for exclude-module (C9)."
         },
         "op": {
           "$ref": "#/$defs/ProposeOp",
@@ -28,15 +101,35 @@
         },
         "path": {
           "default": [],
-          "description": "Option path segments (required for set/add/override).",
+          "description": "Option path segments (required for set/add/override/remove).",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
+        "selector": {
+          "additionalProperties": false,
+          "description": "Stored selector (`all`, `tag`, `role`, `tag`+`role`); exclusive with systems (C15).",
+          "properties": {
+            "all": {
+              "const": true,
+              "type": "boolean"
+            },
+            "role": {
+              "type": "string"
+            },
+            "tag": {
+              "type": "string"
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "systems": {
           "default": [],
-          "description": "Explicit sorted unique system scope (required for set/add/override).",
+          "description": "Explicit sorted unique system scope (exclusive with selector).",
           "items": {
             "type": "string"
           },
@@ -44,7 +137,7 @@
         },
         "value": {
           "default": null,
-          "description": "Value object `{ \"kind\": \"literal\", \"data\": ... }` (required for set/add/override)."
+          "description": "Value object `{ \"kind\": \"literal\"|\"package\", \"data\": ... }` (set/add/override)."
         }
       },
       "required": [
@@ -73,6 +166,16 @@
         {
           "const": "retract",
           "description": "Retract an existing intent file by id.",
+          "type": "string"
+        },
+        {
+          "const": "exclude_module",
+          "description": "Exclude a module (CFG-4b, schema v2).",
+          "type": "string"
+        },
+        {
+          "const": "remove",
+          "description": "Remove list elements or attrset keys from the base snapshot (CFG-4b C14).",
           "type": "string"
         }
       ]
@@ -112,6 +215,13 @@
     "reason": {
       "description": "Human reason for the change set (1..500 bytes).",
       "type": "string"
+    },
+    "refresh": {
+      "description": "CFG-4b: refresh selector resolutions and remove snapshots (C18).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
     },
     "surface": {
       "default": null,

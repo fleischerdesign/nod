@@ -545,6 +545,7 @@ async fn real_nix_config_check_and_explain_paired_fixture() {
             depth: nod_domain::config_layer::CheckDepth::Interactive,
             base_source: None,
             scope_systems: None,
+            inventory: None,
         },
     )
     .await
@@ -588,6 +589,7 @@ async fn real_nix_config_check_and_explain_paired_fixture() {
             depth: nod_domain::config_layer::CheckDepth::Interactive,
             base_source: None,
             scope_systems: None,
+            inventory: None,
         },
     )
     .await
@@ -659,7 +661,7 @@ async fn cfg3_admit(
     let query = SurfaceQuery::Admissibility {
         path: OptionPath::new(path.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap(),
         op,
-        value,
+        value: nod_domain::config_intent::IntentValue::literal(value),
     };
     adapter
         .query_base_view(source, system, &query, env, false)
@@ -798,6 +800,7 @@ async fn real_nix_cfg3_loader_admissibility_closure_and_base_view() {
     );
     assert_eq!(adapter.loader_file_detection(&source), {
         nod_domain::config_layer::LoaderFileDetection::Canonical {
+            version: "1".to_string(),
             digest: nod_infrastructure::config_layer::loader::CANONICAL_LOADER_V1_DIGEST
                 .to_string(),
         }
@@ -1107,6 +1110,7 @@ fn cfg3_full_request(repo: &Path, scope: &[&str], paths: &[&[&str]]) -> CheckReq
         depth: CheckDepth::Full,
         base_source: None,
         scope_systems: Some(scope.iter().map(|s| s.to_string()).collect()),
+        inventory: None,
     }
 }
 

@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::canonical::canonical_json;
-use crate::config_intent::{AdmissibilityObservation, ClosureAttribution, IntentOp};
+use crate::config_intent::{
+    AdmissibilityObservation, ClosureAttribution, DriftFinding, IntentOp, IntentValue, ModuleRef,
+};
 use crate::errors::NodError;
 use crate::gitops::SourceSnapshot;
 
@@ -115,6 +117,28 @@ pub mod reason {
     pub const SOURCE_COUPLING_SUSPECTED: &str = "source_coupling_suspected";
     /// CFG-4a: P had tracked changes outside touched paths; proposal not committable.
     pub const WORKTREE_DIRTY_OUTSIDE_TOUCHED: &str = "worktree_dirty_outside_touched";
+    /// CFG-4b: an exclude-module intent did not disable the target module.
+    pub const EXCLUSION_INEFFECTIVE: &str = "exclusion_ineffective";
+    /// CFG-4b: module graph unavailable on the evaluated system.
+    pub const MODULE_GRAPH_UNAVAILABLE: &str = "module_graph_unavailable";
+    /// CFG-4b: exclusion fallout is non-empty and was not confirmed.
+    pub const FALLOUT_UNCONFIRMED: &str = "fallout_unconfirmed";
+    /// CFG-4b: selector resolution after write differs from the proposal.
+    pub const SELECTOR_RESOLUTION_UNSTABLE: &str = "selector_resolution_unstable";
+    /// CFG-4b: snapshot base digest drifted since freeze.
+    pub const SNAPSHOT_STALE: &str = "snapshot_stale";
+    /// CFG-4b: selector resolution drifted since the intent was written.
+    pub const SELECTOR_DRIFT: &str = "selector_drift";
+    /// CFG-4b: package level-2 value mismatch.
+    pub const PACKAGE_MISMATCH: &str = "package_mismatch";
+    /// CFG-4b: package attr did not resolve to a derivation.
+    pub const PACKAGE_NOT_DERIVATION: &str = "package_not_derivation";
+    /// CFG-4b: loader upgrade changed a toplevel drvPath or assertions.
+    pub const UPGRADE_DRV_MISMATCH: &str = "upgrade_drv_mismatch";
+    /// CFG-4b: canonical loader v1 repository can be upgraded to v2.
+    pub const LOADER_UPGRADE_AVAILABLE: &str = "loader_upgrade_available";
+    /// CFG-4b: selector inventory contains hosts-only entries.
+    pub const SELECTOR_INVENTORY_ONLY_HOSTS: &str = "selector_inventory_only_hosts";
 }
 
 /// Validated non-empty option path (segments).
@@ -1063,13 +1087,25 @@ pub enum SurfaceQuery {
         path: OptionPath,
         /// Requested operation.
         op: IntentOp,
-        /// Literal JSON data.
-        value: Value,
+        /// Requested value (literal or package).
+        value: IntentValue,
     },
     /// Toplevel closure query (drvPath, assertions, warnings).
     SystemClosure {
         /// Whether failed assertions and warnings are requested.
         include_assertions: bool,
+    },
+    /// Module graph status/fallout query for exclusion proofs (CFG-4b C10).
+    ModuleGraph {
+        /// Requested module references.
+        modules: Vec<ModuleRef>,
+    },
+    /// Paths-only option inventory (CFG-4b C10 fallout).
+    OptionPaths,
+    /// Effective package drvPath(s) plus expected ones (CFG-4b C21).
+    PackageValue {
+        /// Option path.
+        path: OptionPath,
     },
 }
 
@@ -1116,8 +1152,10 @@ pub enum LoaderFileDetection {
     Unknown,
     /// `nod/loader.nix` is missing.
     Missing,
-    /// `nod/loader.nix` matches the embedded canonical loader v1 bytes.
+    /// `nod/loader.nix` matches embedded canonical loader bytes.
     Canonical {
+        /// Loader version marker (`"1"` or `"2"`).
+        version: String,
         /// SHA-256 hex digest of the loader file.
         digest: String,
     },
@@ -1175,6 +1213,54 @@ pub struct SystemClosureObservation {
     pub evaluation_failed: bool,
 }
 
+/// One module graph entry for a requested module reference (C10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModuleGraphEntry {
+    /// Requested module reference.
+    pub module: ModuleRef,
+    /// Resolved module key (or module path when not present).
+    pub key: String,
+    /// Whether the key exists in `cfg.graph`.
+    pub present: bool,
+    /// Whether the graph marks the node disabled.
+    pub disabled: bool,
+    /// Files under the matched node subtree (bounded to 256).
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Whether `files` was truncated to 256.
+    #[serde(default)]
+    pub files_truncated: bool,
+}
+
+/// Module graph observation for requested references.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModuleGraphObservation {
+    /// Entries in request order.
+    pub entries: Vec<ModuleGraphEntry>,
+}
+
+/// Effective and expected package drvPath observation (C21).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PackageValueObservation {
+    /// Whether the option path exists on this system.
+    pub present: bool,
+    /// Whether the effective value is a list.
+    #[serde(default)]
+    pub is_list: bool,
+    /// Effective drvPath(s) on this evaluation.
+    #[serde(default)]
+    pub drv_paths: Vec<String>,
+    /// Expected drvPath(s) resolved from package intents (Q only).
+    #[serde(default)]
+    pub expected_drv_paths: Vec<String>,
+    /// Whether the package intent expects a list (`add`) rather than a scalar.
+    #[serde(default)]
+    pub expected_is_list: bool,
+    /// Expected resolution failure (`missing_attr`/`not_derivation`), when any.
+    #[serde(default)]
+    pub expected_error: Option<String>,
+}
+
 /// Result of a typed surface query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1217,6 +1303,18 @@ pub enum Observation {
     Admissibility(AdmissibilityObservation),
     /// Toplevel closure observation.
     Closure(SystemClosureObservation),
+    /// Module graph observation.
+    ModuleGraph(ModuleGraphObservation),
+    /// Paths-only option inventory observation.
+    OptionPaths {
+        /// Declared paths.
+        paths: Vec<OptionPath>,
+        /// Optional redacted raw detail.
+        #[serde(default)]
+        raw: Option<RawDetail>,
+    },
+    /// Package value observation.
+    PackageValue(PackageValueObservation),
 }
 
 /// Typed evaluation request for [`crate::ports::config_layer::EvaluationPort`].
@@ -1391,6 +1489,10 @@ pub struct CheckReport {
     pub proof: ProofLevels,
     /// Per-system reports in deterministic order.
     pub systems: Vec<SystemCheckReport>,
+    /// CFG-4b drift findings (snapshot stale / selector drift); do not block
+    /// writes for touched intents but fail `config_check --full` when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drift: Vec<DriftFinding>,
 }
 
 /// Reach entry for one system that could not be evaluated.

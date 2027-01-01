@@ -194,7 +194,11 @@ impl SurfaceAdapterPort for NixOsSurfaceAdapter {
     }
 
     fn canonical_loader_bytes(&self) -> Option<&'static str> {
-        Some(super::loader::CANONICAL_LOADER_V1)
+        Some(super::loader::CANONICAL_LOADER_V2)
+    }
+
+    fn canonical_loader_bytes_for(&self, version: &str) -> Option<&'static str> {
+        super::loader::canonical_loader_bytes_for(version)
     }
 
     fn anchor_guidance(&self, system: &SystemRef) -> String {
@@ -210,10 +214,20 @@ impl SurfaceAdapterPort for NixOsSurfaceAdapter {
         vec![vec!["nod".to_string(), "intents".to_string()]]
     }
 
+    fn selector_label_prefixes(&self) -> Vec<Vec<String>> {
+        vec![
+            vec!["nod".to_string(), "tags".to_string()],
+            vec!["nod".to_string(), "roles".to_string()],
+            vec!["nod".to_string(), "node".to_string(), "roles".to_string()],
+        ]
+    }
+
     fn loader_file_detection(&self, source: &SourceState) -> LoaderFileDetection {
         match detect_loader_file(&source.snapshot.source_path) {
             LoaderFileState::Missing => LoaderFileDetection::Missing,
-            LoaderFileState::Canonical { digest } => LoaderFileDetection::Canonical { digest },
+            LoaderFileState::Canonical { version, digest } => {
+                LoaderFileDetection::Canonical { version, digest }
+            }
             LoaderFileState::Modified { digest } => LoaderFileDetection::Modified { digest },
             LoaderFileState::Frozen { digest } => LoaderFileDetection::Frozen { digest },
         }

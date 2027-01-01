@@ -1,0 +1,1 @@
+{"actor":"user:test","id":"set-pkg","op":"set","path":["optPkg"],"reason":"test package","schema_version":2,"scope":{"systems":["device"]},"surface":"nixos","value":{"kind":"package","data":{"attr":["hello"]}}}

@@ -1090,6 +1090,100 @@ async fn run(
         }
         Commands::Config {
             command:
+                Some(ConfigCommands::ExcludeModule {
+                    path,
+                    modules_path,
+                    systems,
+                    all,
+                    tag,
+                    role,
+                    reason,
+                    confirm_fallout,
+                    id,
+                    dry_run,
+                    flake,
+                    surface,
+                    commit,
+                    branch,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let code = nod::commands::config_propose::execute_exclude_module(
+                ctx,
+                path,
+                modules_path,
+                systems,
+                all,
+                tag,
+                role,
+                reason,
+                confirm_fallout,
+                id,
+                dry_run,
+                surface,
+                commit,
+                branch,
+                output,
+            )
+            .await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
+                Some(ConfigCommands::Remove {
+                    option,
+                    values,
+                    keys,
+                    systems,
+                    all,
+                    tag,
+                    role,
+                    freeze,
+                    reason,
+                    id,
+                    dry_run,
+                    flake,
+                    surface,
+                    commit,
+                    branch,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let code = nod::commands::config_propose::execute_remove(
+                ctx, option, values, keys, systems, all, tag, role, freeze, reason, id, dry_run,
+                surface, commit, branch, output,
+            )
+            .await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
+                Some(ConfigCommands::Refresh {
+                    ids,
+                    reason,
+                    dry_run,
+                    flake,
+                    surface,
+                }),
+            ..
+        } => {
+            let flake_path = effective_flake(Path::new(&flake), Path::new("."))?;
+            let app = governance.production(&flake_path)?;
+            let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
+            let code = nod::commands::config_propose::execute_refresh(
+                ctx, ids, reason, dry_run, surface, output,
+            )
+            .await?;
+            return Ok(code);
+        }
+        Commands::Config {
+            command:
                 Some(ConfigCommands::Retract {
                     id,
                     reason,
@@ -1141,6 +1235,7 @@ async fn run(
             command:
                 Some(ConfigCommands::Init {
                     verify,
+                    upgrade,
                     base,
                     dry_run,
                     flake,
@@ -1154,6 +1249,7 @@ async fn run(
                 verify,
                 base,
                 dry_run,
+                upgrade,
             };
             let code = nod::commands::config_lifecycle::execute_init(ctx, input, output).await?;
             return Ok(code);
@@ -1202,6 +1298,7 @@ async fn run(
                 undo: Some(nod::application::operations::config::UndoInput {
                     commit: rev.unwrap_or_else(|| "HEAD".to_string()),
                 }),
+                refresh: Vec::new(),
             };
             let code = nod::commands::config_lifecycle::execute_undo(ctx, input, output).await?;
             return Ok(code);

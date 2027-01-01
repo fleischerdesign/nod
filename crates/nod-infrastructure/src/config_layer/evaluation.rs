@@ -14,11 +14,15 @@ use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
-use nod_domain::config_intent::{AdmissibilityObservation, Collection, IntentOp};
+use nod_domain::config_intent::{
+    AdmissibilityObservation, Collection, IntentDocument, IntentOp, IntentValue, ModuleKind,
+    ModuleRef,
+};
 use nod_domain::config_layer::{
     reason, Definition, DefinitionOwner, EvalEnvironment, EvalLimits, EvalRequest,
-    LoaderInfoObservation, MarkerObservation, Observation, ObservationSummary, OptionDescriptor,
-    OptionPath, OriginStatus, RawDetail, RedactionRules, SurfaceCapabilities, SurfaceQuery,
+    LoaderInfoObservation, MarkerObservation, ModuleGraphEntry, ModuleGraphObservation,
+    Observation, ObservationSummary, OptionDescriptor, OptionPath, OriginStatus,
+    PackageValueObservation, RawDetail, RedactionRules, SurfaceCapabilities, SurfaceQuery,
     SystemClosureObservation, SystemRef, ValuePath, ValueRepr, CONFIG_LAYER_QUERY_PROTOCOL_VERSION,
     CONFIG_LAYER_SCHEMA_VERSION,
 };
@@ -375,7 +379,10 @@ fn with_base_view(lambda: String, base_view: bool) -> String {
     && cfg.options.nod ? intents && builtins.isAttrs cfg.options.nod.intents
     && cfg.options.nod.intents ? enable;
   base = if hasLoaderOption && cfg ? extendModules
-    then cfg.extendModules {{ modules = [ ({{ lib, ... }}: {{ nod.intents.enable = lib.mkForce false; }}) ]; }}
+    then cfg.extendModules {{
+      specialArgs = {{ nodIntentsBaseView = true; }};
+      modules = [ ({{ lib, ... }}: {{ nod.intents.enable = lib.mkForce false; }}) ];
+    }}
     else cfg;
 in ({lambda}) base"#
         )
@@ -410,16 +417,35 @@ in {{
     )
 }
 
-fn admissibility_lambda(path: &OptionPath, op: IntentOp, value: &Value) -> String {
+fn admissibility_lambda(path: &OptionPath, op: IntentOp, value: &IntentValue) -> String {
     let path_segments = nix_path_list(path.segments());
     let op_literal = quote_nix_string(op.as_str());
-    let value_json = quote_nix_string(&value.to_string());
+    let value_json = quote_nix_string(
+        &serde_json::to_string(value.data()).unwrap_or_else(|_| "null".to_string()),
+    );
+    let kind = match value {
+        IntentValue::Literal(_) => "literal",
+        IntentValue::Package(_) => "package",
+    };
+    let package_data_expr = if kind == "package" {
+        format!("builtins.fromJSON {value_json}")
+    } else {
+        "null".to_string()
+    };
+    let literal_data_expr = if kind == "literal" {
+        format!("builtins.fromJSON {value_json}")
+    } else {
+        "null".to_string()
+    };
+    let is_package = if kind == "package" { "true" } else { "false" };
     format!(
         r#"cfg: let
 {LOOKUP_HELPER}
   path = {path_segments};
   op = {op_literal};
-  data = builtins.fromJSON {value_json};
+  isPackageValue = {is_package};
+  literalData = {literal_data_expr};
+  packageData = {package_data_expr};
   optionsSet = cfg.options or {{}};
   typeNameOf = t: if builtins.isAttrs t && t ? name && builtins.isString t.name then t.name else "unknown";
   valuePathsAllowedOption = v: valuePathsAllowedFor (typeNameOf (v.type or null));
@@ -457,11 +483,48 @@ fn admissibility_lambda(path: &OptionPath, op: IntentOp, value: &Value) -> Strin
     if !resolved.found then "none"
     else if resolved.kind == "value" then "none"
     else collectionOf resolved.type;
+  packageResolved = if !isPackageValue || !resolved.found then {{ error = null; missing = null; value = null; ok = false; }}
+    else let
+      pkgsR = lookup (cfg._module or {{}}) [ "args" "pkgs" ];
+      pkgsFound = pkgsR.found && builtins.isAttrs pkgsR.value;
+      walk = set: segs:
+        if segs == [ ] then {{ found = true; value = set; missing = null; }}
+        else let seg = builtins.head segs; tail = builtins.tail segs; in
+          if builtins.isAttrs set && builtins.hasAttr seg set
+          then walk (builtins.getAttr seg set) tail
+          else {{ found = false; value = null; missing = seg; }};
+      resolveOne = entry:
+        let attr = entry.attr; r = walk pkgsR.value attr; in
+        if !r.found then {{ ok = false; error = "not_found"; missing = r.missing; value = null; }}
+        else let
+          drv = builtins.tryEval (
+            if builtins.isAttrs r.value && (r.value ? type) && r.value.type == "derivation"
+            then r.value.drvPath else null
+          );
+        in
+          if drv.success && drv.value != null && builtins.isString drv.value
+          then {{ ok = true; value = r.value; error = null; missing = null; }}
+          else {{ ok = false; error = "unavailable"; missing = null; value = null; }};
+      entries = if builtins.isList packageData then packageData else [ packageData ];
+      resolvedEntries = if !pkgsFound then [ {{ ok = false; error = "unavailable"; missing = null; value = null; }} ] else map resolveOne entries;
+      failed = builtins.filter (entry: !entry.ok) resolvedEntries;
+      values = map (entry: entry.value) resolvedEntries;
+      firstFailure = if failed == [] then null else builtins.head failed;
+    in {{
+      error = if firstFailure == null then null else firstFailure.error;
+      missing = if firstFailure == null then null else firstFailure.missing;
+      ok = firstFailure == null;
+      value = if firstFailure != null then null
+        else if builtins.isList packageData then values
+        else builtins.head values;
+    }};
+  typeCheckData = if isPackageValue then packageResolved.value else literalData;
   typeCheck =
     if !resolved.found then false
+    else if isPackageValue && !packageResolved.ok then false
     else if resolved.type == null then true
     else if builtins.isAttrs resolved.type && resolved.type ? check then
-      let r = builtins.tryEval (resolved.type.check data); in r.success && r.value == true
+      let r = builtins.tryEval (resolved.type.check typeCheckData); in r.success && r.value == true
     else true;
   highest =
     if resolved.option != null && resolved.option ? highestPrio && builtins.isInt resolved.option.highestPrio
@@ -479,6 +542,8 @@ in {{
   typeAccepts = if !resolved.found then false else typeCheck;
   highestPrio = highest;
   files = files;
+  packageError = packageResolved.error;
+  packageMissing = packageResolved.missing;
 }}"#
     )
 }
@@ -760,7 +825,9 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                     .unwrap_or_default();
                 let (digest, digest_matches) = match super::loader::detect_loader_file(source_path)
                 {
-                    super::loader::LoaderFileState::Canonical { digest } => (Some(digest), true),
+                    super::loader::LoaderFileState::Canonical { digest, .. } => {
+                        (Some(digest), true)
+                    }
                     super::loader::LoaderFileState::Modified { digest } => (Some(digest), false),
                     super::loader::LoaderFileState::Frozen { digest } => (Some(digest), false),
                     super::loader::LoaderFileState::Missing => (None, false),
@@ -779,6 +846,22 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                 let lambda =
                     with_base_view(admissibility_lambda(path, *op, value), request.base_view);
                 let (value, _stdout) = self.eval_json(source_path, system, &lambda).await?;
+                if let Some(error) = value.get("packageError").and_then(Value::as_str) {
+                    let missing = value
+                        .get("packageMissing")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    return Err(match error {
+                        "not_found" => NodError::config_layer(
+                            "config.package_not_found",
+                            format!("package attribute segment `{missing}` was not found"),
+                        ),
+                        _ => NodError::config_layer(
+                            "config.package_unavailable",
+                            "package attribute did not resolve to an available derivation",
+                        ),
+                    });
+                }
                 let declared = value
                     .get("declared")
                     .and_then(Value::as_bool)
@@ -816,6 +899,139 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                     type_accepts,
                     base_priority,
                     blocking_files,
+                }))
+            }
+            SurfaceQuery::ModuleGraph { modules } => {
+                let lambda = with_base_view(
+                    module_graph_lambda(modules, &source_path.display().to_string()),
+                    request.base_view,
+                );
+                let (value, _stdout) = self.eval_json(source_path, system, &lambda).await?;
+                let items = value
+                    .as_array()
+                    .ok_or_else(|| malformed("module graph observation"))?;
+                let mut entries = Vec::with_capacity(items.len());
+                for item in items {
+                    let module_value = item
+                        .get("module")
+                        .ok_or_else(|| malformed("module graph entry module"))?;
+                    let kind = match module_value.get("kind").and_then(Value::as_str) {
+                        Some("repo_path") => ModuleKind::RepoPath,
+                        Some("modules_path") => ModuleKind::ModulesPath,
+                        _ => return Err(malformed("module graph entry kind")),
+                    };
+                    let path = module_value
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| malformed("module graph entry path"))?
+                        .to_string();
+                    let key = item
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let present = item
+                        .get("present")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let disabled = item
+                        .get("disabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut files: Vec<String> = item
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let files_truncated = files.len() > 256;
+                    files.truncate(256);
+                    entries.push(ModuleGraphEntry {
+                        module: ModuleRef { kind, path },
+                        key,
+                        present,
+                        disabled,
+                        files,
+                        files_truncated,
+                    });
+                }
+                Ok(Observation::ModuleGraph(ModuleGraphObservation { entries }))
+            }
+            SurfaceQuery::OptionPaths => {
+                let lambda = with_base_view(option_paths_lambda(), request.base_view);
+                let (value, stdout) = self.eval_json(source_path, system, &lambda).await?;
+                let items = value
+                    .as_array()
+                    .ok_or_else(|| malformed("option paths observation"))?;
+                let mut paths = Vec::with_capacity(items.len());
+                for item in items {
+                    let segments = item
+                        .as_array()
+                        .ok_or_else(|| malformed("option paths entry"))?
+                        .iter()
+                        .map(|segment| {
+                            segment
+                                .as_str()
+                                .map(str::to_string)
+                                .ok_or_else(|| malformed("option paths segment"))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    paths.push(OptionPath::new(segments)?);
+                }
+                paths.sort();
+                paths.dedup();
+                let raw = if request.raw {
+                    self.raw_detail(&stdout)
+                } else {
+                    None
+                };
+                Ok(Observation::OptionPaths { paths, raw })
+            }
+            SurfaceQuery::PackageValue { path } => {
+                let (expected_is_list, expected_attrs) =
+                    expected_package_attrs(source_path, &self.intents_dir, &system.name, path);
+                let lambda = with_base_view(
+                    package_value_lambda(path, &expected_attrs, expected_is_list),
+                    request.base_view,
+                );
+                let (value, _stdout) = self.eval_json(source_path, system, &lambda).await?;
+                let strings = |key: &str| -> Vec<String> {
+                    value
+                        .get(key)
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                Ok(Observation::PackageValue(PackageValueObservation {
+                    present: value
+                        .get("present")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    is_list: value
+                        .get("isList")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    drv_paths: strings("drvPaths"),
+                    expected_drv_paths: strings("expectedDrvPaths"),
+                    expected_is_list: value
+                        .get("expectedIsList")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(expected_is_list),
+                    expected_error: value
+                        .get("expectedError")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
                 }))
             }
             SurfaceQuery::SystemClosure { include_assertions } => {
@@ -1122,7 +1338,13 @@ const LOOKUP_HELPER: &str = r#"
   valuePathsAllowedFor = n: builtins.elem n [ "attrsOf" "lazyAttrsOf" "freeform" ] || (builtins.match ".*attrsOf.*" n != null) || (builtins.match ".*freeform.*" n != null);
   descriptorFor = v: let
     t = if v ? type then v.type else null;
-    n = if builtins.isAttrs t && t ? name && builtins.isString t.name then t.name else "unknown";
+    baseName = if builtins.isAttrs t && t ? name && builtins.isString t.name then t.name else "unknown";
+    elemName = if builtins.isAttrs t && t ? nestedTypes && builtins.isAttrs t.nestedTypes
+      && t.nestedTypes ? elemType && builtins.isAttrs t.nestedTypes.elemType
+      && t.nestedTypes.elemType ? name && builtins.isString t.nestedTypes.elemType.name
+      then t.nestedTypes.elemType.name else "";
+    n = if elemName != "" && builtins.match ".*package.*" elemName != null
+      then baseName + " " + elemName else baseName;
     in {
       typeName = n;
       structured = v ? type && builtins.isAttrs v.type;
@@ -1130,11 +1352,18 @@ const LOOKUP_HELPER: &str = r#"
       description = if v ? description && builtins.isString v.description then v.description else null;
       valuePathsAllowed = valuePathsAllowedFor n;
     };
-  valRepr = v: let j = builtins.tryEval (builtins.toJSON v); in
-    if j.success then { kind = "json"; json = j.value; reason = null; }
-    else if builtins.typeOf v == "lambda" then { kind = "function"; json = ""; reason = null; }
-    else if builtins.isAttrs v && v ? type && v.type == "derivation" then { kind = "derivation_without_name"; json = ""; reason = null; }
-    else { kind = "unserializable"; json = ""; reason = null; };
+  valRepr = v:
+    let
+      isDerivationValue = builtins.isAttrs v && (v ? type) && v.type == "derivation";
+      isDerivationList = builtins.isList v
+        && builtins.all (item: builtins.isAttrs item && (item ? type) && item.type == "derivation") v;
+    in
+    if isDerivationValue || isDerivationList then { kind = "unserializable"; json = ""; reason = "package_value"; }
+    else let j = builtins.tryEval (builtins.toJSON v); in
+      if j.success then { kind = "json"; json = j.value; reason = null; }
+      else if builtins.typeOf v == "lambda" then { kind = "function"; json = ""; reason = null; }
+      else if builtins.isAttrs v && v ? type && v.type == "derivation" then { kind = "derivation_without_name"; json = ""; reason = null; }
+      else { kind = "unserializable"; json = ""; reason = null; };
 "#;
 
 fn marker_lambda() -> String {
@@ -1189,14 +1418,23 @@ fn option_lambda(option: &OptionPath, value_path: Option<&ValuePath>, is_value: 
       value = valRepr v;
     }};
   rawValue = if valR.found then valR.value else null;
+  shallowEval = if valR.found then builtins.tryEval valR.value else {{ success = false; value = null; }};
+  shallowValue = if shallowEval.success then shallowEval.value else null;
+  isDerivationValue = shallowValue != null && builtins.isAttrs shallowValue && (shallowValue ? type)
+    && shallowValue.type == "derivation";
+  isDerivationList = shallowValue != null && builtins.isList shallowValue
+    && builtins.all (item: builtins.isAttrs item && (item ? type) && item.type == "derivation") shallowValue;
+  forced =
+    if !shallowEval.success then {{ success = false; value = null; }}
+    else if isDerivationValue || isDerivationList then {{ success = true; value = shallowValue; }}
+    else builtins.tryEval (builtins.deepSeq shallowValue shallowValue);
   valueRepr =
     if !valR.found then {{ kind = "unavailable"; json = ""; reason = "option_not_declared"; }}
-    else let forced = builtins.tryEval (builtins.deepSeq valR.value valR.value); in
-      if !forced.success then
+    else if !forced.success then
         (if builtins.length defs >= 2
          then {{ kind = "unavailable"; json = ""; reason = "conflicting_definitions"; }}
          else {{ kind = "unavailable"; json = ""; reason = "evaluation_failed"; }})
-      else valRepr valR.value;
+      else valRepr forced.value;
   originAvailable = optPresent && ((optR.value ? definitionsWithLocations) || (optR.value ? definitions));
 in {{
   present = optPresent;
@@ -1238,6 +1476,215 @@ in
   else if isOption underValue then [ {{ path = prefix; descriptor = descriptorFor underValue; }} ]
   else walk underValue prefix"#
     )
+}
+
+fn module_graph_lambda(modules: &[ModuleRef], source_path: &str) -> String {
+    let requested = serde_json::to_string(
+        &modules
+            .iter()
+            .map(|module| {
+                serde_json::json!({
+                    "kind": module.kind.as_str(),
+                    "path": module.path,
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| "[]".to_string());
+    let requested_json = quote_nix_string(&requested);
+    let source_json = quote_nix_string(source_path);
+    format!(
+        r#"cfg: let
+  requested = builtins.fromJSON {requested_json};
+  graph = cfg.graph or [ ];
+  flatten = nodes: builtins.concatMap (node: [ node ] ++ flatten (node.imports or [ ])) nodes;
+  allNodes = flatten graph;
+  hasSuffix = suffix: text:
+    let sl = builtins.stringLength suffix; tl = builtins.stringLength text; in
+    tl >= sl && builtins.substring (tl - sl) sl text == suffix;
+  loaderNodes = builtins.filter (node: hasSuffix "/nod/loader.nix" (node.key or "")) allNodes;
+  loaderRoot = if loaderNodes == [ ] then null else
+    let key = (builtins.head loaderNodes).key or ""; in
+    builtins.substring 0 (builtins.stringLength key - 15) key;
+  roots = [ {source_json} ] ++ (if loaderRoot == null then [ ] else [ loaderRoot ]);
+  stripRoot = file:
+    let candidates = builtins.filter (root:
+      root != null && root != ""
+      && builtins.stringLength file >= builtins.stringLength root
+      && builtins.substring 0 (builtins.stringLength root) file == root) roots;
+    in if candidates == [ ] then file else
+      let root = builtins.head candidates; in
+      builtins.substring (builtins.stringLength root + 1) (builtins.stringLength file) file;
+  nodeFiles = node:
+    [ (stripRoot (node.file or "")) ]
+    ++ builtins.concatMap nodeFiles (node.imports or [ ]);
+  matchesFor = ref:
+    let path = ref.path; in
+    if ref.kind == "repo_path" then
+      let exactKeys = map (root: root + "/" + path) roots;
+          exact = builtins.filter (node: builtins.elem (node.key or "") exactKeys) allNodes;
+          suffixMatches = builtins.filter (node: hasSuffix ("/" + path) (node.key or "")) allNodes;
+      in if exact != [ ] then exact else suffixMatches
+    else
+      let exact = builtins.filter (node: (node.key or "") == path) allNodes;
+          suffixMatches = builtins.filter (node: hasSuffix ("/" + path) (node.key or "")) allNodes;
+      in if exact != [ ] then exact else suffixMatches;
+  entryFor = ref:
+    let found = matchesFor ref;
+        disabled = builtins.any (node: node.disabled or false) found;
+        rawFiles = builtins.concatMap (node:
+          if node.disabled or false then nodeFiles node else [ ]) found;
+        uniqueFiles = builtins.attrNames (builtins.listToAttrs (map (file: {{ name = file; value = true; }}) rawFiles));
+        fallbackKey = if ref.kind == "repo_path" then (builtins.head roots) + "/" + ref.path else ref.path;
+    in {{
+      module = ref;
+      key = if found == [ ] then fallbackKey else (builtins.head found).key or fallbackKey;
+      present = found != [ ];
+      disabled = disabled;
+      files = uniqueFiles;
+    }};
+in map entryFor requested"#
+    )
+}
+
+fn option_paths_lambda() -> String {
+    format!(
+        r#"cfg: let
+{LOOKUP_HELPER}
+  optR = lookup (cfg.options or {{}}) [ ];
+  underValue = if optR.found then optR.value else null;
+  walk = set: p:
+    if !builtins.isAttrs set then [ ]
+    else builtins.concatMap (name:
+      if builtins.substring 0 1 name == "_" then [ ]
+      else let v = builtins.getAttr name set; in
+        if isOption v then [ (p ++ [ name ]) ]
+        else if builtins.isAttrs v then walk v (p ++ [ name ])
+        else [ ]) (builtins.attrNames set);
+in if !optR.found then [ ] else if isOption underValue then [ [ ] ] else walk underValue [ ]"#
+    )
+}
+
+fn package_value_lambda(
+    path: &OptionPath,
+    expected_attrs: &[Vec<String>],
+    expected_is_list: bool,
+) -> String {
+    let path_segments = nix_path_list(path.segments());
+    let expected_json = quote_nix_string(
+        &serde_json::to_string(expected_attrs).unwrap_or_else(|_| "[]".to_string()),
+    );
+    let list_literal = if expected_is_list { "true" } else { "false" };
+    format!(
+        r#"cfg: let
+{LOOKUP_HELPER}
+  path = {path_segments};
+  expectedAttrs = builtins.fromJSON {expected_json};
+  expectedIsList = {list_literal};
+  valR = lookup (cfg.config or {{}}) path;
+  present = valR.found;
+  value = if valR.found then valR.value else null;
+  valueEval = if valR.found then builtins.tryEval valR.value else {{ success = false; value = null; }};
+  safeValue = if valueEval.success then valueEval.value else null;
+  drvPathOf = v:
+    let r = builtins.tryEval (
+      if builtins.isAttrs v && (v ? type) && v.type == "derivation" then v.drvPath else null
+    ); in
+    if r.success then r.value else null;
+  isList = present && safeValue != null && builtins.isList safeValue;
+  effectivePaths =
+    if !present || safeValue == null then [ ]
+    else if builtins.isList safeValue then
+      builtins.concatMap (item: let p = drvPathOf item; in if p == null then [ ] else [ p ]) safeValue
+    else let p = drvPathOf safeValue; in if p == null then [ ] else [ p ];
+  pkgsR = lookup (cfg._module or {{}}) [ "args" "pkgs" ];
+  pkgsFound = pkgsR.found && builtins.isAttrs pkgsR.value;
+  walk = set: segs:
+    if segs == [ ] then {{ found = true; value = set; missing = null; }}
+    else let seg = builtins.head segs; tail = builtins.tail segs; in
+      if builtins.isAttrs set && builtins.hasAttr seg set
+      then walk (builtins.getAttr seg set) tail
+      else {{ found = false; value = null; missing = seg; }};
+  resolveOne = attr:
+    let r = if pkgsFound then walk pkgsR.value attr else {{ found = false; value = null; missing = null; }}; in
+    if !pkgsFound then {{ ok = false; error = "unavailable"; path = null; }}
+    else if !r.found then {{ ok = false; error = "missing_attr"; path = null; }}
+    else let drv = builtins.tryEval (
+      if builtins.isAttrs r.value && (r.value ? type) && r.value.type == "derivation"
+      then r.value.drvPath else null
+    ); in
+      if drv.success && drv.value != null
+      then {{ ok = true; error = null; path = drv.value; }}
+      else {{ ok = false; error = "not_derivation"; path = null; }};
+  expectedResolved = map resolveOne expectedAttrs;
+  expectedFailed = builtins.filter (entry: !entry.ok) expectedResolved;
+  expectedError = if expectedFailed == [] then null else (builtins.head expectedFailed).error;
+  expectedPaths = map (entry: entry.path) expectedResolved;
+in {{
+  present = present;
+  isList = isList;
+  expectedIsList = expectedIsList;
+  drvPaths = effectivePaths;
+  expectedDrvPaths = if expectedError == null then expectedPaths else [ ];
+  expectedError = expectedError;
+}}"#
+    )
+}
+
+fn expected_package_attrs(
+    source_path: &Path,
+    intents_dir: &str,
+    system: &str,
+    path: &OptionPath,
+) -> (bool, Vec<Vec<String>>) {
+    let dir = source_path.join(intents_dir.trim_matches('/'));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return (false, Vec::new());
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".json") && !name.starts_with('.'))
+        .collect();
+    names.sort();
+    let mut scalar: Option<Vec<String>> = None;
+    let mut list: Vec<Vec<String>> = Vec::new();
+    for name in names {
+        let Ok(raw) = std::fs::read_to_string(dir.join(&name)) else {
+            continue;
+        };
+        let Ok(document) = IntentDocument::from_json_str(&raw) else {
+            continue;
+        };
+        if !document.scope.systems.iter().any(|name| name == system) {
+            continue;
+        }
+        if document.path.as_ref() != Some(path) {
+            continue;
+        }
+        let Some(value) = document.value.as_ref() else {
+            continue;
+        };
+        let Some(package) = value.package_data() else {
+            continue;
+        };
+        match document.op {
+            IntentOp::Set | IntentOp::Override => {
+                if let Some(attr) = package.attrs().first() {
+                    scalar = Some(attr.clone());
+                }
+            }
+            IntentOp::Add => {
+                list.extend(package.attrs().iter().cloned());
+            }
+            IntentOp::ExcludeModule => {}
+        }
+    }
+    if let Some(attr) = scalar {
+        (false, vec![attr])
+    } else {
+        (true, list)
+    }
 }
 
 /// Internal helper used by tests to obtain capability metadata.
@@ -1327,10 +1774,12 @@ mod tests {
         let inventory = inventory_lambda(Some(&value.option));
         assert!(inventory.contains("builtins.concatMap"));
         assert!(loader_info_lambda().contains("nod"));
-        assert!(
-            admissibility_lambda(&path, IntentOp::Set, &serde_json::json!(true))
-                .contains("highestPrio")
-        );
+        assert!(admissibility_lambda(
+            &path,
+            IntentOp::Set,
+            &IntentValue::literal(serde_json::json!(true))
+        )
+        .contains("highestPrio"));
         assert!(closure_lambda(true).contains("failedAssertions"));
         assert!(with_base_view("cfg: { }".into(), true).contains("extendModules"));
         assert_eq!(with_base_view("cfg: { }".into(), false), "cfg: { }");

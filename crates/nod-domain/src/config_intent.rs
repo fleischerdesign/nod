@@ -23,8 +23,12 @@ use crate::errors::NodError;
 pub const INTENT_SURFACE_NIXOS: &str = "nixos";
 /// Schema version of intent documents supported by CFG-3.
 pub const INTENT_SCHEMA_VERSION: u32 = 1;
+/// CFG-4b intent schema version (superset of v1).
+pub const INTENT_SCHEMA_V2: u32 = 2;
 /// Loader version marker of the vendored CFG-3 loader.
 pub const LOADER_VERSION_V1: &str = "1";
+/// Loader version marker of the vendored CFG-4b loader.
+pub const LOADER_VERSION_V2: &str = "2";
 /// Maximum reason length in bytes.
 pub const MAX_REASON_BYTES: usize = 500;
 /// Maximum add `order` value.
@@ -134,6 +138,9 @@ pub enum IntentOp {
     Add,
     /// Explicit mkForce definition at priority 50.
     Override,
+    /// Module exclusion (`disabledModules`), loader v2 / schema v2.
+    #[serde(rename = "exclude-module")]
+    ExcludeModule,
 }
 
 impl IntentOp {
@@ -143,6 +150,7 @@ impl IntentOp {
             Self::Set => "set",
             Self::Add => "add",
             Self::Override => "override",
+            Self::ExcludeModule => "exclude-module",
         }
     }
 
@@ -152,8 +160,9 @@ impl IntentOp {
             "set" => Ok(Self::Set),
             "add" => Ok(Self::Add),
             "override" => Ok(Self::Override),
+            "exclude-module" => Ok(Self::ExcludeModule),
             other => Err(intent_error(format!(
-                "unknown intent operation `{other}` (expected set, add or override)"
+                "unknown intent operation `{other}` (expected set, add, override or exclude-module)"
             ))),
         }
     }
@@ -165,11 +174,148 @@ impl fmt::Display for IntentOp {
     }
 }
 
-/// Literal-only value kind (CFG-3 schema v1).
-#[derive(Debug, Clone, PartialEq)]
+/// Package attribute path validation (CFG-4b C19).
+pub fn validate_package_attr(attr: &[String]) -> Result<(), NodError> {
+    if attr.is_empty() || attr.len() > 16 {
+        return Err(intent_error(
+            "package attribute must contain 1..16 segments",
+        ));
+    }
+    for segment in attr {
+        let mut chars = segment.chars();
+        let Some(first) = chars.next() else {
+            return Err(intent_error("package attribute segments must not be empty"));
+        };
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return Err(intent_error(format!(
+                "package attribute segment `{segment}` must start with an ASCII letter or `_`"
+            )));
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '+' | '-')) {
+            return Err(intent_error(format!(
+                "package attribute segment `{segment}` contains an invalid character"
+            )));
+        }
+        if segment.starts_with("__") {
+            return Err(intent_error(format!(
+                "package attribute segment `{segment}` must not start with `__`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validated `value.kind:"package"` payload: one attr path or a list of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageData {
+    list: bool,
+    attrs: Vec<Vec<String>>,
+    data: Value,
+}
+
+impl PackageData {
+    /// Validates and builds a single-package payload (`set`/`override`).
+    pub fn single(attr: Vec<String>) -> Result<Self, NodError> {
+        validate_package_attr(&attr)?;
+        let data = serde_json::json!({ "attr": attr });
+        Ok(Self {
+            list: false,
+            attrs: vec![attr],
+            data,
+        })
+    }
+
+    /// Validates and builds a package-list payload (`add`).
+    pub fn list(attrs: Vec<Vec<String>>) -> Result<Self, NodError> {
+        for attr in &attrs {
+            validate_package_attr(attr)?;
+        }
+        let data = Value::Array(
+            attrs
+                .iter()
+                .map(|attr| serde_json::json!({ "attr": attr }))
+                .collect(),
+        );
+        Ok(Self {
+            list: true,
+            attrs,
+            data,
+        })
+    }
+
+    /// Parses a `value.data` package payload from JSON, accepting the single
+    /// object or list shape; operation shape is enforced by document
+    /// validation.
+    pub fn from_json(data: &Value) -> Result<Self, NodError> {
+        match data {
+            Value::Object(object) => {
+                if object.len() != 1 || !object.contains_key("attr") {
+                    return Err(intent_error(
+                        "package data must be {\"attr\": [...]} or a list of them",
+                    ));
+                }
+                let attr = parse_attr_value(object.get("attr"))?;
+                Self::single(attr)
+            }
+            Value::Array(items) => {
+                let mut attrs = Vec::with_capacity(items.len());
+                for item in items {
+                    let object = item.as_object().ok_or_else(|| {
+                        intent_error("package list entries must be {\"attr\": [...]}")
+                    })?;
+                    if object.len() != 1 || !object.contains_key("attr") {
+                        return Err(intent_error(
+                            "package list entries must be {\"attr\": [...]}",
+                        ));
+                    }
+                    attrs.push(parse_attr_value(object.get("attr"))?);
+                }
+                Self::list(attrs)
+            }
+            _ => Err(intent_error(
+                "package data must be {\"attr\": [...]} or a list of them",
+            )),
+        }
+    }
+
+    /// Whether this payload is a list of packages (`add`).
+    pub fn is_list(&self) -> bool {
+        self.list
+    }
+
+    /// Attribute paths in payload order.
+    pub fn attrs(&self) -> &[Vec<String>] {
+        &self.attrs
+    }
+
+    /// Original JSON data (`{attr:[...]}` or `[{attr:[...]}, ...]`).
+    pub fn data(&self) -> &Value {
+        &self.data
+    }
+}
+
+fn parse_attr_value(value: Option<&Value>) -> Result<Vec<String>, NodError> {
+    let items = value
+        .and_then(Value::as_array)
+        .ok_or_else(|| intent_error("package attr must be an array of strings"))?;
+    let mut attr = Vec::with_capacity(items.len());
+    for item in items {
+        attr.push(
+            item.as_str()
+                .ok_or_else(|| intent_error("package attr segments must be strings"))?
+                .to_string(),
+        );
+    }
+    Ok(attr)
+}
+
+/// Typed value kind (CFG-3 literal; CFG-4b package).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntentValue {
     /// Typed JSON scalar/list/object data.
     Literal(Value),
+    /// Package attribute path(s) resolved against the system's own `pkgs`.
+    Package(PackageData),
 }
 
 impl Serialize for IntentValue {
@@ -177,10 +323,17 @@ impl Serialize for IntentValue {
     where
         S: Serializer,
     {
-        let Self::Literal(data) = self;
         let mut map = serde_json::Map::new();
-        map.insert("kind".to_string(), Value::String("literal".to_string()));
-        map.insert("data".to_string(), data.clone());
+        match self {
+            Self::Literal(data) => {
+                map.insert("kind".to_string(), Value::String("literal".to_string()));
+                map.insert("data".to_string(), data.clone());
+            }
+            Self::Package(package) => {
+                map.insert("kind".to_string(), Value::String("package".to_string()));
+                map.insert("data".to_string(), package.data.clone());
+            }
+        }
         Value::Object(map).serialize(serializer)
     }
 }
@@ -191,20 +344,7 @@ impl<'de> Deserialize<'de> for IntentValue {
         D: Deserializer<'de>,
     {
         let value = Value::deserialize(deserializer)?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| de::Error::custom("value must be an object"))?;
-        if object.len() != 2 || !object.contains_key("kind") || !object.contains_key("data") {
-            return Err(de::Error::custom(
-                "value must contain exactly kind and data",
-            ));
-        }
-        if object.get("kind").and_then(Value::as_str) != Some("literal") {
-            return Err(de::Error::custom("value.kind must be literal"));
-        }
-        Ok(Self::Literal(
-            object.get("data").cloned().unwrap_or(Value::Null),
-        ))
+        IntentValue::from_json_value(&value).map_err(de::Error::custom)
     }
 }
 
@@ -226,7 +366,7 @@ impl JsonSchema for IntentValue {
             "type": "object",
             "required": ["kind", "data"],
             "properties": {
-                "kind": { "const": "literal" },
+                "kind": { "enum": ["literal", "package"] },
                 "data": {}
             },
             "additionalProperties": false
@@ -240,10 +380,42 @@ impl IntentValue {
         Self::Literal(data)
     }
 
-    /// The JSON literal data.
+    /// The JSON data (literal value or package payload).
     pub fn data(&self) -> &Value {
         match self {
             Self::Literal(data) => data,
+            Self::Package(package) => package.data(),
+        }
+    }
+
+    /// Package payload, when this is a package value.
+    pub fn package_data(&self) -> Option<&PackageData> {
+        match self {
+            Self::Package(package) => Some(package),
+            Self::Literal(_) => None,
+        }
+    }
+
+    /// Parses a value object, refusing unsupported kinds with
+    /// `config.value_kind_unsupported`.
+    pub fn from_json_value(value: &Value) -> Result<Self, NodError> {
+        let Some(object) = value.as_object() else {
+            return Err(intent_error(
+                "value must be an object { \"kind\": \"literal\"|\"package\", \"data\": ... }",
+            ));
+        };
+        if object.len() != 2 || !object.contains_key("kind") || !object.contains_key("data") {
+            return Err(intent_error("value must contain exactly kind and data"));
+        }
+        let kind = object.get("kind").and_then(Value::as_str).unwrap_or("");
+        let data = object
+            .get("data")
+            .cloned()
+            .ok_or_else(|| intent_error("value.data is required"))?;
+        match kind {
+            "literal" => Ok(Self::Literal(data)),
+            "package" => Ok(Self::Package(PackageData::from_json(&data)?)),
+            other => Err(intent_error(format!("unknown value kind `{other}`"))),
         }
     }
 
@@ -253,7 +425,7 @@ impl IntentValue {
         let Some(object) = value.as_object() else {
             return Err(NodError::config_layer(
                 "config.value_kind_unsupported",
-                "value must be an object { kind = \"literal\", data = ... }",
+                "value must be an object { \"kind\": \"literal\"|\"package\", \"data\": ... }",
             ));
         };
         if object.len() != 2 || !object.contains_key("kind") || !object.contains_key("data") {
@@ -263,34 +435,377 @@ impl IntentValue {
             ));
         }
         let kind = object.get("kind").and_then(Value::as_str).unwrap_or("");
-        if kind != "literal" {
-            return Err(NodError::config_layer(
-                "config.value_kind_unsupported",
-                format!(
-                    "value kind `{kind}` is not supported in CFG-3 (only literal is supported)"
-                ),
-            ));
-        }
         let data = object
             .get("data")
             .cloned()
             .ok_or_else(|| intent_error("value.data is required"))?;
-        Ok(Self::Literal(data))
+        match kind {
+            "literal" => Ok(Self::Literal(data)),
+            "package" => {
+                if !data.is_object() && !data.is_array() {
+                    return Err(NodError::config_layer(
+                        "config.value_kind_unsupported",
+                        "package data must be { \"attr\": [...] } or a list of them",
+                    ));
+                }
+                Ok(Self::Package(PackageData::from_json(&data)?))
+            }
+            other => Err(NodError::config_layer(
+                "config.value_kind_unsupported",
+                format!(
+                    "value kind `{other}` is not supported (literal and package are supported)"
+                ),
+            )),
+        }
     }
 }
 
-/// Intent scope: explicit sorted unique system names only.
+/// Module reference kinds supported by `exclude-module` (CFG-4b C9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleKind {
+    /// Repository-relative path (becomes a path value under the repo root).
+    RepoPath,
+    /// Module name relative to `modulesPath` (string key).
+    ModulesPath,
+}
+
+impl ModuleKind {
+    /// Stable token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RepoPath => "repo_path",
+            Self::ModulesPath => "modules_path",
+        }
+    }
+
+    /// Parses a token.
+    pub fn parse(value: &str) -> Result<Self, NodError> {
+        match value {
+            "repo_path" => Ok(Self::RepoPath),
+            "modules_path" => Ok(Self::ModulesPath),
+            other => Err(intent_error(format!(
+                "module.kind must be repo_path or modules_path (got `{other}`)"
+            ))),
+        }
+    }
+}
+
+/// Module reference stored by an `exclude-module` intent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleRef {
+    /// Reference kind.
+    pub kind: ModuleKind,
+    /// Safe relative module path.
+    pub path: String,
+}
+
+/// Validates the module path grammar (C9): segments `[A-Za-z0-9._+-]+`,
+/// joined by `/`, no `.`/`..`, no leading `/`, at most 255 bytes.
+pub fn validate_module_path(path: &str) -> Result<(), NodError> {
+    if path.is_empty() || path.len() > 255 {
+        return Err(intent_error(
+            "module.path must be 1..255 bytes and not empty",
+        ));
+    }
+    if path.starts_with('/') || path.ends_with('/') {
+        return Err(intent_error(
+            "module.path must be relative and must not end with `/`",
+        ));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(intent_error(
+                "module.path segments must not be empty, `.` or `..`",
+            ));
+        }
+        if !segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
+        {
+            return Err(intent_error(
+                "module.path segments may only contain ASCII letters, digits, `.`, `_`, `+` and `-`",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl ModuleRef {
+    /// Validates grammar and the reserved `nod/` repo path rule.
+    pub fn validate(&self) -> Result<(), NodError> {
+        validate_module_path(&self.path)?;
+        if self.kind == ModuleKind::RepoPath && self.path.starts_with("nod/") {
+            return Err(NodError::config_layer(
+                "config.reserved_path",
+                format!("repo_path module `{}` must not start with nod/", self.path),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Canonical JSON value (`{kind,path}`).
+    pub fn to_value(&self) -> Value {
+        serde_json::json!({
+            "kind": self.kind.as_str(),
+            "path": self.path,
+        })
+    }
+}
+
+/// Stored selector keys (all | tag | role | tag+role AND), CFG-4b C15.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selector {
+    /// Whether the selector selects every system (`all:true`).
+    pub all: bool,
+    /// Optional tag filter.
+    pub tag: Option<String>,
+    /// Optional role filter.
+    pub role: Option<String>,
+}
+
+impl Selector {
+    /// Builds the `all` selector.
+    pub fn all() -> Self {
+        Self {
+            all: true,
+            tag: None,
+            role: None,
+        }
+    }
+
+    /// Builds a tag selector.
+    pub fn tag(tag: impl Into<String>) -> Self {
+        Self {
+            all: false,
+            tag: Some(tag.into()),
+            role: None,
+        }
+    }
+
+    /// Builds a role selector.
+    pub fn role(role: impl Into<String>) -> Self {
+        Self {
+            all: false,
+            tag: None,
+            role: Some(role.into()),
+        }
+    }
+
+    /// Builds a tag+role selector (AND).
+    pub fn tag_and_role(tag: impl Into<String>, role: impl Into<String>) -> Self {
+        Self {
+            all: false,
+            tag: Some(tag.into()),
+            role: Some(role.into()),
+        }
+    }
+
+    /// Parses a selector JSON object, failing on unknown keys and bad shapes.
+    pub fn from_json_value(value: &Value) -> Result<Self, NodError> {
+        let Some(object) = value.as_object() else {
+            return Err(intent_error("scope.selector must be an object"));
+        };
+        for key in object.keys() {
+            if !matches!(key.as_str(), "all" | "tag" | "role") {
+                return Err(intent_error(format!(
+                    "unknown selector field `{key}` (expected all, tag or role)"
+                )));
+            }
+        }
+        let all = match object.get("all") {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            Some(Value::Bool(false)) => {
+                return Err(intent_error("selector all must be true when present"))
+            }
+            Some(_) => return Err(intent_error("selector all must be a boolean")),
+        };
+        let parse_label = |key: &str| -> Result<Option<String>, NodError> {
+            match object.get(key) {
+                None => Ok(None),
+                Some(Value::String(text)) => Ok(Some(text.clone())),
+                Some(_) => Err(intent_error(format!("selector {key} must be a string"))),
+            }
+        };
+        let tag = parse_label("tag")?;
+        let role = parse_label("role")?;
+        let selector = Self { all, tag, role };
+        selector.validate()?;
+        Ok(selector)
+    }
+
+    /// Validates selector rules (all exclusive with filters; tag/role labels).
+    pub fn validate(&self) -> Result<(), NodError> {
+        if self.all && (self.tag.is_some() || self.role.is_some()) {
+            return Err(intent_error(
+                "selector all cannot be combined with tag or role",
+            ));
+        }
+        if !self.all && self.tag.is_none() && self.role.is_none() {
+            return Err(intent_error("selector must be all, tag, role or tag+role"));
+        }
+        if let Some(tag) = &self.tag {
+            validate_selector_tag(tag)?;
+        }
+        if let Some(role) = &self.role {
+            validate_selector_role(role)?;
+        }
+        Ok(())
+    }
+
+    /// Canonical JSON value for id hashing (`{all:true}` / `{tag}` / ...).
+    pub fn to_value(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        if self.all {
+            map.insert("all".to_string(), Value::Bool(true));
+        } else {
+            if let Some(tag) = &self.tag {
+                map.insert("tag".to_string(), Value::String(tag.clone()));
+            }
+            if let Some(role) = &self.role {
+                map.insert("role".to_string(), Value::String(role.clone()));
+            }
+        }
+        Value::Object(map)
+    }
+}
+
+fn validate_selector_tag(tag: &str) -> Result<(), NodError> {
+    if tag.is_empty()
+        || tag
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return Err(intent_error(
+            "selector tag must be non-empty without whitespace or control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_selector_role(role: &str) -> Result<(), NodError> {
+    if role.is_empty() || role.trim() != role {
+        return Err(intent_error(
+            "selector role must be non-empty without leading/trailing whitespace",
+        ));
+    }
+    if role.len() > 128 {
+        return Err(intent_error("selector role must be at most 128 characters"));
+    }
+    if role.chars().any(char::is_control) {
+        return Err(intent_error(
+            "selector role must not contain control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a selector label shape (public domain helper).
+pub fn validate_selector(selector: &Selector) -> Result<(), NodError> {
+    selector.validate()
+}
+
+impl Serialize for Selector {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.to_value().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Selector {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        Selector::from_json_value(&value).map_err(de::Error::custom)
+    }
+}
+
+impl JsonSchema for Selector {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Selector".into()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        concat!(module_path!(), "::Selector").into()
+    }
+
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "object",
+            "properties": {
+                "all": { "type": "boolean", "const": true },
+                "tag": { "type": "string" },
+                "role": { "type": "string" }
+            },
+            "additionalProperties": false
+        })
+    }
+}
+
+/// Snapshot freeze acknowledgment (CFG-4b C12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Freeze {
+    /// SHA-256 of canonical compact JSON of the base-view value at P.
+    pub base_digest: String,
+    /// Elements (lists) or keys (attrsets) removed by the snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<Vec<Value>>,
+}
+
+impl Freeze {
+    /// Validates the digest format and optional removed list.
+    pub fn validate(&self) -> Result<(), NodError> {
+        if self.base_digest.len() != 64
+            || !self
+                .base_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(intent_error(
+                "freeze.base_digest must be 64 lowercase hex characters",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Intent scope: explicit sorted unique systems plus optional stored selector.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IntentScope {
-    /// Sorted unique system names in scope.
+    /// Sorted unique system names in scope (also the resolved selector result).
     pub systems: Vec<String>,
+    /// Stored selector as written (v2; loader validates shape only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<Selector>,
 }
 
 impl IntentScope {
     /// Builds a scope from explicit systems.
     pub fn new(systems: Vec<String>) -> Self {
-        Self { systems }
+        Self {
+            systems,
+            selector: None,
+        }
+    }
+
+    /// Builds a scope with a stored selector (resolved systems included).
+    pub fn with_selector(systems: Vec<String>, selector: Selector) -> Self {
+        Self {
+            systems,
+            selector: Some(selector),
+        }
     }
 }
 
@@ -302,23 +817,25 @@ pub struct IntentProvenance {
     pub template: String,
 }
 
-/// One schema-versioned intent document (exact schema v1 fields).
+/// One schema-versioned intent document (schema v1 or v2 superset).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct IntentDocument {
-    /// Schema version (must be 1).
+    /// Schema version (1 or 2; nod writes the lowest version that fits).
     pub schema_version: u32,
     /// Intent id; equals the file stem.
     pub id: IntentId,
-    /// Surface id (`nixos` in CFG-3).
+    /// Surface id (`nixos`).
     pub surface: String,
-    /// Explicit system scope.
+    /// Explicit/resolved system scope and optional stored selector.
     pub scope: IntentScope,
-    /// Option path segments.
-    pub path: crate::config_layer::OptionPath,
+    /// Option path segments (set/add/override only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<crate::config_layer::OptionPath>,
     /// Operation.
     pub op: IntentOp,
-    /// Literal value.
-    pub value: IntentValue,
+    /// Value (set/add/override only; literal or package).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<IntentValue>,
     /// Human reason (1..500 bytes).
     pub reason: String,
     /// Authenticated actor label.
@@ -329,6 +846,26 @@ pub struct IntentDocument {
     /// Optional provenance metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance: Option<IntentProvenance>,
+    /// Module reference for `exclude-module` (C9).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub module: Option<ModuleRef>,
+    /// Snapshot freeze acknowledgment on collection overrides (C12).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<Freeze>,
+}
+
+/// Returns the lowest schema version that can encode this document (C1).
+pub fn required_schema_version(document: &IntentDocument) -> u32 {
+    if document.op == IntentOp::ExcludeModule
+        || document.module.is_some()
+        || document.freeze.is_some()
+        || document.scope.selector.is_some()
+        || matches!(document.value, Some(IntentValue::Package(_)))
+    {
+        INTENT_SCHEMA_V2
+    } else {
+        INTENT_SCHEMA_VERSION
+    }
 }
 
 impl IntentDocument {
@@ -356,23 +893,24 @@ impl IntentDocument {
             "actor",
             "order",
             "provenance",
+            "module",
+            "freeze",
         ];
         for key in object.keys() {
             if !allowed.contains(&key.as_str()) {
                 return Err(intent_error(format!("unknown field `{key}`")));
             }
         }
-        for required in [
+        let common_required = [
             "schema_version",
             "id",
             "surface",
             "scope",
-            "path",
             "op",
-            "value",
             "reason",
             "actor",
-        ] {
+        ];
+        for required in common_required {
             if !object.contains_key(required) {
                 return Err(intent_error(format!("missing required field `{required}`")));
             }
@@ -380,8 +918,8 @@ impl IntentDocument {
         let schema_version = object
             .get("schema_version")
             .and_then(Value::as_u64)
-            .filter(|version| *version == 1)
-            .ok_or_else(|| intent_error("schema_version must be 1"))?
+            .filter(|version| *version == 1 || *version == 2)
+            .ok_or_else(|| intent_error("schema_version must be 1 or 2"))?
             as u32;
         let id = IntentId::parse(
             object
@@ -394,8 +932,10 @@ impl IntentDocument {
             .get("scope")
             .and_then(Value::as_object)
             .ok_or_else(|| intent_error("scope must be an object with systems"))?;
-        if scope_value.len() != 1 || !scope_value.contains_key("systems") {
-            return Err(intent_error("scope must contain exactly the systems key"));
+        for key in scope_value.keys() {
+            if !matches!(key.as_str(), "systems" | "selector") {
+                return Err(intent_error(format!("unknown scope field `{key}`")));
+            }
         }
         let systems_value = scope_value
             .get("systems")
@@ -408,46 +948,47 @@ impl IntentDocument {
                 .ok_or_else(|| intent_error("scope.systems entries must be strings"))?;
             systems.push(name.to_string());
         }
-        let scope = IntentScope { systems };
-        let path_value = object
-            .get("path")
-            .and_then(Value::as_array)
-            .ok_or_else(|| intent_error("path must be an array of segments"))?;
-        let mut segments = Vec::with_capacity(path_value.len());
-        for item in path_value {
-            let segment = item
-                .as_str()
-                .ok_or_else(|| intent_error("path segments must be strings"))?;
-            segments.push(segment.to_string());
-        }
-        let path = crate::config_layer::OptionPath::new(segments)
-            .map_err(|_| intent_error("path must be a non-empty list of non-blank segments"))?;
+        let selector = match scope_value.get("selector") {
+            None => None,
+            Some(value) if schema_version == 1 => {
+                let _ = value;
+                return Err(intent_error("scope.selector requires schema_version 2"));
+            }
+            Some(value) => Some(Selector::from_json_value(value)?),
+        };
+        let scope = IntentScope { systems, selector };
         let op = IntentOp::parse(
             object
                 .get("op")
                 .and_then(Value::as_str)
                 .ok_or_else(|| intent_error("op must be a string"))?,
         )?;
-        let value_object = object
-            .get("value")
-            .and_then(Value::as_object)
-            .ok_or_else(|| intent_error("value must be an object"))?;
-        if value_object.len() != 2
-            || !value_object.contains_key("kind")
-            || !value_object.contains_key("data")
-        {
-            return Err(intent_error(
-                "value must contain exactly kind and data (literal value kind)",
-            ));
-        }
-        if value_object.get("kind").and_then(Value::as_str) != Some("literal") {
-            return Err(intent_error("value.kind must be literal in schema v1"));
-        }
-        let data = value_object
-            .get("data")
-            .cloned()
-            .ok_or_else(|| intent_error("value.data is required"))?;
-        let value = IntentValue::Literal(data);
+        let path = match object.get("path") {
+            None => None,
+            Some(value) if schema_version == 1 && op == IntentOp::ExcludeModule => {
+                let _ = value;
+                return Err(intent_error("exclude-module forbids path"));
+            }
+            Some(value) => {
+                let path_value = value
+                    .as_array()
+                    .ok_or_else(|| intent_error("path must be an array of segments"))?;
+                let mut segments = Vec::with_capacity(path_value.len());
+                for item in path_value {
+                    let segment = item
+                        .as_str()
+                        .ok_or_else(|| intent_error("path segments must be strings"))?;
+                    segments.push(segment.to_string());
+                }
+                Some(crate::config_layer::OptionPath::new(segments).map_err(|_| {
+                    intent_error("path must be a non-empty list of non-blank segments")
+                })?)
+            }
+        };
+        let value = match object.get("value") {
+            None => None,
+            Some(raw) => Some(IntentValue::from_json_value(raw)?),
+        };
         let reason = string_field(object, "reason")?;
         let actor = string_field(object, "actor")?;
         let order = match object.get("order") {
@@ -482,6 +1023,55 @@ impl IntentDocument {
                 })
             }
         };
+        let module = match object.get("module") {
+            None => None,
+            Some(raw) => {
+                let map = raw
+                    .as_object()
+                    .ok_or_else(|| intent_error("module must be an object {kind,path}"))?;
+                if map.len() != 2 || !map.contains_key("kind") || !map.contains_key("path") {
+                    return Err(intent_error("module must contain exactly kind and path"));
+                }
+                let kind = ModuleKind::parse(
+                    map.get("kind")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| intent_error("module.kind must be a string"))?,
+                )?;
+                let path = map
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| intent_error("module.path must be a string"))?
+                    .to_string();
+                Some(ModuleRef { kind, path })
+            }
+        };
+        let freeze = match object.get("freeze") {
+            None => None,
+            Some(raw) => {
+                let map = raw
+                    .as_object()
+                    .ok_or_else(|| intent_error("freeze must be an object"))?;
+                for key in map.keys() {
+                    if !matches!(key.as_str(), "base_digest" | "removed") {
+                        return Err(intent_error(format!("unknown freeze field `{key}`")));
+                    }
+                }
+                let base_digest = map
+                    .get("base_digest")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| intent_error("freeze.base_digest must be a string"))?
+                    .to_string();
+                let removed = match map.get("removed") {
+                    None => None,
+                    Some(Value::Array(items)) => Some(items.clone()),
+                    Some(_) => return Err(intent_error("freeze.removed must be an array")),
+                };
+                Some(Freeze {
+                    base_digest,
+                    removed,
+                })
+            }
+        };
         let document = Self {
             schema_version,
             id,
@@ -494,6 +1084,8 @@ impl IntentDocument {
             actor,
             order,
             provenance,
+            module,
+            freeze,
         };
         validate_document(&document)?;
         Ok(document)
@@ -522,12 +1114,18 @@ fn valid_system_name(name: &str) -> bool {
     !name.is_empty() && !name.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// Validates every schema v1 constraint on a document.
+/// Validates every schema v1/v2 constraint on a document.
 pub fn validate_document(document: &IntentDocument) -> Result<(), NodError> {
-    if document.schema_version != INTENT_SCHEMA_VERSION {
-        return Err(intent_error(format!(
-            "schema_version must be {INTENT_SCHEMA_VERSION}"
-        )));
+    if document.schema_version != INTENT_SCHEMA_VERSION
+        && document.schema_version != INTENT_SCHEMA_V2
+    {
+        return Err(intent_error("schema_version must be 1 or 2"));
+    }
+    let required = required_schema_version(document);
+    if document.schema_version == INTENT_SCHEMA_VERSION && required != INTENT_SCHEMA_VERSION {
+        return Err(intent_error(
+            "schema version 1 does not allow v2 features; use schema_version 2",
+        ));
     }
     if document.surface != INTENT_SURFACE_NIXOS {
         return Err(intent_error(format!(
@@ -550,16 +1148,11 @@ pub fn validate_document(document: &IntentDocument) -> Result<(), NodError> {
     if sorted_unique.len() != systems.len() || !is_sorted {
         return Err(intent_error("scope.systems must be sorted and unique"));
     }
-    if document.path.is_empty()
-        || document
-            .path
-            .segments()
-            .iter()
-            .any(|segment| segment.trim().is_empty())
-    {
-        return Err(intent_error(
-            "path must be a non-empty list of non-blank segments",
-        ));
+    if document.schema_version == INTENT_SCHEMA_VERSION && document.scope.selector.is_some() {
+        return Err(intent_error("scope.selector requires schema_version 2"));
+    }
+    if let Some(selector) = &document.scope.selector {
+        validate_selector(selector)?;
     }
     if document.reason.is_empty()
         || document.reason.trim().is_empty()
@@ -582,6 +1175,76 @@ pub fn validate_document(document: &IntentDocument) -> Result<(), NodError> {
             return Err(intent_error(
                 "provenance.template must be a non-empty string",
             ));
+        }
+    }
+    match document.op {
+        IntentOp::ExcludeModule => {
+            let module = document
+                .module
+                .as_ref()
+                .ok_or_else(|| intent_error("exclude-module requires module"))?;
+            if document.path.is_some()
+                || document.value.is_some()
+                || document.order.is_some()
+                || document.freeze.is_some()
+            {
+                return Err(intent_error(
+                    "exclude-module forbids path, value, order and freeze",
+                ));
+            }
+            if document.schema_version != INTENT_SCHEMA_V2 {
+                return Err(intent_error("exclude-module requires schema_version 2"));
+            }
+            module.validate()?;
+        }
+        IntentOp::Set | IntentOp::Add | IntentOp::Override => {
+            if document.module.is_some() {
+                return Err(intent_error("module is only allowed for exclude-module"));
+            }
+            let path = document
+                .path
+                .as_ref()
+                .ok_or_else(|| intent_error("path is required for set/add/override"))?;
+            if path.is_empty()
+                || path
+                    .segments()
+                    .iter()
+                    .any(|segment| segment.trim().is_empty())
+            {
+                return Err(intent_error(
+                    "path must be a non-empty list of non-blank segments",
+                ));
+            }
+            let value = document
+                .value
+                .as_ref()
+                .ok_or_else(|| intent_error("value is required for set/add/override"))?;
+            if document.schema_version == INTENT_SCHEMA_VERSION
+                && !matches!(value, IntentValue::Literal(_))
+            {
+                return Err(intent_error("value kind package requires schema_version 2"));
+            }
+            if let IntentValue::Package(package) = value {
+                match document.op {
+                    IntentOp::Add if !package.is_list() => {
+                        return Err(intent_error(
+                            "add package value must be a list of {attr:[...]} objects",
+                        ));
+                    }
+                    IntentOp::Set | IntentOp::Override if package.is_list() => {
+                        return Err(intent_error(
+                            "set/override package value must be a single {attr:[...]} object",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(freeze) = &document.freeze {
+                if document.op != IntentOp::Override {
+                    return Err(intent_error("freeze is only allowed for override"));
+                }
+                freeze.validate()?;
+            }
         }
     }
     Ok(())
@@ -734,19 +1397,92 @@ fn slug_path(path: &crate::config_layer::OptionPath) -> String {
     slug
 }
 
-/// Deterministic default intent id:
-/// `<op>-<slug(path)>-<8 hex sha256(op,path,scope)>`.
+fn slug_text(text: &str) -> String {
+    let mut pieces = Vec::new();
+    for raw in text.split('/') {
+        let mut cleaned = String::new();
+        let mut last_dash = false;
+        for character in raw.chars() {
+            let lower = character.to_ascii_lowercase();
+            if lower.is_ascii_alphanumeric() {
+                cleaned.push(lower);
+                last_dash = false;
+            } else if !last_dash {
+                cleaned.push('-');
+                last_dash = true;
+            }
+        }
+        let cleaned = cleaned.trim_matches('-').to_string();
+        if !cleaned.is_empty() {
+            pieces.push(cleaned);
+        }
+    }
+    let mut slug = pieces.join("-");
+    if slug.is_empty() {
+        slug = "path".to_string();
+    }
+    if slug.len() > 40 {
+        slug.truncate(40);
+        slug = slug.trim_end_matches('-').to_string();
+        if slug.is_empty() {
+            slug = "path".to_string();
+        }
+    }
+    slug
+}
+
+/// Deterministic default intent id: v1 formula unchanged for v1 documents;
+/// selector ids hash `{op,path|module,selector}` without systems; exclusion
+/// ids use `exclude-module-<slug(path)>-<hash>`.
 pub fn derive_id(
     op: IntentOp,
     path: &crate::config_layer::OptionPath,
     scope: &IntentScope,
 ) -> IntentId {
-    let slug = slug_path(path);
-    let payload = serde_json::json!({
-        "op": op.as_str(),
-        "path": path.segments(),
-        "systems": scope.systems,
-    });
+    derive_id_v2(op, Some(path), None, scope)
+}
+
+/// Full v2 default id derivation (C9/C18).
+pub fn derive_id_v2(
+    op: IntentOp,
+    path: Option<&crate::config_layer::OptionPath>,
+    module: Option<&ModuleRef>,
+    scope: &IntentScope,
+) -> IntentId {
+    let slug = match op {
+        IntentOp::ExcludeModule => slug_text(module.map(|m| m.path.as_str()).unwrap_or("path")),
+        _ => path.map(slug_path).unwrap_or_else(|| "path".to_string()),
+    };
+    let payload = if let Some(selector) = &scope.selector {
+        let mut map = serde_json::Map::new();
+        map.insert("op".to_string(), Value::String(op.as_str().to_string()));
+        if let Some(path) = path {
+            map.insert(
+                "path".to_string(),
+                serde_json::to_value(path.segments()).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(module) = module {
+            map.insert("module".to_string(), module.to_value());
+        }
+        map.insert("selector".to_string(), selector.to_value());
+        Value::Object(map)
+    } else if op == IntentOp::ExcludeModule {
+        let mut map = serde_json::Map::new();
+        map.insert("op".to_string(), Value::String(op.as_str().to_string()));
+        map.insert(
+            "module".to_string(),
+            module.map(ModuleRef::to_value).unwrap_or(Value::Null),
+        );
+        map.insert("systems".to_string(), serde_json::json!(scope.systems));
+        Value::Object(map)
+    } else {
+        serde_json::json!({
+            "op": op.as_str(),
+            "path": path.map(|p| p.segments()).unwrap_or(&[]),
+            "systems": scope.systems,
+        })
+    };
     let canonical = canonical_json(&payload)
         .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
         .unwrap_or_default();
@@ -813,6 +1549,7 @@ impl IntentSet {
 
 /// Change requested for one intent.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum IntentChange {
     /// Create/update a document.
     Upsert(IntentDocument),
@@ -977,14 +1714,16 @@ pub fn apply_changes(
         match change {
             IntentChange::Upsert(document) => {
                 validate_document(document)?;
-                if is_reserved_path(&document.path, reserved_prefixes) {
-                    return Err(NodError::config_layer(
-                        "config.reserved_path",
-                        format!(
-                            "path `{}` is reserved by the surface",
-                            document.path.display_dotted()
-                        ),
-                    ));
+                if let Some(path) = &document.path {
+                    if is_reserved_path(path, reserved_prefixes) {
+                        return Err(NodError::config_layer(
+                            "config.reserved_path",
+                            format!(
+                                "path `{}` is reserved by the surface",
+                                path.display_dotted()
+                            ),
+                        ));
+                    }
                 }
                 let action = match working.get(&document.id) {
                     None => FileAction::Created,
@@ -1016,14 +1755,16 @@ pub fn apply_changes(
     }
     check_claims(&working, reserved_prefixes)?;
     for document in working.documents.values() {
-        if is_reserved_path(&document.path, reserved_prefixes) {
-            return Err(NodError::config_layer(
-                "config.reserved_path",
-                format!(
-                    "path `{}` is reserved by the surface",
-                    document.path.display_dotted()
-                ),
-            ));
+        if let Some(path) = &document.path {
+            if is_reserved_path(path, reserved_prefixes) {
+                return Err(NodError::config_layer(
+                    "config.reserved_path",
+                    format!(
+                        "path `{}` is reserved by the surface",
+                        path.display_dotted()
+                    ),
+                ));
+            }
         }
     }
     let mut touched: BTreeSet<IntentId> = BTreeSet::new();
@@ -1068,13 +1809,37 @@ pub fn check_claims(set: &IntentSet, _reserved_prefixes: &[Vec<String>]) -> Resu
     let mut claims: BTreeMap<(String, Vec<String>, String), BTreeSet<String>> = BTreeMap::new();
     for document in set.documents.values() {
         if matches!(document.op, IntentOp::Set | IntentOp::Override) {
+            let Some(path) = &document.path else {
+                continue;
+            };
             for system in &document.scope.systems {
                 let key = (
                     document.surface.clone(),
-                    document.path.segments().to_vec(),
+                    path.segments().to_vec(),
                     system.clone(),
                 );
                 claims
+                    .entry(key)
+                    .or_default()
+                    .insert(document.id.as_str().to_string());
+            }
+        }
+    }
+    let mut exclusion_claims: BTreeMap<(String, String, String, String), BTreeSet<String>> =
+        BTreeMap::new();
+    for document in set.documents.values() {
+        if document.op == IntentOp::ExcludeModule {
+            let Some(module) = &document.module else {
+                continue;
+            };
+            for system in &document.scope.systems {
+                let key = (
+                    document.surface.clone(),
+                    module.kind.as_str().to_string(),
+                    module.path.clone(),
+                    system.clone(),
+                );
+                exclusion_claims
                     .entry(key)
                     .or_default()
                     .insert(document.id.as_str().to_string());
@@ -1093,12 +1858,24 @@ pub fn check_claims(set: &IntentSet, _reserved_prefixes: &[Vec<String>]) -> Resu
             ));
         }
     }
+    for ((surface, kind, path, system), ids) in exclusion_claims {
+        if ids.len() > 1 {
+            violations.push(format!(
+                "{} exclude-module {}:{} for system `{}`: {}",
+                surface,
+                kind,
+                path,
+                system,
+                ids.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
     if violations.is_empty() {
         Ok(())
     } else {
         Err(NodError::config_layer(
             "config.duplicate_claim",
-            format!("duplicate set/override claims: {}", violations.join("; ")),
+            format!("duplicate claims: {}", violations.join("; ")),
         ))
     }
 }
@@ -1125,6 +1902,79 @@ pub fn intent_set_digest(set: &IntentSet) -> String {
     }
     let canonical = canonical_compact_value(&Value::Object(payload));
     sha256_hex(canonical.as_bytes())
+}
+
+/// SHA-256 of canonical compact JSON of a base value (C12).
+pub fn base_digest(value: &Value) -> String {
+    sha256_hex(canonical_compact_value(value).as_bytes())
+}
+
+/// Computes the base minus removed snapshot for a list or attrset (C14).
+pub fn snapshot_remove(
+    base: &Value,
+    removed: &[Value],
+    collection: Collection,
+) -> Result<Value, NodError> {
+    match collection {
+        Collection::List => {
+            let items = base.as_array().ok_or_else(|| {
+                NodError::config_layer(
+                    "config.snapshot_unrepresentable",
+                    "base value for remove on a list is not a JSON array",
+                )
+            })?;
+            for item in removed {
+                if !items.iter().any(|candidate| candidate == item) {
+                    return Err(NodError::config_layer(
+                        "config.snapshot_element_absent",
+                        format!("list element {} is not present in the base value", item),
+                    ));
+                }
+            }
+            Ok(Value::Array(
+                items
+                    .iter()
+                    .filter(|candidate| !removed.iter().any(|item| item == *candidate))
+                    .cloned()
+                    .collect(),
+            ))
+        }
+        Collection::Attrs => {
+            let map = base.as_object().ok_or_else(|| {
+                NodError::config_layer(
+                    "config.snapshot_unrepresentable",
+                    "base value for remove on an attrset is not a JSON object",
+                )
+            })?;
+            let mut keys = BTreeSet::new();
+            for item in removed {
+                let key = item.as_str().ok_or_else(|| {
+                    NodError::config_layer(
+                        "config.snapshot_element_absent",
+                        "attrset remove keys must be strings",
+                    )
+                })?;
+                if !map.contains_key(key) {
+                    return Err(NodError::config_layer(
+                        "config.snapshot_element_absent",
+                        format!("attrset key `{key}` is not present in the base value"),
+                    ));
+                }
+                keys.insert(key.to_string());
+            }
+            let mut result = serde_json::Map::new();
+            for (key, value) in map {
+                if !keys.contains(key) {
+                    result.insert(key.clone(), value.clone());
+                }
+            }
+            Ok(Value::Object(result))
+        }
+        Collection::None | Collection::Record => Err(NodError::config_layer(
+            "config.op_mismatch",
+            "remove targets list or attrsOf collections only",
+        )),
+    }
 }
 
 /// Option collection classification used by admissibility checks.
@@ -1359,16 +2209,37 @@ fn proof_failure(level: &str, result: &ProofResult, system: Option<&str>) -> Opt
     }
 }
 
+/// Extra CFG-4b write-gate conditions beyond the A17 proof levels.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GateExtras {
+    /// Whether an unconfirmed non-empty exclusion fallout blocks the write.
+    pub fallout_unconfirmed: bool,
+    /// Whether selector resolution changed after write (unstable).
+    pub selector_resolution_unstable: bool,
+}
+
 /// Computes the CFG-3 write gate from a full check report and resolved
 /// in-scope systems (A17). I3 and out-of-scope level 4 are reported in the
 /// check report but are gated at apply later (CFG-4).
 pub fn write_gate(report: &CheckReport, in_scope: &[String]) -> GateDecision {
+    write_gate_with_extras(report, in_scope, &GateExtras::default())
+}
+
+/// Computes the CFG-4b write gate: A17 levels plus fallout confirmation and
+/// selector-resolution stability (C22).
+pub fn write_gate_with_extras(
+    report: &CheckReport,
+    in_scope: &[String],
+    extras: &GateExtras,
+) -> GateDecision {
     let required = vec![
         "schema_syntax".to_string(),
         "structural".to_string(),
         "value_paired".to_string(),
         "isolation_target_path".to_string(),
         "full_systems".to_string(),
+        "fallout_confirmation".to_string(),
+        "selector_resolution_stable".to_string(),
     ];
     let mut blocking = Vec::new();
     for (level, result) in [
@@ -1416,6 +2287,23 @@ pub fn write_gate(report: &CheckReport, in_scope: &[String]) -> GateDecision {
         {
             blocking.push(failure);
         }
+    }
+    if extras.fallout_unconfirmed {
+        blocking.push(ProofFailure {
+            code: "fallout_unconfirmed".to_string(),
+            detail: "exclusion fallout is non-empty; pass --confirm-fallout to confirm".to_string(),
+            system: None,
+            path: None,
+        });
+    }
+    if extras.selector_resolution_unstable {
+        blocking.push(ProofFailure {
+            code: "selector_resolution_unstable".to_string(),
+            detail: "selector resolution after write differs from the proposal resolution"
+                .to_string(),
+            system: None,
+            path: None,
+        });
     }
     GateDecision {
         required,
@@ -1528,16 +2416,199 @@ pub struct IndexSummary {
     pub restored: bool,
 }
 
+/// One exclusion fallout report (C10/C11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExclusionFallout {
+    /// Exclusion intent id.
+    pub id: IntentId,
+    /// Excluded module reference.
+    pub module: ModuleRef,
+    /// Module files removed under disabled nodes (bounded).
+    #[serde(default)]
+    pub removed_modules: Vec<String>,
+    /// Whether the removed module list was truncated.
+    #[serde(default)]
+    pub removed_modules_truncated: bool,
+    /// Option paths present in the base view and absent in the candidate (bounded).
+    #[serde(default)]
+    pub removed_options: Vec<crate::config_layer::OptionPath>,
+    /// Total number of removed options.
+    #[serde(default)]
+    pub removed_options_count: u64,
+    /// Whether the removed options list was truncated.
+    #[serde(default)]
+    pub removed_options_truncated: bool,
+}
+
+impl ExclusionFallout {
+    /// Whether this fallout is non-empty (requires confirmation, C11).
+    pub fn is_empty(&self) -> bool {
+        self.removed_options_count == 0 && self.removed_modules.len() <= 1
+    }
+}
+
+/// Drift finding reported by check/propose (C14/C18); never blocks writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DriftFinding {
+    /// Finding kind (`snapshot_stale` or `selector_drift`).
+    pub kind: String,
+    /// Intent id.
+    pub id: IntentId,
+    /// Affected system, for snapshot findings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    /// Added values/keys or selector systems.
+    #[serde(default)]
+    pub added: Vec<Value>,
+    /// Removed selector systems.
+    #[serde(default)]
+    pub removed: Vec<Value>,
+    /// Removed snapshot elements/keys no longer present in the base.
+    #[serde(default)]
+    pub dropped_by_base: Vec<Value>,
+}
+
+/// Resolution of one stored selector into explicit systems (C16).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SelectorResolution {
+    /// Intent id.
+    pub id: IntentId,
+    /// Stored selector.
+    pub selector: Selector,
+    /// Resolved sorted unique systems.
+    pub systems: Vec<String>,
+}
+
+/// Computes a selector drift finding against the stored resolved systems.
+pub fn selector_drift_finding(
+    document: &IntentDocument,
+    resolved_systems: &[String],
+) -> Option<DriftFinding> {
+    let selector = document.scope.selector.as_ref()?;
+    let stored: BTreeSet<&String> = document.scope.systems.iter().collect();
+    let current: BTreeSet<&String> = resolved_systems.iter().collect();
+    let added: Vec<Value> = current
+        .difference(&stored)
+        .map(|name| Value::String((*name).clone()))
+        .collect();
+    let removed: Vec<Value> = stored
+        .difference(&current)
+        .map(|name| Value::String((*name).clone()))
+        .collect();
+    if added.is_empty() && removed.is_empty() {
+        return None;
+    }
+    let _ = selector;
+    Some(DriftFinding {
+        kind: "selector_drift".to_string(),
+        id: document.id.clone(),
+        system: None,
+        added,
+        removed,
+        dropped_by_base: Vec::new(),
+    })
+}
+
+fn snapshot_finding_for(
+    document: &IntentDocument,
+    system: &str,
+    current_base: &Value,
+) -> Option<DriftFinding> {
+    let freeze = document.freeze.as_ref()?;
+    if base_digest(current_base) == freeze.base_digest {
+        return None;
+    }
+    let removed: &[Value] = freeze.removed.as_deref().unwrap_or(&[]);
+    let stored = document.value.as_ref().map(IntentValue::data)?;
+    let removed_set: Vec<&Value> = removed.iter().collect();
+    let (added, dropped): (Vec<Value>, Vec<Value>) = match (current_base, stored) {
+        (Value::Array(current), Value::Array(stored)) => {
+            let added = current
+                .iter()
+                .filter(|item| {
+                    !stored.iter().any(|stored_item| stored_item == *item)
+                        && !removed_set.contains(item)
+                })
+                .cloned()
+                .collect();
+            let dropped = removed
+                .iter()
+                .filter(|item| !current.iter().any(|current_item| current_item == *item))
+                .cloned()
+                .collect();
+            (added, dropped)
+        }
+        (Value::Object(current), Value::Object(stored)) => {
+            let added = current
+                .iter()
+                .filter(|(key, _)| {
+                    !stored.contains_key(*key)
+                        && !removed_set
+                            .iter()
+                            .any(|removed_item| removed_item.as_str() == Some(key.as_str()))
+                })
+                .map(|(key, _)| Value::String(key.clone()))
+                .collect();
+            let dropped = removed
+                .iter()
+                .filter(|item| item.as_str().is_some_and(|key| !current.contains_key(key)))
+                .cloned()
+                .collect();
+            (added, dropped)
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+    Some(DriftFinding {
+        kind: "snapshot_stale".to_string(),
+        id: document.id.clone(),
+        system: Some(system.to_string()),
+        added: added.into_iter().take(64).collect(),
+        removed: Vec::new(),
+        dropped_by_base: dropped.into_iter().take(64).collect(),
+    })
+}
+
+/// Derives all drift findings for an intent set from current selector
+/// resolutions and current base values (`(id, system) -> base value`).
+pub fn drift_findings(
+    set: &IntentSet,
+    resolved: &BTreeMap<IntentId, Vec<String>>,
+    bases: &BTreeMap<(IntentId, String), Value>,
+) -> Vec<DriftFinding> {
+    let mut findings = Vec::new();
+    for (id, document) in &set.documents {
+        if let Some(resolved_systems) = resolved.get(id) {
+            if let Some(finding) = selector_drift_finding(document, resolved_systems) {
+                findings.push(finding);
+            }
+        }
+        if document.freeze.is_some() {
+            for ((base_id, system), base) in bases {
+                if base_id == id {
+                    if let Some(finding) = snapshot_finding_for(document, system, base) {
+                        findings.push(finding);
+                    }
+                }
+            }
+        }
+    }
+    findings
+}
+
 /// One proposed change in a proposal report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProposeChangeReport {
     /// Intent id.
     pub id: IntentId,
-    /// Operation token (`set`, `add`, `override` or `retract`).
+    /// Operation token (`set`, `add`, `override`, `exclude-module` or `retract`).
     pub op: String,
-    /// Option path segments.
-    pub path: crate::config_layer::OptionPath,
-    /// Explicit system scope.
+    /// Option path segments (set/add/override).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<crate::config_layer::OptionPath>,
+    /// Module reference (exclude-module).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<ModuleRef>,
+    /// Explicit/resolved system scope.
     pub systems: Vec<String>,
     /// Repository-relative intent file path.
     pub file: String,
@@ -1547,7 +2618,7 @@ pub struct ProposeChangeReport {
     pub digest: String,
 }
 
-/// Complete proposal report (spec §18 DTOs).
+/// Complete proposal report (spec §18 DTOs + CFG-4b extensions).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProposeReport {
     /// Report schema version.
@@ -1566,7 +2637,7 @@ pub struct ProposeReport {
     pub check: CheckReport,
     /// Rendered Nix preview.
     pub preview: PreviewSummary,
-    /// Write gate decision (A17).
+    /// Write gate decision (A17 + CFG-4b extras).
     pub gate: GateDecision,
     /// Git index final state.
     pub index: IndexSummary,
@@ -1576,6 +2647,15 @@ pub struct ProposeReport {
     /// CFG-4a: commit revision undone by this proposal, when `undo` was used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_of: Option<String>,
+    /// CFG-4b: exclusion fallout reports for this proposal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallout: Vec<ExclusionFallout>,
+    /// CFG-4b: drift findings reported (non-blocking for touched intents).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drift: Vec<DriftFinding>,
+    /// CFG-4b: selector resolutions recorded for this proposal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selector_resolutions: Vec<SelectorResolution>,
 }
 
 /// Canonical environment digest used in [`ProposalDigestInput`].
@@ -1610,23 +2690,21 @@ mod tests {
             schema_version: 1,
             id: IntentId::parse(id).unwrap(),
             surface: INTENT_SURFACE_NIXOS.to_string(),
-            scope: IntentScope {
-                systems: vec!["device".to_string()],
-            },
-            path: path(path_segments),
+            scope: IntentScope::new(vec!["device".to_string()]),
+            path: Some(path(path_segments)),
             op,
-            value: IntentValue::literal(data),
+            value: Some(IntentValue::literal(data)),
             reason: "test reason".to_string(),
             actor: "user:test".to_string(),
             order: None,
             provenance: None,
+            module: None,
+            freeze: None,
         }
     }
 
     fn scope(systems: &[&str]) -> IntentScope {
-        IntentScope {
-            systems: systems.iter().map(|name| name.to_string()).collect(),
-        }
+        IntentScope::new(systems.iter().map(|name| name.to_string()).collect())
     }
 
     #[test]
@@ -1637,7 +2715,7 @@ mod tests {
         assert_eq!(IntentDocument::from_json_str(&raw).unwrap(), good);
 
         let mut bad = good.clone();
-        bad.schema_version = 2;
+        bad.schema_version = 3;
         assert_eq!(
             code(&validate_document(&bad).unwrap_err()),
             "config.intent_invalid"
@@ -1807,7 +2885,7 @@ mod tests {
         assert!(no_change.writes.is_empty());
 
         let mut updated = a.clone();
-        updated.value = IntentValue::literal(Value::Bool(false));
+        updated.value = Some(IntentValue::literal(Value::Bool(false)));
         let change =
             apply_changes(&applied.set, &[IntentChange::Upsert(updated.clone())], &[]).unwrap();
         assert_eq!(change.changes[0].action, FileAction::Updated);
@@ -2168,6 +3246,7 @@ mod tests {
                 full_systems: ProofResult::Proven,
             },
             systems: vec![system],
+            drift: Vec::new(),
         }
     }
 
@@ -2177,7 +3256,7 @@ mod tests {
         let scope = vec!["device".to_string()];
         let gate = write_gate(&report, &scope);
         assert!(gate.satisfied, "gate blocking: {:?}", gate.blocking);
-        assert_eq!(gate.required.len(), 5);
+        assert_eq!(gate.required.len(), 7);
 
         // Vacuous I2 is accepted.
         let vacuous = report_with(
@@ -2285,5 +3364,343 @@ mod tests {
         assert_ne!(digest, compute_proposal_digest(&other));
 
         let _ = EvalEnvironment::default();
+    }
+    #[test]
+    fn v1_fixture_canonical_bytes_unchanged() {
+        let raw =
+            include_str!("../../../tests/fixtures/config-intents/nod/intents/set-enable.json");
+        let parsed = IntentDocument::from_json_str(raw).unwrap();
+        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(required_schema_version(&parsed), 1);
+        let bytes = canonical_bytes(&parsed).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), raw);
+        let other =
+            include_str!("../../../tests/fixtures/intent-existing-repo/intents/set-optbool.json");
+        let parsed = IntentDocument::from_json_str(other).unwrap();
+        assert_eq!(
+            String::from_utf8(canonical_bytes(&parsed).unwrap()).unwrap(),
+            other
+        );
+    }
+
+    #[test]
+    fn v2_selector_and_exclusion_ids_are_stable() {
+        let selector = Selector::tag("edge");
+        let scope_a = IntentScope::with_selector(vec!["alpha".into()], selector.clone());
+        let scope_b = IntentScope::with_selector(vec!["beta".into()], selector);
+        let p = path(&["optBool"]);
+        assert_eq!(
+            derive_id_v2(IntentOp::Set, Some(&p), None, &scope_a),
+            derive_id_v2(IntentOp::Set, Some(&p), None, &scope_b)
+        );
+        assert_ne!(
+            derive_id_v2(IntentOp::Set, Some(&p), None, &scope_a),
+            derive_id_v2(IntentOp::Set, Some(&p), None, &scope(&["alpha"]))
+        );
+        let module = ModuleRef {
+            kind: ModuleKind::RepoPath,
+            path: "modules/features/foo.nix".into(),
+        };
+        let scope = scope(&["beta", "alpha"]);
+        let first = derive_id_v2(IntentOp::ExcludeModule, None, Some(&module), &scope);
+        assert_eq!(
+            first,
+            derive_id_v2(IntentOp::ExcludeModule, None, Some(&module), &scope)
+        );
+        assert!(first
+            .as_str()
+            .starts_with("exclude-module-modules-features-"));
+        assert!(!first.as_str().contains("-sums-"));
+        let selector_scope =
+            IntentScope::with_selector(vec!["alpha".into()], Selector::tag("edge"));
+        let selector_id = derive_id_v2(
+            IntentOp::ExcludeModule,
+            None,
+            Some(&module),
+            &selector_scope,
+        );
+        let other_selector_scope =
+            IntentScope::with_selector(vec!["beta".into()], Selector::tag("edge"));
+        assert_eq!(
+            selector_id,
+            derive_id_v2(
+                IntentOp::ExcludeModule,
+                None,
+                Some(&module),
+                &other_selector_scope
+            )
+        );
+        // v1 formula unchanged for non-selector documents.
+        let v1 = derive_id(IntentOp::Set, &p, &scope);
+        assert_eq!(v1, derive_id_v2(IntentOp::Set, Some(&p), None, &scope));
+    }
+
+    #[test]
+    fn schema_v2_accepts_new_shapes_and_refuses_bad_ones() {
+        let selector_doc = r#"{
+            "schema_version": 2,
+            "id": "set-selector",
+            "surface": "nixos",
+            "scope": {"systems": ["device"], "selector": {"tag": "edge"}},
+            "path": ["optBool"],
+            "op": "set",
+            "value": {"kind": "literal", "data": true},
+            "reason": "select",
+            "actor": "user:test"
+        }"#;
+        let doc = IntentDocument::from_json_str(selector_doc).unwrap();
+        assert_eq!(doc.schema_version, 2);
+        assert_eq!(doc.scope.selector, Some(Selector::tag("edge")));
+        let bytes = canonical_bytes(&doc).unwrap();
+        assert_eq!(
+            IntentDocument::from_json_str(std::str::from_utf8(&bytes).unwrap()).unwrap(),
+            doc
+        );
+        assert_eq!(required_schema_version(&doc), 2);
+
+        let exclude_doc = r#"{
+            "schema_version": 2,
+            "id": "exclude-x",
+            "surface": "nixos",
+            "scope": {"systems": ["device"]},
+            "op": "exclude-module",
+            "module": {"kind": "modules_path", "path": "services/x.nix"},
+            "reason": "exclude",
+            "actor": "user:test"
+        }"#;
+        let parsed = IntentDocument::from_json_str(exclude_doc).unwrap();
+        assert_eq!(parsed.op, IntentOp::ExcludeModule);
+        assert!(parsed.path.is_none() && parsed.value.is_none());
+        assert_eq!(
+            parsed.module.as_ref().unwrap().kind,
+            ModuleKind::ModulesPath
+        );
+
+        let package_doc = r#"{
+            "schema_version": 2,
+            "id": "set-package",
+            "surface": "nixos",
+            "scope": {"systems": ["device"]},
+            "path": ["optPkg"],
+            "op": "set",
+            "value": {"kind": "package", "data": {"attr": ["hello"]}},
+            "reason": "package",
+            "actor": "user:test"
+        }"#;
+        let parsed = IntentDocument::from_json_str(package_doc).unwrap();
+        assert!(matches!(parsed.value, Some(IntentValue::Package(_))));
+        assert_eq!(required_schema_version(&parsed), 2);
+
+        let add_package_doc = package_doc
+            .replace("\"op\": \"set\"", "\"op\": \"add\"")
+            .replace(
+                "\"data\": {\"attr\": [\"hello\"]}",
+                "\"data\": [{\"attr\": [\"hello\"]}, {\"attr\": [\"bye\"]}]",
+            );
+        IntentDocument::from_json_str(&add_package_doc).unwrap();
+
+        // v1 schema cannot carry v2 features.
+        let v1_with_selector =
+            selector_doc.replace("\"schema_version\": 2", "\"schema_version\": 1");
+        assert_eq!(
+            code(&IntentDocument::from_json_str(&v1_with_selector).unwrap_err()),
+            "config.intent_invalid"
+        );
+        let v1_package = package_doc.replace("\"schema_version\": 2", "\"schema_version\": 1");
+        assert!(IntentDocument::from_json_str(&v1_package).is_err());
+        let exclude_with_path =
+            exclude_doc.replace("\"module\":", "\"path\": [\"x\"], \"module\":");
+        assert!(IntentDocument::from_json_str(&exclude_with_path).is_err());
+        let bad_nod = exclude_doc.replace("services/x.nix", "nod/loader.nix");
+        assert_eq!(
+            code(
+                &IntentDocument::from_json_str(
+                    bad_nod
+                        .replace("\"modules_path\"", "\"repo_path\"")
+                        .as_str()
+                )
+                .unwrap_err()
+            ),
+            "config.reserved_path"
+        );
+        let unknown_package_op =
+            package_doc.replace("\"attr\": [\"hello\"]", "\"attr\": [\"__bad\"]");
+        assert!(IntentDocument::from_json_str(&unknown_package_op).is_err());
+        let bad_selector =
+            selector_doc.replace("\"tag\": \"edge\"", "\"all\": true, \"tag\": \"edge\"");
+        assert!(IntentDocument::from_json_str(&bad_selector).is_err());
+        let bad_freeze = package_doc.replace(
+            "\"op\": \"set\"",
+            "\"op\": \"override\", \"freeze\": {\"base_digest\": \"zz\"}",
+        );
+        assert!(IntentDocument::from_json_str(&bad_freeze).is_err());
+    }
+
+    #[test]
+    fn snapshot_remove_truth_table_and_digest_stability() {
+        let base = serde_json::json!(["a", "b", "a", "c"]);
+        let removed = vec![Value::String("a".into()), Value::String("c".into())];
+        let result = snapshot_remove(&base, &removed, Collection::List).unwrap();
+        assert_eq!(result, serde_json::json!(["b"]));
+        let missing =
+            snapshot_remove(&base, &[Value::String("z".into())], Collection::List).unwrap_err();
+        assert_eq!(code(&missing), "config.snapshot_element_absent");
+        let attrs = serde_json::json!({"a": 1, "b": 2});
+        let result =
+            snapshot_remove(&attrs, &[Value::String("a".into())], Collection::Attrs).unwrap();
+        assert_eq!(result, serde_json::json!({"b": 2}));
+        let missing =
+            snapshot_remove(&attrs, &[Value::String("z".into())], Collection::Attrs).unwrap_err();
+        assert_eq!(code(&missing), "config.snapshot_element_absent");
+        let wrong = snapshot_remove(&attrs, &[], Collection::List).unwrap_err();
+        assert_eq!(code(&wrong), "config.snapshot_unrepresentable");
+        let digest_a = base_digest(&serde_json::json!({"b": 1, "a": [1, true]}));
+        let digest_b = base_digest(&serde_json::json!({"a": [1, true], "b": 1}));
+        assert_eq!(digest_a, digest_b);
+        assert_eq!(digest_a.len(), 64);
+        assert_ne!(
+            digest_a,
+            base_digest(&serde_json::json!({"a": [1, false], "b": 1}))
+        );
+    }
+
+    #[test]
+    fn selector_package_and_exclusion_claims_validation() {
+        for good in [
+            Selector::all(),
+            Selector::tag("edge"),
+            Selector::role("server"),
+            Selector::tag_and_role("edge", "server"),
+        ] {
+            validate_selector(&good).unwrap();
+        }
+        for bad in [
+            Selector {
+                all: true,
+                tag: Some("x".into()),
+                role: None,
+            },
+            Selector {
+                all: false,
+                tag: None,
+                role: None,
+            },
+            Selector::tag("with space"),
+            Selector::role(" bad "),
+            Selector::role("x".repeat(129)),
+        ] {
+            assert!(validate_selector(&bad).is_err());
+        }
+        for good in [
+            vec!["hello".to_string()],
+            vec!["gnu".into(), "hello".into()],
+            vec!["a_b".into(), "c'd".into(), "e+f".into(), "g-h".into()],
+        ] {
+            validate_package_attr(&good).unwrap();
+        }
+        for bad in [
+            vec![],
+            vec!["".into()],
+            vec!["1abc".into()],
+            vec!["__x".into()],
+            vec!["a.b".into()],
+            vec!["a".to_string(); 17],
+        ] {
+            assert!(validate_package_attr(&bad).is_err());
+        }
+        let mut set = IntentSet::new();
+        let mut exclude = doc("exclude-a", &["x"], IntentOp::Set, Value::Bool(true));
+        exclude.schema_version = 2;
+        exclude.op = IntentOp::ExcludeModule;
+        exclude.path = None;
+        exclude.value = None;
+        exclude.module = Some(ModuleRef {
+            kind: ModuleKind::RepoPath,
+            path: "a.nix".into(),
+        });
+        set.set_document(exclude.clone());
+        check_claims(&set, &[]).unwrap();
+        let mut other = exclude.clone();
+        other.id = IntentId::parse("exclude-b").unwrap();
+        set.set_document(other);
+        assert_eq!(
+            code(&check_claims(&set, &[]).unwrap_err()),
+            "config.duplicate_claim"
+        );
+        set.documents.remove(&IntentId::parse("exclude-b").unwrap());
+        let mut different_kind = exclude.clone();
+        different_kind.id = IntentId::parse("exclude-c").unwrap();
+        different_kind.module = Some(ModuleRef {
+            kind: ModuleKind::ModulesPath,
+            path: "a.nix".into(),
+        });
+        set.set_document(different_kind);
+        check_claims(&set, &[]).unwrap();
+    }
+
+    #[test]
+    fn drift_findings_and_gate_extras_are_monotone() {
+        let mut selector_doc = doc("set-selector", &["opt"], IntentOp::Set, Value::Bool(true));
+        selector_doc.schema_version = 2;
+        selector_doc.scope =
+            IntentScope::with_selector(vec!["alpha".into(), "beta".into()], Selector::tag("edge"));
+        let mut snapshot_doc = doc(
+            "override-snapshot",
+            &["list"],
+            IntentOp::Override,
+            serde_json::json!(["a"]),
+        );
+        snapshot_doc.schema_version = 2;
+        snapshot_doc.freeze = Some(Freeze {
+            base_digest: base_digest(&serde_json::json!(["a", "b"])),
+            removed: Some(vec![Value::String("b".into())]),
+        });
+        let mut set = IntentSet::new();
+        set.set_document(selector_doc);
+        set.set_document(snapshot_doc);
+        let resolved = BTreeMap::from([(
+            IntentId::parse("set-selector").unwrap(),
+            vec!["alpha".into(), "gamma".into()],
+        )]);
+        let bases = BTreeMap::from([(
+            (
+                IntentId::parse("override-snapshot").unwrap(),
+                "device".to_string(),
+            ),
+            serde_json::json!(["a", "c"]),
+        )]);
+        let findings = drift_findings(&set, &resolved, &bases);
+        assert!(findings
+            .iter()
+            .any(|finding| finding.kind == "selector_drift"
+                && finding.id.as_str() == "set-selector"
+                && finding.added == vec![Value::String("gamma".into())]
+                && finding.removed == vec![Value::String("beta".into())]));
+        assert!(findings
+            .iter()
+            .any(|finding| finding.kind == "snapshot_stale"
+                && finding.id.as_str() == "override-snapshot"
+                && finding.added == vec![Value::String("c".into())]));
+        let report = report_with(ProofResult::Proven, ProofResult::Proven);
+        let scope = vec!["device".to_string()];
+        let clean = write_gate_with_extras(&report, &scope, &GateExtras::default());
+        assert!(clean.satisfied);
+        let blocked = write_gate_with_extras(
+            &report,
+            &scope,
+            &GateExtras {
+                fallout_unconfirmed: true,
+                selector_resolution_unstable: true,
+            },
+        );
+        assert!(!blocked.satisfied);
+        assert!(blocked
+            .blocking
+            .iter()
+            .any(|failure| failure.code == "fallout_unconfirmed"));
+        assert!(blocked
+            .blocking
+            .iter()
+            .any(|failure| failure.code == "selector_resolution_unstable"));
     }
 }

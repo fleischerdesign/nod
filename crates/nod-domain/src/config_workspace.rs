@@ -595,6 +595,51 @@ pub fn equivalence_gate(systems: &[SystemEquivalence]) -> GateDecision {
     }
 }
 
+/// Equivalence gate for `config init --upgrade` (CFG-4b C7): every system
+/// must have equal toplevel drvPath and failed assertions; mismatch code is
+/// `upgrade_drv_mismatch` plus the `source_coupling_suspected` hint when a
+/// system had no intents.
+pub fn upgrade_equivalence_gate(systems: &[SystemEquivalence]) -> GateDecision {
+    let mut blocking = Vec::new();
+    for system in systems {
+        let drv_equal =
+            system.before_drv_path.is_some() && system.before_drv_path == system.after_drv_path;
+        let assertions_equal = system.before_failed_assertions == system.after_failed_assertions;
+        if drv_equal && assertions_equal {
+            continue;
+        }
+        blocking.push(ProofFailure {
+            code: "upgrade_drv_mismatch".to_string(),
+            detail: format!(
+                "system `{}`: toplevel drvPath before={:?} after={:?}; failed assertions before={:?} after={:?}",
+                system.system,
+                system.before_drv_path,
+                system.after_drv_path,
+                system.before_failed_assertions,
+                system.after_failed_assertions
+            ),
+            system: Some(system.system.clone()),
+            path: None,
+        });
+        if !system.had_intents {
+            blocking.push(ProofFailure {
+                code: "source_coupling_suspected".to_string(),
+                detail: format!(
+                    "system `{}` without intents also changed across the loader upgrade; source coupling suspected",
+                    system.system
+                ),
+                system: Some(system.system.clone()),
+                path: None,
+            });
+        }
+    }
+    GateDecision {
+        required: vec!["full_systems".to_string()],
+        satisfied: blocking.is_empty(),
+        blocking,
+    }
+}
+
 /// Evidence summary in a proposal report (B7).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 pub struct EvidenceSummary {
@@ -917,16 +962,16 @@ mod tests {
             schema_version: 1,
             id: IntentId::parse(id).unwrap(),
             surface: "nixos".into(),
-            scope: IntentScope {
-                systems: vec!["a".into()],
-            },
-            path: OptionPath::new(vec!["x".into()]).unwrap(),
+            scope: IntentScope::new(vec!["a".into()]),
+            path: Some(OptionPath::new(vec!["x".into()]).unwrap()),
             op: IntentOp::Set,
-            value: IntentValue::literal(Value::Bool(data)),
+            value: Some(IntentValue::literal(Value::Bool(data))),
             reason: "test".into(),
             actor: "user:test".into(),
             order: None,
             provenance: None,
+            module: None,
+            freeze: None,
         }
     }
 

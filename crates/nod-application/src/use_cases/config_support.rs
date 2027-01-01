@@ -21,8 +21,8 @@ use nod_domain::ports::config_layer::SurfaceAdapterPort;
 /// Loader summary derived from file detection.
 pub(crate) fn loader_summary_from_detection(detection: &LoaderFileDetection) -> LoaderSummary {
     match detection {
-        LoaderFileDetection::Canonical { digest } => LoaderSummary {
-            version: Some("1".to_string()),
+        LoaderFileDetection::Canonical { version, digest } => LoaderSummary {
+            version: Some(version.clone()),
             digest: Some(digest.clone()),
         },
         LoaderFileDetection::Modified { digest } | LoaderFileDetection::Frozen { digest } => {
@@ -157,13 +157,19 @@ async fn anchor_state_for(
             anchor_system: loader_info.system.clone(),
         });
     }
-    let canonical_digest = match detection {
-        LoaderFileDetection::Canonical { digest } => Some(digest.as_str()),
+    let canonical = match detection {
+        LoaderFileDetection::Canonical { version, digest } => {
+            Some((version.as_str(), digest.as_str()))
+        }
         _ => None,
     };
-    if loader_info.version.as_deref() != Some("1")
+    let version_ok = matches!(loader_info.version.as_deref(), Some("1") | Some("2"));
+    let version_matches =
+        canonical.is_some_and(|(version, _)| loader_info.version.as_deref() == Some(version));
+    if !version_ok
         || !loader_info.digest_matches
-        || canonical_digest.is_some_and(|digest| loader_info.digest.as_deref() != Some(digest))
+        || canonical.is_some_and(|(_, digest)| loader_info.digest.as_deref() != Some(digest))
+        || !version_matches
     {
         return Ok(AnchorState::LoaderModified);
     }

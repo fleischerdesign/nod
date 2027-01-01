@@ -17,13 +17,14 @@ use nod_application::operations::config::{
 };
 use nod_application::operations::OperationsContext;
 use nod_domain::config_intent::{
-    expected_markers, AdmissibilityObservation, IntentDocument, IntentId, IntentOp, IntentScope,
-    IntentSet, IntentValue, IntentWrite, RestoreReport, WriteReceipt,
+    base_digest, expected_markers, AdmissibilityObservation, IntentDocument, IntentId, IntentOp,
+    IntentScope, IntentSet, IntentValue, IntentWrite, ProposeOutcome, RestoreReport, WriteReceipt,
 };
 use nod_domain::config_layer::{
     Definition, DefinitionOwner, EvalEnvironment, EvalLimits, LoaderFileDetection,
-    LoaderInfoObservation, MarkerObservation, Observation, ObservationSummary, OptionDescriptor,
-    OptionPath, OriginStatus, SourceState, SurfaceCapabilities, SurfaceQuery,
+    LoaderInfoObservation, MarkerObservation, ModuleGraphEntry, ModuleGraphObservation,
+    Observation, ObservationSummary, OptionDescriptor, OptionPath, OriginStatus,
+    PackageValueObservation, SourceState, SurfaceCapabilities, SurfaceQuery,
     SystemClosureObservation, SystemRef, ValueRepr,
 };
 use nod_domain::config_workspace::{
@@ -45,7 +46,13 @@ struct NoEvaluator;
 #[async_trait]
 impl EvaluatorPort for NoEvaluator {
     async fn discover_hosts(&self, _: &Path, _: bool) -> Result<Vec<HostEntity>, NodError> {
-        Ok(Vec::new())
+        let mut alpha = HostEntity::new("alpha", "alpha", false);
+        alpha.tags = vec!["edge".into()];
+        alpha.roles = vec!["server".into()];
+        let mut beta = HostEntity::new("beta", "beta", false);
+        beta.tags = vec!["core".into()];
+        beta.roles = vec!["server".into()];
+        Ok(vec![alpha, beta])
     }
     async fn build_toplevel<'a>(
         &self,
@@ -122,6 +129,15 @@ struct State {
     undo_diff: Option<CommitIntentDiff>,
     pending_restore: Option<(LoaderFileDetection, IntentSet, bool, String, u32)>,
     restored_paths: Vec<String>,
+    path_tracked: bool,
+    module_graph_present: bool,
+    module_graph_error: Option<NodError>,
+    module_files: Vec<String>,
+    option_paths_q: Option<Vec<OptionPath>>,
+    option_paths_v: Option<Vec<OptionPath>>,
+    package_q: Option<PackageValueObservation>,
+    package_v: Option<PackageValueObservation>,
+    admissibility_error: Option<NodError>,
 }
 
 impl State {
@@ -132,6 +148,7 @@ impl State {
             anchor_system: HashMap::new(),
             marker_override: None,
             loader: LoaderFileDetection::Canonical {
+                version: "2".into(),
                 digest: "loader-digest".into(),
             },
             current_set: IntentSet::new(),
@@ -163,6 +180,15 @@ impl State {
             undo_diff: None,
             pending_restore: None,
             restored_paths: Vec::new(),
+            path_tracked: true,
+            module_graph_present: true,
+            module_graph_error: None,
+            module_files: Vec::new(),
+            option_paths_q: None,
+            option_paths_v: None,
+            package_q: None,
+            package_v: None,
+            admissibility_error: None,
         }
     }
 
@@ -215,16 +241,18 @@ fn document(id: &str, path: &[&str], data: Value, systems: &[&str]) -> IntentDoc
         schema_version: 1,
         id: IntentId::parse(id).unwrap(),
         surface: "nixos".into(),
-        scope: IntentScope {
-            systems: systems.iter().map(|s| s.to_string()).collect(),
-        },
-        path: OptionPath::new(path.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap(),
+        scope: IntentScope::new(systems.iter().map(|s| s.to_string()).collect()),
+        path: Some(
+            OptionPath::new(path.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap(),
+        ),
         op: IntentOp::Set,
-        value: IntentValue::literal(data),
+        value: Some(IntentValue::literal(data)),
         reason: "seed reason".into(),
         actor: "user:test".into(),
         order: None,
         provenance: None,
+        module: None,
+        freeze: None,
     }
 }
 
@@ -363,6 +391,9 @@ impl IntentRepoPort for FakeRepo {
             None => Ok(()),
         }
     }
+    async fn path_tracked(&self, _repo: &Path, _path: &str) -> Result<bool, NodError> {
+        Ok(self.0.lock().path_tracked)
+    }
     async fn write(&self, _repo: &Path, writes: &[IntentWrite]) -> Result<WriteReceipt, NodError> {
         let mut state = self.0.lock();
         state.write_calls += 1;
@@ -440,6 +471,7 @@ impl IntentRepoPort for FakeRepo {
                             };
                         } else {
                             state.loader = LoaderFileDetection::Canonical {
+                                version: "2".into(),
                                 digest: "loader-digest".into(),
                             };
                         }
@@ -632,6 +664,8 @@ impl FakeSurface {
         let state = self.0.lock();
         let value = if path.display_dotted() == "list" {
             json!(["base"])
+        } else if path.display_dotted() == "attrs" {
+            json!({"base": "0"})
         } else {
             json!(true)
         };
@@ -645,15 +679,19 @@ impl FakeSurface {
         )];
         if !base_view {
             for doc in state.current_set.iter().map(|(_, doc)| doc) {
-                if doc.scope.systems.iter().any(|name| name == system) && &doc.path == path {
-                    definitions.push(Definition::new(
-                        Some(format!("nod/intents/{}", doc.id.file_name())),
-                        None,
-                        Some(100),
-                        DefinitionOwner::Nod,
-                        true,
-                        Some(ValueRepr::json(doc.value.data().clone())),
-                    ));
+                if doc.scope.systems.iter().any(|name| name == system)
+                    && doc.path.as_ref() == Some(path)
+                {
+                    if let Some(value) = doc.value.as_ref() {
+                        definitions.push(Definition::new(
+                            Some(format!("nod/intents/{}", doc.id.file_name())),
+                            None,
+                            Some(100),
+                            DefinitionOwner::Nod,
+                            true,
+                            Some(ValueRepr::json(value.data().clone())),
+                        ));
+                    }
                 }
             }
         }
@@ -761,13 +799,20 @@ impl SurfaceAdapterPort for FakeSurface {
         )
     }
     fn canonical_loader_bytes(&self) -> Option<&'static str> {
-        Some("canonical loader v1\n")
+        Some("canonical loader v2\n")
     }
     fn anchor_guidance(&self, system: &SystemRef) -> String {
         format!("anchor guidance for {}", system.name)
     }
     fn reserved_prefixes(&self) -> Vec<Vec<String>> {
         vec![vec!["nod".into(), "intents".into()]]
+    }
+    fn selector_label_prefixes(&self) -> Vec<Vec<String>> {
+        vec![
+            vec!["nod".into(), "tags".into()],
+            vec!["nod".into(), "roles".into()],
+            vec!["nod".into(), "node".into(), "roles".into()],
+        ]
     }
     fn loader_file_detection(&self, _: &SourceState) -> LoaderFileDetection {
         self.0.lock().loader.clone()
@@ -787,9 +832,9 @@ impl FakeSurface {
             SurfaceQuery::LoaderInfo => {
                 let state = self.0.lock();
                 let (present, version, system_name, digest, digest_matches) = match &state.loader {
-                    LoaderFileDetection::Canonical { digest } => (
+                    LoaderFileDetection::Canonical { version, digest } => (
                         state.anchors,
-                        state.anchors.then(|| "1".to_string()),
+                        state.anchors.then(|| version.clone()),
                         state.anchors.then(|| {
                             state
                                 .anchor_system
@@ -842,10 +887,20 @@ impl FakeSurface {
             SurfaceQuery::SystemClosure { include_assertions } => Ok(Observation::Closure(
                 self.closure(&rev, &system.name, *include_assertions),
             )),
-            SurfaceQuery::Admissibility { .. } => {
+            SurfaceQuery::Admissibility { path, .. } => {
+                if let Some(error) = self.0.lock().admissibility_error.clone() {
+                    return Err(error);
+                }
+                let collection = if path.display_dotted() == "list" {
+                    nod_domain::config_intent::Collection::List
+                } else if path.display_dotted() == "attrs" {
+                    nod_domain::config_intent::Collection::Attrs
+                } else {
+                    nod_domain::config_intent::Collection::None
+                };
                 Ok(Observation::Admissibility(AdmissibilityObservation {
                     declared: true,
-                    collection: nod_domain::config_intent::Collection::None,
+                    collection,
                     type_accepts: true,
                     base_priority: Some(100),
                     blocking_files: vec!["hand.nix".into()],
@@ -853,7 +908,13 @@ impl FakeSurface {
             }
             SurfaceQuery::Option { path, .. } => Ok(Observation::Option {
                 descriptor: Some(OptionDescriptor {
-                    type_name: "bool".into(),
+                    type_name: if path.display_dotted() == "list" {
+                        "listOf str".into()
+                    } else if path.display_dotted() == "attrs" {
+                        "attrsOf str".into()
+                    } else {
+                        "bool".into()
+                    },
                     structured: true,
                     read_only: false,
                     merge_strategy: "nixos".into(),
@@ -877,6 +938,56 @@ impl FakeSurface {
                 observation: self.observation(&path.option, base_view, &rev, &system.name),
                 raw: None,
             }),
+            SurfaceQuery::ModuleGraph { modules } => {
+                let state = self.0.lock();
+                if let Some(error) = state.module_graph_error.clone() {
+                    return Err(error);
+                }
+                Ok(Observation::ModuleGraph(ModuleGraphObservation {
+                    entries: modules
+                        .iter()
+                        .map(|module| ModuleGraphEntry {
+                            module: module.clone(),
+                            key: format!("{}:{}", module.kind.as_str(), module.path),
+                            present: state.module_graph_present,
+                            disabled: state.module_graph_present && !base_view,
+                            files: state.module_files.clone(),
+                            files_truncated: false,
+                        })
+                        .collect(),
+                }))
+            }
+            SurfaceQuery::OptionPaths => {
+                let state = self.0.lock();
+                let configured = if base_view {
+                    state.option_paths_v.clone()
+                } else {
+                    state.option_paths_q.clone()
+                };
+                Ok(Observation::OptionPaths {
+                    paths: configured
+                        .unwrap_or_else(|| vec![OptionPath::new(vec!["opt".into()]).unwrap()]),
+                    raw: None,
+                })
+            }
+            SurfaceQuery::PackageValue { .. } => {
+                let state = self.0.lock();
+                let configured = if base_view {
+                    state.package_v.clone()
+                } else {
+                    state.package_q.clone()
+                };
+                Ok(Observation::PackageValue(configured.unwrap_or(
+                    PackageValueObservation {
+                        present: false,
+                        is_list: false,
+                        drv_paths: Vec::new(),
+                        expected_drv_paths: Vec::new(),
+                        expected_is_list: false,
+                        expected_error: None,
+                    },
+                )))
+            }
         }
     }
 }
@@ -928,11 +1039,18 @@ fn set_input(path: &[&str], systems: &[&str], dry_run: bool) -> ConfigProposeInp
             systems: systems.iter().map(|s| s.to_string()).collect(),
             id: None,
             order: None,
+            selector: None,
+            module: None,
+            elements: None,
+            keys: None,
+            freeze: false,
+            confirm_fallout: false,
         }],
         reason: "proposal test".into(),
         dry_run,
         surface: None,
         undo: None,
+        refresh: Vec::new(),
     }
 }
 
@@ -1036,6 +1154,7 @@ async fn init_scaffold_kept_dry_run_no_change_refusals_and_source_coupling() {
             verify: false,
             base: None,
             dry_run: true,
+            upgrade: false,
         },
     )
     .await
@@ -1103,6 +1222,7 @@ async fn init_verify_reports_coverage_inert_and_anchor_edit_warning() {
             verify: true,
             base: None,
             dry_run: false,
+            upgrade: false,
         },
     )
     .await
@@ -1126,6 +1246,7 @@ async fn init_verify_reports_coverage_inert_and_anchor_edit_warning() {
             verify: true,
             base: Some("base".into()),
             dry_run: false,
+            upgrade: false,
         },
     )
     .await
@@ -1157,6 +1278,7 @@ async fn init_verify_reports_coverage_inert_and_anchor_edit_warning() {
             verify: true,
             base: None,
             dry_run: false,
+            upgrade: false,
         },
     )
     .await
@@ -1263,6 +1385,7 @@ async fn propose_undo_path_and_conflict() {
         undo: Some(nod_application::operations::config::UndoInput {
             commit: "c0ffee".into(),
         }),
+        refresh: Vec::new(),
     };
     let result = config_propose(&ctx, input).await.unwrap();
     assert_eq!(result.report.undo_of.as_deref(), Some("c0ffee"));
@@ -1277,6 +1400,8 @@ async fn propose_undo_path_and_conflict() {
             .get(&parent_doc.id)
             .unwrap()
             .value
+            .as_ref()
+            .unwrap()
             .data(),
         &json!(true)
     );
@@ -1323,6 +1448,7 @@ async fn propose_undo_path_and_conflict() {
             undo: Some(nod_application::operations::config::UndoInput {
                 commit: "c0ffee".into(),
             }),
+            refresh: Vec::new(),
         },
     )
     .await
@@ -1951,6 +2077,7 @@ async fn commit_remaining_refusals_and_undo_unsupported() {
             undo: Some(nod_application::operations::config::UndoInput {
                 commit: "missing".into(),
             }),
+            refresh: Vec::new(),
         },
     )
     .await
@@ -1958,4 +2085,624 @@ async fn commit_remaining_refusals_and_undo_unsupported() {
     assert_eq!(error.body.code, "config.undo_unsupported");
     assert_eq!(error.exit_code(), 3);
     assert_eq!(shared.lock().write_calls, 0);
+}
+
+fn change_input(change: ProposeChangeInput, reason: &str) -> ConfigProposeInput {
+    ConfigProposeInput {
+        changes: vec![change],
+        reason: reason.into(),
+        dry_run: false,
+        surface: None,
+        undo: None,
+        refresh: Vec::new(),
+    }
+}
+
+fn exclude_change(module: &str, modules_path: bool, systems: &[&str]) -> ProposeChangeInput {
+    ProposeChangeInput {
+        op: ProposeOp::ExcludeModule,
+        path: Vec::new(),
+        value: None,
+        systems: systems.iter().map(|s| s.to_string()).collect(),
+        id: None,
+        order: None,
+        selector: None,
+        module: Some(nod_domain::config_intent::ModuleRef {
+            kind: if modules_path {
+                nod_domain::config_intent::ModuleKind::ModulesPath
+            } else {
+                nod_domain::config_intent::ModuleKind::RepoPath
+            },
+            path: module.into(),
+        }),
+        elements: None,
+        keys: None,
+        freeze: false,
+        confirm_fallout: false,
+    }
+}
+
+#[tokio::test]
+async fn v2_exclusion_loader_gate_fallout_and_module_graph_refusals() {
+    // Loader v1 refuses v2 writes before locking.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared.lock().loader = LoaderFileDetection::Canonical {
+        version: "1".into(),
+        digest: "loader-digest".into(),
+    };
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let error = config_propose(
+        &ctx,
+        change_input(
+            exclude_change("modules/top.nix", false, &["alpha"]),
+            "exclude",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "config.loader_upgrade_required");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
+    assert_eq!(shared.lock().write_calls, 0);
+
+    // Untracked repo_path is refused before write.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared.lock().path_tracked = false;
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let error = config_propose(
+        &ctx,
+        change_input(
+            exclude_change("modules/top.nix", false, &["alpha"]),
+            "exclude",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "config.module_not_imported");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().write_calls, 0);
+
+    // Missing module graph maps to module_graph_unavailable.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared.lock().module_graph_error = Some(NodError::config_layer(
+        "config.query_unsupported",
+        "graph unavailable",
+    ));
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let error = config_propose(
+        &ctx,
+        change_input(
+            exclude_change("modules/top.nix", false, &["alpha"]),
+            "exclude",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "config.module_graph_unavailable");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().write_calls, 0);
+
+    // Module not imported in the base view is refused before write.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared.lock().module_graph_present = false;
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let error = config_propose(
+        &ctx,
+        change_input(
+            exclude_change("modules/top.nix", false, &["alpha"]),
+            "exclude",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "config.module_not_imported");
+    assert_eq!(shared.lock().write_calls, 0);
+
+    // Fallout requires confirmation; unconfirmed proposal reverts and reports it.
+    let setup_fallout = |shared: &Shared| {
+        let mut state = shared.lock();
+        state.module_files = vec![
+            "modules/nested.nix".into(),
+            "modules/nested/inner.nix".into(),
+        ];
+        state.option_paths_q = Some(vec![OptionPath::new(vec!["opt".into()]).unwrap()]);
+        state.option_paths_v = Some(vec![
+            OptionPath::new(vec!["opt".into()]).unwrap(),
+            OptionPath::new(vec!["opt".into(), "removed".into()]).unwrap(),
+        ]);
+    };
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    setup_fallout(&shared);
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let report = config_propose(
+        &ctx,
+        change_input(
+            exclude_change("modules/nested.nix", false, &["alpha"]),
+            "exclude",
+        ),
+    )
+    .await
+    .unwrap()
+    .report;
+    assert_eq!(report.outcome, ProposeOutcome::Reverted);
+    assert!(!report.gate.satisfied);
+    assert!(report
+        .gate
+        .blocking
+        .iter()
+        .any(|failure| failure.code == "fallout_unconfirmed"));
+    assert_eq!(report.fallout.len(), 1);
+    assert_eq!(report.fallout[0].removed_modules.len(), 2);
+    assert_eq!(report.fallout[0].removed_options_count, 1);
+    assert_eq!(
+        report.fallout[0].removed_options,
+        vec![OptionPath::new(vec!["opt".into(), "removed".into()]).unwrap()]
+    );
+    assert_eq!(shared.lock().restore_calls, 1);
+
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    setup_fallout(&shared);
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let mut change = exclude_change("modules/nested.nix", false, &["alpha"]);
+    change.confirm_fallout = true;
+    let report = config_propose(&ctx, change_input(change, "exclude confirmed"))
+        .await
+        .unwrap()
+        .report;
+    assert_eq!(report.outcome, ProposeOutcome::Kept, "{:?}", report.gate);
+    assert!(report.gate.satisfied);
+    assert_eq!(report.fallout.len(), 1);
+    let marker = expected_markers(&shared.lock().current_set, "alpha");
+    assert_eq!(marker.len(), 1);
+    assert!(marker[0].starts_with("exclude-module-modules-nested-"));
+}
+
+#[tokio::test]
+async fn v2_snapshot_override_remove_selectors_and_refresh() {
+    // Override on a List collection requires freeze acknowledgment.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let error = config_propose(
+        &ctx,
+        change_input(
+            ProposeChangeInput {
+                op: ProposeOp::Override,
+                path: vec!["list".into()],
+                value: Some(json!({"kind":"literal","data":["x"]})),
+                systems: vec!["alpha".into()],
+                id: None,
+                order: None,
+                selector: None,
+                module: None,
+                elements: None,
+                keys: None,
+                freeze: false,
+                confirm_fallout: false,
+            },
+            "override list",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "config.freeze_ack_required");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().write_calls, 0);
+
+    // With --freeze the use case computes the base digest and stores v2.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let report = config_propose(
+        &ctx,
+        change_input(
+            ProposeChangeInput {
+                op: ProposeOp::Override,
+                path: vec!["list".into()],
+                value: Some(json!({"kind":"literal","data":["x"]})),
+                systems: vec!["alpha".into()],
+                id: None,
+                order: None,
+                selector: None,
+                module: None,
+                elements: None,
+                keys: None,
+                freeze: true,
+                confirm_fallout: false,
+            },
+            "override list",
+        ),
+    )
+    .await
+    .unwrap()
+    .report;
+    assert_eq!(report.outcome, ProposeOutcome::Kept, "{:?}", report.gate);
+    let stored_doc = shared
+        .lock()
+        .current_set
+        .iter()
+        .map(|(_, doc)| doc.clone())
+        .next()
+        .unwrap();
+    assert_eq!(stored_doc.schema_version, 2);
+    let freeze = stored_doc.freeze.clone().unwrap();
+    assert_eq!(freeze.base_digest, base_digest(&json!(["base"])));
+    assert!(freeze.removed.is_none());
+
+    // Remove computes base minus removed and stores an override with freeze.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let report = config_propose(
+        &ctx,
+        change_input(
+            ProposeChangeInput {
+                op: ProposeOp::Remove,
+                path: vec!["list".into()],
+                value: None,
+                systems: vec!["alpha".into()],
+                id: None,
+                order: None,
+                selector: None,
+                module: None,
+                elements: Some(vec![json!("base")]),
+                keys: None,
+                freeze: true,
+                confirm_fallout: false,
+            },
+            "remove base",
+        ),
+    )
+    .await
+    .unwrap()
+    .report;
+    assert_eq!(report.outcome, ProposeOutcome::Kept, "{:?}", report.gate);
+    let stored_doc = shared
+        .lock()
+        .current_set
+        .iter()
+        .map(|(_, doc)| doc.clone())
+        .next()
+        .unwrap();
+    assert_eq!(stored_doc.op, IntentOp::Override);
+    assert_eq!(stored_doc.value.as_ref().unwrap().data(), &json!([]));
+    assert_eq!(
+        stored_doc.freeze.as_ref().unwrap().removed,
+        Some(vec![json!("base")])
+    );
+
+    // Selector resolves against host inventory (tag edge -> alpha).
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let report = config_propose(
+        &ctx,
+        change_input(
+            ProposeChangeInput {
+                op: ProposeOp::Set,
+                path: vec!["opt".into()],
+                value: Some(json!({"kind":"literal","data":true})),
+                systems: Vec::new(),
+                id: Some("set-tagged".into()),
+                order: None,
+                selector: Some(nod_domain::config_intent::Selector::tag("edge")),
+                module: None,
+                elements: None,
+                keys: None,
+                freeze: false,
+                confirm_fallout: false,
+            },
+            "tag selector",
+        ),
+    )
+    .await
+    .unwrap()
+    .report;
+    assert_eq!(report.outcome, ProposeOutcome::Kept, "{:?}", report.gate);
+    let stored_doc = shared
+        .lock()
+        .current_set
+        .get(&IntentId::parse("set-tagged").unwrap())
+        .cloned()
+        .unwrap();
+    assert_eq!(stored_doc.scope.systems, vec!["alpha".to_string()]);
+    assert_eq!(
+        stored_doc.scope.selector,
+        Some(nod_domain::config_intent::Selector::tag("edge"))
+    );
+    assert_eq!(stored_doc.schema_version, 2);
+    assert_eq!(report.selector_resolutions.len(), 1);
+    assert_eq!(report.selector_resolutions[0].systems, vec!["alpha"]);
+
+    // Empty selector result is typed.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let mut change = ProposeChangeInput {
+        op: ProposeOp::Set,
+        path: vec!["opt".into()],
+        value: Some(json!({"kind":"literal","data":true})),
+        systems: Vec::new(),
+        id: None,
+        order: None,
+        selector: Some(nod_domain::config_intent::Selector::tag("missing")),
+        module: None,
+        elements: None,
+        keys: None,
+        freeze: false,
+        confirm_fallout: false,
+    };
+    let _ = &mut change;
+    let error = config_propose(&ctx, change_input(change, "empty selector"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.body.code, "config.selector_empty");
+    assert_eq!(error.exit_code(), 2);
+
+    // Circular selector label writes are refused.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let selector_change = ProposeChangeInput {
+        op: ProposeOp::Set,
+        path: vec!["opt".into()],
+        value: Some(json!({"kind":"literal","data":true})),
+        systems: Vec::new(),
+        id: Some("set-selector".into()),
+        order: None,
+        selector: Some(nod_domain::config_intent::Selector::tag("edge")),
+        module: None,
+        elements: None,
+        keys: None,
+        freeze: false,
+        confirm_fallout: false,
+    };
+    let circular_change = ProposeChangeInput {
+        op: ProposeOp::Set,
+        path: vec!["nod".into(), "roles".into()],
+        value: Some(json!({"kind":"literal","data":"x"})),
+        systems: vec!["alpha".into()],
+        id: None,
+        order: None,
+        selector: None,
+        module: None,
+        elements: None,
+        keys: None,
+        freeze: false,
+        confirm_fallout: false,
+    };
+    let input = ConfigProposeInput {
+        changes: vec![selector_change, circular_change],
+        reason: "circular".into(),
+        dry_run: false,
+        surface: None,
+        undo: None,
+        refresh: Vec::new(),
+    };
+    let error = config_propose(&ctx, input).await.unwrap_err();
+    assert_eq!(error.body.code, "config.selector_circular");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().write_calls, 0);
+
+    // Refresh recomputes a stale remove snapshot and refreshes a selector.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    {
+        let mut state = shared.lock();
+        let mut snapshot = document("override-list", &["list"], json!(["stale"]), &["alpha"]);
+        snapshot.schema_version = 2;
+        snapshot.op = IntentOp::Override;
+        snapshot.freeze = Some(nod_domain::config_intent::Freeze {
+            base_digest: "0".repeat(64),
+            removed: Some(vec![json!("base")]),
+        });
+        state.current_set.set_document(snapshot);
+    }
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let mut input = ConfigProposeInput {
+        changes: Vec::new(),
+        reason: "refresh snapshot".into(),
+        dry_run: false,
+        surface: None,
+        undo: None,
+        refresh: vec!["override-list".into()],
+    };
+    let report = config_propose(&ctx, input.clone()).await.unwrap().report;
+    assert_eq!(report.outcome, ProposeOutcome::Kept, "{:?}", report.gate);
+    let refreshed = shared
+        .lock()
+        .current_set
+        .get(&IntentId::parse("override-list").unwrap())
+        .cloned()
+        .unwrap();
+    assert_eq!(refreshed.value.as_ref().unwrap().data(), &json!([]));
+    assert_eq!(
+        refreshed.freeze.as_ref().unwrap().base_digest,
+        base_digest(&json!(["base"]))
+    );
+
+    // Refresh not applicable for a plain set intent.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared.lock().current_set.set_document(document(
+        "set-plain",
+        &["opt"],
+        json!(false),
+        &["alpha"],
+    ));
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    input.refresh = vec!["set-plain".into()];
+    let error = config_propose(&ctx, input).await.unwrap_err();
+    assert_eq!(error.body.code, "config.refresh_not_applicable");
+    assert_eq!(error.exit_code(), 2);
+    assert_eq!(shared.lock().write_calls, 0);
+}
+
+#[tokio::test]
+async fn init_upgrade_equivalence_refusals_and_plain_v1_hint() {
+    // Plain init on canonical v1 reports no_change with upgrade hint.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared.lock().loader = LoaderFileDetection::Canonical {
+        version: "1".into(),
+        digest: "loader-digest".into(),
+    };
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let report = config_init(&ctx, ConfigInitInput::default())
+        .await
+        .unwrap()
+        .report;
+    assert_eq!(report.outcome, InitOutcome::NoChange);
+    assert!(report
+        .warnings
+        .iter()
+        .any(|warning| warning.code == "loader_upgrade_available"));
+
+    // Upgrade on v1 writes only loader v2 and passes equivalence.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared.lock().loader = LoaderFileDetection::Canonical {
+        version: "1".into(),
+        digest: "loader-digest".into(),
+    };
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let report = config_init(
+        &ctx,
+        ConfigInitInput {
+            upgrade: true,
+            ..ConfigInitInput::default()
+        },
+    )
+    .await
+    .unwrap()
+    .report;
+    assert_eq!(report.outcome, InitOutcome::Kept, "{:?}", report.gate);
+    assert!(report.gate.satisfied);
+    assert_eq!(shared.lock().write_paths_calls, 1);
+    assert!(matches!(
+        shared.lock().loader,
+        LoaderFileDetection::Canonical { ref version, .. } if version == "2"
+    ));
+    assert_eq!(shared.lock().restored_paths.len(), 0);
+
+    // Already v2 upgrade is no_change.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared.lock().loader = LoaderFileDetection::Canonical {
+        version: "2".into(),
+        digest: "loader-digest".into(),
+    };
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let report = config_init(
+        &ctx,
+        ConfigInitInput {
+            upgrade: true,
+            ..ConfigInitInput::default()
+        },
+    )
+    .await
+    .unwrap()
+    .report;
+    assert_eq!(report.outcome, InitOutcome::NoChange);
+    assert!(!report
+        .warnings
+        .iter()
+        .any(|warning| warning.code == "loader_upgrade_available"));
+    assert_eq!(shared.lock().write_paths_calls, 0);
+
+    // DrvPath mismatch reverts the upgrade and reports both codes.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    {
+        let mut state = shared.lock();
+        state.loader = LoaderFileDetection::Canonical {
+            version: "1".into(),
+            digest: "loader-digest".into(),
+        };
+        state.mutation.change_closure = vec!["alpha".into()];
+    }
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let report = config_init(
+        &ctx,
+        ConfigInitInput {
+            upgrade: true,
+            ..ConfigInitInput::default()
+        },
+    )
+    .await
+    .unwrap()
+    .report;
+    assert_eq!(report.outcome, InitOutcome::Reverted);
+    assert!(!report.gate.satisfied);
+    assert!(report
+        .gate
+        .blocking
+        .iter()
+        .any(|failure| failure.code == "upgrade_drv_mismatch"));
+    assert!(report
+        .gate
+        .blocking
+        .iter()
+        .any(|failure| failure.code == "source_coupling_suspected"));
+    assert_eq!(shared.lock().restore_calls, 1);
+    assert!(matches!(
+        shared.lock().loader,
+        LoaderFileDetection::Canonical { ref version, .. } if version == "1"
+    ));
+
+    // Modified loader and verify+upgrade exclusivity are refused.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared.lock().loader = LoaderFileDetection::Modified { digest: "m".into() };
+    let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+    let error = config_init(
+        &ctx,
+        ConfigInitInput {
+            upgrade: true,
+            ..ConfigInitInput::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "config.loader_unrecognized");
+    assert_eq!(error.exit_code(), 3);
+    let error = config_init(
+        &ctx,
+        ConfigInitInput {
+            verify: true,
+            upgrade: true,
+            ..ConfigInitInput::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "config.intent_invalid");
+    assert_eq!(error.exit_code(), 2);
+}
+
+#[tokio::test]
+async fn package_value_admission_errors_propagate() {
+    for (code, exit) in [
+        ("config.package_not_found", 2),
+        ("config.package_unavailable", 3),
+    ] {
+        let shared = Shared(Arc::new(Mutex::new(State::new())));
+        shared.lock().admissibility_error = Some(NodError::config_layer(code, "package problem"));
+        let ctx = make_context(&shared, FeatureSet::with_config_layer(), None);
+        let error = config_propose(
+            &ctx,
+            change_input(
+                ProposeChangeInput {
+                    op: ProposeOp::Add,
+                    path: vec!["optPkgList".into()],
+                    value: Some(json!({
+                        "kind": "package",
+                        "data": [{"attr": ["hello"]}]
+                    })),
+                    systems: vec!["alpha".into()],
+                    id: None,
+                    order: None,
+                    selector: None,
+                    module: None,
+                    elements: None,
+                    keys: None,
+                    freeze: false,
+                    confirm_fallout: false,
+                },
+                "package admission",
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.body.code, code);
+        assert_eq!(error.exit_code(), exit);
+        assert_eq!(shared.lock().write_calls, 0);
+    }
 }

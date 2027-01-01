@@ -119,6 +119,7 @@ impl FakeState {
             write_calls: 0,
             restore_calls: 0,
             loader_detection: LoaderFileDetection::Canonical {
+                version: "1".to_string(),
                 digest: "loaderdigest".to_string(),
             },
             system_failures: HashMap::new(),
@@ -396,10 +397,13 @@ impl FakeSurface {
                     if !document.scope.systems.iter().any(|name| name == system) {
                         continue;
                     }
-                    if &document.path != path {
+                    if document.path.as_ref() != Some(path) {
                         continue;
                     }
-                    let data = document.value.data().clone();
+                    let Some(doc_value) = document.value.as_ref() else {
+                        continue;
+                    };
+                    let data = doc_value.data().clone();
                     let priority = if document.op == IntentOp::Override {
                         50
                     } else {
@@ -451,6 +455,7 @@ impl FakeSurface {
                             effective_priority = Some(100);
                             defined = true;
                         }
+                        IntentOp::ExcludeModule => {}
                     }
                 }
             }
@@ -558,7 +563,7 @@ impl FakeSurface {
             SurfaceQuery::LoaderInfo => {
                 let state = self.0.lock();
                 let (digest, digest_matches) = match &state.loader_detection {
-                    LoaderFileDetection::Canonical { digest } => (Some(digest.clone()), true),
+                    LoaderFileDetection::Canonical { digest, .. } => (Some(digest.clone()), true),
                     LoaderFileDetection::Modified { digest } => (Some(digest.clone()), false),
                     LoaderFileDetection::Frozen { digest } => (Some(digest.clone()), false),
                     LoaderFileDetection::Missing | LoaderFileDetection::Unknown => (None, false),
@@ -657,6 +662,35 @@ impl FakeSurface {
                     raw: None,
                 })
             }
+            SurfaceQuery::ModuleGraph { modules } => Ok(Observation::ModuleGraph(
+                nod_domain::config_layer::ModuleGraphObservation {
+                    entries: modules
+                        .iter()
+                        .map(|module| nod_domain::config_layer::ModuleGraphEntry {
+                            module: module.clone(),
+                            key: format!("{}:{}", module.kind.as_str(), module.path),
+                            present: true,
+                            disabled: !base_view,
+                            files: Vec::new(),
+                            files_truncated: false,
+                        })
+                        .collect(),
+                },
+            )),
+            SurfaceQuery::OptionPaths => Ok(Observation::OptionPaths {
+                paths: vec![OptionPath::new(vec!["a".into(), "b".into()]).unwrap()],
+                raw: None,
+            }),
+            SurfaceQuery::PackageValue { .. } => Ok(Observation::PackageValue(
+                nod_domain::config_layer::PackageValueObservation {
+                    present: false,
+                    is_list: false,
+                    drv_paths: Vec::new(),
+                    expected_drv_paths: Vec::new(),
+                    expected_is_list: false,
+                    expected_error: None,
+                },
+            )),
         }
     }
 }
@@ -700,11 +734,18 @@ fn set_input(path: &[&str], data: Value, systems: &[&str], dry_run: bool) -> Con
             systems: systems.iter().map(|s| s.to_string()).collect(),
             id: None,
             order: None,
+            selector: None,
+            module: None,
+            elements: None,
+            keys: None,
+            freeze: false,
+            confirm_fallout: false,
         }],
         reason: "proposal test".into(),
         dry_run,
         surface: None,
         undo: None,
+        refresh: Vec::new(),
     }
 }
 
@@ -713,16 +754,18 @@ fn document(id: &str, path: &[&str], op: IntentOp, data: Value) -> IntentDocumen
         schema_version: 1,
         id: IntentId::parse(id).unwrap(),
         surface: "nixos".into(),
-        scope: IntentScope {
-            systems: vec!["device".into()],
-        },
-        path: OptionPath::new(path.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap(),
+        scope: IntentScope::new(vec!["device".into()]),
+        path: Some(
+            OptionPath::new(path.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap(),
+        ),
         op,
-        value: IntentValue::literal(data),
+        value: Some(IntentValue::literal(data)),
         reason: "seed intent".into(),
         actor: "user:test".into(),
         order: None,
         provenance: None,
+        module: None,
+        freeze: None,
     }
 }
 
@@ -1134,11 +1177,18 @@ async fn every_prewrite_refusal_code() {
                 systems: Vec::new(),
                 id: Some("missing-id".into()),
                 order: None,
+                selector: None,
+                module: None,
+                elements: None,
+                keys: None,
+                freeze: false,
+                confirm_fallout: false,
             }],
             reason: "retract test".into(),
             dry_run: false,
             surface: None,
             undo: None,
+            refresh: Vec::new(),
         };
         let error = config_propose(&ctx, input).await.unwrap_err();
         assert_eq!(error.body.code, "config.intent_not_found");

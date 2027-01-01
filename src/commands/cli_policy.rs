@@ -231,7 +231,10 @@ pub fn classify_command(command: &Commands) -> CliPolicyClass {
                     | ConfigCommands::Override { .. }
                     | ConfigCommands::Retract { .. }
                     | ConfigCommands::Propose { .. }
-                    | ConfigCommands::Undo { .. },
+                    | ConfigCommands::Undo { .. }
+                    | ConfigCommands::ExcludeModule { .. }
+                    | ConfigCommands::Remove { .. }
+                    | ConfigCommands::Refresh { .. },
                 ),
             ..
         } => already_catalog(CapabilityId::ConfigPropose),

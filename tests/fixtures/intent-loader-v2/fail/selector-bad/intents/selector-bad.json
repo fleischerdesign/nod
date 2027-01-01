@@ -1,0 +1,1 @@
+{"actor":"user:test","id":"selector-bad","op":"set","path":["optBool"],"reason":"test","schema_version":2,"scope":{"selector":{"all":true,"tag":"x"},"systems":["device"]},"surface":"nixos","value":{"kind":"literal","data":true}}

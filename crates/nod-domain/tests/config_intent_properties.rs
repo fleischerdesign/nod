@@ -2,8 +2,9 @@
 
 use nod_domain::config_intent::{
     admit, apply_changes, attribute_closure, canonical_bytes, check_claims, derive_id,
-    intent_set_digest, validate_document, AdmissibilityObservation, ClosureAttribution, Collection,
-    IntentChange, IntentDocument, IntentId, IntentOp, IntentScope, IntentSet, IntentValue,
+    derive_id_v2, intent_set_digest, validate_document, AdmissibilityObservation,
+    ClosureAttribution, Collection, IntentChange, IntentDocument, IntentId, IntentOp, IntentScope,
+    IntentSet, IntentValue,
 };
 use nod_domain::config_layer::OptionPath;
 
@@ -62,10 +63,10 @@ fn random_doc(rng: &mut Rng, index: usize) -> IntentDocument {
         schema_version: 1,
         id,
         surface: "nixos".to_string(),
-        scope: IntentScope { systems },
-        path: p,
+        scope: IntentScope::new(systems),
+        path: Some(p),
         op,
-        value: IntentValue::literal(random_value(rng)),
+        value: Some(IntentValue::literal(random_value(rng))),
         reason: format!("property test {index}"),
         actor: "user:property".to_string(),
         order: if op == IntentOp::Add {
@@ -80,6 +81,8 @@ fn random_doc(rng: &mut Rng, index: usize) -> IntentDocument {
         } else {
             None
         },
+        module: None,
+        freeze: None,
     }
 }
 
@@ -103,12 +106,8 @@ fn canonical_bytes_round_trip_and_stability_across_random_docs() {
 #[test]
 fn ids_are_deterministic_and_scope_sensitive() {
     let p = path(&["a", "b"]);
-    let scope_a = IntentScope {
-        systems: vec!["alpha".into()],
-    };
-    let scope_b = IntentScope {
-        systems: vec!["alpha".into(), "beta".into()],
-    };
+    let scope_a = IntentScope::new(vec!["alpha".into()]);
+    let scope_b = IntentScope::new(vec!["alpha".into(), "beta".into()]);
     for op in [IntentOp::Set, IntentOp::Add, IntentOp::Override] {
         let first = derive_id(op, &p, &scope_a);
         let second = derive_id(op, &p, &scope_a);
@@ -133,7 +132,8 @@ fn claims_and_apply_changes_never_leave_invalid_sets() {
                 let mut doc = doc;
                 doc.scope.systems = vec![format!("sys-{}", round * 10 + index)];
                 doc.id = IntentId::parse(&format!("i-{}-{}", round, index)).unwrap();
-                let derived = derive_id(doc.op, &doc.path, &doc.scope);
+                let derived =
+                    derive_id_v2(doc.op, doc.path.as_ref(), doc.module.as_ref(), &doc.scope);
                 doc.id = derived;
                 changes.push(IntentChange::Upsert(doc.clone()));
                 set.set_document(doc);

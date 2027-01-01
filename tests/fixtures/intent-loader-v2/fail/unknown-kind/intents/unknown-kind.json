@@ -1,0 +1,1 @@
+{"actor":"user:test","id":"unknown-kind","op":"set","path":["optBool"],"reason":"test","schema_version":2,"scope":{"systems":["device"]},"surface":"nixos","value":{"kind":"secret","data":"x"}}

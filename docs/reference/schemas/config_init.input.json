@@ -16,6 +16,11 @@
       "description": "Prove and restore instead of keeping the scaffold.",
       "type": "boolean"
     },
+    "upgrade": {
+      "default": false,
+      "description": "Upgrade canonical loader v1 to v2 (CFG-4b C7).",
+      "type": "boolean"
+    },
     "verify": {
       "default": false,
       "description": "Read-only verify mode: report coverage and inert proof (B6).",

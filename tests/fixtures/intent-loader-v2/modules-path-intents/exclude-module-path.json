@@ -1,0 +1,10 @@
+{
+  "actor": "user:test",
+  "id": "exclude-module-path",
+  "module": { "kind": "modules_path", "path": "modules-path/feature.nix" },
+  "op": "exclude-module",
+  "reason": "test modules_path exclusion",
+  "schema_version": 2,
+  "scope": { "systems": ["device"] },
+  "surface": "nixos"
+}

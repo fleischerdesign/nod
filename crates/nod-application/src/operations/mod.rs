@@ -487,7 +487,14 @@ pub(crate) async fn discover_hosts(ctx: &OperationsContext) -> Result<Vec<HostEn
         .evaluator()
         .discover_hosts_degraded(ctx.flake_path(), ctx.verbose())
         .await?;
-    Ok(hosts)
+    let Some(store) = app.config_store_opt() else {
+        return Ok(hosts);
+    };
+    let mut merged = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        merged.push(store.apply_to(host).await?);
+    }
+    Ok(merged)
 }
 
 /// Selects hosts using the shared selector semantics.

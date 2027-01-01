@@ -1,0 +1,10 @@
+{
+  "actor": "user:test",
+  "id": "exclude-top",
+  "module": { "kind": "repo_path", "path": "modules/top.nix" },
+  "op": "exclude-module",
+  "reason": "test exclusion",
+  "schema_version": 2,
+  "scope": { "systems": ["device"] },
+  "surface": "nixos"
+}

@@ -769,18 +769,31 @@ impl From<NodError> for ApiError {
                     | "config.evidence_missing"
                     | "config.undo_unsupported"
                     | "config.undo_conflict"
-                    | "config.layout_frozen" => (ErrorKind::Refused, false),
+                    | "config.layout_frozen"
+                    | "config.loader_upgrade_required"
+                    | "config.freeze_ack_required"
+                    | "config.snapshot_base_diverges"
+                    | "config.snapshot_unrepresentable"
+                    | "config.selector_circular"
+                    | "config.module_not_imported"
+                    | "config.module_graph_unavailable"
+                    | "config.package_unavailable" => (ErrorKind::Refused, false),
                     "config.invalid_path"
                     | "config.ambiguous_option"
                     | "config.intent_invalid"
                     | "config.duplicate_claim"
                     | "config.op_mismatch"
                     | "config.value_type_mismatch"
+                    | "config.refresh_not_applicable"
                     | "config.branch_invalid" => (ErrorKind::InvalidInput, false),
                     "config.option_not_found"
                     | "config.system_not_found"
                     | "config.no_systems"
-                    | "config.intent_not_found" => (ErrorKind::NotFound, false),
+                    | "config.intent_not_found"
+                    | "config.snapshot_element_absent"
+                    | "config.selector_empty"
+                    | "config.package_not_found" => (ErrorKind::NotFound, false),
+                    "config.selector_inventory_unavailable" => (ErrorKind::Capability, true),
                     "config.intents_ignored"
                     | "config.repository_unsupported"
                     | "config.git_identity_missing" => (ErrorKind::Config, false),
@@ -804,6 +817,12 @@ impl From<NodError> for ApiError {
                     api.with_hint(
                         "run `nod config commit --reprove` to prove and commit the current intent changes",
                     )
+                } else if code == "config.loader_upgrade_required" {
+                    api.with_hint(
+                        "run `nod config init --upgrade` to upgrade the repository loader to v2",
+                    )
+                } else if code == "config.freeze_ack_required" {
+                    api.with_hint("pass --freeze to acknowledge the snapshot override/remove")
                 } else {
                     api
                 }
@@ -1726,6 +1745,54 @@ mod tests {
             ("config.undo_unsupported", ErrorKind::Refused, 3, false),
             ("config.undo_conflict", ErrorKind::Refused, 3, false),
             ("config.layout_frozen", ErrorKind::Refused, 3, false),
+            (
+                "config.snapshot_element_absent",
+                ErrorKind::NotFound,
+                2,
+                false,
+            ),
+            ("config.selector_empty", ErrorKind::NotFound, 2, false),
+            (
+                "config.refresh_not_applicable",
+                ErrorKind::InvalidInput,
+                2,
+                false,
+            ),
+            ("config.package_not_found", ErrorKind::NotFound, 2, false),
+            (
+                "config.loader_upgrade_required",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            ("config.freeze_ack_required", ErrorKind::Refused, 3, false),
+            (
+                "config.snapshot_base_diverges",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            (
+                "config.snapshot_unrepresentable",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            ("config.selector_circular", ErrorKind::Refused, 3, false),
+            ("config.module_not_imported", ErrorKind::Refused, 3, false),
+            (
+                "config.module_graph_unavailable",
+                ErrorKind::Refused,
+                3,
+                false,
+            ),
+            ("config.package_unavailable", ErrorKind::Refused, 3, false),
+            (
+                "config.selector_inventory_unavailable",
+                ErrorKind::Capability,
+                4,
+                true,
+            ),
             ("config.head_moved", ErrorKind::Conflict, 4, true),
         ];
         for (code, kind, exit, retryable) in cases {

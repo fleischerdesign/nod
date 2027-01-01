@@ -5,6 +5,7 @@
 { pkgs, lib, nodModule }:
 let
   canonicalLoader = ../nix/intent-loader/v1.nix;
+  canonicalLoaderV2 = ../nix/intent-loader/v2.nix;
   templateLoader = ../templates/device-container/nod/loader.nix;
   fixtureRoot = ./fixtures/intent-loader;
   templateDir = ../templates/device-container;
@@ -89,7 +90,7 @@ let
   };
 
   checks = {
-    loaderCopyByteEqual = builtins.readFile canonicalLoader == builtins.readFile templateLoader;
+    loaderCopyByteEqual = builtins.readFile canonicalLoaderV2 == builtins.readFile templateLoader;
     boolSet = device.config.optBool == true;
     intSet = device.config.optInt == 7;
     listOrder = device.config.optList == [ "first" "base" "alpha" "beta" ];

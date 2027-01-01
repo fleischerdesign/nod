@@ -238,21 +238,21 @@ fn intent_document(
     systems: &[&str],
 ) -> IntentDocument {
     let path = OptionPath::new(path.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
-    let scope = IntentScope {
-        systems: systems.iter().map(|s| s.to_string()).collect(),
-    };
+    let scope = IntentScope::new(systems.iter().map(|s| s.to_string()).collect());
     IntentDocument {
         schema_version: 1,
         id: derive_id(id_op, &path, &scope),
         surface: "nixos".into(),
         scope,
-        path,
+        path: Some(path),
         op: id_op,
-        value: IntentValue::literal(data),
+        value: Some(IntentValue::literal(data)),
         reason: "e2e proposal".into(),
         actor: "user:e2e".into(),
         order: None,
         provenance: None,
+        module: None,
+        freeze: None,
     }
 }
 
@@ -321,6 +321,7 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             verify: false,
             base: None,
             dry_run: false,
+            upgrade: false,
         },
     )
     .await
@@ -343,6 +344,7 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             verify: true,
             base: None,
             dry_run: false,
+            upgrade: false,
         },
     )
     .await
@@ -376,12 +378,15 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
         &service,
         ProposeRequest {
             repo: repo.to_path_buf(),
-            changes: vec![IntentChange::Upsert(shadowed)],
+            changes: vec![IntentChange::Upsert(shadowed).into()],
             dry_run: false,
             surface: None,
             undo: None,
             reason: "shadowed".into(),
             actor: "user:e2e".into(),
+            refresh: Vec::new(),
+            inventory: None,
+            confirm_fallout: false,
         },
     )
     .await
@@ -397,12 +402,15 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
         &service,
         ProposeRequest {
             repo: repo.to_path_buf(),
-            changes: vec![IntentChange::Upsert(locked)],
+            changes: vec![IntentChange::Upsert(locked).into()],
             dry_run: false,
             surface: None,
             undo: None,
             reason: "locked".into(),
             actor: "user:e2e".into(),
+            refresh: Vec::new(),
+            inventory: None,
+            confirm_fallout: false,
         },
     )
     .await
@@ -418,12 +426,15 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
         &service,
         ProposeRequest {
             repo: repo.to_path_buf(),
-            changes: vec![IntentChange::Upsert(conflict)],
+            changes: vec![IntentChange::Upsert(conflict).into()],
             dry_run: false,
             surface: None,
             undo: None,
             reason: "conflict".into(),
             actor: "user:e2e".into(),
+            refresh: Vec::new(),
+            inventory: None,
+            confirm_fallout: false,
         },
     )
     .await
@@ -443,12 +454,15 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
         &service,
         ProposeRequest {
             repo: repo.to_path_buf(),
-            changes: combined_changes(),
+            changes: combined_changes().into_iter().map(Into::into).collect(),
             dry_run: false,
             surface: None,
             undo: None,
             reason: "e2e intent change".into(),
             actor: "user:e2e".into(),
+            refresh: Vec::new(),
+            inventory: None,
+            confirm_fallout: false,
         },
     )
     .await
@@ -504,6 +518,9 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             undo: Some("HEAD".into()),
             reason: "e2e undo".into(),
             actor: "user:e2e".into(),
+            refresh: Vec::new(),
+            inventory: None,
+            confirm_fallout: false,
         },
     )
     .await
@@ -547,12 +564,15 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
         &service,
         ProposeRequest {
             repo: repo.to_path_buf(),
-            changes: combined_changes(),
+            changes: combined_changes().into_iter().map(Into::into).collect(),
             dry_run: false,
             surface: None,
             undo: None,
             reason: "e2e reapply intents".into(),
             actor: "user:e2e".into(),
+            refresh: Vec::new(),
+            inventory: None,
+            confirm_fallout: false,
         },
     )
     .await
@@ -614,9 +634,7 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             derive_id(
                 IntentOp::Set,
                 &OptionPath::new(vec!["optBool".into()]).unwrap(),
-                &IntentScope {
-                    systems: vec!["alpha".into()]
-                },
+                &IntentScope::new(vec!["alpha".into()]),
             )
         ))
         .exists());

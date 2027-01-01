@@ -23,6 +23,9 @@ pub async fn execute(
     } else {
         render_report(&result.report);
     }
+    if !result.report.drift.is_empty() {
+        return Ok(1);
+    }
     Ok(match result.report.status {
         CheckStatus::Proven | CheckStatus::NoChanges => 0,
         CheckStatus::Failed | CheckStatus::Unprovable | CheckStatus::NotEvaluated => 1,

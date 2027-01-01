@@ -178,6 +178,18 @@ fn query_key(system: &str, query: &SurfaceQuery) -> String {
             format!("admissibility:{}", path.display_dotted())
         }
         SurfaceQuery::SystemClosure { .. } => "closure".to_string(),
+        SurfaceQuery::ModuleGraph { modules } => format!(
+            "module_graph:{}",
+            modules
+                .iter()
+                .map(|module| format!("{}:{}", module.kind.as_str(), module.path))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        SurfaceQuery::OptionPaths => "option_paths".to_string(),
+        SurfaceQuery::PackageValue { path } => {
+            format!("package_value:{}", path.display_dotted())
+        }
     };
     format!("{system}|{suffix}")
 }

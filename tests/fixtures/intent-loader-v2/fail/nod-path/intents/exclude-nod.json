@@ -1,0 +1,1 @@
+{"actor":"user:test","id":"exclude-nod","module":{"kind":"repo_path","path":"nod/loader.nix"},"op":"exclude-module","reason":"test","schema_version":2,"scope":{"systems":["device"]},"surface":"nixos"}

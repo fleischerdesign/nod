@@ -1,0 +1,17 @@
+{
+  "actor": "user:fixture",
+  "id": "exclude-feature",
+  "module": {
+    "kind": "repo_path",
+    "path": "modules/feature.nix"
+  },
+  "op": "exclude-module",
+  "reason": "v2 fixture exclude",
+  "schema_version": 2,
+  "scope": {
+    "systems": [
+      "machine"
+    ]
+  },
+  "surface": "nixos"
+}

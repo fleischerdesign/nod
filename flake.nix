@@ -1967,8 +1967,18 @@
           nodModule = self.nixosModules.default;
         };
 
+        intent-loader-v2 = import ./tests/intent-loader-v2-check.nix {
+          inherit pkgs lib;
+          nodModule = self.nixosModules.default;
+        };
+
         intent-existing-repo = import ./tests/intent-existing-repo-check.nix {
           inherit pkgs lib;
+        };
+
+        intent-existing-repo-v2 = import ./tests/intent-existing-repo-v2-check.nix {
+          inherit pkgs lib;
+          nodModule = self.nixosModules.default;
         };
 
         device-image-plan = pkgs.runCommand "nod-device-image-plan" {

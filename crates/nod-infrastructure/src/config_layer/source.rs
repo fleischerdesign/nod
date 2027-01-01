@@ -347,10 +347,18 @@ impl SourceFetchPort for GitSourceFetch {
             else {
                 return Ok(None);
             };
+            let schema_version = object
+                .get("schema_version")
+                .and_then(|value| value.as_u64());
+            if matches!(schema_version, Some(version) if version != 1 && version != 2) {
+                return Ok(None);
+            }
             let systems = match object.get("scope") {
                 None | Some(serde_json::Value::Null) => None,
                 Some(serde_json::Value::Object(scope)) => {
-                    if scope.keys().any(|key| key != "systems") {
+                    if scope.keys().any(|key| {
+                        key != "systems" && !(key == "selector" && schema_version != Some(1))
+                    }) {
                         return Ok(None);
                     }
                     match scope.get("systems") {

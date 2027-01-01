@@ -852,6 +852,25 @@ impl IntentRepoPort for GitIntentRepo {
         Ok(())
     }
 
+    async fn path_tracked(&self, repo: &Path, path: &str) -> Result<bool, NodError> {
+        self.ensure_git_repo(repo).await?;
+        let relative = Self::validate_relative(path)?;
+        let relative_text = relative.to_string_lossy().replace('\\', "/");
+        let output = self
+            .git_output(repo, &["ls-files", "--", &relative_text])
+            .await?;
+        if !output.status.success() {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                format!(
+                    "git ls-files failed for `{relative_text}`: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ));
+        }
+        Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+    }
+
     async fn write(&self, repo: &Path, writes: &[IntentWrite]) -> Result<WriteReceipt, NodError> {
         self.ensure_git_repo(repo).await?;
         let mut entries = Vec::with_capacity(writes.len());
@@ -1744,16 +1763,16 @@ mod tests {
             schema_version: 1,
             id: IntentId::parse(id).unwrap(),
             surface: "nixos".into(),
-            scope: IntentScope {
-                systems: vec!["device".into()],
-            },
-            path: OptionPath::new(vec!["a".into(), "b".into()]).unwrap(),
+            scope: IntentScope::new(vec!["device".into()]),
+            path: Some(OptionPath::new(vec!["a".into(), "b".into()]).unwrap()),
             op: IntentOp::Set,
-            value: IntentValue::literal(serde_json::json!(data)),
+            value: Some(IntentValue::literal(serde_json::json!(data))),
             reason: "repo test".into(),
             actor: "user:test".into(),
             order: None,
             provenance: None,
+            module: None,
+            freeze: None,
         };
         validate_document(&document).unwrap();
         document
@@ -2351,11 +2370,23 @@ mod tests {
         git(repo, &["commit", "-qm", "keep and modify"]);
         let diff = adapter.commit_intent_diff(repo, "HEAD").await.unwrap();
         assert_eq!(
-            diff.before.get(&doc.id).unwrap().value.data(),
+            diff.before
+                .get(&doc.id)
+                .unwrap()
+                .value
+                .as_ref()
+                .unwrap()
+                .data(),
             &serde_json::json!(true)
         );
         assert_eq!(
-            diff.after.get(&doc.id).unwrap().value.data(),
+            diff.after
+                .get(&doc.id)
+                .unwrap()
+                .value
+                .as_ref()
+                .unwrap()
+                .data(),
             &serde_json::json!(false)
         );
         assert!(diff

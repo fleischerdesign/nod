@@ -428,7 +428,9 @@ async fn execute_reprove(
         for system in &document.scope.systems {
             in_scope.insert(system.clone());
         }
-        target_paths.insert(document.path.clone());
+        if let Some(path) = &document.path {
+            target_paths.insert(path.clone());
+        }
     }
     let in_scope_vec: Vec<String> = in_scope.into_iter().collect();
     let target_paths_vec: Vec<_> = target_paths.into_iter().collect();
@@ -493,6 +495,7 @@ async fn execute_reprove(
         depth: CheckDepth::Full,
         base_source: None,
         scope_systems: Some(in_scope_vec.clone()),
+        inventory: None,
     };
     let check = match check_config::execute(&check_service, check_request).await {
         Ok(report) => report,

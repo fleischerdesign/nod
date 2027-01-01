@@ -1,0 +1,23 @@
+{
+  "actor": "user:fixture",
+  "id": "set-flag",
+  "op": "set",
+  "path": [
+    "optFlag"
+  ],
+  "reason": "v2 fixture selector set",
+  "schema_version": 2,
+  "scope": {
+    "selector": {
+      "tag": "edge"
+    },
+    "systems": [
+      "machine"
+    ]
+  },
+  "surface": "nixos",
+  "value": {
+    "data": true,
+    "kind": "literal"
+  }
+}

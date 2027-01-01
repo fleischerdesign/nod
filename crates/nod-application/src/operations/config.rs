@@ -9,11 +9,11 @@ use crate::contract::ApiError;
 use crate::operations::OperationsContext;
 use crate::use_cases::{
     check_config, commit_config, explain_config, export_config, freeze_config, init_config,
-    propose_config,
+    propose_config::{self, ProposeChange, RemoveChange},
 };
 use nod_domain::config_intent::{
-    derive_id, validate_document, IntentChange, IntentDocument, IntentId, IntentOp, IntentScope,
-    IntentValue, ProposeReport, INTENT_SCHEMA_VERSION,
+    derive_id_v2, required_schema_version, validate_document, IntentDocument, IntentId, IntentOp,
+    IntentScope, IntentValue, ModuleRef, ProposeReport, Selector, INTENT_SCHEMA_V2,
 };
 use nod_domain::config_layer::{CheckDepth, CheckReport, ExplainReport, OptionPath};
 use nod_domain::config_workspace::{CommitReceipt, ExportReport, FreezeReport, InitReport};
@@ -111,6 +111,11 @@ pub async fn config_check(
             .map_err(|error| ApiError::from(error).with_details(json!({ "path": segments })))?;
         paths.push(path);
     }
+    let inventory = if input.depth == CheckDepth::Full {
+        crate::operations::discover_hosts(ctx).await.ok()
+    } else {
+        None
+    };
     let report = check_config::execute(
         &service,
         check_config::CheckRequest {
@@ -123,6 +128,7 @@ pub async fn config_check(
             depth: input.depth,
             base_source: None,
             scope_systems: None,
+            inventory,
         },
     )
     .await?;
@@ -168,6 +174,10 @@ pub enum ProposeOp {
     Override,
     /// Retract an existing intent file by id.
     Retract,
+    /// Exclude a module (CFG-4b, schema v2).
+    ExcludeModule,
+    /// Remove list elements or attrset keys from the base snapshot (CFG-4b C14).
+    Remove,
 }
 
 /// One requested change in `config_propose`.
@@ -176,13 +186,13 @@ pub enum ProposeOp {
 pub struct ProposeChangeInput {
     /// Operation to perform.
     pub op: ProposeOp,
-    /// Option path segments (required for set/add/override).
+    /// Option path segments (required for set/add/override/remove).
     #[serde(default)]
     pub path: Vec<String>,
-    /// Value object `{ "kind": "literal", "data": ... }` (required for set/add/override).
+    /// Value object `{ "kind": "literal"|"package", "data": ... }` (set/add/override).
     #[serde(default)]
     pub value: Option<serde_json::Value>,
-    /// Explicit sorted unique system scope (required for set/add/override).
+    /// Explicit sorted unique system scope (exclusive with selector).
     #[serde(default)]
     pub systems: Vec<String>,
     /// Optional explicit intent id (required for retract).
@@ -191,6 +201,24 @@ pub struct ProposeChangeInput {
     /// Optional list add order (0..10000, add on lists only).
     #[serde(default)]
     pub order: Option<u32>,
+    /// Stored selector (`all`, `tag`, `role`, `tag`+`role`); exclusive with systems (C15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<Selector>,
+    /// Module reference for exclude-module (C9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<ModuleRef>,
+    /// List elements to remove for remove (C14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elements: Option<Vec<serde_json::Value>>,
+    /// Attrset keys to remove for remove (C14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<String>>,
+    /// Freeze acknowledgment for collection override (C12/C13) or remove (C14).
+    #[serde(default)]
+    pub freeze: bool,
+    /// Confirm non-empty exclusion fallout (C11).
+    #[serde(default)]
+    pub confirm_fallout: bool,
 }
 
 /// Undo target for `config_propose` (B11).
@@ -219,6 +247,9 @@ pub struct ConfigProposeInput {
     /// CFG-4a: undo one intent commit instead of applying `changes`.
     #[serde(default)]
     pub undo: Option<UndoInput>,
+    /// CFG-4b: refresh selector resolutions and remove snapshots (C18).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refresh: Vec<String>,
 }
 
 /// Output for `config_propose`.
@@ -272,6 +303,11 @@ pub async fn config_propose(
     if input.undo.is_some() && !input.changes.is_empty() {
         return Err(proposal_input_error("undo is exclusive with changes"));
     }
+    if !input.refresh.is_empty() && (!input.changes.is_empty() || input.undo.is_some()) {
+        return Err(proposal_input_error(
+            "refresh is exclusive with changes and undo",
+        ));
+    }
     if let Some(undo) = &input.undo {
         if undo.commit.trim().is_empty() || undo.commit.trim().starts_with('-') {
             return Err(proposal_input_error(
@@ -279,58 +315,194 @@ pub async fn config_propose(
             ));
         }
     }
+    let refresh = input
+        .refresh
+        .iter()
+        .map(|id| IntentId::parse(id))
+        .collect::<Result<Vec<_>, _>>()?;
     let actor = actor_label(ctx);
     let mut changes = Vec::with_capacity(input.changes.len());
+    let mut confirm_fallout = false;
+    let mut needs_inventory = !refresh.is_empty();
+    let mut explicit_selector = false;
     for change in input.changes {
+        confirm_fallout |= change.confirm_fallout;
+        let mut scope =
+            |systems: Vec<String>, selector: Option<Selector>| -> Result<IntentScope, ApiError> {
+                if selector.is_some() && !systems.is_empty() {
+                    return Err(proposal_input_error(
+                        "selector is exclusive with explicit systems",
+                    ));
+                }
+                if selector.is_none() && systems.is_empty() {
+                    return Err(proposal_input_error("systems or selector is required"));
+                }
+                if let Some(selector_value) = &selector {
+                    nod_domain::config_intent::validate_selector(selector_value)?;
+                    needs_inventory = true;
+                    explicit_selector = true;
+                }
+                Ok(match selector {
+                    Some(selector_value) => IntentScope {
+                        systems,
+                        selector: Some(selector_value),
+                    },
+                    None => IntentScope::new(systems),
+                })
+            };
         match change.op {
             ProposeOp::Retract => {
                 if !change.path.is_empty()
                     || change.value.is_some()
                     || !change.systems.is_empty()
                     || change.order.is_some()
+                    || change.selector.is_some()
+                    || change.module.is_some()
+                    || change.elements.is_some()
+                    || change.keys.is_some()
+                    || change.freeze
                 {
                     return Err(proposal_input_error("retract accepts only the intent id"));
                 }
                 let raw_id = change
                     .id
                     .ok_or_else(|| proposal_input_error("retract requires an intent id"))?;
-                changes.push(IntentChange::Retract(IntentId::parse(&raw_id)?));
+                changes.push(ProposeChange::Retract(IntentId::parse(&raw_id)?));
+            }
+            ProposeOp::ExcludeModule => {
+                if change.freeze {
+                    return Err(proposal_input_error("exclude-module forbids freeze"));
+                }
+                if !change.path.is_empty()
+                    || change.value.is_some()
+                    || change.order.is_some()
+                    || change.elements.is_some()
+                    || change.keys.is_some()
+                {
+                    return Err(proposal_input_error(
+                        "exclude-module accepts only module and scope",
+                    ));
+                }
+                let module = change
+                    .module
+                    .ok_or_else(|| proposal_input_error("exclude-module requires module"))?;
+                module.validate()?;
+                let scope = scope(change.systems, change.selector)?;
+                let id = match change.id {
+                    Some(raw_id) => IntentId::parse(&raw_id)?,
+                    None => derive_id_v2(IntentOp::ExcludeModule, None, Some(&module), &scope),
+                };
+                let document = IntentDocument {
+                    schema_version: INTENT_SCHEMA_V2,
+                    id,
+                    surface: surface_id.clone(),
+                    scope,
+                    path: None,
+                    op: IntentOp::ExcludeModule,
+                    value: None,
+                    reason: input.reason.clone(),
+                    actor: actor.clone(),
+                    order: None,
+                    provenance: None,
+                    module: Some(module),
+                    freeze: None,
+                };
+                if document.scope.selector.is_none() {
+                    validate_document(&document)?;
+                }
+                changes.push(ProposeChange::Upsert {
+                    document,
+                    freeze_ack: false,
+                });
+            }
+            ProposeOp::Remove => {
+                if !change.freeze {
+                    return Err(NodError::config_layer(
+                        "config.freeze_ack_required",
+                        "remove requires freeze acknowledgment (--freeze)",
+                    )
+                    .into());
+                }
+                if change.value.is_some() || change.order.is_some() || change.module.is_some() {
+                    return Err(proposal_input_error(
+                        "remove accepts path, elements or keys, scope and freeze",
+                    ));
+                }
+                if change.elements.is_some() == change.keys.is_some() {
+                    return Err(proposal_input_error(
+                        "remove requires exactly one of elements or keys",
+                    ));
+                }
+                let path = OptionPath::new(change.path.clone())?;
+                let scope = scope(change.systems, change.selector)?;
+                let id = change.id.as_deref().map(IntentId::parse).transpose()?;
+                changes.push(ProposeChange::Remove(RemoveChange {
+                    path,
+                    scope,
+                    elements: change.elements,
+                    keys: change.keys,
+                    id,
+                }));
             }
             ProposeOp::Set | ProposeOp::Add | ProposeOp::Override => {
+                if change.module.is_some() || change.elements.is_some() || change.keys.is_some() {
+                    return Err(proposal_input_error(
+                        "module, elements and keys are not valid for set/add/override",
+                    ));
+                }
                 let op = match change.op {
                     ProposeOp::Set => IntentOp::Set,
                     ProposeOp::Add => IntentOp::Add,
                     ProposeOp::Override => IntentOp::Override,
-                    ProposeOp::Retract => unreachable!(),
+                    ProposeOp::Retract | ProposeOp::ExcludeModule | ProposeOp::Remove => {
+                        unreachable!()
+                    }
                 };
                 let path = OptionPath::new(change.path.clone())?;
                 let raw_value = change
                     .value
                     .ok_or_else(|| proposal_input_error("value is required"))?;
                 let value = IntentValue::from_proposal_value(&raw_value)?;
-                let scope = IntentScope::new(change.systems);
+                let scope = scope(change.systems, change.selector)?;
                 let id = match change.id {
                     Some(raw_id) => IntentId::parse(&raw_id)?,
-                    None => derive_id(op, &path, &scope),
+                    None => derive_id_v2(op, Some(&path), None, &scope),
                 };
-                let document = IntentDocument {
-                    schema_version: INTENT_SCHEMA_VERSION,
+                let mut document = IntentDocument {
+                    schema_version: INTENT_SCHEMA_V2,
                     id,
                     surface: surface_id.clone(),
                     scope,
-                    path,
+                    path: Some(path),
                     op,
-                    value,
+                    value: Some(value),
                     reason: input.reason.clone(),
                     actor: actor.clone(),
                     order: change.order,
                     provenance: None,
+                    module: None,
+                    freeze: None,
                 };
-                validate_document(&document)?;
-                changes.push(IntentChange::Upsert(document));
+                document.schema_version = required_schema_version(&document);
+                if document.scope.selector.is_none() {
+                    validate_document(&document)?;
+                }
+                changes.push(ProposeChange::Upsert {
+                    document,
+                    freeze_ack: change.freeze,
+                });
             }
         }
     }
+    let inventory = if needs_inventory {
+        match crate::operations::discover_hosts(ctx).await {
+            Ok(hosts) => Some(hosts),
+            Err(error) if explicit_selector => return Err(error),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     let report = propose_config::execute(
         &service,
         propose_config::ProposeRequest {
@@ -341,6 +513,9 @@ pub async fn config_propose(
             undo: input.undo.as_ref().map(|undo| undo.commit.clone()),
             reason: input.reason,
             actor,
+            refresh,
+            inventory,
+            confirm_fallout,
         },
     )
     .await?;
@@ -360,6 +535,9 @@ pub struct ConfigInitInput {
     /// Prove and restore instead of keeping the scaffold.
     #[serde(default)]
     pub dry_run: bool,
+    /// Upgrade canonical loader v1 to v2 (CFG-4b C7).
+    #[serde(default)]
+    pub upgrade: bool,
 }
 
 /// Output for `config_init`.
@@ -444,6 +622,11 @@ pub async fn config_init(
         return Err(feature_error());
     }
     authorize_config(ctx, CapabilityId::ConfigInit.as_str())?;
+    if input.verify && input.upgrade {
+        return Err(proposal_input_error(
+            "verify and upgrade are mutually exclusive",
+        ));
+    }
     let service = ctx.config_layer()?;
     let report = init_config::execute(
         &service,
@@ -452,6 +635,7 @@ pub async fn config_init(
             verify: input.verify,
             base: input.base,
             dry_run: input.dry_run,
+            upgrade: input.upgrade,
         },
     )
     .await?;

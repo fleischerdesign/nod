@@ -1,0 +1,10 @@
+{
+  "actor": "user:test",
+  "id": "exclude-nested",
+  "module": { "kind": "repo_path", "path": "modules/nested/outer.nix" },
+  "op": "exclude-module",
+  "reason": "test nested exclusion",
+  "schema_version": 2,
+  "scope": { "systems": ["device"] },
+  "surface": "nixos"
+}

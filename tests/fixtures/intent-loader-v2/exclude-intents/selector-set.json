@@ -1,0 +1,11 @@
+{
+  "actor": "user:test",
+  "id": "selector-set",
+  "op": "set",
+  "path": ["optBool"],
+  "reason": "selector validation only",
+  "schema_version": 2,
+  "scope": { "selector": { "tag": "fixture" }, "systems": ["device"] },
+  "surface": "nixos",
+  "value": { "kind": "literal", "data": true }
+}

@@ -21,8 +21,8 @@ use nod_domain::config_layer::{
     SystemRef,
 };
 use nod_domain::config_workspace::{
-    AnchorGuidance, AnchorState, InitOutcome, InitReport, InitSystemReport, NodPath,
-    WorkspaceWrite, CFG4_REPORT_SCHEMA_VERSION,
+    upgrade_equivalence_gate, AnchorGuidance, AnchorState, InitOutcome, InitReport,
+    InitSystemReport, NodPath, SystemEquivalence, WorkspaceWrite, CFG4_REPORT_SCHEMA_VERSION,
 };
 use nod_domain::errors::NodError;
 use nod_domain::ports::config_layer::{IntentRepoPort, SurfaceAdapterPort};
@@ -37,6 +37,8 @@ pub struct InitRequest {
     pub base: Option<String>,
     /// Prove and restore instead of keeping the scaffold.
     pub dry_run: bool,
+    /// CFG-4b: upgrade canonical loader v1 to v2 (C7).
+    pub upgrade: bool,
 }
 
 fn validate_layout(service: &ConfigLayerService) -> Result<(), ApiError> {
@@ -159,7 +161,7 @@ pub async fn execute(
         LoaderFileDetection::Modified { .. } => {
             return Err(NodError::config_layer(
                 "config.loader_unrecognized",
-                "nod/loader.nix exists but does not match the canonical loader v1 (loader_modified)",
+                "nod/loader.nix exists but does not match an embedded canonical loader digest (loader_modified)",
             )
             .into());
         }
@@ -170,15 +172,44 @@ pub async fn execute(
             )
             .into());
         }
-        LoaderFileDetection::Canonical { .. } => {
-            return execute_no_change(service, &surface, &pre_source, &detection, deadline).await;
+        LoaderFileDetection::Canonical { version, .. } => {
+            if request.upgrade {
+                if version == "2" {
+                    return execute_no_change(
+                        service,
+                        &surface,
+                        &pre_source,
+                        &detection,
+                        false,
+                        deadline,
+                    )
+                    .await;
+                }
+                return execute_upgrade(service, &surface, &request, deadline).await;
+            }
+            return execute_no_change(
+                service,
+                &surface,
+                &pre_source,
+                &detection,
+                version == "1",
+                deadline,
+            )
+            .await;
+        }
+        LoaderFileDetection::Missing if request.upgrade => {
+            return Err(NodError::config_layer(
+                "config.anchor_missing",
+                "config init --upgrade requires an existing canonical loader v1",
+            )
+            .into());
         }
         LoaderFileDetection::Missing | LoaderFileDetection::Frozen { .. } => {}
     }
     let canonical = surface.canonical_loader_bytes().ok_or_else(|| {
         ApiError::from(NodError::config_layer(
             "config.repository_unsupported",
-            "surface does not provide canonical loader v1 bytes",
+            "surface does not provide canonical loader v2 bytes",
         ))
     })?;
     let mut writes = Vec::new();
@@ -254,10 +285,13 @@ pub async fn execute(
     let mut system_reports: Vec<InitSystemReport> = Vec::new();
     let post_detection = surface.loader_file_detection(&post_source);
     let mut level0_failures = Vec::new();
-    if !matches!(post_detection, LoaderFileDetection::Canonical { .. }) {
+    if !matches!(
+        &post_detection,
+        LoaderFileDetection::Canonical { version, .. } if version == "2"
+    ) {
         level0_failures.push(ProofFailure {
             code: "loader_unrecognized".to_string(),
-            detail: "canonical loader v1 is not present on Q".to_string(),
+            detail: "canonical loader v2 is not present on Q".to_string(),
             system: None,
             path: None,
         });
@@ -422,6 +456,7 @@ async fn execute_no_change(
     surface: &Arc<dyn SurfaceAdapterPort>,
     pre_source: &SourceState,
     detection: &LoaderFileDetection,
+    upgrade_hint: bool,
     deadline: Instant,
 ) -> Result<InitReport, ApiError> {
     let (env, systems) = discover_with_env(service, surface, pre_source, deadline).await?;
@@ -450,6 +485,11 @@ async fn execute_no_change(
         });
     }
     system_reports.sort_by(|left, right| left.system.cmp(&right.system));
+    let warnings = if upgrade_hint {
+        vec![ProofReason::new(reason::LOADER_UPGRADE_AVAILABLE)]
+    } else {
+        Vec::new()
+    };
     Ok(InitReport {
         schema_version: CFG4_REPORT_SCHEMA_VERSION,
         verify: false,
@@ -464,10 +504,326 @@ async fn execute_no_change(
             blocking: Vec::new(),
         },
         guidance: guidance_for(surface, &systems),
-        warnings: Vec::new(),
+        warnings,
         index: IndexSummary {
             staged: false,
             restored: false,
+        },
+    })
+}
+
+async fn execute_upgrade(
+    service: &ConfigLayerService,
+    surface: &Arc<dyn SurfaceAdapterPort>,
+    request: &InitRequest,
+    deadline: Instant,
+) -> Result<InitReport, ApiError> {
+    let repo_port = service.intent_repo().ok_or_else(|| {
+        ApiError::from(NodError::config_layer(
+            "config.repository_unsupported",
+            "no intent repository adapter is bound",
+        ))
+    })?;
+    let pre_source = service
+        .source_fetch
+        .working_tree_source(&request.repo)
+        .await?;
+    let detection = ensure_not_frozen(surface, &pre_source)?;
+    let version = match &detection {
+        LoaderFileDetection::Canonical { version, .. } => version.clone(),
+        LoaderFileDetection::Modified { .. } => {
+            return Err(NodError::config_layer(
+                "config.loader_unrecognized",
+                "nod/loader.nix exists but does not match an embedded canonical loader digest (loader_modified)",
+            )
+            .into())
+        }
+        LoaderFileDetection::Unknown => {
+            return Err(NodError::config_layer(
+                "config.repository_unsupported",
+                "surface cannot detect the loader file",
+            )
+            .into())
+        }
+        LoaderFileDetection::Missing => {
+            return Err(NodError::config_layer(
+                "config.anchor_missing",
+                "config init --upgrade requires an existing canonical loader v1",
+            )
+            .into())
+        }
+        LoaderFileDetection::Frozen { .. } => unreachable!("frozen checked above"),
+    };
+    if version == "2" {
+        return execute_no_change(service, surface, &pre_source, &detection, false, deadline).await;
+    }
+    let canonical = surface
+        .canonical_loader_bytes_for("2")
+        .or_else(|| surface.canonical_loader_bytes())
+        .ok_or_else(|| {
+            ApiError::from(NodError::config_layer(
+                "config.repository_unsupported",
+                "surface does not provide canonical loader v2 bytes",
+            ))
+        })?;
+    let write_path = nod_domain::config_workspace::NodPath::loader();
+    let preflight_paths = vec![write_path.as_str().to_string()];
+    repo_port.preflight(&request.repo, &preflight_paths).await?;
+    let fingerprint_before = repo_port
+        .status_fingerprint(&request.repo, &preflight_paths)
+        .await?;
+    let writes = vec![WorkspaceWrite::write(
+        write_path,
+        canonical.as_bytes().to_vec(),
+    )];
+    let receipt = repo_port.write_paths(&request.repo, &writes).await?;
+    let post_source = match service
+        .source_fetch
+        .working_tree_source(&request.repo)
+        .await
+    {
+        Ok(source) => source,
+        Err(error) => {
+            let _ = repo_port.restore(&request.repo, &receipt).await;
+            return Err(error.into());
+        }
+    };
+    let (env, systems) = match discover_with_env(service, surface, &post_source, deadline).await {
+        Ok(result) => result,
+        Err(error) => return Err(restore_error(&repo_port, &request.repo, &receipt, error).await),
+    };
+    let anchor_report =
+        match anchor_coverage_for(service, surface, &post_source, &systems, &env, deadline).await {
+            Ok(report) => report,
+            Err(error) => {
+                return Err(restore_error(&repo_port, &request.repo, &receipt, error).await)
+            }
+        };
+    let anchor_states = anchor_state_map(&anchor_report);
+    let mut equivalences = Vec::new();
+    let mut system_reports = Vec::new();
+    let mut blocking = Vec::new();
+    let mut report_warnings = Vec::new();
+    let post_detection = surface.loader_file_detection(&post_source);
+    if !matches!(
+        &post_detection,
+        LoaderFileDetection::Canonical { version, .. } if version == "2"
+    ) {
+        blocking.push(ProofFailure {
+            code: "loader_unrecognized".to_string(),
+            detail: "canonical loader v2 is not present on Q".to_string(),
+            system: None,
+            path: None,
+        });
+    }
+    for system in &systems {
+        let before = query_closure(
+            surface.as_ref(),
+            &pre_source,
+            system,
+            &env,
+            false,
+            true,
+            deadline,
+            service.limits.closure_timeout_secs,
+        )
+        .await
+        .ok()
+        .filter(|observation| !observation.evaluation_failed);
+        let after = query_closure(
+            surface.as_ref(),
+            &post_source,
+            system,
+            &env,
+            false,
+            true,
+            deadline,
+            service.limits.closure_timeout_secs,
+        )
+        .await
+        .ok()
+        .filter(|observation| !observation.evaluation_failed);
+        let before_failed = before
+            .as_ref()
+            .map(|observation| observation.failed_assertions.clone())
+            .unwrap_or_default();
+        let after_failed = after
+            .as_ref()
+            .map(|observation| observation.failed_assertions.clone())
+            .unwrap_or_default();
+        let had_intents = repo_port
+            .read_intents(&pre_source)
+            .await
+            .map(|set| !set.expected_markers(&system.name).is_empty())
+            .unwrap_or(false);
+        let equivalence = SystemEquivalence {
+            system: system.name.clone(),
+            before_drv_path: before.as_ref().and_then(|obs| obs.drv_path.clone()),
+            after_drv_path: after.as_ref().and_then(|obs| obs.drv_path.clone()),
+            before_failed_assertions: before_failed.clone(),
+            after_failed_assertions: after_failed.clone(),
+            had_intents,
+        };
+        if equivalence.before_drv_path.is_none()
+            || equivalence.before_drv_path != equivalence.after_drv_path
+        {
+            blocking.push(ProofFailure {
+                code: reason::UPGRADE_DRV_MISMATCH.to_string(),
+                detail: format!(
+                    "system `{}`: toplevel drvPath before={:?} after={:?}",
+                    system.name, equivalence.before_drv_path, equivalence.after_drv_path
+                ),
+                system: Some(system.name.clone()),
+                path: None,
+            });
+            if !had_intents {
+                blocking.push(ProofFailure {
+                    code: reason::SOURCE_COUPLING_SUSPECTED.to_string(),
+                    detail: format!(
+                        "system `{}` without intents also changed across the loader upgrade; source coupling suspected",
+                        system.name
+                    ),
+                    system: Some(system.name.clone()),
+                    path: None,
+                });
+            }
+        }
+        if before_failed != after_failed {
+            blocking.push(ProofFailure {
+                code: reason::UPGRADE_DRV_MISMATCH.to_string(),
+                detail: format!(
+                    "system `{}`: failed assertions before={:?} after={:?}",
+                    system.name, before_failed, after_failed
+                ),
+                system: Some(system.name.clone()),
+                path: None,
+            });
+        }
+        let source_coupling = equivalence.before_drv_path.is_some()
+            && equivalence.before_drv_path != equivalence.after_drv_path;
+        if source_coupling {
+            let warning = ProofReason::with_detail(
+                reason::SOURCE_COUPLING_SUSPECTED,
+                format!("system `{}` changed during loader upgrade", system.name),
+            );
+            system_reports.push(InitSystemReport {
+                system: system.name.clone(),
+                anchor: anchor_states
+                    .get(&system.name)
+                    .cloned()
+                    .unwrap_or(AnchorState::Missing),
+                base_drv_path: equivalence.before_drv_path.clone(),
+                candidate_drv_path: equivalence.after_drv_path.clone(),
+                control_drv_path: None,
+                marker_candidate: None,
+                marker_control: None,
+                failed_assertions: after_failed.clone(),
+                new_failed_assertions: after_failed
+                    .iter()
+                    .filter(|assertion| !before_failed.contains(assertion))
+                    .cloned()
+                    .collect(),
+                inert: false,
+                source_coupling,
+                failures: blocking
+                    .iter()
+                    .filter(|failure| failure.system.as_deref() == Some(system.name.as_str()))
+                    .cloned()
+                    .collect(),
+                warnings: vec![warning.clone()],
+            });
+            report_warnings.push(warning);
+        } else {
+            system_reports.push(InitSystemReport {
+                system: system.name.clone(),
+                anchor: anchor_states
+                    .get(&system.name)
+                    .cloned()
+                    .unwrap_or(AnchorState::Missing),
+                base_drv_path: equivalence.before_drv_path.clone(),
+                candidate_drv_path: equivalence.after_drv_path.clone(),
+                control_drv_path: None,
+                marker_candidate: None,
+                marker_control: None,
+                failed_assertions: after_failed.clone(),
+                new_failed_assertions: after_failed
+                    .iter()
+                    .filter(|assertion| !before_failed.contains(assertion))
+                    .cloned()
+                    .collect(),
+                inert: false,
+                source_coupling: false,
+                failures: blocking
+                    .iter()
+                    .filter(|failure| failure.system.as_deref() == Some(system.name.as_str()))
+                    .cloned()
+                    .collect(),
+                warnings: Vec::new(),
+            });
+        }
+        equivalences.push(equivalence);
+    }
+    system_reports.sort_by(|left, right| left.system.cmp(&right.system));
+    let gate = if blocking.is_empty() {
+        upgrade_equivalence_gate(&equivalences)
+    } else {
+        GateDecision {
+            required: vec![
+                "schema_syntax".to_string(),
+                "full_systems".to_string(),
+                "upgrade_equivalence".to_string(),
+            ],
+            satisfied: false,
+            blocking: blocking.clone(),
+        }
+    };
+    let fingerprint_after = match repo_port
+        .status_fingerprint(&request.repo, &preflight_paths)
+        .await
+    {
+        Ok(fingerprint) => fingerprint,
+        Err(error) => {
+            return Err(restore_error(&repo_port, &request.repo, &receipt, error.into()).await)
+        }
+    };
+    if fingerprint_after != fingerprint_before {
+        return Err(restore_error(
+            &repo_port,
+            &request.repo,
+            &receipt,
+            NodError::config_layer(
+                "config.concurrent_modification",
+                "workspace changed concurrently outside the touched nod paths",
+            )
+            .into(),
+        )
+        .await);
+    }
+    let outcome = if gate.satisfied {
+        if request.dry_run {
+            restore_receipt(&repo_port, &request.repo, &receipt).await?;
+            InitOutcome::DryRun
+        } else {
+            InitOutcome::Kept
+        }
+    } else {
+        restore_receipt(&repo_port, &request.repo, &receipt).await?;
+        InitOutcome::Reverted
+    };
+    Ok(InitReport {
+        schema_version: CFG4_REPORT_SCHEMA_VERSION,
+        verify: false,
+        outcome,
+        loader: loader_summary_from_detection(&post_detection),
+        coverage: anchor_report.coverage,
+        anchors: anchor_report.statuses,
+        systems: system_reports,
+        gate,
+        guidance: guidance_for(surface, &systems),
+        warnings: report_warnings,
+        index: IndexSummary {
+            staged: outcome == InitOutcome::Kept,
+            restored: matches!(outcome, InitOutcome::DryRun | InitOutcome::Reverted),
         },
     })
 }

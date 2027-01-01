@@ -127,6 +127,11 @@ pub trait SurfaceAdapterPort: Send + Sync {
         Vec::new()
     }
 
+    /// Option path prefixes defining selector labels (CFG-4b C17).
+    fn selector_label_prefixes(&self) -> Vec<Vec<String>> {
+        Vec::new()
+    }
+
     /// Detects the vendored loader file on an evaluated source snapshot.
     fn loader_file_detection(&self, _source: &SourceState) -> LoaderFileDetection {
         LoaderFileDetection::Unknown
@@ -138,10 +143,19 @@ pub trait SurfaceAdapterPort: Send + Sync {
         String::new()
     }
 
-    /// Canonical loader v1 bytes for this surface's layout v1 scaffold.
+    /// Canonical loader v2 bytes for this surface's layout v1 scaffold.
     /// `None` when the surface cannot scaffold (init refuses).
     fn canonical_loader_bytes(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Canonical loader bytes for an explicit version marker.
+    fn canonical_loader_bytes_for(&self, version: &str) -> Option<&'static str> {
+        if version == "2" {
+            self.canonical_loader_bytes()
+        } else {
+            None
+        }
     }
 
     /// Returns repo-specific guidance text for placing an anchor for a
@@ -235,6 +249,11 @@ pub trait IntentRepoPort: Send + Sync {
 
     /// Refuses unstaged/ignored/unsafe target paths before writing.
     async fn preflight(&self, repo: &Path, paths: &[String]) -> Result<(), NodError>;
+
+    /// Whether a repository-relative path exists as a tracked file/dir (CFG-4b C9).
+    async fn path_tracked(&self, _repo: &Path, _path: &str) -> Result<bool, NodError> {
+        Ok(false)
+    }
 
     /// Writes atomically, stages touched paths and returns a restore receipt.
     async fn write(&self, repo: &Path, writes: &[IntentWrite]) -> Result<WriteReceipt, NodError>;

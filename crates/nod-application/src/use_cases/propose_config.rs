@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use crate::config_layer::{
@@ -17,32 +17,84 @@ use crate::config_layer::{
     PROPOSE_TOTAL_TIMEOUT_SECS,
 };
 use crate::contract::ApiError;
+use crate::selection::TargetSelection;
 use crate::use_cases::check_config::{self, CheckRequest};
 use crate::use_cases::config_support::{anchor_coverage_for, ensure_complete};
 use nod_domain::config_intent::{
-    apply_changes, document_digest, environment_digest, expected_markers, intent_set_digest,
-    is_reserved_path, validate_document, write_gate, GateDecision, IndexSummary, IntentChange,
-    IntentOp, IntentSet, LoaderSummary, PreviewSummary, ProposalDigest, ProposalDigestInput,
-    ProposeChangeReport, ProposeOutcome, ProposeReport, WriteReceipt,
+    apply_changes, base_digest, derive_id_v2, document_digest, environment_digest,
+    expected_markers, intent_set_digest, is_reserved_path, required_schema_version,
+    snapshot_remove, validate_document, write_gate_with_extras, Collection, ExclusionFallout,
+    Freeze, GateDecision, GateExtras, IndexSummary, IntentChange, IntentDocument, IntentId,
+    IntentOp, IntentScope, IntentSet, IntentValue, LoaderSummary, ModuleKind, PreviewSummary,
+    ProposalDigest, ProposalDigestInput, ProposeChangeReport, ProposeOutcome, ProposeReport,
+    Selector, SelectorResolution, WriteReceipt, INTENT_SCHEMA_V2,
 };
 use nod_domain::config_layer::{
     reason, BaseViewSummary, CheckDepth, CheckReport, CheckStatus, EvalEnvironment,
-    LoaderFileDetection, Observation, ProofLevels, ProofResult, SourceState, SurfaceQuery,
-    SystemRef,
+    LoaderFileDetection, Observation, OptionPath, ProofLevels, ProofResult, SourceState,
+    SurfaceQuery, SystemRef, ValueRepr,
 };
 use nod_domain::config_workspace::{
     committable, invert_commit, EvidenceRecord, EvidenceSummary, EVIDENCE_SCHEMA_VERSION,
 };
 use nod_domain::errors::NodError;
+use nod_domain::host::HostEntity;
 use nod_domain::ports::config_layer::IntentRepoPort;
 use nod_domain::time::now;
+
+/// One requested change in a proposal (CFG-3/4a/4b).
+#[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum ProposeChange {
+    /// Create/update an intent document; `freeze_ack` records `--freeze`.
+    Upsert {
+        /// Prepared document (commands may still have unresolved selector systems).
+        document: IntentDocument,
+        /// Whether the caller explicitly acknowledged a collection override.
+        freeze_ack: bool,
+    },
+    /// Delete an existing intent document by id.
+    Retract(IntentId),
+    /// Remove list elements or attrset keys from the base (C14).
+    Remove(RemoveChange),
+}
+
+impl From<IntentChange> for ProposeChange {
+    fn from(change: IntentChange) -> Self {
+        match change {
+            IntentChange::Upsert(document) => {
+                let freeze_ack = document.freeze.is_some();
+                ProposeChange::Upsert {
+                    document,
+                    freeze_ack,
+                }
+            }
+            IntentChange::Retract(id) => ProposeChange::Retract(id),
+        }
+    }
+}
+
+/// Requested snapshot removal (C14).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoveChange {
+    /// Target option path.
+    pub path: nod_domain::config_layer::OptionPath,
+    /// Scope (systems and/or selector); resolved by the use case.
+    pub scope: IntentScope,
+    /// List elements to remove (JSON-equal, all occurrences).
+    pub elements: Option<Vec<serde_json::Value>>,
+    /// Attrset keys to remove.
+    pub keys: Option<Vec<String>>,
+    /// Optional explicit intent id.
+    pub id: Option<IntentId>,
+}
 
 /// Request for `config_propose`.
 pub struct ProposeRequest {
     /// Repository root.
     pub repo: PathBuf,
     /// Domain changes built from the strict DTO.
-    pub changes: Vec<IntentChange>,
+    pub changes: Vec<ProposeChange>,
     /// Prove and restore instead of keeping the staged change.
     pub dry_run: bool,
     /// Requested surface id (omitted selects the single registered adapter).
@@ -53,6 +105,12 @@ pub struct ProposeRequest {
     pub reason: String,
     /// Actor label (used in evidence).
     pub actor: String,
+    /// CFG-4b: re-resolve selectors and recompute remove snapshots (C18).
+    pub refresh: Vec<IntentId>,
+    /// CFG-4b: fleet inventory for selector resolution (C16).
+    pub inventory: Option<Vec<nod_domain::host::HostEntity>>,
+    /// CFG-4b: confirm non-empty exclusion fallout (C11).
+    pub confirm_fallout: bool,
 }
 
 async fn restore_receipt(
@@ -110,8 +168,8 @@ fn source_digest(source: &SourceState) -> String {
 
 fn loader_summary(detection: &LoaderFileDetection) -> LoaderSummary {
     match detection {
-        LoaderFileDetection::Canonical { digest } => LoaderSummary {
-            version: Some("1".to_string()),
+        LoaderFileDetection::Canonical { version, digest } => LoaderSummary {
+            version: Some(version.clone()),
             digest: Some(digest.clone()),
         },
         LoaderFileDetection::Modified { digest } => LoaderSummary {
@@ -165,7 +223,7 @@ fn change_reports(
 ) -> Result<Vec<ProposeChangeReport>, NodError> {
     let mut reports = Vec::with_capacity(applied.changes.len());
     for change in &applied.changes {
-        let (op, path, systems, digest) =
+        let (op, path, module, systems, digest) =
             if change.action == nod_domain::config_intent::FileAction::Deleted {
                 let old = before.get(&change.id).ok_or_else(|| {
                     NodError::config_layer(
@@ -176,6 +234,7 @@ fn change_reports(
                 (
                     "retract".to_string(),
                     old.path.clone(),
+                    old.module.clone(),
                     old.scope.systems.clone(),
                     document_digest(old)?,
                 )
@@ -193,6 +252,7 @@ fn change_reports(
                 (
                     document.op.as_str().to_string(),
                     document.path.clone(),
+                    document.module.clone(),
                     document.scope.systems.clone(),
                     document_digest(document)?,
                 )
@@ -201,6 +261,7 @@ fn change_reports(
             id: change.id.clone(),
             op,
             path,
+            module,
             systems,
             file: format!("{LAYOUT_V1_INTENTS_DIR}/{}", change.id.file_name()),
             file_action: change.action,
@@ -272,6 +333,7 @@ fn no_change_check_report(
             full_systems: base_equal,
         },
         systems: Vec::new(),
+        drift: Vec::new(),
     }
 }
 
@@ -311,7 +373,7 @@ pub async fn execute(
     service: &ConfigLayerService,
     request: ProposeRequest,
 ) -> Result<ProposeReport, ApiError> {
-    // L0 static: layout, surface, document schema, reserved paths, secrets.
+    // L0 static: layout, surface, basic document shape, reserved paths, secrets.
     if service.intents_dir.trim_matches('/') != LAYOUT_V1_INTENTS_DIR {
         return Err(NodError::config_layer(
             "config.layout_unsupported",
@@ -324,32 +386,81 @@ pub async fn execute(
     }
     let surface = service.select_surface(request.surface.as_deref())?;
     let reserved_prefixes = surface.reserved_prefixes();
+    let selector_prefixes = surface.selector_label_prefixes();
+    if !request.refresh.is_empty() && (!request.changes.is_empty() || request.undo.is_some()) {
+        return Err(NodError::config_layer(
+            "config.intent_invalid",
+            "refresh is exclusive with changes and undo",
+        )
+        .into());
+    }
+    let mut refresh_seen = BTreeSet::new();
+    for id in &request.refresh {
+        if !refresh_seen.insert(id.clone()) {
+            return Err(NodError::config_layer(
+                "config.intent_invalid",
+                format!("duplicate refresh id `{id}`"),
+            )
+            .into());
+        }
+    }
+    let will_write_v2 = request.changes.iter().any(|change| match change {
+        ProposeChange::Upsert {
+            document,
+            freeze_ack,
+        } => required_schema_version(document) == INTENT_SCHEMA_V2 || *freeze_ack,
+        ProposeChange::Remove(_) => true,
+        ProposeChange::Retract(_) => false,
+    });
+    if will_write_v2 {
+        let quick_source = service
+            .source_fetch
+            .working_tree_source(&request.repo)
+            .await?;
+        if let LoaderFileDetection::Canonical { version, .. } =
+            surface.loader_file_detection(&quick_source)
+        {
+            if version == "1" {
+                return Err(loader_upgrade_required().into());
+            }
+        }
+    }
     for change in &request.changes {
-        if let IntentChange::Upsert(document) = change {
+        let ProposeChange::Upsert { document, .. } = change else {
+            continue;
+        };
+        if document.scope.selector.is_none() || !document.scope.systems.is_empty() {
             validate_document(document)?;
-            if is_reserved_path(&document.path, &reserved_prefixes) {
+        }
+        if let Some(module) = &document.module {
+            module.validate()?;
+        }
+        if let Some(path) = &document.path {
+            if is_reserved_path(path, &reserved_prefixes) {
                 return Err(NodError::config_layer(
                     "config.reserved_path",
                     format!(
                         "path `{}` is reserved by the surface",
-                        document.path.display_dotted()
+                        path.display_dotted()
                     ),
                 )
                 .into());
             }
-            if service
-                .redaction_rules()
-                .value_contains_secret_in_values(document.value.data())
-            {
-                return Err(NodError::config_layer(
-                    "config.secret_value_refused",
-                    format!(
-                        "intent `{}` value for `{}` looks secret; intents are stored in the world-readable Nix store",
-                        document.id,
-                        document.path.display_dotted()
-                    ),
-                )
-                .into());
+            if let Some(value) = &document.value {
+                if service
+                    .redaction_rules()
+                    .value_contains_secret_in_values(value.data())
+                {
+                    return Err(NodError::config_layer(
+                        "config.secret_value_refused",
+                        format!(
+                            "intent `{}` value for `{}` looks secret; intents are stored in the world-readable Nix store",
+                            document.id,
+                            path.display_dotted()
+                        ),
+                    )
+                    .into());
+                }
             }
         }
     }
@@ -370,6 +481,11 @@ pub async fn execute(
         .working_tree_source(&request.repo)
         .await?;
     let loader_detection = surface.loader_file_detection(&pre_source);
+    let loader = loader_summary(&loader_detection);
+    let loader_version = match &loader_detection {
+        LoaderFileDetection::Canonical { version, .. } => Some(version.clone()),
+        _ => None,
+    };
     match &loader_detection {
         LoaderFileDetection::Missing => {
             return Err(NodError::config_layer(
@@ -381,7 +497,7 @@ pub async fn execute(
         LoaderFileDetection::Modified { .. } => {
             return Err(NodError::config_layer(
                 "config.loader_unrecognized",
-                "nod/loader.nix does not match the embedded loader v1 digest (loader_modified)",
+                "nod/loader.nix does not match an embedded canonical loader digest (loader_modified)",
             )
             .into());
         }
@@ -392,122 +508,16 @@ pub async fn execute(
             )
             .into());
         }
-        LoaderFileDetection::Canonical { .. } | LoaderFileDetection::Unknown => {}
+        LoaderFileDetection::Canonical { version, .. } => {
+            if version == "1" && will_write_v2 {
+                return Err(loader_upgrade_required().into());
+            }
+        }
+        LoaderFileDetection::Unknown => {}
     }
     let before_set = repo_port.read_intents(&pre_source).await?;
-    let (changes, undo_of, reverts) = if let Some(undo_commit) = &request.undo {
-        if !request.changes.is_empty() {
-            return Err(NodError::config_layer(
-                "config.intent_invalid",
-                "undo is exclusive with changes",
-            )
-            .into());
-        }
-        let diff = repo_port
-            .commit_intent_diff(&request.repo, undo_commit)
-            .await?;
-        let inverted = invert_commit(&diff.before, &diff.after, &before_set)?;
-        (
-            inverted,
-            Some(diff.commit.clone()),
-            vec![diff.commit.clone()],
-        )
-    } else {
-        (request.changes.clone(), None, Vec::new())
-    };
-    let applied = apply_changes(&before_set, &changes, &reserved_prefixes)?;
-    let loader = loader_summary(&loader_detection);
-    let preview_systems_from_set = || {
-        let mut systems: BTreeSet<String> = BTreeSet::new();
-        for document in applied.set.iter().map(|(_, document)| document) {
-            for system in &document.scope.systems {
-                systems.insert(system.clone());
-            }
-        }
-        systems.into_iter().collect::<Vec<_>>()
-    };
 
-    if applied.writes.is_empty() {
-        let mut in_scope: BTreeSet<String> = BTreeSet::new();
-        for change in &changes {
-            if let IntentChange::Upsert(document) = change {
-                for system in &document.scope.systems {
-                    in_scope.insert(system.clone());
-                }
-            }
-        }
-        let in_scope_vec: Vec<String> = in_scope.into_iter().collect();
-        let ld = lock_digest(service, &pre_source).await;
-        let environment = EvalEnvironment::default();
-        let digest_input = proposal_digest_input(
-            &pre_source,
-            ld,
-            &applied.set,
-            &loader,
-            &in_scope_vec,
-            &environment,
-        );
-        let changes = change_reports(&applied, &before_set)?;
-        let preview_systems = preview_systems_from_set();
-        let preview = preview_for_systems(&surface, &applied.set, &preview_systems, service);
-        return Ok(ProposeReport {
-            schema_version: 1,
-            outcome: ProposeOutcome::NoChange,
-            changes,
-            intent_set_digest: intent_set_digest(&applied.set),
-            proposal_digest: ProposalDigest::compute(&digest_input),
-            loader,
-            check: no_change_check_report(service, &surface, &pre_source),
-            preview,
-            gate: GateDecision {
-                required: Vec::new(),
-                satisfied: true,
-                blocking: Vec::new(),
-            },
-            index: IndexSummary {
-                staged: false,
-                restored: false,
-            },
-            evidence: EvidenceSummary::default(),
-            undo_of: undo_of.clone(),
-        });
-    }
-
-    // Resolve in-scope systems and target paths from changes.
-    let mut in_scope: BTreeSet<String> = BTreeSet::new();
-    let mut target_paths: BTreeSet<nod_domain::config_layer::OptionPath> = BTreeSet::new();
-    for change in &changes {
-        match change {
-            IntentChange::Upsert(document) => {
-                for system in &document.scope.systems {
-                    in_scope.insert(system.clone());
-                }
-                target_paths.insert(document.path.clone());
-            }
-            IntentChange::Retract(id) => {
-                let old = before_set.get(id).ok_or_else(|| {
-                    NodError::config_layer(
-                        "config.intent_not_found",
-                        format!("intent `{id}` does not exist"),
-                    )
-                })?;
-                for system in &old.scope.systems {
-                    in_scope.insert(system.clone());
-                }
-                target_paths.insert(old.path.clone());
-            }
-        }
-    }
-    let in_scope_vec: Vec<String> = in_scope.into_iter().collect();
-    let target_paths: Vec<_> = target_paths.into_iter().collect();
-    let touched_paths: Vec<String> = applied
-        .writes
-        .iter()
-        .map(|write| format!("{LAYOUT_V1_INTENTS_DIR}/{}", write.id.file_name()))
-        .collect();
-    repo_port.preflight(&request.repo, &touched_paths).await?;
-
-    // P evaluation: discover systems and check admissibility on the base view.
+    // P evaluation (needed for selector resolution, snapshots, admission).
     let env = bounded_query(
         surface.eval_environment(&pre_source),
         deadline,
@@ -535,6 +545,422 @@ pub async fn execute(
         .cloned()
         .map(|system| (system.name.clone(), system))
         .collect();
+
+    let (undo_of, reverts) = if request.undo.is_some() {
+        if !request.changes.is_empty() {
+            return Err(NodError::config_layer(
+                "config.intent_invalid",
+                "undo is exclusive with changes",
+            )
+            .into());
+        }
+        (Some(String::new()), Vec::new())
+    } else {
+        (None, Vec::new())
+    };
+    let mut undo_of = undo_of;
+    let mut reverts = reverts;
+    let raw_changes: Vec<ProposeChange> = if let Some(undo_commit) = &request.undo {
+        let diff = repo_port
+            .commit_intent_diff(&request.repo, undo_commit)
+            .await?;
+        let inverted = invert_commit(&diff.before, &diff.after, &before_set)?;
+        undo_of = Some(diff.commit.clone());
+        reverts = vec![diff.commit.clone()];
+        inverted.into_iter().map(ProposeChange::from).collect()
+    } else if !request.refresh.is_empty() {
+        Vec::new()
+    } else {
+        request.changes.clone()
+    };
+
+    let mut selector_inventory_only = false;
+    let mut selector_resolutions: Vec<SelectorResolution> = Vec::new();
+    let mut touched_selector = false;
+    let mut prepared_changes: Vec<IntentChange> = Vec::new();
+
+    if !request.refresh.is_empty() {
+        for id in &request.refresh {
+            let existing = before_set.get(id).ok_or_else(|| {
+                NodError::config_layer(
+                    "config.intent_not_found",
+                    format!("intent `{id}` does not exist"),
+                )
+            })?;
+            let has_selector = existing.scope.selector.is_some();
+            let has_snapshot = existing
+                .freeze
+                .as_ref()
+                .and_then(|freeze| freeze.removed.as_ref())
+                .is_some();
+            if !has_selector && !has_snapshot {
+                return Err(NodError::config_layer(
+                    "config.refresh_not_applicable",
+                    format!("intent `{id}` has neither a selector nor a remove snapshot"),
+                )
+                .into());
+            }
+            if loader_version.as_deref() == Some("1") {
+                return Err(loader_upgrade_required().into());
+            }
+            let mut updated = existing.clone();
+            updated.reason = request.reason.clone();
+            updated.actor = request.actor.clone();
+            if let Some(selector) = updated.scope.selector.clone() {
+                let (resolved, inventory_only) =
+                    resolve_selector_systems(&selector, request.inventory.as_deref(), &systems)?;
+                selector_inventory_only |= inventory_only;
+                touched_selector = true;
+                selector_resolutions.push(SelectorResolution {
+                    id: updated.id.clone(),
+                    selector,
+                    systems: resolved.clone(),
+                });
+                updated.scope.systems = resolved;
+            }
+            if has_snapshot {
+                let path = updated.path.clone().ok_or_else(|| {
+                    NodError::config_layer("config.intent_invalid", "snapshot intent requires path")
+                })?;
+                let removed = updated
+                    .freeze
+                    .as_ref()
+                    .and_then(|freeze| freeze.removed.clone())
+                    .unwrap_or_default();
+                let (base, collection, digest, type_name) = base_snapshot(
+                    service,
+                    surface.as_ref(),
+                    &pre_source,
+                    &updated.scope.systems,
+                    &discovered,
+                    &path,
+                    &env,
+                    deadline,
+                )
+                .await?;
+                if matches!(collection, Collection::List | Collection::Attrs)
+                    && type_name_contains_package(&type_name)
+                {
+                    return Err(value_kind_unsupported().into());
+                }
+                if !matches!(collection, Collection::List | Collection::Attrs) {
+                    return Err(NodError::config_layer(
+                        "config.op_mismatch",
+                        "remove snapshots target list or attrsOf collections only",
+                    )
+                    .into());
+                }
+                let result = snapshot_remove(&base, &removed, collection)?;
+                updated.value = Some(IntentValue::Literal(result));
+                updated.freeze = Some(Freeze {
+                    base_digest: digest,
+                    removed: Some(removed),
+                });
+                updated.schema_version = INTENT_SCHEMA_V2;
+            }
+            updated.schema_version = required_schema_version(&updated);
+            validate_document(&updated)?;
+            check_prepared_document(service, &reserved_prefixes, &updated)?;
+            prepared_changes.push(IntentChange::Upsert(updated));
+        }
+    } else {
+        for change in raw_changes {
+            match change {
+                ProposeChange::Retract(id) => {
+                    prepared_changes.push(IntentChange::Retract(id));
+                }
+                ProposeChange::Remove(spec) => {
+                    if spec.elements.is_some() == spec.keys.is_some() {
+                        return Err(NodError::config_layer(
+                            "config.intent_invalid",
+                            "remove requires exactly one of elements or keys",
+                        )
+                        .into());
+                    }
+                    let removed: Vec<Value> = if let Some(elements) = &spec.elements {
+                        if elements.is_empty() {
+                            return Err(NodError::config_layer(
+                                "config.intent_invalid",
+                                "remove elements must not be empty",
+                            )
+                            .into());
+                        }
+                        elements.clone()
+                    } else if let Some(keys) = &spec.keys {
+                        if keys.is_empty() {
+                            return Err(NodError::config_layer(
+                                "config.intent_invalid",
+                                "remove keys must not be empty",
+                            )
+                            .into());
+                        }
+                        keys.iter().map(|key| Value::String(key.clone())).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let collection = if spec.elements.is_some() {
+                        Collection::List
+                    } else {
+                        Collection::Attrs
+                    };
+                    let mut scope = spec.scope.clone();
+                    let pending_resolution = if let Some(selector) = scope.selector.clone() {
+                        let (resolved, inventory_only) = resolve_selector_systems(
+                            &selector,
+                            request.inventory.as_deref(),
+                            &systems,
+                        )?;
+                        selector_inventory_only |= inventory_only;
+                        touched_selector = true;
+                        scope.systems = resolved.clone();
+                        Some((selector, resolved))
+                    } else {
+                        None
+                    };
+                    let (base, base_collection, digest, type_name) = base_snapshot(
+                        service,
+                        surface.as_ref(),
+                        &pre_source,
+                        &scope.systems,
+                        &discovered,
+                        &spec.path,
+                        &env,
+                        deadline,
+                    )
+                    .await?;
+                    if matches!(base_collection, Collection::List | Collection::Attrs)
+                        && type_name_contains_package(&type_name)
+                    {
+                        return Err(value_kind_unsupported().into());
+                    }
+                    let id = spec.id.clone().unwrap_or_else(|| {
+                        derive_id_v2(IntentOp::Override, Some(&spec.path), None, &scope)
+                    });
+                    if let Some((selector, resolved)) = pending_resolution {
+                        selector_resolutions.push(SelectorResolution {
+                            id: id.clone(),
+                            selector,
+                            systems: resolved,
+                        });
+                    }
+                    let result = snapshot_remove(&base, &removed, collection)?;
+                    let document = IntentDocument {
+                        schema_version: INTENT_SCHEMA_V2,
+                        id,
+                        surface: surface.surface_id().to_string(),
+                        scope,
+                        path: Some(spec.path),
+                        op: IntentOp::Override,
+                        value: Some(IntentValue::Literal(result)),
+                        reason: request.reason.clone(),
+                        actor: request.actor.clone(),
+                        order: None,
+                        provenance: None,
+                        module: None,
+                        freeze: Some(Freeze {
+                            base_digest: digest,
+                            removed: Some(removed),
+                        }),
+                    };
+                    validate_document(&document)?;
+                    check_prepared_document(service, &reserved_prefixes, &document)?;
+                    prepared_changes.push(IntentChange::Upsert(document));
+                }
+                ProposeChange::Upsert {
+                    mut document,
+                    freeze_ack,
+                } => {
+                    if let Some(selector) = document.scope.selector.clone() {
+                        let (resolved, inventory_only) = resolve_selector_systems(
+                            &selector,
+                            request.inventory.as_deref(),
+                            &systems,
+                        )?;
+                        selector_inventory_only |= inventory_only;
+                        touched_selector = true;
+                        selector_resolutions.push(SelectorResolution {
+                            id: document.id.clone(),
+                            selector,
+                            systems: resolved.clone(),
+                        });
+                        document.scope.systems = resolved;
+                    }
+                    if freeze_ack && document.freeze.is_none() {
+                        let path = document.path.clone().ok_or_else(|| {
+                            NodError::config_layer(
+                                "config.intent_invalid",
+                                "freeze acknowledgment requires a path",
+                            )
+                        })?;
+                        let (_, collection, digest, _) = base_snapshot(
+                            service,
+                            surface.as_ref(),
+                            &pre_source,
+                            &document.scope.systems,
+                            &discovered,
+                            &path,
+                            &env,
+                            deadline,
+                        )
+                        .await?;
+                        if matches!(collection, Collection::List | Collection::Attrs)
+                            && matches!(document.value, Some(IntentValue::Package(_)))
+                        {
+                            return Err(value_kind_unsupported().into());
+                        }
+                        document.freeze = Some(Freeze {
+                            base_digest: digest,
+                            removed: None,
+                        });
+                    }
+                    document.schema_version = required_schema_version(&document);
+                    validate_document(&document)?;
+                    check_prepared_document(service, &reserved_prefixes, &document)?;
+                    prepared_changes.push(IntentChange::Upsert(document));
+                }
+            }
+        }
+    }
+
+    let applied = apply_changes(&before_set, &prepared_changes, &reserved_prefixes)?;
+    if applied
+        .set
+        .documents
+        .values()
+        .any(|document| document.scope.selector.is_some())
+    {
+        for document in applied.set.documents.values() {
+            if let Some(path) = &document.path {
+                if is_reserved_path(path, &selector_prefixes) {
+                    return Err(NodError::config_layer(
+                        "config.selector_circular",
+                        format!(
+                            "intent `{}` writes selector label path `{}` while a selector intent exists",
+                            document.id,
+                            path.display_dotted()
+                        ),
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+
+    let preview_systems_from_set = || {
+        let mut systems: BTreeSet<String> = BTreeSet::new();
+        for document in applied.set.iter().map(|(_, document)| document) {
+            for system in &document.scope.systems {
+                systems.insert(system.clone());
+            }
+        }
+        systems.into_iter().collect::<Vec<_>>()
+    };
+
+    if applied.writes.is_empty() {
+        let mut in_scope: BTreeSet<String> = BTreeSet::new();
+        for change in &prepared_changes {
+            match change {
+                IntentChange::Upsert(document) => {
+                    for system in &document.scope.systems {
+                        in_scope.insert(system.clone());
+                    }
+                }
+                IntentChange::Retract(id) => {
+                    if let Some(old) = before_set.get(id) {
+                        for system in &old.scope.systems {
+                            in_scope.insert(system.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let in_scope_vec: Vec<String> = in_scope.into_iter().collect();
+        let ld = lock_digest(service, &pre_source).await;
+        let environment = EvalEnvironment::default();
+        let digest_input = proposal_digest_input(
+            &pre_source,
+            ld,
+            &applied.set,
+            &loader,
+            &in_scope_vec,
+            &environment,
+        );
+        let changes = change_reports(&applied, &before_set)?;
+        let preview_systems = preview_systems_from_set();
+        let preview = preview_for_systems(&surface, &applied.set, &preview_systems, service);
+        let mut check = no_change_check_report(service, &surface, &pre_source);
+        apply_selector_coverage_note(&mut check, selector_inventory_only);
+        return Ok(ProposeReport {
+            schema_version: 1,
+            outcome: ProposeOutcome::NoChange,
+            changes,
+            intent_set_digest: intent_set_digest(&applied.set),
+            proposal_digest: ProposalDigest::compute(&digest_input),
+            loader,
+            check,
+            preview,
+            gate: GateDecision {
+                required: Vec::new(),
+                satisfied: true,
+                blocking: Vec::new(),
+            },
+            index: IndexSummary {
+                staged: false,
+                restored: false,
+            },
+            evidence: EvidenceSummary::default(),
+            undo_of: undo_of.clone(),
+            fallout: Vec::new(),
+            drift: Vec::new(),
+            selector_resolutions: selector_resolutions.clone(),
+        });
+    }
+
+    // Resolve in-scope systems and target paths from prepared changes.
+    let mut in_scope: BTreeSet<String> = BTreeSet::new();
+    let mut target_paths: BTreeSet<OptionPath> = BTreeSet::new();
+    for change in &prepared_changes {
+        match change {
+            IntentChange::Upsert(document) => {
+                for system in &document.scope.systems {
+                    in_scope.insert(system.clone());
+                }
+                if let Some(old) = before_set.get(&document.id) {
+                    for system in &old.scope.systems {
+                        in_scope.insert(system.clone());
+                    }
+                    if let Some(path) = &old.path {
+                        target_paths.insert(path.clone());
+                    }
+                }
+                if let Some(path) = &document.path {
+                    target_paths.insert(path.clone());
+                }
+            }
+            IntentChange::Retract(id) => {
+                let old = before_set.get(id).ok_or_else(|| {
+                    NodError::config_layer(
+                        "config.intent_not_found",
+                        format!("intent `{id}` does not exist"),
+                    )
+                })?;
+                for system in &old.scope.systems {
+                    in_scope.insert(system.clone());
+                }
+                if let Some(path) = &old.path {
+                    target_paths.insert(path.clone());
+                }
+            }
+        }
+    }
+    let in_scope_vec: Vec<String> = in_scope.into_iter().collect();
+    let target_paths: Vec<_> = target_paths.into_iter().collect();
+    let touched_paths: Vec<String> = applied
+        .writes
+        .iter()
+        .map(|write| format!("{LAYOUT_V1_INTENTS_DIR}/{}", write.id.file_name()))
+        .collect();
+    repo_port.preflight(&request.repo, &touched_paths).await?;
     for system in &in_scope_vec {
         if !discovered.contains_key(system) {
             return Err(ApiError::from(NodError::config_layer(
@@ -544,11 +970,76 @@ pub async fn execute(
             .with_details(json!({ "system": system })));
         }
     }
-    for change in &changes {
+
+    // Pre-write admissibility (P base view), exclusions and packages.
+    for change in &prepared_changes {
         let IntentChange::Upsert(document) = change else {
             continue;
         };
-        let reserved = is_reserved_path(&document.path, &reserved_prefixes);
+        if document.op == IntentOp::ExcludeModule {
+            let module = document.module.as_ref().ok_or_else(|| {
+                NodError::config_layer("config.intent_invalid", "exclude-module requires module")
+            })?;
+            if module.kind == ModuleKind::RepoPath {
+                let tracked = repo_port.path_tracked(&request.repo, &module.path).await?;
+                if !tracked {
+                    return Err(NodError::config_layer(
+                        "config.module_not_imported",
+                        format!(
+                            "repo_path `{}` is not a tracked file or directory",
+                            module.path
+                        ),
+                    )
+                    .into());
+                }
+            }
+            for system_name in &document.scope.systems {
+                let system = discovered.get(system_name).ok_or_else(|| {
+                    NodError::config_layer(
+                        "config.system_not_found",
+                        format!("system '{system_name}' was not discovered"),
+                    )
+                })?;
+                let query = SurfaceQuery::ModuleGraph {
+                    modules: vec![module.clone()],
+                };
+                let observation = bounded_query(
+                    surface.query_base_view(&pre_source, system, &query, &env, false),
+                    deadline,
+                    service.limits.query_timeout_secs,
+                )
+                .await
+                .map_err(|error| module_graph_error(error, system_name, &module.path))?;
+                let Observation::ModuleGraph(graph) = observation else {
+                    return Err(NodError::config_layer(
+                        "config.module_graph_unavailable",
+                        "adapter returned a non-module-graph observation",
+                    )
+                    .into());
+                };
+                let present = graph
+                    .entries
+                    .iter()
+                    .find(|entry| entry.module == *module)
+                    .is_some_and(|entry| entry.present);
+                if !present {
+                    return Err(NodError::config_layer(
+                        "config.module_not_imported",
+                        format!(
+                            "module `{}:{}` is not imported on system `{system_name}`",
+                            module.kind.as_str(),
+                            module.path
+                        ),
+                    )
+                    .into());
+                }
+            }
+            continue;
+        }
+        let (Some(path), Some(value)) = (&document.path, &document.value) else {
+            continue;
+        };
+        let reserved = is_reserved_path(path, &reserved_prefixes);
         for system_name in &document.scope.systems {
             let Some(system) = discovered.get(system_name) else {
                 return Err(NodError::config_layer(
@@ -558,9 +1049,9 @@ pub async fn execute(
                 .into());
             };
             let query = SurfaceQuery::Admissibility {
-                path: document.path.clone(),
+                path: path.clone(),
                 op: document.op,
-                value: document.value.data().clone(),
+                value: value.clone(),
             };
             match bounded_query(
                 surface.query_base_view(&pre_source, system, &query, &env, false),
@@ -572,7 +1063,7 @@ pub async fn execute(
                 Ok(Observation::Admissibility(observation)) => {
                     if document.op == IntentOp::Add
                         && document.order.is_some()
-                        && observation.collection != nod_domain::config_intent::Collection::List
+                        && observation.collection != Collection::List
                     {
                         return Err(NodError::config_layer(
                             "config.op_mismatch",
@@ -582,10 +1073,41 @@ pub async fn execute(
                         )
                         .into());
                     }
+                    let is_collection =
+                        matches!(observation.collection, Collection::List | Collection::Attrs);
+                    if document.op == IntentOp::Override
+                        && is_collection
+                        && matches!(document.value, Some(IntentValue::Package(_)))
+                    {
+                        return Err(value_kind_unsupported().into());
+                    }
+                    if document.freeze.is_some() {
+                        if document.op != IntentOp::Override || !is_collection {
+                            return Err(NodError::config_layer(
+                                "config.intent_invalid",
+                                "freeze is only valid for override on a List/Attrs collection",
+                            )
+                            .into());
+                        }
+                    } else if document.op == IntentOp::Override && is_collection {
+                        let grandfathered = document.schema_version == 1
+                            && (before_set.get(&document.id) == Some(document)
+                                || undo_of.is_some());
+                        if !grandfathered {
+                            return Err(NodError::config_layer(
+                                "config.freeze_ack_required",
+                                format!(
+                                    "override on collection `{}` requires freeze acknowledgment (--freeze)",
+                                    path.display_dotted()
+                                ),
+                            )
+                            .into());
+                        }
+                    }
                     let base_priority = observation.base_priority;
                     nod_domain::config_intent::admit(
                         document.op,
-                        document.value.data(),
+                        value.data(),
                         &observation,
                         base_priority,
                         reserved,
@@ -593,10 +1115,7 @@ pub async fn execute(
                     .map_err(|error| {
                         add_context(
                             error,
-                            format!(
-                                "system `{system_name}`, path `{}`",
-                                document.path.display_dotted()
-                            ),
+                            format!("system `{system_name}`, path `{}`", path.display_dotted()),
                         )
                     })?;
                 }
@@ -630,7 +1149,7 @@ pub async fn execute(
     let receipt = repo_port.write(&request.repo, &applied.writes).await?;
 
     // Q evaluation: fresh candidate working-tree snapshot after staging.
-    let _post_source = match service
+    let post_source = match service
         .source_fetch
         .working_tree_source(&request.repo)
         .await
@@ -652,14 +1171,81 @@ pub async fn execute(
         depth: CheckDepth::Full,
         base_source: Some(pre_source.clone()),
         scope_systems: Some(in_scope_vec.clone()),
+        inventory: request.inventory.clone(),
     };
-    let check = match check_config::execute(&check_service, check_request).await {
+    let mut check = match check_config::execute(&check_service, check_request).await {
         Ok(report) => report,
         Err(error) => {
             return Err(rollback_error(&repo_port, &request.repo, &receipt, error).await);
         }
     };
-    let gate = write_gate(&check, &in_scope_vec);
+    let exclusion_ids: BTreeSet<IntentId> = prepared_changes
+        .iter()
+        .filter_map(|change| match change {
+            IntentChange::Upsert(document)
+                if document.op == IntentOp::ExcludeModule
+                    && before_set.get(&document.id) != Some(document) =>
+            {
+                Some(document.id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let fallout = match compute_fallout(
+        service,
+        surface.as_ref(),
+        &post_source,
+        &applied.set,
+        &exclusion_ids,
+        &in_scope_vec,
+        &env,
+        deadline,
+    )
+    .await
+    {
+        Ok(fallout) => fallout,
+        Err(error) => {
+            return Err(rollback_error(&repo_port, &request.repo, &receipt, error).await);
+        }
+    };
+    let mut selector_unstable = false;
+    if touched_selector {
+        match bounded_query(
+            surface.discover_systems(&post_source, &env),
+            deadline,
+            service.limits.query_timeout_secs,
+        )
+        .await
+        {
+            Ok(post_systems) => {
+                for document in applied.set.documents.values() {
+                    let Some(selector) = &document.scope.selector else {
+                        continue;
+                    };
+                    match resolve_selector_systems(
+                        selector,
+                        request.inventory.as_deref(),
+                        &post_systems,
+                    ) {
+                        Ok((resolved, _)) if resolved == document.scope.systems => {}
+                        _ => selector_unstable = true,
+                    }
+                }
+            }
+            Err(_) => selector_unstable = true,
+        }
+    }
+    let fallout_unconfirmed =
+        fallout.iter().any(|entry| !entry.is_empty()) && !request.confirm_fallout;
+    let gate = write_gate_with_extras(
+        &check,
+        &in_scope_vec,
+        &GateExtras {
+            fallout_unconfirmed,
+            selector_resolution_unstable: selector_unstable,
+        },
+    );
+    apply_selector_coverage_note(&mut check, selector_inventory_only);
     if Instant::now() >= deadline {
         return Err(rollback_nod_error(&repo_port, &request.repo, &receipt, timeout_error()).await);
     }
@@ -787,6 +1373,7 @@ pub async fn execute(
     }
     let change_reports = change_reports(&applied, &before_set)?;
     let preview = preview_for_systems(&surface, &applied.set, &in_scope_vec, service);
+    let drift = check.drift.clone();
     Ok(ProposeReport {
         schema_version: 1,
         outcome,
@@ -803,5 +1390,403 @@ pub async fn execute(
         },
         evidence,
         undo_of,
+        fallout,
+        drift,
+        selector_resolutions,
     })
+}
+
+fn loader_upgrade_required() -> NodError {
+    NodError::config_layer(
+        "config.loader_upgrade_required",
+        "this change requires intent schema v2/loader v2; run `nod config init --upgrade` first",
+    )
+}
+
+fn value_kind_unsupported() -> NodError {
+    NodError::config_layer(
+        "config.value_kind_unsupported",
+        "override/remove on package lists is deferred in CFG-4b",
+    )
+}
+
+fn apply_selector_coverage_note(check: &mut CheckReport, inventory_only: bool) {
+    if !inventory_only {
+        return;
+    }
+    check
+        .coverage
+        .limitations
+        .push(reason::SELECTOR_INVENTORY_ONLY_HOSTS.to_string());
+    check.coverage.limitations.sort();
+    check.coverage.limitations.dedup();
+}
+
+fn check_prepared_document(
+    service: &ConfigLayerService,
+    reserved_prefixes: &[Vec<String>],
+    document: &IntentDocument,
+) -> Result<(), ApiError> {
+    validate_document(document)?;
+    if let Some(path) = &document.path {
+        if is_reserved_path(path, reserved_prefixes) {
+            return Err(NodError::config_layer(
+                "config.reserved_path",
+                format!(
+                    "path `{}` is reserved by the surface",
+                    path.display_dotted()
+                ),
+            )
+            .into());
+        }
+        if let Some(value) = &document.value {
+            if service
+                .redaction_rules()
+                .value_contains_secret_in_values(value.data())
+            {
+                return Err(NodError::config_layer(
+                    "config.secret_value_refused",
+                    format!(
+                        "intent `{}` value for `{}` looks secret; intents are stored in the world-readable Nix store",
+                        document.id,
+                        path.display_dotted()
+                    ),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_selector_systems(
+    selector: &Selector,
+    inventory: Option<&[HostEntity]>,
+    discovered: &[SystemRef],
+) -> Result<(Vec<String>, bool), ApiError> {
+    let Some(inventory) = inventory else {
+        return Err(NodError::config_layer(
+            "config.selector_inventory_unavailable",
+            "fleet inventory is unavailable for selector resolution; retry with host discovery",
+        )
+        .into());
+    };
+    let discovered_names: BTreeSet<String> = discovered
+        .iter()
+        .map(|system| system.name.clone())
+        .collect();
+    let inventory_names: BTreeSet<String> =
+        inventory.iter().map(|host| host.name.clone()).collect();
+    if let Some(missing) = discovered_names
+        .iter()
+        .find(|name| !inventory_names.contains(*name))
+    {
+        return Err(NodError::config_layer(
+            "config.selector_inventory_unavailable",
+            format!(
+                "fleet inventory is missing discovered system `{missing}` (degraded discovery); retry"
+            ),
+        )
+        .into());
+    }
+    let selected = TargetSelection::select(
+        inventory.to_vec(),
+        None,
+        selector.tag.as_deref(),
+        selector.role.as_deref(),
+        selector.all,
+        "",
+    );
+    let inventory_only = selected
+        .iter()
+        .any(|host| !discovered_names.contains(&host.name) || !host.has_closure());
+    let mut resolved: Vec<String> = selected
+        .iter()
+        .filter(|host| discovered_names.contains(&host.name))
+        .map(|host| host.name.clone())
+        .collect();
+    resolved.sort();
+    resolved.dedup();
+    if resolved.is_empty() {
+        return Err(NodError::config_layer(
+            "config.selector_empty",
+            "selector resolved to no in-scope systems",
+        )
+        .into());
+    }
+    Ok((resolved, inventory_only))
+}
+
+fn module_graph_error(error: NodError, system: &str, path: &str) -> NodError {
+    match &error {
+        NodError::ConfigLayer { code, .. }
+            if code == "config.module_graph_unavailable"
+                || code == "config.module_not_imported" =>
+        {
+            error
+        }
+        _ => NodError::config_layer(
+            "config.module_graph_unavailable",
+            format!("module graph is unavailable on system `{system}` for `{path}`: {error}"),
+        ),
+    }
+}
+
+fn collection_from_type_name(type_name: &str) -> Collection {
+    if type_name.contains("listOf") {
+        Collection::List
+    } else if type_name.contains("attrsOf") || type_name.contains("freeform") {
+        Collection::Attrs
+    } else if type_name.contains("submodule") {
+        Collection::Record
+    } else {
+        Collection::None
+    }
+}
+
+fn type_name_contains_package(type_name: &str) -> bool {
+    type_name.contains("package") && (type_name.contains("listOf") || type_name.contains("attrsOf"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn base_option_value(
+    service: &ConfigLayerService,
+    surface: &dyn nod_domain::ports::config_layer::SurfaceAdapterPort,
+    source: &SourceState,
+    system: &SystemRef,
+    path: &OptionPath,
+    env: &EvalEnvironment,
+    deadline: Instant,
+) -> Result<(Value, Collection, String), ApiError> {
+    let query = SurfaceQuery::Option {
+        path: path.clone(),
+        include_descriptor: true,
+        include_definitions: false,
+    };
+    let observation = bounded_query(
+        surface.query_base_view(source, system, &query, env, false),
+        deadline,
+        service.limits.query_timeout_secs,
+    )
+    .await?;
+    let Observation::Option {
+        descriptor,
+        observation,
+        ..
+    } = observation
+    else {
+        return Err(NodError::config_layer(
+            "config.invalid_result",
+            "adapter returned a non-option observation for a base option query",
+        )
+        .into());
+    };
+    let type_name = descriptor
+        .as_ref()
+        .map(|descriptor| descriptor.type_name.clone())
+        .unwrap_or_default();
+    let collection = collection_from_type_name(&type_name);
+    let value = match &observation.value {
+        ValueRepr::Json { value } => value.clone(),
+        ValueRepr::Unavailable { reason: Some(code) } if code == reason::OPTION_NOT_DECLARED => {
+            return Err(NodError::config_layer(
+                "config.option_not_found",
+                format!("option `{}` is not declared", path.display_dotted()),
+            )
+            .into());
+        }
+        ValueRepr::Unserializable { reason: Some(code) } if code == "package_value" => {
+            return Err(value_kind_unsupported().into());
+        }
+        _ => {
+            return Err(NodError::config_layer(
+                "config.snapshot_unrepresentable",
+                format!(
+                    "base value at `{}` is not JSON-serializable for a snapshot",
+                    path.display_dotted()
+                ),
+            )
+            .into());
+        }
+    };
+    Ok((value, collection, type_name))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn base_snapshot(
+    service: &ConfigLayerService,
+    surface: &dyn nod_domain::ports::config_layer::SurfaceAdapterPort,
+    source: &SourceState,
+    systems: &[String],
+    discovered: &BTreeMap<String, SystemRef>,
+    path: &OptionPath,
+    env: &EvalEnvironment,
+    deadline: Instant,
+) -> Result<(Value, Collection, String, String), ApiError> {
+    let mut first: Option<(Value, Collection, String, String)> = None;
+    for name in systems {
+        let system = discovered.get(name).ok_or_else(|| {
+            NodError::config_layer(
+                "config.system_not_found",
+                format!("system `{name}` was not discovered"),
+            )
+        })?;
+        let (value, collection, type_name) =
+            base_option_value(service, surface, source, system, path, env, deadline).await?;
+        let digest = base_digest(&value);
+        match &first {
+            None => first = Some((value, collection, digest, type_name)),
+            Some((_, _, first_digest, _)) if *first_digest == digest => {}
+            Some(_) => {
+                return Err(NodError::config_layer(
+                    "config.snapshot_base_diverges",
+                    format!(
+                        "base value digest at `{}` differs across in-scope systems; split the intent per system",
+                        path.display_dotted()
+                    ),
+                )
+                .into());
+            }
+        }
+    }
+    first.ok_or_else(|| {
+        NodError::config_layer(
+            "config.intent_invalid",
+            "snapshot requires at least one system",
+        )
+        .into()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compute_fallout(
+    service: &ConfigLayerService,
+    surface: &dyn nod_domain::ports::config_layer::SurfaceAdapterPort,
+    candidate_source: &SourceState,
+    intent_set: &IntentSet,
+    exclusion_ids: &BTreeSet<IntentId>,
+    in_scope: &[String],
+    env: &EvalEnvironment,
+    deadline: Instant,
+) -> Result<Vec<ExclusionFallout>, ApiError> {
+    let mut reports = Vec::new();
+    for document in intent_set.documents.values() {
+        if document.op != IntentOp::ExcludeModule || !exclusion_ids.contains(&document.id) {
+            continue;
+        }
+        let Some(module) = &document.module else {
+            continue;
+        };
+        let systems: Vec<String> = document
+            .scope
+            .systems
+            .iter()
+            .filter(|name| in_scope.contains(name))
+            .cloned()
+            .collect();
+        if systems.is_empty() {
+            continue;
+        }
+        let mut removed_modules: BTreeSet<String> = BTreeSet::new();
+        let mut modules_truncated = false;
+        let mut removed_options: BTreeSet<OptionPath> = BTreeSet::new();
+        for system_name in &systems {
+            let system = SystemRef {
+                surface_id: surface.surface_id().to_string(),
+                name: system_name.clone(),
+                closure_attr: format!(
+                    "nixosConfigurations.{system_name}.config.system.build.toplevel"
+                ),
+            };
+            let graph_query = SurfaceQuery::ModuleGraph {
+                modules: vec![module.clone()],
+            };
+            let graph = bounded_query(
+                surface.query(candidate_source, &system, &graph_query, env, false),
+                deadline,
+                service.limits.query_timeout_secs,
+            )
+            .await?;
+            let Observation::ModuleGraph(graph) = graph else {
+                return Err(NodError::config_layer(
+                    "config.module_graph_unavailable",
+                    "adapter returned a non-module-graph observation",
+                )
+                .into());
+            };
+            if let Some(entry) = graph.entries.iter().find(|entry| entry.module == *module) {
+                modules_truncated |= entry.files_truncated;
+                for file in &entry.files {
+                    removed_modules.insert(file.clone());
+                }
+            }
+            let q_paths = bounded_query(
+                surface.query(
+                    candidate_source,
+                    &system,
+                    &SurfaceQuery::OptionPaths,
+                    env,
+                    false,
+                ),
+                deadline,
+                service.limits.query_timeout_secs,
+            )
+            .await?;
+            let v_paths = bounded_query(
+                surface.query_base_view(
+                    candidate_source,
+                    &system,
+                    &SurfaceQuery::OptionPaths,
+                    env,
+                    false,
+                ),
+                deadline,
+                service.limits.query_timeout_secs,
+            )
+            .await?;
+            let q_set: BTreeSet<OptionPath> = match q_paths {
+                Observation::OptionPaths { paths, .. } => paths.into_iter().collect(),
+                _ => {
+                    return Err(NodError::config_layer(
+                        "config.invalid_result",
+                        "adapter returned a non-option-paths observation",
+                    )
+                    .into())
+                }
+            };
+            let v_list = match v_paths {
+                Observation::OptionPaths { paths, .. } => paths,
+                _ => {
+                    return Err(NodError::config_layer(
+                        "config.invalid_result",
+                        "adapter returned a non-option-paths observation",
+                    )
+                    .into())
+                }
+            };
+            for path in v_list {
+                if !q_set.contains(&path) {
+                    removed_options.insert(path);
+                }
+            }
+        }
+        let module_count = removed_modules.len();
+        if module_count > 256 {
+            modules_truncated = true;
+        }
+        let removed_modules: Vec<String> = removed_modules.into_iter().take(256).collect();
+        let removed_count = removed_options.len() as u64;
+        let options_truncated = removed_options.len() > 64;
+        let removed_options: Vec<OptionPath> = removed_options.into_iter().take(64).collect();
+        reports.push(ExclusionFallout {
+            id: document.id.clone(),
+            module: module.clone(),
+            removed_modules,
+            removed_modules_truncated: modules_truncated,
+            removed_options,
+            removed_options_count: removed_count,
+            removed_options_truncated: options_truncated,
+        });
+    }
+    Ok(reports)
 }
