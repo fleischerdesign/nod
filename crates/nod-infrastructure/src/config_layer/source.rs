@@ -10,6 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::process::Command;
 
+use nod_domain::config_intent::IntentSet;
 use nod_domain::config_layer::SourceState;
 use nod_domain::errors::NodError;
 use nod_domain::gitops::SourceSnapshot;
@@ -249,6 +250,12 @@ impl SourceFetchPort for GitSourceFetch {
             Ok(bytes) => Ok(super::loader::sha256_hex(&bytes)),
             Err(_) => Ok("none".to_string()),
         }
+    }
+
+    async fn read_intent_set(&self, source: &SourceState) -> Result<IntentSet, NodError> {
+        use nod_domain::ports::config_layer::IntentRepoPort;
+        let repo = super::intent_repo::GitIntentRepo::new(self.intents_dir.clone());
+        repo.read_intents(source).await
     }
 
     async fn scan_intents(&self, repo: &Path) -> Result<Option<IntentScan>, NodError> {

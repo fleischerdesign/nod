@@ -654,6 +654,13 @@
     "EvalLimits": {
       "description": "Eval limits recorded in reports.",
       "properties": {
+        "closure_timeout_secs": {
+          "default": 300,
+          "description": "Closure query timeout (I3/level 4) in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "concurrency": {
           "description": "Evaluator concurrency limit.",
           "format": "uint32",

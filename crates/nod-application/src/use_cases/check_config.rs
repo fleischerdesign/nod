@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use crate::config_layer::{
@@ -13,12 +13,16 @@ use crate::config_layer::{
     RawAccumulator,
 };
 use crate::contract::ApiError;
+use nod_domain::config_intent::{
+    attribute_closure, check_claims, expected_markers, is_reserved_path, validate_document,
+    verify_add_preserved, ClosureAttribution, Collection, IntentDocument, IntentOp, IntentSet,
+};
 use nod_domain::config_layer::{
-    reason, BaseViewSummary, ChangeKind, CheckReport, CheckStatus, ConfigPath, DerivedState,
-    EvalEnvironment, EvalLimits, Observation, ObservationSummary, OptionDescriptor, OptionPath,
-    PathChange, ProofFailure, ProofLevels, ProofReason, ProofResult, RawDetail, SourceState,
-    SourceSummary, SurfaceCapabilities, SurfaceQuery, SystemCheckReport, SystemRef,
-    UntrackedSummary, CONFIG_LAYER_SCHEMA_VERSION,
+    reason, BaseViewSummary, ChangeKind, CheckDepth, CheckReport, CheckStatus, ConfigPath,
+    ConfigPathKind, DerivedState, EvalEnvironment, EvalLimits, FullSystemReport, Observation,
+    ObservationSummary, OptionDescriptor, OptionPath, PathChange, ProofFailure, ProofLevels,
+    ProofReason, ProofResult, RawDetail, SourceState, SourceSummary, SurfaceCapabilities,
+    SurfaceQuery, SystemCheckReport, SystemRef, UntrackedSummary, CONFIG_LAYER_SCHEMA_VERSION,
 };
 use nod_domain::errors::NodError;
 use nod_domain::ports::config_layer::SurfaceAdapterPort;
@@ -37,6 +41,12 @@ pub struct CheckRequest {
     pub paths: Vec<OptionPath>,
     /// Include redacted raw detail.
     pub raw: bool,
+    /// Check depth (`interactive` CFG-2 default or `full` CFG-3).
+    pub depth: CheckDepth,
+    /// Optional pre-write base source override (proposal P snapshot).
+    pub base_source: Option<SourceState>,
+    /// Optional resolved in-scope systems (proposal scope, full depth).
+    pub scope_systems: Option<Vec<String>>,
 }
 
 struct EvaluatedPath {
@@ -597,27 +607,34 @@ pub async fn execute(
     let capabilities = surface.capabilities();
     let surface_id = surface.surface_id().to_string();
 
-    let base_input = request
-        .base
-        .clone()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "HEAD".to_string());
-    let base_commit = service
-        .source_fetch
-        .resolve_revision(&request.repo, &base_input)
-        .await?;
+    let base_override = request.base_source.clone();
     let candidate_state = service
         .source_fetch
         .working_tree_source(&request.repo)
         .await?;
-    let head = service
-        .source_fetch
-        .head_revision(&request.repo)
-        .await
-        .unwrap_or_default()
-        .unwrap_or_default();
+    let (base_commit, head) = if let Some(base) = &base_override {
+        (base.snapshot.revision.clone(), String::new())
+    } else {
+        let base_input = request
+            .base
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "HEAD".to_string());
+        let base_commit = service
+            .source_fetch
+            .resolve_revision(&request.repo, &base_input)
+            .await?;
+        let head = service
+            .source_fetch
+            .head_revision(&request.repo)
+            .await
+            .unwrap_or_default()
+            .unwrap_or_default();
+        (base_commit, head)
+    };
 
-    if !head.is_empty() && base_commit == head && !candidate_state.dirty {
+    if base_override.is_none() && !head.is_empty() && base_commit == head && !candidate_state.dirty
+    {
         let mut base_state = candidate_state.clone();
         base_state.snapshot.revision = base_commit.clone();
         let coverage = build_coverage(
@@ -685,11 +702,65 @@ pub async fn execute(
         }
     };
 
-    let mut base_state = service
-        .source_fetch
-        .source_at_revision(&request.repo, &base_commit)
-        .await?;
-    base_state.snapshot.revision = base_commit.clone();
+    let base_state = if let Some(base) = base_override {
+        base
+    } else {
+        let mut state = service
+            .source_fetch
+            .source_at_revision(&request.repo, &base_commit)
+            .await?;
+        state.snapshot.revision = base_commit.clone();
+        state
+    };
+
+    let mut level0_failures: Vec<ProofFailure> = Vec::new();
+    let mut full_intent_set: Option<IntentSet> = None;
+    if request.depth == CheckDepth::Full {
+        match service.read_intent_set(&candidate_state).await {
+            Ok(set) => {
+                let reserved = surface.reserved_prefixes();
+                for document in set.iter().map(|(_, document)| document) {
+                    if let Err(error) = validate_document(document) {
+                        level0_failures.push(proof_failure_from_error(&error, None, None));
+                    }
+                    if is_reserved_path(&document.path, &reserved) {
+                        level0_failures.push(ProofFailure {
+                            code: "config.reserved_path".to_string(),
+                            detail: format!(
+                                "intent `{}` writes reserved path `{}`",
+                                document.id,
+                                document.path.display_dotted()
+                            ),
+                            system: None,
+                            path: Some(ConfigPath::option(document.path.clone())),
+                        });
+                    }
+                    if service
+                        .redaction_rules()
+                        .value_contains_secret_in_values(document.value.data())
+                    {
+                        level0_failures.push(ProofFailure {
+                            code: "config.secret_value_refused".to_string(),
+                            detail: format!(
+                                "intent `{}` value for `{}` looks secret",
+                                document.id,
+                                document.path.display_dotted()
+                            ),
+                            system: None,
+                            path: Some(ConfigPath::option(document.path.clone())),
+                        });
+                    }
+                }
+                if let Err(error) = check_claims(&set, &reserved) {
+                    level0_failures.push(proof_failure_from_error(&error, None, None));
+                }
+                full_intent_set = Some(set);
+            }
+            Err(error) => {
+                level0_failures.push(proof_failure_from_error(&error, None, None));
+            }
+        }
+    }
 
     let candidate_systems = bounded_query(
         surface.discover_systems(&candidate_state, &env),
@@ -738,6 +809,31 @@ pub async fn execute(
         }
     }
 
+    let full_scope: Vec<String> = if request.depth == CheckDepth::Full {
+        let mut scope: Vec<String> = if let Some(list) = &request.scope_systems {
+            list.clone()
+        } else if let Some(single) = &request.system {
+            vec![single.clone()]
+        } else {
+            names.iter().cloned().collect()
+        };
+        scope.sort();
+        scope.dedup();
+        for name in &scope {
+            if !names.contains(name) {
+                return Err(ApiError::from(NodError::config_layer(
+                    "config.system_not_found",
+                    format!("system '{name}' was not discovered"),
+                ))
+                .with_details(json!({ "system": name })));
+            }
+        }
+        scope
+    } else {
+        Vec::new()
+    };
+    let full_scope_set: BTreeSet<String> = full_scope.iter().cloned().collect();
+
     let mut requested_found = false;
     let mut outcomes: Vec<SystemOutcome> = Vec::new();
     for name in &names {
@@ -775,16 +871,89 @@ pub async fn execute(
         .with_details(details));
     }
 
-    let (structural_global, structural_by_system) = evaluate_structural(
-        service,
-        surface.as_ref(),
-        &candidate_state,
-        &candidate_by_name,
-        &env,
-        capabilities,
-        deadline,
-    )
-    .await?;
+    if request.depth == CheckDepth::Full {
+        if let Some(intent_set) = &full_intent_set {
+            let add_documents: Vec<IntentDocument> = intent_set
+                .iter()
+                .map(|(_, document)| document.clone())
+                .filter(|document| document.op == IntentOp::Add)
+                .collect();
+            for outcome in &mut outcomes {
+                let system_name = outcome.system.name.clone();
+                for document in &add_documents {
+                    if !document
+                        .scope
+                        .systems
+                        .iter()
+                        .any(|name| name == &system_name)
+                    {
+                        continue;
+                    }
+                    let Some(evaluated) = outcome.paths.iter().find(|evaluated| {
+                        evaluated.change.path.kind == ConfigPathKind::Option
+                            && evaluated.change.path.option == document.path
+                    }) else {
+                        continue;
+                    };
+                    let Some(candidate_obs) = evaluated.change.candidate.as_ref() else {
+                        continue;
+                    };
+                    let Some(candidate_value) = candidate_obs.value.json_value() else {
+                        continue;
+                    };
+                    let base_value = evaluated
+                        .change
+                        .base
+                        .as_ref()
+                        .and_then(|base| base.value.json_value())
+                        .cloned();
+                    let collection = match base_value.as_ref().or(Some(candidate_value)) {
+                        Some(Value::Array(_)) => Collection::List,
+                        Some(Value::Object(_)) => Collection::Attrs,
+                        _ => Collection::None,
+                    };
+                    if !verify_add_preserved(base_value.as_ref(), candidate_value, collection) {
+                        let failure = ProofFailure {
+                            code: reason::ADD_DROPPED_BASE_ELEMENTS.to_string(),
+                            detail: format!(
+                                "add intent `{}` on `{}` dropped base elements or keys",
+                                document.id,
+                                document.path.display_dotted()
+                            ),
+                            system: Some(system_name.clone()),
+                            path: Some(ConfigPath::option(document.path.clone())),
+                        };
+                        push_outcome_value_failure(outcome, failure);
+                    }
+                }
+            }
+        }
+    }
+
+    let (structural_global, structural_by_system) = if request.depth == CheckDepth::Full {
+        evaluate_structural_full(
+            service,
+            surface.as_ref(),
+            &candidate_state,
+            &candidate_by_name,
+            &env,
+            capabilities,
+            full_intent_set.as_ref(),
+            deadline,
+        )
+        .await?
+    } else {
+        evaluate_structural(
+            service,
+            surface.as_ref(),
+            &candidate_state,
+            &candidate_by_name,
+            &env,
+            capabilities,
+            deadline,
+        )
+        .await?
+    };
     for outcome in &mut outcomes {
         outcome.structural = structural_by_system
             .get(&outcome.system.name)
@@ -832,7 +1001,12 @@ pub async fn execute(
             }
         }
     }
-    let schema_syntax = if !base_failure_reasons.is_empty() {
+    let full = request.depth == CheckDepth::Full;
+    let schema_syntax = if !level0_failures.is_empty() {
+        ProofResult::Failed {
+            failures: level0_failures.clone(),
+        }
+    } else if !base_failure_reasons.is_empty() {
         ProofResult::NotEvaluated {
             reason: merge_reasons(&base_failure_reasons, reason::BASE_EVALUATION_FAILED),
         }
@@ -847,24 +1021,82 @@ pub async fn execute(
         ProofResult::Proven
     };
 
-    let isolation_target_path = evaluate_isolation(&request, &outcomes);
-    let proof = ProofLevels::new(
-        schema_syntax,
-        structural_global,
+    let mut closure_attributions: BTreeMap<String, ClosureAttribution> = BTreeMap::new();
+    let mut full_system_reports: BTreeMap<String, FullSystemReport> = BTreeMap::new();
+    let mut full_system_proofs: BTreeMap<String, ProofResult> = BTreeMap::new();
+    let mut cross_reference_seen = false;
+    let (isolation_target_path, isolation_closure, full_systems) = if full {
+        let isolation_target_path = evaluate_isolation_full(&request, &outcomes, &full_scope_set);
+        let (isolation_closure, attributions, cross_reference) = evaluate_closure_isolation(
+            service,
+            surface.as_ref(),
+            &base_state,
+            &candidate_state,
+            &candidate_by_name,
+            &env,
+            &full_scope_set,
+            deadline,
+        )
+        .await?;
+        closure_attributions = attributions;
+        cross_reference_seen = cross_reference;
+        let (full_systems, reports, proofs) = evaluate_level4(
+            service,
+            surface.as_ref(),
+            &candidate_state,
+            &candidate_by_name,
+            &env,
+            deadline,
+        )
+        .await?;
+        full_system_reports = reports;
+        full_system_proofs = proofs;
+        (isolation_target_path, isolation_closure, full_systems)
+    } else {
+        (
+            evaluate_isolation(&request, &outcomes),
+            ProofResult::not_evaluated(reason::DEFERRED_CLOSURE_PROOF),
+            ProofResult::not_evaluated(reason::LEVEL4_DEFERRED),
+        )
+    };
+    let proof = ProofLevels {
+        schema_syntax: schema_syntax.clone(),
+        structural: structural_global,
         value_paired,
-        isolation_target_path,
-    );
+        isolation_target_path: isolation_target_path.clone(),
+        isolation_closure: isolation_closure.clone(),
+        full_systems: full_systems.clone(),
+    };
 
     let base_view_used = outcomes.iter().any(|outcome| outcome.base_view_used);
     let mut system_reports: Vec<SystemCheckReport> = Vec::new();
     for mut outcome in outcomes {
+        let system_name = outcome.system.name.clone();
+        let system_schema_syntax = if full && !level0_failures.is_empty() {
+            ProofResult::Failed {
+                failures: level0_failures.clone(),
+            }
+        } else {
+            outcome.schema_syntax
+        };
         let system_proof = ProofLevels {
-            schema_syntax: outcome.schema_syntax,
+            schema_syntax: system_schema_syntax,
             structural: outcome.structural,
             value_paired: outcome.value_paired,
             isolation_target_path: proof.isolation_target_path.clone(),
-            isolation_closure: ProofResult::not_evaluated(reason::DEFERRED_CLOSURE_PROOF),
-            full_systems: ProofResult::not_evaluated(reason::LEVEL4_DEFERRED),
+            isolation_closure: if full {
+                isolation_closure.clone()
+            } else {
+                ProofResult::not_evaluated(reason::DEFERRED_CLOSURE_PROOF)
+            },
+            full_systems: if full {
+                full_system_proofs
+                    .get(&system_name)
+                    .cloned()
+                    .unwrap_or_else(|| ProofResult::not_evaluated(reason::LEVEL4_DEFERRED))
+            } else {
+                ProofResult::not_evaluated(reason::LEVEL4_DEFERRED)
+            },
         };
         let mut changes: Vec<PathChange> = Vec::new();
         for evaluated_path in outcome.paths.drain(..) {
@@ -891,25 +1123,39 @@ pub async fn execute(
         } else {
             None
         };
-        let status = system_status_from_changes(&changes, &system_proof);
+        let status = system_status_from_changes(&changes, &system_proof, full);
         system_reports.push(SystemCheckReport {
             system: outcome.system,
             status,
             proof: system_proof,
             changes,
             raw,
+            attribution: closure_attributions.get(&system_name).cloned(),
+            full_system: full_system_reports.get(&system_name).cloned(),
         });
     }
     system_reports.sort_by(|left, right| left.system.name.cmp(&right.system.name));
 
     let status = nod_domain::config_layer::overall_check_status(&proof, &system_reports);
-    let coverage = build_coverage(
+    let mut coverage = build_coverage(
         &surface_id,
         surface.discovered_via(),
         capabilities,
         surface.unsupported_surfaces(),
         surface.coverage_limitations(),
     );
+    if full {
+        coverage
+            .limitations
+            .push(reason::OPTION_DIFF_DEFERRED.to_string());
+        if cross_reference_seen {
+            coverage
+                .limitations
+                .push("cross_system_dependency_path_unavailable".to_string());
+        }
+        coverage.limitations.sort();
+        coverage.limitations.dedup();
+    }
     Ok(CheckReport {
         schema_version: CONFIG_LAYER_SCHEMA_VERSION,
         status,
@@ -932,9 +1178,51 @@ pub async fn execute(
     })
 }
 
-fn system_status_from_changes(changes: &[PathChange], proof: &ProofLevels) -> CheckStatus {
+fn system_status_from_changes(
+    changes: &[PathChange],
+    proof: &ProofLevels,
+    full: bool,
+) -> CheckStatus {
     if changes.iter().any(|change| change.state.is_failure()) {
         return CheckStatus::Failed;
+    }
+    if full {
+        let results = [
+            &proof.schema_syntax,
+            &proof.structural,
+            &proof.value_paired,
+            &proof.isolation_target_path,
+            &proof.isolation_closure,
+            &proof.full_systems,
+        ];
+        for result in results {
+            if matches!(result, ProofResult::Failed { .. }) {
+                return CheckStatus::Failed;
+            }
+        }
+        if matches!(proof.schema_syntax, ProofResult::NotEvaluated { .. }) {
+            return CheckStatus::NotEvaluated;
+        }
+        for result in results {
+            if matches!(result, ProofResult::Unprovable { .. }) {
+                return CheckStatus::Unprovable;
+            }
+            if let ProofResult::NotEvaluated { reason } = result {
+                if !matches!(
+                    reason.code.as_str(),
+                    "no_anchor"
+                        | "no_out_of_scope_systems"
+                        | "no_explicit_scope"
+                        | "level4_deferred"
+                ) {
+                    return CheckStatus::NotEvaluated;
+                }
+            }
+        }
+        if changes.iter().any(|change| change.state.is_unprovable()) {
+            return CheckStatus::Unprovable;
+        }
+        return CheckStatus::Proven;
     }
     if matches!(proof.schema_syntax, ProofResult::NotEvaluated { .. }) {
         return CheckStatus::NotEvaluated;
@@ -948,6 +1236,645 @@ fn system_status_from_changes(changes: &[PathChange], proof: &ProofLevels) -> Ch
         return CheckStatus::Failed;
     }
     CheckStatus::Proven
+}
+
+fn proof_failure_from_error(
+    error: &NodError,
+    system: Option<&str>,
+    path: Option<ConfigPath>,
+) -> ProofFailure {
+    let (code, detail) = match error {
+        NodError::ConfigLayer { code, detail } => (code.clone(), detail.clone()),
+        other => ("config.intent_invalid".to_string(), other.to_string()),
+    };
+    ProofFailure {
+        code,
+        detail,
+        system: system.map(str::to_string),
+        path,
+    }
+}
+
+fn push_outcome_value_failure(outcome: &mut SystemOutcome, failure: ProofFailure) {
+    let previous = std::mem::replace(&mut outcome.value_paired, ProofResult::Proven);
+    outcome.value_paired = match previous {
+        ProofResult::Proven => ProofResult::Failed {
+            failures: vec![failure],
+        },
+        ProofResult::Failed { mut failures } => {
+            failures.push(failure);
+            ProofResult::Failed { failures }
+        }
+        ProofResult::Unprovable { reason } | ProofResult::NotEvaluated { reason } => {
+            let previous_failure = ProofFailure {
+                code: reason.code.clone(),
+                detail: reason
+                    .detail
+                    .unwrap_or_else(|| "value proof was not proven".to_string()),
+                system: failure.system.clone(),
+                path: failure.path.clone(),
+            };
+            ProofResult::Failed {
+                failures: vec![previous_failure, failure],
+            }
+        }
+    };
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_structural_full(
+    service: &ConfigLayerService,
+    surface: &dyn SurfaceAdapterPort,
+    candidate_source: &SourceState,
+    candidate_systems: &BTreeMap<String, SystemRef>,
+    env: &EvalEnvironment,
+    capabilities: SurfaceCapabilities,
+    intent_set: Option<&IntentSet>,
+    deadline: Instant,
+) -> Result<(ProofResult, BTreeMap<String, ProofResult>), ApiError> {
+    let mut by_system: BTreeMap<String, ProofResult> = BTreeMap::new();
+    if !capabilities.structural_marker {
+        for name in candidate_systems.keys() {
+            by_system.insert(name.clone(), ProofResult::not_evaluated(reason::NO_ANCHOR));
+        }
+        return Ok((ProofResult::not_evaluated(reason::NO_ANCHOR), by_system));
+    }
+    let Some(intent_set) = intent_set else {
+        let reason_obj = ProofReason::new(reason::INTENT_PARSE_FAILED);
+        for name in candidate_systems.keys() {
+            by_system.insert(
+                name.clone(),
+                ProofResult::NotEvaluated {
+                    reason: reason_obj.clone(),
+                },
+            );
+        }
+        return Ok((ProofResult::NotEvaluated { reason: reason_obj }, by_system));
+    };
+    let mut present_count = 0usize;
+    let mut absent_count = 0usize;
+    let mut global_failures: Vec<ProofFailure> = Vec::new();
+    let mut unprovable_reasons: Vec<ProofReason> = Vec::new();
+    for (name, system) in candidate_systems {
+        let loader = match bounded_query(
+            surface.query(
+                candidate_source,
+                system,
+                &SurfaceQuery::LoaderInfo,
+                env,
+                false,
+            ),
+            deadline,
+            service.limits.query_timeout_secs,
+        )
+        .await
+        {
+            Ok(Observation::LoaderInfo(loader)) => loader,
+            Ok(_) => {
+                let failure = ProofFailure {
+                    code: reason::MARKER_INVALID.to_string(),
+                    detail: "adapter returned a non-loader observation".to_string(),
+                    system: Some(name.clone()),
+                    path: None,
+                };
+                global_failures.push(failure.clone());
+                by_system.insert(
+                    name.clone(),
+                    ProofResult::Failed {
+                        failures: vec![failure],
+                    },
+                );
+                continue;
+            }
+            Err(error) => {
+                if matches!(
+                    &error,
+                    NodError::ConfigLayer { code, .. } if code == "config.invalid_result"
+                ) {
+                    let failure = ProofFailure {
+                        code: reason::MARKER_INVALID.to_string(),
+                        detail: "anchor loader marker options are malformed".to_string(),
+                        system: Some(name.clone()),
+                        path: None,
+                    };
+                    global_failures.push(failure.clone());
+                    by_system.insert(
+                        name.clone(),
+                        ProofResult::Failed {
+                            failures: vec![failure],
+                        },
+                    );
+                } else {
+                    let reason_obj = reason_from_error(&error, reason::CANDIDATE_EVALUATION_FAILED);
+                    if !unprovable_reasons.contains(&reason_obj) {
+                        unprovable_reasons.push(reason_obj.clone());
+                    }
+                    by_system.insert(
+                        name.clone(),
+                        ProofResult::NotEvaluated { reason: reason_obj },
+                    );
+                }
+                continue;
+            }
+        };
+        if !loader.present {
+            absent_count += 1;
+            by_system.insert(name.clone(), ProofResult::not_evaluated(reason::NO_ANCHOR));
+            continue;
+        }
+        present_count += 1;
+        let mut system_failures: Vec<ProofFailure> = Vec::new();
+        let mut system_unprovable: Option<ProofReason> = None;
+        if !loader.digest_matches {
+            if loader.digest.is_some() {
+                system_unprovable = Some(ProofReason::new(reason::LOADER_MODIFIED));
+            } else {
+                system_failures.push(ProofFailure {
+                    code: reason::LOADER_UNRECOGNIZED.to_string(),
+                    detail: "anchor marker present without nod/loader.nix".to_string(),
+                    system: Some(name.clone()),
+                    path: None,
+                });
+            }
+        }
+        if loader.version.as_deref() != Some("1") {
+            system_failures.push(ProofFailure {
+                code: reason::LOADER_UNRECOGNIZED.to_string(),
+                detail: format!("unsupported loader version {:?}", loader.version),
+                system: Some(name.clone()),
+                path: None,
+            });
+        }
+        if loader.system.as_deref() != Some(name.as_str()) {
+            system_failures.push(ProofFailure {
+                code: reason::ANCHOR_SYSTEM_MISMATCH.to_string(),
+                detail: format!(
+                    "anchor loader system {:?} does not match discovered system `{name}`",
+                    loader.system
+                ),
+                system: Some(name.clone()),
+                path: None,
+            });
+        }
+        let mut actual = loader.applied.clone();
+        actual.sort();
+        let expected = expected_markers(intent_set, name);
+        if actual != expected {
+            system_failures.push(ProofFailure {
+                code: reason::MARKER_MISMATCH.to_string(),
+                detail: format!("marker ids {actual:?} do not match expected {expected:?}"),
+                system: Some(name.clone()),
+                path: None,
+            });
+        }
+        match bounded_query(
+            surface.query_base_view(candidate_source, system, &SurfaceQuery::Marker, env, false),
+            deadline,
+            service.limits.query_timeout_secs,
+        )
+        .await
+        {
+            Ok(Observation::Marker(marker)) => {
+                if !marker.present {
+                    system_failures.push(ProofFailure {
+                        code: reason::MARKER_MISMATCH.to_string(),
+                        detail: "base-view anchor marker option is absent".to_string(),
+                        system: Some(name.clone()),
+                        path: None,
+                    });
+                } else if !marker.ids.is_empty() {
+                    system_failures.push(ProofFailure {
+                        code: reason::MARKER_MISMATCH.to_string(),
+                        detail: format!("base-view marker ids must be empty, got {:?}", marker.ids),
+                        system: Some(name.clone()),
+                        path: None,
+                    });
+                }
+            }
+            Ok(_) => system_failures.push(ProofFailure {
+                code: reason::MARKER_INVALID.to_string(),
+                detail: "adapter returned a non-marker base-view observation".to_string(),
+                system: Some(name.clone()),
+                path: None,
+            }),
+            Err(error) => {
+                if matches!(
+                    &error,
+                    NodError::ConfigLayer { code, .. } if code == "config.invalid_result"
+                ) {
+                    system_failures.push(ProofFailure {
+                        code: reason::MARKER_INVALID.to_string(),
+                        detail: "base-view anchor marker is malformed".to_string(),
+                        system: Some(name.clone()),
+                        path: None,
+                    });
+                } else if system_unprovable.is_none() {
+                    system_unprovable = Some(if !capabilities.base_view {
+                        ProofReason::new(reason::HAND_UNDER_OVERRIDE_UNVERIFIED)
+                    } else {
+                        reason_from_error(&error, reason::CANDIDATE_EVALUATION_FAILED)
+                    });
+                }
+            }
+        }
+        if !system_failures.is_empty() {
+            global_failures.extend(system_failures.clone());
+            by_system.insert(
+                name.clone(),
+                ProofResult::Failed {
+                    failures: system_failures,
+                },
+            );
+        } else if let Some(reason_obj) = system_unprovable {
+            if !unprovable_reasons.contains(&reason_obj) {
+                unprovable_reasons.push(reason_obj.clone());
+            }
+            by_system.insert(name.clone(), ProofResult::Unprovable { reason: reason_obj });
+        } else {
+            by_system.insert(name.clone(), ProofResult::Proven);
+        }
+    }
+    if absent_count > 0 && present_count > 0 {
+        global_failures.push(ProofFailure {
+            code: reason::MARKER_MISMATCH.to_string(),
+            detail: "anchor loader is present on some systems and absent on others".to_string(),
+            system: None,
+            path: None,
+        });
+    }
+    let global = if !global_failures.is_empty() {
+        ProofResult::Failed {
+            failures: global_failures,
+        }
+    } else if !unprovable_reasons.is_empty() {
+        ProofResult::Unprovable {
+            reason: unprovable_reasons[0].clone(),
+        }
+    } else if present_count > 0 {
+        ProofResult::Proven
+    } else {
+        ProofResult::not_evaluated(reason::NO_ANCHOR)
+    };
+    Ok((global, by_system))
+}
+
+fn evaluate_isolation_full(
+    request: &CheckRequest,
+    outcomes: &[SystemOutcome],
+    scope: &BTreeSet<String>,
+) -> ProofResult {
+    let out_of_scope: Vec<&SystemOutcome> = outcomes
+        .iter()
+        .filter(|outcome| !scope.contains(&outcome.system.name))
+        .collect();
+    if out_of_scope.is_empty() {
+        return ProofResult::not_evaluated(reason::NO_OUT_OF_SCOPE_SYSTEMS);
+    }
+    let mut target_paths: Vec<ConfigPath> = if !request.paths.is_empty() {
+        request
+            .paths
+            .iter()
+            .cloned()
+            .map(ConfigPath::option)
+            .collect()
+    } else {
+        outcomes
+            .iter()
+            .filter(|outcome| scope.contains(&outcome.system.name))
+            .flat_map(|outcome| {
+                outcome
+                    .paths
+                    .iter()
+                    .filter(|path| path.change.change != ChangeKind::Unchanged)
+                    .map(|path| path.change.path.clone())
+            })
+            .collect()
+    };
+    target_paths.sort_by(|left, right| left.option.cmp(&right.option));
+    target_paths.dedup_by(|left, right| same_path(left, right));
+    if target_paths.is_empty() {
+        return ProofResult::Proven;
+    }
+    let mut failures = Vec::new();
+    let mut unprovable: Option<ProofReason> = None;
+    for outcome in out_of_scope {
+        if outcome.status == CheckStatus::NotEvaluated || !outcome.candidate_present {
+            let reason_obj = outcome
+                .candidate_failed_reason
+                .clone()
+                .or_else(|| outcome.base_failed_reason.clone())
+                .unwrap_or_else(|| ProofReason::new(reason::CANDIDATE_EVALUATION_FAILED));
+            if unprovable.is_none() {
+                unprovable = Some(reason_obj);
+            }
+            continue;
+        }
+        for path in &target_paths {
+            let found = outcome
+                .paths
+                .iter()
+                .find(|evaluated| same_path(&evaluated.change.path, path));
+            if let Some(evaluated) = found {
+                if evaluated.change.change.is_change() {
+                    failures.push(ProofFailure {
+                        code: "changed_out_of_scope".to_string(),
+                        detail: format!(
+                            "path `{}` changed on out-of-scope system '{}'",
+                            path.display_dotted(),
+                            outcome.system.name
+                        ),
+                        system: Some(outcome.system.name.clone()),
+                        path: Some(path.clone()),
+                    });
+                } else if evaluated.change.change == ChangeKind::Unknown && unprovable.is_none() {
+                    unprovable = Some(
+                        evaluated
+                            .candidate_failed_reason
+                            .clone()
+                            .or_else(|| evaluated.base_failed_reason.clone())
+                            .unwrap_or_else(|| {
+                                ProofReason::new(reason::CANDIDATE_EVALUATION_FAILED)
+                            }),
+                    );
+                }
+            }
+        }
+    }
+    if !failures.is_empty() {
+        ProofResult::Failed { failures }
+    } else if let Some(reason_obj) = unprovable {
+        ProofResult::Unprovable { reason: reason_obj }
+    } else {
+        ProofResult::Proven
+    }
+}
+
+async fn closure_drv_path(
+    surface: &dyn SurfaceAdapterPort,
+    source: &SourceState,
+    system: &SystemRef,
+    env: &EvalEnvironment,
+    base_view: bool,
+    deadline: Instant,
+    timeout_secs: u64,
+) -> Result<Option<String>, ProofReason> {
+    let query = SurfaceQuery::SystemClosure {
+        include_assertions: false,
+    };
+    let future = if base_view {
+        surface.query_base_view(source, system, &query, env, false)
+    } else {
+        surface.query(source, system, &query, env, false)
+    };
+    match bounded_query(future, deadline, timeout_secs).await {
+        Ok(Observation::Closure(observation)) => {
+            if observation.evaluation_failed {
+                return Err(ProofReason::new(reason::CLOSURE_EVALUATION_FAILED));
+            }
+            Ok(observation.drv_path.filter(|path| !path.is_empty()))
+        }
+        Ok(_) => Err(ProofReason::new(reason::CLOSURE_EVALUATION_FAILED)),
+        Err(error) => {
+            let reason_obj = reason_from_error(&error, reason::CLOSURE_EVALUATION_FAILED);
+            if reason_obj.code == reason::TIMEOUT {
+                Err(reason_obj)
+            } else {
+                Err(ProofReason::new(reason::CLOSURE_EVALUATION_FAILED))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_closure_isolation(
+    service: &ConfigLayerService,
+    surface: &dyn SurfaceAdapterPort,
+    base_source: &SourceState,
+    candidate_source: &SourceState,
+    candidate_systems: &BTreeMap<String, SystemRef>,
+    env: &EvalEnvironment,
+    scope: &BTreeSet<String>,
+    deadline: Instant,
+) -> Result<(ProofResult, BTreeMap<String, ClosureAttribution>, bool), ApiError> {
+    let out_of_scope: Vec<(String, SystemRef)> = candidate_systems
+        .iter()
+        .filter(|(name, _)| !scope.contains(*name))
+        .map(|(name, system)| (name.clone(), system.clone()))
+        .collect();
+    if out_of_scope.is_empty() {
+        return Ok((
+            ProofResult::not_evaluated(reason::NO_OUT_OF_SCOPE_SYSTEMS),
+            BTreeMap::new(),
+            false,
+        ));
+    }
+    let timeout = service.limits.closure_timeout_secs;
+    let mut attributions: BTreeMap<String, ClosureAttribution> = BTreeMap::new();
+    let mut failures: Vec<ProofFailure> = Vec::new();
+    let mut unprovables: Vec<ProofReason> = Vec::new();
+    let mut cross_reference_seen = false;
+    for (name, system) in out_of_scope {
+        let marker_empty = match bounded_query(
+            surface.query(candidate_source, &system, &SurfaceQuery::Marker, env, false),
+            deadline,
+            service.limits.query_timeout_secs,
+        )
+        .await
+        {
+            Ok(Observation::Marker(marker)) => marker.ids.is_empty(),
+            _ => false,
+        };
+        let base =
+            closure_drv_path(surface, base_source, &system, env, false, deadline, timeout).await;
+        let candidate = closure_drv_path(
+            surface,
+            candidate_source,
+            &system,
+            env,
+            false,
+            deadline,
+            timeout,
+        )
+        .await;
+        let control = if surface.capabilities().base_view {
+            closure_drv_path(
+                surface,
+                candidate_source,
+                &system,
+                env,
+                true,
+                deadline,
+                timeout,
+            )
+            .await
+        } else {
+            Err(ProofReason::new(reason::CLOSURE_EVALUATION_FAILED))
+        };
+        let attribution = match (base, candidate, control) {
+            (Ok(base), Ok(candidate), Ok(control)) => attribute_closure(
+                base.as_deref(),
+                candidate.as_deref(),
+                control.as_deref(),
+                marker_empty,
+            ),
+            (Err(reason_obj), _, _) | (_, Err(reason_obj), _) | (_, _, Err(reason_obj)) => {
+                ClosureAttribution::Unevaluated(reason_obj)
+            }
+        };
+        match &attribution {
+            ClosureAttribution::Unchanged => {}
+            ClosureAttribution::SourceCoupling => failures.push(ProofFailure {
+                code: reason::SOURCE_COUPLING.to_string(),
+                detail: format!(
+                    "out-of-scope system `{name}` closure changed due to source coupling"
+                ),
+                system: Some(name.clone()),
+                path: None,
+            }),
+            ClosureAttribution::CrossSystemReference => {
+                cross_reference_seen = true;
+                failures.push(ProofFailure {
+                    code: reason::CROSS_SYSTEM_REFERENCE.to_string(),
+                    detail: format!(
+                        "out-of-scope system `{name}` closure changed via cross-system reference (dependency path unavailable)"
+                    ),
+                    system: Some(name.clone()),
+                    path: None,
+                });
+            }
+            ClosureAttribution::Unevaluated(reason_obj) => {
+                if !unprovables.contains(reason_obj) {
+                    unprovables.push(reason_obj.clone());
+                }
+            }
+        }
+        attributions.insert(name, attribution);
+    }
+    let global = if !failures.is_empty() {
+        ProofResult::Failed { failures }
+    } else if !unprovables.is_empty() {
+        ProofResult::Unprovable {
+            reason: unprovables[0].clone(),
+        }
+    } else {
+        ProofResult::Proven
+    };
+    Ok((global, attributions, cross_reference_seen))
+}
+
+async fn evaluate_level4(
+    service: &ConfigLayerService,
+    surface: &dyn SurfaceAdapterPort,
+    candidate_source: &SourceState,
+    candidate_systems: &BTreeMap<String, SystemRef>,
+    env: &EvalEnvironment,
+    deadline: Instant,
+) -> Result<
+    (
+        ProofResult,
+        BTreeMap<String, FullSystemReport>,
+        BTreeMap<String, ProofResult>,
+    ),
+    ApiError,
+> {
+    let timeout = service.limits.closure_timeout_secs;
+    let mut reports: BTreeMap<String, FullSystemReport> = BTreeMap::new();
+    let mut proofs: BTreeMap<String, ProofResult> = BTreeMap::new();
+    let mut failures: Vec<ProofFailure> = Vec::new();
+    let mut unprovables: Vec<ProofReason> = Vec::new();
+    let mut all_proven = !candidate_systems.is_empty();
+    for (name, system) in candidate_systems {
+        let query = SurfaceQuery::SystemClosure {
+            include_assertions: true,
+        };
+        match bounded_query(
+            surface.query(candidate_source, system, &query, env, false),
+            deadline,
+            timeout,
+        )
+        .await
+        {
+            Ok(Observation::Closure(observation)) => {
+                reports.insert(
+                    name.clone(),
+                    FullSystemReport {
+                        drv_path: observation.drv_path.clone(),
+                        failed_assertions: observation.failed_assertions.clone(),
+                        warnings: observation.warnings.clone(),
+                    },
+                );
+                let proof = if !observation.failed_assertions.is_empty() {
+                    let system_failures: Vec<ProofFailure> = observation
+                        .failed_assertions
+                        .iter()
+                        .map(|message| ProofFailure {
+                            code: reason::ASSERTION_FAILED.to_string(),
+                            detail: message.clone(),
+                            system: Some(name.clone()),
+                            path: None,
+                        })
+                        .collect();
+                    failures.extend(system_failures.clone());
+                    all_proven = false;
+                    ProofResult::Failed {
+                        failures: system_failures,
+                    }
+                } else if !observation.evaluation_failed && observation.drv_path.is_some() {
+                    ProofResult::Proven
+                } else {
+                    let reason_obj = ProofReason::new(reason::CLOSURE_EVALUATION_FAILED);
+                    unprovables.push(reason_obj.clone());
+                    all_proven = false;
+                    ProofResult::Unprovable { reason: reason_obj }
+                };
+                proofs.insert(name.clone(), proof);
+            }
+            Ok(_) => {
+                let reason_obj = ProofReason::new(reason::CLOSURE_EVALUATION_FAILED);
+                reports.insert(
+                    name.clone(),
+                    FullSystemReport {
+                        drv_path: None,
+                        failed_assertions: Vec::new(),
+                        warnings: Vec::new(),
+                    },
+                );
+                if !unprovables.contains(&reason_obj) {
+                    unprovables.push(reason_obj.clone());
+                }
+                all_proven = false;
+                proofs.insert(name.clone(), ProofResult::Unprovable { reason: reason_obj });
+            }
+            Err(error) => {
+                let reason_obj = reason_from_error(&error, reason::CLOSURE_EVALUATION_FAILED);
+                reports.insert(
+                    name.clone(),
+                    FullSystemReport {
+                        drv_path: None,
+                        failed_assertions: Vec::new(),
+                        warnings: Vec::new(),
+                    },
+                );
+                if !unprovables.contains(&reason_obj) {
+                    unprovables.push(reason_obj.clone());
+                }
+                all_proven = false;
+                proofs.insert(name.clone(), ProofResult::Unprovable { reason: reason_obj });
+            }
+        }
+    }
+    let global = if !failures.is_empty() {
+        ProofResult::Failed { failures }
+    } else if !unprovables.is_empty() {
+        ProofResult::Unprovable {
+            reason: unprovables[0].clone(),
+        }
+    } else if all_proven {
+        ProofResult::Proven
+    } else {
+        ProofResult::not_evaluated(reason::LEVEL4_DEFERRED)
+    };
+    Ok((global, reports, proofs))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -4,9 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use nod_application::use_cases::check_config::CheckRequest;
 use nod_domain::config_layer::{
-    reason, DefinitionOwner, EvalEnvironment, EvalLimits, EvalRequest, Observation, OptionPath,
-    RedactionRules, SourceState, SurfaceQuery, ValuePath, ValueRepr,
+    reason, CheckDepth, DefinitionOwner, EvalEnvironment, EvalLimits, EvalRequest, Observation,
+    OptionPath, RedactionRules, SourceState, SurfaceQuery, ValuePath, ValueRepr,
 };
 use nod_domain::errors::NodError;
 use nod_domain::gitops::SourceSnapshot;
@@ -541,6 +542,9 @@ async fn real_nix_config_check_and_explain_paired_fixture() {
                 OptionPath::new(vec!["services".into(), "foo".into(), "enable".into()]).unwrap(),
             ],
             raw: false,
+            depth: nod_domain::config_layer::CheckDepth::Interactive,
+            base_source: None,
+            scope_systems: None,
         },
     )
     .await
@@ -581,6 +585,9 @@ async fn real_nix_config_check_and_explain_paired_fixture() {
             system: None,
             paths: Vec::new(),
             raw: false,
+            depth: nod_domain::config_layer::CheckDepth::Interactive,
+            base_source: None,
+            scope_systems: None,
         },
     )
     .await
@@ -957,4 +964,358 @@ async fn real_nix_cfg3_loader_admissibility_closure_and_base_view() {
     assert!(closure.failed_assertions.is_empty());
     assert!(closure.warnings.is_empty());
     assert!(!closure.evaluation_failed);
+}
+
+const CFG3_OPTIONS_NIX: &str = r#"{ lib, ... }:
+{
+  options.optBool = lib.mkOption { type = lib.types.bool; default = false; };
+  options.optScalar = lib.mkOption { type = lib.types.str; default = "default"; };
+  options.optList = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
+  options.optAttrs = lib.mkOption { type = lib.types.attrsOf lib.types.str; default = { }; };
+  options.optApply = lib.mkOption { type = lib.types.int; default = 0; apply = x: x * 2; };
+  options.system.build.toplevel = lib.mkOption {
+    type = lib.types.unspecified;
+    default = builtins.derivation {
+      name = "cfg3-fake-system";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ "-c" "touch $out" ];
+    };
+  };
+}
+"#;
+
+const CFG3_HAND_NIX: &str = r#"{ lib, ... }:
+{
+  config.optScalar = "hand";
+  config.optList = [ "base" ];
+  config.optAttrs = { base = "0"; };
+}
+"#;
+
+const CFG3_TWO_FLAKE_TEMPLATE: &str = r#"{
+  inputs.nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+  outputs = { self, nixpkgs-unstable }:
+    let
+      lib = nixpkgs-unstable.lib;
+      loader = import ./nod/loader.nix;
+      device = lib.evalModules {
+        modules = [
+          ./options.nix
+          ./hand.nix
+          (loader { system = "device"; })
+        ];
+      };
+      sibling = lib.evalModules {
+        modules = [
+          ./options.nix
+          ./hand.nix
+          (loader { system = "sibling"; })
+          __SIBLING_MODULE__
+        ];
+      };
+    in {
+      nixosConfigurations = { inherit device sibling; };
+    };
+}
+"#;
+
+fn write_cfg3_two_system_repo(repo: &Path, sibling_module: &str) {
+    git(repo, &["init", "-q"]);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::fs::copy(root.join("flake.lock"), repo.join("flake.lock")).unwrap();
+    std::fs::write(
+        repo.join("flake.nix"),
+        CFG3_TWO_FLAKE_TEMPLATE.replace("__SIBLING_MODULE__", sibling_module),
+    )
+    .unwrap();
+    std::fs::write(repo.join("options.nix"), CFG3_OPTIONS_NIX).unwrap();
+    std::fs::write(repo.join("hand.nix"), CFG3_HAND_NIX).unwrap();
+    std::fs::create_dir_all(repo.join("nod/intents")).unwrap();
+    std::fs::copy(
+        root.join("nix/intent-loader/v1.nix"),
+        repo.join("nod/loader.nix"),
+    )
+    .unwrap();
+    std::fs::write(repo.join("nod/intents/.gitkeep"), "").unwrap();
+    std::fs::write(repo.join("note.txt"), "base\n").unwrap();
+    git(
+        repo,
+        &[
+            "add",
+            "flake.nix",
+            "flake.lock",
+            "options.nix",
+            "hand.nix",
+            "note.txt",
+            "nod",
+        ],
+    );
+    git(repo, &["commit", "-qm", "base fixture"]);
+}
+
+fn write_and_stage_intents(repo: &Path, intents: &[(&str, &str)]) {
+    for (name, body) in intents {
+        std::fs::write(repo.join("nod/intents").join(name), body).unwrap();
+    }
+    let mut paths: Vec<String> = intents
+        .iter()
+        .map(|(name, _)| format!("nod/intents/{name}"))
+        .collect();
+    paths.sort();
+    let mut args: Vec<&str> = vec!["add", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    git(repo, &args);
+}
+
+fn cfg3_check_service() -> nod_application::config_layer::ConfigLayerService {
+    let limits = EvalLimits::default();
+    let evaluation = Arc::new(
+        NixCliEvaluation::new(
+            limits.clone(),
+            Some(RedactionRules::default()),
+            "nod/intents",
+        )
+        .with_binary("nix"),
+    );
+    let adapter: Arc<dyn SurfaceAdapterPort> = Arc::new(
+        NixOsSurfaceAdapter::new(evaluation).with_cache(Arc::new(InMemoryEvalCache::new())),
+    );
+    let source_fetch = Arc::new(GitSourceFetch::new("nod/intents"));
+    nod_application::config_layer::ConfigLayerService::new(
+        source_fetch,
+        vec![adapter],
+        "nod/intents",
+        limits,
+    )
+    .with_redaction_rules(RedactionRules::default())
+}
+
+fn cfg3_full_request(repo: &Path, scope: &[&str], paths: &[&[&str]]) -> CheckRequest {
+    CheckRequest {
+        repo: repo.to_path_buf(),
+        base: Some("HEAD".to_string()),
+        surface: None,
+        system: None,
+        paths: paths
+            .iter()
+            .map(|segments| {
+                OptionPath::new(segments.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+            })
+            .collect(),
+        raw: false,
+        depth: CheckDepth::Full,
+        base_source: None,
+        scope_systems: Some(scope.iter().map(|s| s.to_string()).collect()),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a working Nix installation"]
+async fn real_nix_cfg3_full_check_levels_proven_and_attribution() {
+    use nod_domain::config_layer::{CheckStatus, DerivedState, ProofResult};
+
+    // Good case: levels 0-4 proven, sibling closure unchanged.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    write_cfg3_two_system_repo(repo, "({ lib, ... }: { })");
+    write_and_stage_intents(
+        repo,
+        &[
+            ("set-bool.json", CFG3_SET_BOOL),
+            ("override-scalar.json", CFG3_OVERRIDE_SCALAR),
+            ("add-list.json", CFG3_ADD_LIST),
+            ("set-apply.json", CFG3_SET_APPLY),
+        ],
+    );
+    let lock_before = std::fs::read(repo.join("flake.lock")).unwrap();
+    let service = cfg3_check_service();
+    let report = nod_application::use_cases::check_config::execute(
+        &service,
+        cfg3_full_request(
+            repo,
+            &["device"],
+            &[&["optBool"], &["optScalar"], &["optList"], &["optApply"]],
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, CheckStatus::Proven, "report: {report:?}");
+    assert!(matches!(report.proof.schema_syntax, ProofResult::Proven));
+    assert!(matches!(report.proof.structural, ProofResult::Proven));
+    assert!(matches!(report.proof.value_paired, ProofResult::Proven));
+    assert!(matches!(
+        report.proof.isolation_target_path,
+        ProofResult::Proven
+    ));
+    assert!(matches!(
+        report.proof.isolation_closure,
+        ProofResult::Proven
+    ));
+    assert!(matches!(report.proof.full_systems, ProofResult::Proven));
+    let device = report
+        .systems
+        .iter()
+        .find(|system| system.system.name == "device")
+        .unwrap();
+    let sibling = report
+        .systems
+        .iter()
+        .find(|system| system.system.name == "sibling")
+        .unwrap();
+    assert!(device
+        .full_system
+        .as_ref()
+        .and_then(|full| full.drv_path.as_deref())
+        .is_some());
+    assert_eq!(
+        sibling.attribution,
+        Some(nod_domain::config_intent::ClosureAttribution::Unchanged)
+    );
+    assert!(report
+        .coverage
+        .limitations
+        .contains(&"option_diff_deferred".to_string()));
+    assert_eq!(std::fs::read(repo.join("flake.lock")).unwrap(), lock_before);
+
+    // Shadowed/overrules-hand: base hand optScalar at priority 100, intent override.
+    let device_bool = device
+        .changes
+        .iter()
+        .find(|change| change.path.option == OptionPath::new(vec!["optBool".into()]).unwrap())
+        .unwrap();
+    assert!(device_bool.change.is_change());
+    let device_apply = device
+        .changes
+        .iter()
+        .find(|change| change.path.option == OptionPath::new(vec!["optApply".into()]).unwrap())
+        .unwrap();
+    assert_eq!(
+        device_apply.candidate.as_ref().unwrap().value,
+        ValueRepr::json(serde_json::json!(10))
+    );
+    let device_scalar = device
+        .changes
+        .iter()
+        .find(|change| change.path.option == OptionPath::new(vec!["optScalar".into()]).unwrap())
+        .unwrap();
+    match &device_scalar.state {
+        DerivedState::OverrulesHand {
+            files,
+            shadowed_hand,
+        } => {
+            assert!(
+                files.iter().any(|file| file.ends_with("hand.nix")),
+                "{files:?}"
+            );
+            assert!(shadowed_hand);
+        }
+        other => panic!("expected overrules_hand, got {other:?}"),
+    }
+
+    // Self-embedding sibling: source coupling attribution.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let sibling_self = r#"({ lib, ... }: {
+      system.build.toplevel = lib.mkForce (builtins.derivation {
+        name = "sibling-self";
+        system = "x86_64-linux";
+        builder = "/bin/sh";
+        args = [ "-c" "touch $out" ];
+        SELF = "${self.outPath}";
+      });
+    })"#;
+    write_cfg3_two_system_repo(repo, sibling_self);
+    write_and_stage_intents(repo, &[("set-bool.json", CFG3_SET_BOOL)]);
+    let service = cfg3_check_service();
+    let report = nod_application::use_cases::check_config::execute(
+        &service,
+        cfg3_full_request(repo, &["device"], &[&["optBool"]]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, CheckStatus::Failed, "report: {report:?}");
+    let sibling = report
+        .systems
+        .iter()
+        .find(|system| system.system.name == "sibling")
+        .unwrap();
+    assert_eq!(
+        sibling.attribution,
+        Some(nod_domain::config_intent::ClosureAttribution::SourceCoupling)
+    );
+    assert!(matches!(
+        &report.proof.isolation_closure,
+        ProofResult::Failed { failures }
+            if failures.iter().any(|failure| failure.code == "source_coupling")
+    ));
+
+    // Sibling reading another system config: cross-system reference failure.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let sibling_cross = r#"({ lib, config, ... }: {
+      system.build.toplevel = lib.mkForce (builtins.derivation {
+        name = "sibling-cross";
+        system = "x86_64-linux";
+        builder = "/bin/sh";
+        args = [ "-c" "touch $out" ];
+        OTHER = if device.config.optBool && config.nod.intents.enable then "on" else "off";
+      });
+    })"#;
+    write_cfg3_two_system_repo(repo, sibling_cross);
+    write_and_stage_intents(repo, &[("set-bool.json", CFG3_SET_BOOL)]);
+    let service = cfg3_check_service();
+    let report = nod_application::use_cases::check_config::execute(
+        &service,
+        cfg3_full_request(repo, &["device"], &[&["optBool"]]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, CheckStatus::Failed, "report: {report:?}");
+    let sibling = report
+        .systems
+        .iter()
+        .find(|system| system.system.name == "sibling")
+        .unwrap();
+    assert_eq!(
+        sibling.attribution,
+        Some(nod_domain::config_intent::ClosureAttribution::CrossSystemReference)
+    );
+    assert!(matches!(
+        &report.proof.isolation_closure,
+        ProofResult::Failed { failures }
+            if failures
+                .iter()
+                .any(|failure| failure.code == "cross_system_reference")
+    ));
+    assert!(report
+        .coverage
+        .limitations
+        .contains(&"cross_system_dependency_path_unavailable".to_string()));
+}
+
+#[tokio::test]
+#[ignore = "requires a working Nix installation"]
+async fn real_nix_cfg3_full_check_untracked_intent_no_false_mismatch() {
+    use nod_domain::config_layer::{CheckStatus, ProofResult};
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    write_cfg3_two_system_repo(repo, "({ lib, ... }: { })");
+    // Tracked dirty edit so candidate is evaluated, plus an untracked intent.
+    std::fs::write(repo.join("note.txt"), "edited\n").unwrap();
+    std::fs::write(repo.join("nod/intents/set-bool.json"), CFG3_SET_BOOL).unwrap();
+    let service = cfg3_check_service();
+    let report = nod_application::use_cases::check_config::execute(
+        &service,
+        cfg3_full_request(repo, &["device"], &[&["optScalar"]]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.candidate.untracked.count, 1);
+    assert_eq!(
+        report.status,
+        CheckStatus::Proven,
+        "untracked intent must not cause a false mismatch: {report:?}"
+    );
+    assert!(matches!(report.proof.structural, ProofResult::Proven));
 }

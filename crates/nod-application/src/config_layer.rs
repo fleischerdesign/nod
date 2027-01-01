@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use nod_domain::config_intent::IntentSet;
 use nod_domain::config_layer::{EvalLimits, RedactionRules};
 use nod_domain::errors::NodError;
 use nod_domain::ports::config_layer::{IntentRepoPort, SourceFetchPort, SurfaceAdapterPort};
@@ -106,6 +107,18 @@ impl ConfigLayerService {
     /// Redaction/secret-scan rules.
     pub fn redaction_rules(&self) -> &RedactionRules {
         &self.redaction
+    }
+
+    /// Reads and validates the full intent set from an evaluated snapshot.
+    pub async fn read_intent_set(
+        &self,
+        source: &nod_domain::config_layer::SourceState,
+    ) -> Result<IntentSet, NodError> {
+        if let Some(intent_repo) = &self.intent_repo {
+            intent_repo.read_intents(source).await
+        } else {
+            self.source_fetch.read_intent_set(source).await
+        }
     }
 
     /// Selects the requested surface id, or the single registered adapter when

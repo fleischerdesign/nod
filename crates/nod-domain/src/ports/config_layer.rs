@@ -183,6 +183,14 @@ pub trait SourceFetchPort: Send + Sync {
     async fn lock_digest(&self, _source: &SourceState) -> Result<String, NodError> {
         Ok("none".to_string())
     }
+
+    /// Reads and validates the full intent set from an evaluated snapshot.
+    async fn read_intent_set(&self, _source: &SourceState) -> Result<IntentSet, NodError> {
+        Err(NodError::config_layer(
+            "config.repository_unsupported",
+            "source resolver does not support full intent reads",
+        ))
+    }
 }
 
 /// Marker trait for an acquired workspace lock guard.

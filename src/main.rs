@@ -988,6 +988,7 @@ async fn run(
                     paths,
                     surface,
                     raw,
+                    full,
                 }),
             ..
         } => {
@@ -1004,6 +1005,11 @@ async fn run(
                 system,
                 paths: parsed.iter().map(|path| path.segments().to_vec()).collect(),
                 raw,
+                depth: if full {
+                    nod::domain::config_layer::CheckDepth::Full
+                } else {
+                    nod::domain::config_layer::CheckDepth::Interactive
+                },
             };
             let code = nod::commands::config_check::execute(ctx, input, output).await?;
             return Ok(code);

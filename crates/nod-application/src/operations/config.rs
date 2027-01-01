@@ -8,7 +8,7 @@ use crate::catalog::CapabilityId;
 use crate::contract::ApiError;
 use crate::operations::OperationsContext;
 use crate::use_cases::{check_config, explain_config};
-use nod_domain::config_layer::{CheckReport, ExplainReport, OptionPath};
+use nod_domain::config_layer::{CheckDepth, CheckReport, ExplainReport, OptionPath};
 use nod_domain::errors::NodError;
 use nod_domain::time::now;
 
@@ -31,6 +31,9 @@ pub struct ConfigCheckInput {
     /// Include bounded redacted raw evaluator output.
     #[serde(default)]
     pub raw: bool,
+    /// Check depth (`interactive` default, `full` for CFG-3 proof levels 3/4).
+    #[serde(default)]
+    pub depth: CheckDepth,
 }
 
 /// Output for `config_check`.
@@ -109,6 +112,9 @@ pub async fn config_check(
             system: input.system,
             paths,
             raw: input.raw,
+            depth: input.depth,
+            base_source: None,
+            scope_systems: None,
         },
     )
     .await?;

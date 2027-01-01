@@ -299,9 +299,10 @@ pub fn render_report(report: &CheckReport) {
         report.environment.flake_config_accepted
     );
     println!(
-        "limits: query_timeout_secs={} total_timeout_secs={} concurrency={} raw_max_bytes={}",
+        "limits: query_timeout_secs={} total_timeout_secs={} closure_timeout_secs={} concurrency={} raw_max_bytes={}",
         report.limits.query_timeout_secs,
         report.limits.total_timeout_secs,
+        report.limits.closure_timeout_secs,
         report.limits.concurrency,
         report.limits.raw_max_bytes
     );

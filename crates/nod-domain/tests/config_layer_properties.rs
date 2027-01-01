@@ -354,6 +354,8 @@ fn proof_aggregation_is_monotone_in_failures_and_unprovables() {
         ),
         changes: Vec::new(),
         raw: None,
+        attribution: None,
+        full_system: None,
     };
     let proven = system(CheckStatus::Proven);
     let base_proof = proven.proof.clone();
@@ -410,6 +412,8 @@ fn proof_aggregation_is_monotone_in_failures_and_unprovables() {
         ),
         changes: Vec::new(),
         raw: None,
+        attribution: None,
+        full_system: None,
     };
     assert_eq!(
         overall_check_status(&multiple.proof, std::slice::from_ref(&multiple)),

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::canonical::canonical_json;
-use crate::config_intent::{AdmissibilityObservation, IntentOp};
+use crate::config_intent::{AdmissibilityObservation, ClosureAttribution, IntentOp};
 use crate::errors::NodError;
 use crate::gitops::SourceSnapshot;
 
@@ -28,6 +28,8 @@ pub const CONFIG_LAYER_QUERY_PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 120;
 /// Default total operation timeout in seconds.
 pub const DEFAULT_TOTAL_TIMEOUT_SECS: u64 = 600;
+/// Default closure query timeout (I3/level 4) in seconds.
+pub const DEFAULT_CLOSURE_TIMEOUT_SECS: u64 = 300;
 /// Default evaluator concurrency limit.
 pub const DEFAULT_CONCURRENCY: u32 = 2;
 /// Default bounded raw detail cap in bytes.
@@ -1239,6 +1241,9 @@ pub struct EvalLimits {
     pub query_timeout_secs: u64,
     /// Total operation timeout in seconds.
     pub total_timeout_secs: u64,
+    /// Closure query timeout (I3/level 4) in seconds.
+    #[serde(default = "default_closure_timeout_secs")]
+    pub closure_timeout_secs: u64,
     /// Evaluator concurrency limit.
     pub concurrency: u32,
     /// Bounded raw detail cap in bytes.
@@ -1250,10 +1255,15 @@ impl Default for EvalLimits {
         Self {
             query_timeout_secs: DEFAULT_QUERY_TIMEOUT_SECS,
             total_timeout_secs: DEFAULT_TOTAL_TIMEOUT_SECS,
+            closure_timeout_secs: DEFAULT_CLOSURE_TIMEOUT_SECS,
             concurrency: DEFAULT_CONCURRENCY,
             raw_max_bytes: DEFAULT_RAW_MAX_BYTES,
         }
     }
+}
+
+fn default_closure_timeout_secs() -> u64 {
+    DEFAULT_CLOSURE_TIMEOUT_SECS
 }
 
 /// Hidden-system discovery state in coverage.
@@ -1295,6 +1305,31 @@ pub struct BaseViewSummary {
     pub reason: Option<String>,
 }
 
+/// Check depth: CFG-2 interactive default or CFG-3 full proof.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckDepth {
+    /// CFG-2 interactive check (levels 0–2 and explicit-scope I2).
+    #[default]
+    Interactive,
+    /// CFG-3 full check: loader/schema level 1, three-way I3, level 4.
+    Full,
+}
+
+/// Level-4 full-system report details for one system.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FullSystemReport {
+    /// Evaluated toplevel derivation path, when available.
+    #[serde(default)]
+    pub drv_path: Option<String>,
+    /// Failed assertion messages (empty when none or not evaluated).
+    #[serde(default)]
+    pub failed_assertions: Vec<String>,
+    /// System warnings (stable strings).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 /// One system's check report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SystemCheckReport {
@@ -1310,6 +1345,12 @@ pub struct SystemCheckReport {
     /// Optional redacted raw detail when requested.
     #[serde(default)]
     pub raw: Option<RawDetail>,
+    /// Per-system I3 closure attribution (out-of-scope systems, full depth).
+    #[serde(default)]
+    pub attribution: Option<ClosureAttribution>,
+    /// Level-4 toplevel/assertion/warning summary (full depth).
+    #[serde(default)]
+    pub full_system: Option<FullSystemReport>,
 }
 
 /// Complete `config_check` report.
@@ -1773,6 +1814,21 @@ pub fn overall_check_status(levels: &ProofLevels, systems: &[SystemCheckReport])
         .is_not_evaluated_with(reason::NO_EXPLICIT_SCOPE)
     {
         applicable_results.push(&levels.isolation_target_path);
+    }
+    if !levels
+        .isolation_closure
+        .is_not_evaluated_with(reason::DEFERRED_CLOSURE_PROOF)
+        && !levels
+            .isolation_closure
+            .is_not_evaluated_with(reason::NO_OUT_OF_SCOPE_SYSTEMS)
+    {
+        applicable_results.push(&levels.isolation_closure);
+    }
+    if !levels
+        .full_systems
+        .is_not_evaluated_with(reason::LEVEL4_DEFERRED)
+    {
+        applicable_results.push(&levels.full_systems);
     }
 
     if systems
@@ -2422,6 +2478,8 @@ mod tests {
             ),
             changes: Vec::new(),
             raw: None,
+            attribution: None,
+            full_system: None,
         };
         let mut levels = system.proof.clone();
         assert_eq!(

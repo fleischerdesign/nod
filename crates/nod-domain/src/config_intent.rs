@@ -2131,6 +2131,8 @@ mod tests {
             },
             changes: Vec::new(),
             raw: None,
+            attribution: None,
+            full_system: None,
         };
         CheckReport {
             schema_version: 1,
@@ -2236,6 +2238,8 @@ mod tests {
             },
             changes: Vec::new(),
             raw: None,
+            attribution: None,
+            full_system: None,
         });
         out_of_scope.proof.isolation_closure = ProofResult::Unprovable {
             reason: ProofReason::new("closure_evaluation_failed"),

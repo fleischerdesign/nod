@@ -1,4 +1,21 @@
 {
+  "$defs": {
+    "CheckDepth": {
+      "description": "Check depth: CFG-2 interactive default or CFG-3 full proof.",
+      "oneOf": [
+        {
+          "const": "interactive",
+          "description": "CFG-2 interactive check (levels 0–2 and explicit-scope I2).",
+          "type": "string"
+        },
+        {
+          "const": "full",
+          "description": "CFG-3 full check: loader/schema level 1, three-way I3, level 4.",
+          "type": "string"
+        }
+      ]
+    }
+  },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "description": "Input for `config_check`.",
@@ -10,6 +27,11 @@
         "string",
         "null"
       ]
+    },
+    "depth": {
+      "$ref": "#/$defs/CheckDepth",
+      "default": "interactive",
+      "description": "Check depth (`interactive` default, `full` for CFG-3 proof levels 3/4)."
     },
     "paths": {
       "default": [],

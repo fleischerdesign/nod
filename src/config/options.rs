@@ -183,6 +183,9 @@ pub enum ConfigCommands {
         /// Include bounded redacted raw evaluator output
         #[arg(long)]
         raw: bool,
+        /// Run full-depth proof (level 1 schema, three-way I3, level 4)
+        #[arg(long)]
+        full: bool,
     },
     /// Explain one exact option or value path on discovered systems (experimental, off by default)
     Explain {

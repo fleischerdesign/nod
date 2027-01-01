@@ -149,6 +149,64 @@
         }
       ]
     },
+    "ClosureAttribution": {
+      "description": "I3 three-way closure attribution (A15).",
+      "oneOf": [
+        {
+          "description": "Base and candidate `drvPath` are equal.",
+          "properties": {
+            "kind": {
+              "const": "unchanged",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Candidate equals the loader-disabled control but differs from base.",
+          "properties": {
+            "kind": {
+              "const": "source_coupling",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Candidate differs from the control on a system with marker `[]`.",
+          "properties": {
+            "kind": {
+              "const": "cross_system_reference",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProofReason",
+          "description": "Attribution could not be established.",
+          "properties": {
+            "kind": {
+              "const": "unevaluated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ConfigCheckOutput": {
       "description": "Output for `config_check`.",
       "properties": {
@@ -773,6 +831,13 @@
     "EvalLimits": {
       "description": "Eval limits recorded in reports.",
       "properties": {
+        "closure_timeout_secs": {
+          "default": 300,
+          "description": "Closure query timeout (I3/level 4) in seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "concurrency": {
           "description": "Evaluator concurrency limit.",
           "format": "uint32",
@@ -804,6 +869,36 @@
         "concurrency",
         "raw_max_bytes"
       ],
+      "type": "object"
+    },
+    "FullSystemReport": {
+      "description": "Level-4 full-system report details for one system.",
+      "properties": {
+        "drv_path": {
+          "default": null,
+          "description": "Evaluated toplevel derivation path, when available.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failed_assertions": {
+          "default": [],
+          "description": "Failed assertion messages (empty when none or not evaluated).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "warnings": {
+          "default": [],
+          "description": "System warnings (stable strings).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "HiddenSystems": {
@@ -1309,6 +1404,18 @@
     "SystemCheckReport": {
       "description": "One system's check report.",
       "properties": {
+        "attribution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClosureAttribution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Per-system I3 closure attribution (out-of-scope systems, full depth)."
+        },
         "changes": {
           "default": [],
           "description": "Path changes (or requested paths).",
@@ -1316,6 +1423,18 @@
             "$ref": "#/$defs/PathChange"
           },
           "type": "array"
+        },
+        "full_system": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FullSystemReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Level-4 toplevel/assertion/warning summary (full depth)."
         },
         "proof": {
           "$ref": "#/$defs/ProofLevels",

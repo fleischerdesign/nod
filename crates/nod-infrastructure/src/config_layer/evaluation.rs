@@ -74,6 +74,10 @@ impl NixCliEvaluation {
         Duration::from_secs(self.limits.query_timeout_secs.max(1))
     }
 
+    fn closure_timeout(&self) -> Duration {
+        Duration::from_secs(self.limits.closure_timeout_secs.max(1))
+    }
+
     fn raw_cap(&self) -> usize {
         self.limits.raw_max_bytes.max(1) as usize
     }
@@ -243,9 +247,20 @@ impl NixCliEvaluation {
         system: &SystemRef,
         apply: &str,
     ) -> Result<(Value, String), NodError> {
+        self.eval_json_with_timeout(source_path, system, apply, self.query_timeout())
+            .await
+    }
+
+    async fn eval_json_with_timeout(
+        &self,
+        source_path: &Path,
+        system: &SystemRef,
+        apply: &str,
+        timeout: Duration,
+    ) -> Result<(Value, String), NodError> {
         let installable = Self::flake_installable(source_path, system)?;
         let args = Self::eval_args(&installable, apply);
-        let output = self.run_nix(&args, self.query_timeout()).await?;
+        let output = self.run_nix(&args, timeout).await?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         if !output.status.success() {
             let detail = self.redact_detail(&String::from_utf8_lossy(&output.stderr), 1024);
@@ -804,7 +819,9 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
             }
             SurfaceQuery::SystemClosure { include_assertions } => {
                 let lambda = with_base_view(closure_lambda(*include_assertions), request.base_view);
-                let (value, _stdout) = self.eval_json(source_path, system, &lambda).await?;
+                let (value, _stdout) = self
+                    .eval_json_with_timeout(source_path, system, &lambda, self.closure_timeout())
+                    .await?;
                 let present = value
                     .get("present")
                     .and_then(Value::as_bool)

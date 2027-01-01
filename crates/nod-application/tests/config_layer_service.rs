@@ -529,6 +529,7 @@ fn check_input(paths: &[&str]) -> ConfigCheckInput {
             .map(|path| path.split('.').map(str::to_string).collect())
             .collect(),
         raw: false,
+        depth: nod_domain::config_layer::CheckDepth::Interactive,
     }
 }
 
