@@ -607,6 +607,7 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             system: None,
             out: None,
             force: false,
+            intents: Vec::new(),
         },
     )
     .await

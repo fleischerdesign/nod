@@ -612,6 +612,7 @@ async fn real_nix_cfg4b_upgrade_exclude_snapshot_selector_package_freeze() {
             system: None,
             out: None,
             force: false,
+            intents: Vec::new(),
         },
     )
     .await
