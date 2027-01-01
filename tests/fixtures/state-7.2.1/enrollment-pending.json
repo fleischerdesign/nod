@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "token_id": "token-0123456789abcdef",
+  "node_id": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+  "coordinator_node_id": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+  "display_code": "ABCDEF",
+  "display_label": "Fixture Device",
+  "hostname": "node-a",
+  "labels": {
+    "site": "lab"
+  },
+  "code_generated_at": "2026-12-31T00:00:00Z",
+  "local_first_attempt_at": "2026-12-31T00:00:00Z",
+  "first_seen_at": "2026-12-31T00:00:00Z",
+  "pending_expires_at": "2026-12-31T00:15:00Z",
+  "last_error_code": null
+}

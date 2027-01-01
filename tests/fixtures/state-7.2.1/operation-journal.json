@@ -1,0 +1,19 @@
+{
+  "capacity": 4096,
+  "retention_secs": 86400,
+  "entries": {
+    "local|key-1": {
+      "operation_id": "op-1",
+      "idempotency_key": "key-1",
+      "peer": null,
+      "capability": "exec.activate",
+      "state": "completed",
+      "result": {
+        "closure": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target"
+      },
+      "error": null,
+      "recorded_at": "2026-12-31T00:00:00Z",
+      "expires_at": "2026-12-31T00:15:00Z"
+    }
+  }
+}

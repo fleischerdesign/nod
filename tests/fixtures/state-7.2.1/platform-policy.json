@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "layer": {
+    "version": 2,
+    "policy": {
+      "version": 1,
+      "default": "deny",
+      "approvers": [
+        "user:alice"
+      ],
+      "rules": [
+        {
+          "id": "root-local",
+          "actors": [
+            "user:root"
+          ],
+          "capabilities": [
+            "*"
+          ],
+          "scope": null,
+          "effect": "allow",
+          "require_plan": false,
+          "max_hosts": null,
+          "windows": [],
+          "canary_hold_secs": null,
+          "require_canary_healthy": false
+        }
+      ]
+    },
+    "tenant": "acme",
+    "trust_domain": "default",
+    "issued_at": "2026-12-31T00:00:00Z",
+    "expires_at": "2026-12-31T00:15:00Z",
+    "nonce": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "signer": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+    "signature": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  }
+}

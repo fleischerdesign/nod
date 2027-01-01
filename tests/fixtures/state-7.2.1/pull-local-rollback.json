@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "in_flight": {
+    "permit_id": "p-1",
+    "target_host": "target-a",
+    "action": "switch",
+    "target_closure": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target",
+    "previous_closure": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-previous",
+    "stage": "done",
+    "health": {
+      "verdict": "degraded",
+      "problems": [
+        "podman-web.service"
+      ]
+    },
+    "started_at": "2026-12-31T00:00:00Z"
+  },
+  "outcomes": [
+    {
+      "permit_id": "p-1",
+      "status": "succeeded",
+      "previous_closure": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-previous",
+      "reason_code": null,
+      "detail": null,
+      "finished_at": "2026-12-31T00:00:00Z"
+    }
+  ],
+  "quarantine": [
+    "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target"
+  ]
+}

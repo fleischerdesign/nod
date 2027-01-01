@@ -1,0 +1,49 @@
+{
+  "schema_version": 2,
+  "target_host": "target-a",
+  "authority_epoch": 1,
+  "last_sequence": 1,
+  "latest_permit": null,
+  "pending": [],
+  "executed_permit_ids": [
+    "p-1"
+  ],
+  "results": [
+    {
+      "permit_id": "p-1",
+      "sequence": 1,
+      "action": "switch",
+      "authority_epoch": 1,
+      "plan_hash": "sha256:plan",
+      "target_host": "target-a",
+      "expected_closure": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-target",
+      "status": "failed",
+      "stage": "health",
+      "detail": "gitops.pull_health_failed: health after activation: Degraded { problems: [\"podman-web.service\"] }",
+      "health": {
+        "verdict": "degraded",
+        "problems": [
+          "podman-web.service"
+        ]
+      },
+      "findings": [
+        {
+          "problem": "podman-web.service",
+          "setting": "nod.deviceProfile.containers.web",
+          "summary": "`podman-web.service` from setting `nod.deviceProfile.containers.web` keeps restarting"
+        }
+      ],
+      "local_rollback": {
+        "permit_id": "p-1",
+        "status": "succeeded",
+        "previous_closure": "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-previous",
+        "reason_code": null,
+        "detail": null,
+        "finished_at": "2026-12-31T00:00:00Z"
+      },
+      "finished_at": "2026-12-31T00:00:00Z",
+      "duration_ms": 5
+    }
+  ],
+  "updated_at": "2026-12-31T00:00:00Z"
+}

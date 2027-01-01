@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "coordinator_node_id": "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c",
+  "tenant": "acme",
+  "trust_domain": "default",
+  "tokens": {},
+  "devices": {},
+  "hostnames": {},
+  "counters": {
+    "token_issued": 0,
+    "token_revoked": 0,
+    "uses_accepted": 0,
+    "devices_rejected": 0,
+    "devices_expired": 0,
+    "devices_replaced": 0
+  }
+}

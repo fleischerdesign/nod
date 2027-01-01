@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "target_host": "target-a",
+  "highest_release": 0,
+  "highest_release_binding": null,
+  "last_authorization": null,
+  "queued": [],
+  "updated_at": "2026-12-31T00:00:00Z"
+}
