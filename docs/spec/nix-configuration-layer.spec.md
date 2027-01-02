@@ -896,7 +896,19 @@ Every proposal yields typed per-system results:
 
 ### 7.9 Policy, governance, security and signing (D8)
 
-Current policy v1 matches capabilities on hosts/tags/roles (`ADR-051` §2, F13).
+**Status (2027-01-02, CFG-5a):** Policy v2 for configuration write
+operations (`config_propose`, `config_commit`, `config_handover`,
+`config_freeze`) with option-path/surface subjects, `ProposalDigest`-bound
+`config_commit` approvals, the agent-approver ban for `config_*` and one
+signed config-commit audit entry under v2 are implemented off by default
+behind `[config_layer]` as specified in §23. Read-only config operations
+(`config_check`/`explain`/`export`/`gate`/`init`) remain capability-only
+without a subject. Policy v1 documents ignore `config` and keep byte-identical
+decisions. Apply-side Policy v2 (plan/gate digest binding, ADR-091 bound to
+gate digest, structured audit entry v6, global agent-approval ban), forms /
+descriptor metadata (`privileged`/`destructive` flags), the `secret` value
+kind and service tenant integration stay deferred (CFG-5b–CFG-5e).
+
 The configuration layer requires **Policy v2** (amendment to ADR-051):
 
 - Rules gain optional `surfaces` (open ids/globs) and `option_paths` (glob over
@@ -5115,5 +5127,156 @@ no ADR-100 is created for this slice.
 
 ### 23.1 CFG-5a resolutions G1–G9 and A1–A6
 
-(Normative contract recorded in this section; implementation is off by
-default behind `[config_layer]`.)
+**Slicing.** CFG-5a only: Policy v2 for config write operations, commit
+approvals bound to `ProposalDigest`, and one signed config-commit audit entry.
+Deferred: CFG-5b (apply-side Policy v2, plan/gate digest binding, ADR-091
+bound to gate digest, structured audit entry v6, agents never approve any
+capability globally); CFG-5c (forms/descriptor metadata and read-only catalog
+operation/MCP); CFG-5d (`secret` value kind); CFG-5e (service tenant
+integration, service repo). No ADR-100. ADR-051's header flips to an accepted
+amendment (CFG-5a, 2027-01-02, maintainer direction) linking this section;
+ADR-095 gets a status paragraph; ADR-060 (approvals v3) and ADR-061 (audit v5)
+stay unchanged because their formats stay unchanged.
+
+**Policy v2 (G1–G9).**
+
+- **G1 Document.** `PolicyDocument.version` accepts 1 and 2; rules gain
+  optional `surfaces` (open ids/globs, each 1..=64 bytes) and `option_paths`
+  (patterns, G3), both `serde(default, skip_serializing_if = "Vec::is_empty")`.
+  Version 1 rules with either field fail validation ("requires policy version
+  2"); older binaries reject version 2, so downgrade fails closed.
+- **G2 Fail-closed validation.** Present-but-empty `surfaces`/`option_paths`
+  lists are rejected; at most 64 patterns per rule; an option-path pattern has
+  1..=32 segments and at most 256 bytes; a rule with `surfaces`/`option_paths`
+  is rejected unless at least one capability glob matches a subject-bearing
+  capability (`CONFIG_SUBJECT_CAPABILITIES = [config_propose, config_commit,
+  config_handover, config_freeze]`).
+- **G3 Pattern syntax.** New pure `OptionPathPattern::parse` in domain
+  (`policy_paths.rs`, not a CLI parser): dotted string with the quoting of
+  `OptionPath::display_dotted` (`config_layer.rs`), so `nod config explain`
+  output pastes in. JSON-quoted segments are literal; unquoted segments allow
+  `*` matched with the existing policy glob semantics (only `*` is a
+  wildcard; `?` is rejected unquoted and literal when quoted); `**` is
+  rejected; empty/whitespace segments, malformed quoting and over-bounds fail.
+  `within` is segment-wise prefix of the path; `overlaps` means either is a
+  prefix of the other. A parity test covers non-glob paths.
+- **G4 Subject.** `ConfigPolicySubject { surface: String, systems:
+  Vec<PolicyHost>, paths: BTreeSet<OptionPath> }`; `PolicyRequest.config:
+  Option<ConfigPolicySubject>` (`serde(default, skip_serializing_if)`).
+  Paths/systems come from compiled intent documents and resolved
+  `scope.systems` — never from typed words. Systems carry inventory tags/roles
+  via `PolicyHost::from_host`. Bounds are 1,024 paths and 256 systems; larger
+  subjects refuse `config.policy_subject_too_large` and never truncate.
+- **G5 Matching.** Version 1 documents ignore `config` entirely and keep
+  byte-identical decisions (config operations evaluate v1 rules with an empty
+  host list as before). Version 2 without a subject behaves exactly like v1;
+  a rule with `option_paths`/`surfaces` is a restricted dimension and never
+  matches an absent subject. Version 2 with a subject: `surfaces` matches when
+  the subject surface glob-matches any entry; `scope` uses `subject.systems`
+  instead of `request.hosts`; `max_hosts` counts `subject.systems`.
+  Path/system matching is effect-dependent: `allow` matches only when every
+  subject path lies `within` some pattern (an empty path set does not satisfy
+  a path-restricted allow) and every system matches scope (v1 rule);
+  `deny`/`require_approval` matches when any subject path `overlaps` a
+  pattern or any system matches a restricted scope. First-match order,
+  windows, default effect, system/local/platform conjunction and the explicit
+  peer-grant rule are unchanged. Rationale: uniform "every" lets a
+  `require_approval` on `boot` be bypassed by adding a harmless path.
+- **G6 Privileged/destructive categories.** Expressed only as policy
+  `option_paths` (an example pack may live in docs); descriptor
+  `privileged`/`destructive` flags are never emitted by evaluation and are
+  untrusted, so they can never relax policy. Descriptor-driven categories
+  defer to CFG-6.
+- **G7 Signature stability.** `SignedPolicyLayer::signing_bytes` and
+  `policy_digest` serialize the whole `PolicyDocument`; new fields skip
+  serializing when empty. Golden tests assert v1 signing bytes and
+  `policy_digest` are unchanged.
+- **G8 Subjects and timing.** `config_propose`: change paths plus resolved
+  systems, authorized after input validation and selector resolution
+  (existing `discover_hosts` read) and before lock/write/proof evaluation;
+  explicit-system proposals authorize before any evaluation. `config_handover`:
+  named intents' paths/systems before patch apply. `config_freeze`: all
+  intents' paths/systems before write. `config_commit`: derived from touched
+  intents (A2), after existing head/tree/clean checks and before commit.
+  `config_check`/`explain`/`export`/`gate`/`init` carry no subject
+  (capability-only as today; path rules do not apply — stated limit). V1-style
+  authorization stays step 1 for every op; v1 behavior is unchanged.
+- **G9 Refusals.** Existing codes (`ApiError` kind `refused`, exit 3):
+  `policy.denied` (a matched rule's reason includes its rule id),
+  `policy.window_closed`, `policy.max_hosts`, `policy.approval_required`,
+  `policy.approval_invalid {reason}`, `plan.required`, `plan.mismatch`; new
+  config codes `config.policy_subject_too_large`,
+  `config.policy_subject_unavailable` (intents unreadable → fail closed) and
+  `config.evidence_mismatch`, with no new `ApiError` detail fields. Existing
+  `authorize_config` silently ignores `require_plan` for non-commit config
+  operations; that is kept and documented.
+
+**Approvals and audit (A1–A6).**
+
+- **A1 Binding.** The `config_commit` catalog entry uses
+  `ApprovalTargetPolicy::plan_required()`. Its "plan hash" is the bare 64-hex
+  `ProposalDigest` (validated as 64 lowercase hex), stored unchanged in
+  `Approval.plan_hash`/`ApprovalRequest.plan_hash`. `validate_approval` does
+  exact-string matching plus capability/approver/self checks. Approval store
+  v3, daemon protocol, TTL (1 s–7 d, default 15 min), pending limits,
+  single-use, expiry, not-approver and self-approval checks are unchanged.
+- **A2 Commit flow.** In order: (1) look up the evidence record; (2) existing
+  head/branch/`index_tree == proven_tree`/`tracked_clean_except` checks;
+  (3) derive the subject from touched ids in `record.touched_paths` (before
+  documents at `head_commit`, after documents from the working tree equal to
+  the index, union of paths and `scope.systems`, inventory tags/roles via
+  `discover_hosts`); (4) recompute `intent_set_digest` of the after set and
+  compare `record.intent_set_digest` → mismatch is `config.evidence_mismatch`;
+  (5) evaluate Policy v2 on the subject; (6) anchor coverage (existing);
+  (7) `enforce_destructive` with `computed = record.proposal_digest`,
+  `provided = input.proposal_digest`, `plan_supported = true` — a
+  `require_plan` with omitted digest refuses `plan.required` with no
+  latest-evidence digest fallback — consuming an approval immediately before
+  commit; (8) commit.
+- **A3 Reprove.** `execute_reprove` computes a fresh digest; a supplied
+  digest and the approval must match that computed digest.
+  `config_handover --commit` under `require_approval` refuses
+  `policy.approval_required` with a hint to run `nod config commit
+  --approval`; `ConfigHandoverInput` has no `approval_id`.
+- **A4 Who approves.** Only CLI-only `nod approve` (not catalog/MCP) and the
+  daemon pending-request flow create approvals. An approver actor whose
+  `agent` is set is refused for `config_*` capabilities with reason
+  `agent_not_allowed`. Platform-signed `ApprovalAssertion` continues through
+  existing `enforce_destructive`; ADR-091 customer-held release authority is
+  untouched in CFG-5a.
+- **A5 Behavior.** Under a v1 `require_approval` rule, `config_commit`
+  changes from always refused to satisfiable with a matching approval
+  (ADR-095 §6.3; applies behind `[config_layer]`); a missing approval returns
+  the same `policy.approval_required` code as before.
+- **A6 Audit.** Recorded only when a version-2 document is loaded (behavior
+  unchanged when v2 is unused): one entry after commit through the existing
+  `AuditStorePort` with `operation` = `config` token, `outcome` = `committed`
+  or `failed` when an approval was consumed but the commit failed,
+  `capability` = `config_commit` plus `approval_id` when consumed, `revision`
+  = commit id (success), and `detail` = bounded ≤4 KiB redacted canonical
+  JSON `{proposal_digest, intent_set_digest, lock_digest, loader_digest,
+  environment_digest, surface, systems[≤64], paths[≤64], truncated}`. The
+  signed audit format (`CanonicalAuditEntry`, version check) stays v5. If the
+  audit write fails the commit is not rolled back and the receipt carries the
+  additive warning `config.audit_unavailable`. Structured audit fields,
+  rotation and retention defer to CFG-5b.
+
+**Contract by layer.** Domain: `governance.rs` and `policy_paths.rs` (no port
+changes). Application: `authorize_config_subject(ctx, capability, subject)`
+next to `OperationsContext::authorize`; subject builders in
+`use_cases/config_support.rs`; A2 commit flow; catalog approval metadata;
+`ConfigCommitInput.approval_id` and `CommitReceipt.warnings` (additive); the
+agent-approver guard in `approval.rs`/`approval_store.rs`. Infrastructure:
+no adapter change required (policy TOML loader inherits domain parsing).
+CLI: `nod config commit --approval <id>` and `nod approve
+--proposal-digest <hex>` as a `conflicts_with = "plan_hash"` alias writing the
+same field. Catalog counts stay 69/67/35 default and 78/69/70/67/38 enabled;
+MCP is unchanged and `config_commit` remains unexposed. No `.nod.toml`,
+NixOS module, NodeConfig or state-layout change. Schema snapshots updated for
+`ConfigCommitInput`, `CommitReceipt` warnings, protocol `PolicyDocument`
+(policy update) and `config_handover.output`.
+
+**Implementation and proof status.** Implemented off by default on `develop`
+(2027-01-02); proof and residual detail is recorded in
+[`docs/verification-matrix.md`](../../verification-matrix.md) and
+[`docs/architecture/implementation-roadmap.md`](../../architecture/implementation-roadmap.md).

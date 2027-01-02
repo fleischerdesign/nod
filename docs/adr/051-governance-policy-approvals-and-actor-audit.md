@@ -23,6 +23,16 @@
 > v2/approvals is unverified. Honest caveat: this ADR refuses self-approval,
 > so a single-maintainer fleet can only use `require_approval` with a second
 > local identity, weakening the own-operations claim more than CFG-4 did.
+> Implemented CFG-5a details: effect-dependent v2 path/system matching
+> (allow requires every path within a pattern and every scoped system;
+> deny/require_approval matches any overlapping path or scoped system),
+> `config_commit` approvals bind the bare 64-hex `ProposalDigest`, agent
+> approvers are refused for `config_*` capabilities with reason
+> `agent_not_allowed`, and one signed audit entry (`operation = config`,
+> `outcome = committed|failed`, bounded redacted canonical JSON detail) is
+> recorded per version-2 config commit; signed audit format v5 and approval
+> store v3 are unchanged. Apply-side Policy v2, structured audit v6 and the
+> global agent-approval ban defer to CFG-5b.
 
 > **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. Approvals moved to the daemon-private `approvals.json` v3 with requests/assertions, policy became a strict system/local/platform conjunction with fail-closed reload, and audit became the signed v5 chain — see ADR-058–061.
 

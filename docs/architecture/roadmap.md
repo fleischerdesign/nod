@@ -729,8 +729,9 @@ against 7.1.1 and the split between this repository and the hosted service:
   `config_check --full`, `vm-config-intents`), CFG-4a existing-repository
   compiler and CFG-4b schema/loader v2 (exclude-module, snapshot
   remove/freeze, selectors/refresh, package kind, `init --upgrade`), CFG-4c
-  hand boundary/rollout/apply gate and CFG-4d repo-own preference/in-scope
-  brings implemented off by default** — typed intent data + vendored loader/anchor, paired
+  hand boundary/rollout/apply gate, CFG-4d repo-own preference/in-scope
+  brings and CFG-5a Policy v2 config subjects/`ProposalDigest`-bound commit
+  approvals/config-commit audit implemented off by default** — typed intent data + vendored loader/anchor, paired
   evaluation proof, hand-written Nix first-class; in-place writing model from
   [ADR-094](../adr/094-intent-based-configuration-layer.md) superseded,
   check/evidence direction retained)

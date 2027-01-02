@@ -79,7 +79,7 @@ Open taxonomies are data or validated ids, not closed lists:
 - **Audit operation ids** are open validated strings with typed core
   constructors (`deploy`, `rollback`, `sync`, `provider`, `reconcile`, `agent`,
   `approval`, `store`, `cache`, `cli`, `command`, `policy`, `identity`, `authority`,
-  `audit`); plugins may record any validated id.
+  `audit`, `config`); plugins may record any validated id.
 
 `nod iso --format` is a closed format list: strict lowercase `iso`, `raw-efi`
 and `qcow2` map to `config.system.build.isoImage`, `config.system.build.raw`
@@ -592,12 +592,13 @@ node peers, Nix builds or the store, provider APIs or remote daemon endpoints �
 and false for purely local metadata, audit, approval-request or coordinator
 snapshot operations.
 
-## Configuration layer (`nod config check` / `explain` / `init` / `set|add|override|remove|exclude-module|refresh|retract|propose|adopt|release|detach` / `commit` / `undo` / `export` / `freeze` / `gate`, CFG-2/CFG-3/CFG-4a/CFG-4b/CFG-4c/CFG-4d)
+## Configuration layer (`nod config check` / `explain` / `init` / `set|add|override|remove|exclude-module|refresh|retract|propose|adopt|release|detach` / `commit` / `undo` / `export` / `freeze` / `gate`, CFG-2/CFG-3/CFG-4a/CFG-4b/CFG-4c/CFG-4d/CFG-5a)
 
 CFG-2 read-only check/explain, the CFG-3 greenfield intent compiler, the
 CFG-4a existing-repository intent compiler, the CFG-4b intent schema v2/loader
-v2 slice, the CFG-4c hand boundary/apply gate slice and the CFG-4d repo-own
-option preference/in-scope brings slice are an experimental surface,
+v2 slice, the CFG-4c hand boundary/apply gate slice, the CFG-4d repo-own
+option preference/in-scope brings slice and the CFG-5a Policy v2/commit
+approval/config audit slice are an experimental surface,
 **off by default**, enabled only by strict project configuration in
 `.nod.toml`:
 
@@ -649,7 +650,7 @@ nod config set|add|override|remove|exclude-module ... --commit [--branch [NAME]]
 nod config retract <ID> --reason TEXT --commit [--branch [NAME]]
 nod config init [--verify] [--upgrade] [--base REV] [--dry-run] [--flake PATH]
 nod config commit [--proposal DIGEST] [--branch [NAME]] [--message TEXT]
-                  [--reprove] [--flake PATH]
+                  [--reprove] [--approval ID] [--flake PATH]
 nod config undo [REV] --reason TEXT [--dry-run] [--flake PATH]
 nod config export [--system SYSTEM] [--intent ID...] [--out PATH] [--force]
                   [--flake PATH]
@@ -743,12 +744,41 @@ commit with two independent policy authorizations (`--branch` requires
   above, 1 when no report can be returned. `--json` emits exactly one envelope
   with `operation` `config_check` or `config_explain`; `--json-stream` is
   rejected with `invalid_input` (exit 2).
-- Governance: policy v1 allow/deny applies by capability (`config_check`,
-  `config_explain`, `config_propose`) with an empty host list (host-scoped
-  rules never match); `require_approval` fails closed with
-  `policy.approval_required` (exit 3) and consumes no approval. No
-  audit/event/evidence record is written. Policy v2 option-path/surface rules,
-  approvals and audit are CFG-5+.
+- Governance: policy v1 allow/deny applies by capability
+  (`config_check`, `config_explain`, `config_propose`) with an empty host
+  list (host-scoped rules never match) and decisions stay byte-identical.
+  CFG-5a adds **Policy v2** option-path/surface rules: version 2 rules may
+  add `surfaces` (1..=64 byte ids/globs) and `option_paths` (dotted patterns
+  using `display_dotted` quoting; unquoted `*` matches one segment with
+  policy glob semantics, quoted segments are literal, `**` and unquoted `?`
+  are rejected). Subjects come from compiled intents and resolved
+  `scope.systems` (bounded to 1,024 paths/256 systems, refuse
+  `config.policy_subject_too_large`, never truncate) for `config_propose`,
+  `config_handover`, `config_freeze` and `config_commit`;
+  `config_check`/`explain`/`export`/`gate`/`init` remain capability-only.
+  Matching is first-match and effect-dependent: `allow` requires every path
+  within some pattern (and every system in scope); `deny`/`require_approval`
+  matches any overlapping path (either is a prefix of the other) or any
+  system matching scope. Restricted `surfaces`/`option_paths` never match an
+  absent subject; `max_hosts` counts subject systems. `config_commit`
+  approvals bind the bare 64-hex `ProposalDigest` (catalog approval target
+  plan-required; `nod config commit --approval ID`, `nod approve
+  --capability config_commit --proposal-digest <hex>` / `--plan-hash`);
+  missing approval is `policy.approval_required` (hint to run `config commit
+  --approval`), a missing digest under `require_plan` is `plan.required`, and
+  evidence intent-set digest mismatch is `config.evidence_mismatch`. Only
+  `nod approve` and daemon pending requests create approvals; an approver
+  actor with an `agent` identity is refused for `config_*` capabilities with
+  reason `agent_not_allowed`. Under a version 2 policy one signed audit entry
+  (`operation: config`, `outcome: committed` or `failed` when an approval was
+  consumed but commit failed, capability `config_commit`, approval id,
+  revision commit id, redacted canonical JSON detail ≤4 KiB) is recorded per
+  config commit; a missing/failing audit store adds warning
+  `config.audit_unavailable` to the receipt and never rolls back. Intents
+  unreadable for a subject fail closed (`config.policy_subject_unavailable`).
+  Apply-side Policy v2, structured audit v6, `config_propose`/`handover`/
+  `freeze` approvals, descriptor metadata/forms, the `secret` kind and
+  service integration stay deferred (CFG-5b–5e).
 
 ### Greenfield intent compiler (CFG-3)
 
@@ -898,15 +928,18 @@ and repository coverage
   `--force`.
 - Policy v1 applies per capability (`config_init`, `config_commit`,
   `config_freeze`, `config_export`; `config_propose` for undo) with empty host
-  list; `require_approval` fails closed. Only `config_export` is MCP-exposed
-  and read-only; MCP never exposes state-changing config writes. No nod audit
-  record is written (Git trailers are the trail); the commit is an ordinary
-  commit for deploy/GitOps/ADR-091 (CI should run `nod config check --full
-  --base <deployed-rev>`; no apply gate in 4a). Limits: freeze fails on
+  list; `require_approval` fails closed for non-commit config operations,
+  while CFG-5a (above) makes `config_commit` approvals bound to the proposal
+  digest satisfiable and adds Policy v2 subjects and v2 config-commit audit
+  (v2 is applied only when a version 2 document is loaded; v1 behavior is
+  unchanged). Only `config_export` is MCP-exposed and read-only; MCP never
+  exposes state-changing config writes. The commit is an ordinary commit for
+  deploy/GitOps/ADR-091 (CI should run `nod config check --full --base
+  <deployed-rev>`; no apply gate in 4a). Limits: freeze fails on
   source-coupled repos; verify warning is not attributed; no
-  push/PR/forge/apply gate/audit; crash mid-write leaves staged drafts; only
-  the NixOS flake surface is supported; CFG-4b is implemented above; CFG-4c/d
-  remain deferred.
+  push/PR/forge/apply gate; crash mid-write leaves staged drafts; only the
+  NixOS flake surface is supported; CFG-4b/c/d are implemented above;
+  CFG-5b–CFG-5e remain deferred.
 
 ### Intent schema v2, loader v2 and CFG-4b (experimental, off by default)
 
@@ -1235,19 +1268,30 @@ Every catalog operation, CLI-only leaf and remote peer request is authorized
 against the effective policy set after resolving hosts and before any build or
 mutation.
 
-**Policy documents.** A policy is strict TOML with version 1, a `default`
-effect (`allow`, `deny` or `require_approval`), `approvers` patterns and
-ordered `rules`. Rules are first-match in file order; no match uses the
+**Policy documents.** A policy is strict TOML with version 1 or 2, a
+`default` effect (`allow`, `deny` or `require_approval`), `approvers` patterns
+and ordered `rules`. Rules are first-match in file order; no match uses the
 document default. A rule matches actor/principal patterns, capability globs
 and an optional scope (`hosts` globs, `tags`, `roles`); every resolved host
 must match every specified scope dimension, and a restricted scope never
 matches an empty host set. Rule fields are `id`, `actors`, `capabilities`,
 optional `scope`, `effect`, `require_plan`, `max_hosts`, `windows`,
-`canary_hold_secs` and `require_canary_healthy`. Windows use `days`
+`canary_hold_secs`, `require_canary_healthy`, plus version 2 optional
+`surfaces` and `option_paths` (see configuration-layer governance above:
+present-but-empty lists rejected, ≤64 patterns/rule, 1..=32 segments and
+≤256 bytes per option-path pattern, and a rule using them must match a
+`CONFIG_SUBJECT_CAPABILITIES` capability). Version 1 rejects `surfaces`/
+`option_paths`; older binaries reject version 2. Windows use `days`
 (`Mon`..`Sun`), `start`/`end` (`HH:MM`, same-day, end after start) and an IANA
 `timezone`. A closed window returns `policy.window_closed` with `next_open`;
 exceeding `max_hosts` returns `policy.max_hosts`. Unknown fields and malformed
-rules/windows fail at load time.
+rules/windows fail at load time. Policy v2 config subjects evaluate
+effect-dependent path/system matching (allow: every path within a pattern and
+all systems in scope; deny/require_approval: any overlapping path or any
+system in scope) with resolved intents and `scope.systems`, never typed
+words; absent subjects never match restricted dimensions. `SignedPolicyLayer`
+signing bytes and `policy_digest` stay unchanged for v1 documents (new fields
+skip serialization when empty).
 
 **Actor and principal patterns.** Supported patterns are `*`, `user:<name>`,
 `uid:<n>`, `group:<name>`, `agent:<name>`, `agent:*`, `platform:<tenant>/<subject>`,
@@ -1284,7 +1328,10 @@ policy grant in every matching document; policy defaults alone never grant it.
 - `deploy_apply`, `sync_apply`, `sync_rollback` and `integration_apply` take
   optional `plan_hash` and `approval_id`; `rollback_apply` and
   `integration_rollback` take only `approval_id`. `nod sync rollback --dry-run`
-  returns the rollback plan hash for this binding.
+  returns the rollback plan hash for this binding. `config_commit` (CFG-5a)
+  takes `approval_id` (`--approval ID`) and binds its approval `plan_hash`
+  to the bare 64-hex `ProposalDigest` (required plan binding; no `sha256:`
+  prefix).
 - `fleet_plan` returns `plan_hash` and the full `gitops_plan`; `sync_plan`
   returns `plan_hash` and `gitops_plan` on the report; `integration_plan` returns
   `plan_hash`. The GitOps `plan_hash` is a deterministic `sha256:<hex>` over
@@ -1302,14 +1349,21 @@ Approvals are daemon-mediated and CLI-only operator actions:
 
 ```text
 nod approve --capability <id> --plan-hash <hash> [--ttl 15m] [--request ID] [--socket PATH] [--state-dir PATH]
+nod approve --capability config_commit --proposal-digest <64-hex> [...]
 nod approvals [--socket PATH] [--state-dir PATH]
 ```
 
 `--ttl` accepts `<n>s|m|h|d`, default 900 s, valid 1..=604800 s. `approve`
 requires a loaded policy whose `approvers` match the current actor; plan
 binding comes from the catalog descriptor (`deploy_apply`, `sync_apply`,
-`sync_rollback`, `integration_apply` require a plan hash; `rollback_apply`,
-`integration_rollback` forbid one; open/plugin ids accept optional plan hash). `--request ID` approves
+`sync_rollback`, `integration_apply` and `config_commit` require a plan
+hash; `rollback_apply`, `integration_rollback` forbid one; open/plugin ids
+accept optional plan hash). `--proposal-digest <hex>` is a `conflicts_with =
+"plan_hash"` alias that writes the same field for `config_commit`; the value
+must be the bare 64-hex proposal digest. For `config_*` capabilities an
+approver actor carrying an `agent` identity is refused with reason
+`agent_not_allowed` (direct create or pending-request approval; agents may
+request approval but never approve config commits). `--request ID` approves
 a pending request created through the `approval_request` catalog operation
 (MCP tool; no dedicated CLI leaf), checking approver policy, pending/unexpired
 state, scope match and distinct identity. An approval is single-use, bound to its capability and
@@ -1323,7 +1377,12 @@ daemon fails closed (`daemon.unavailable`). Legacy shared-file approval files
 (`approvals.json` at the state root) are rejected. Platform-signed approval
 assertions are verified against trust anchors, scope/plan, expiry, allowed
 approver policy and distinct requester and consumed once in the same private
-store.
+store. `config_commit` under a version 2 policy records one signed audit
+entry (`operation: config`, `outcome: committed|failed`, capability
+`config_commit`, optional `approval_id`, revision commit id, bounded redacted
+canonical JSON detail) and reports `config.audit_unavailable` as a receipt
+warning if the audit write fails (no rollback); v1/no-policy commits record
+no config audit entry.
 
 **Policy reload.** Policy reload is atomic and fail-closed. `nod mcp` reloads
 the effective policy per tool call (an invalid policy fails the call before

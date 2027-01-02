@@ -11,6 +11,61 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **Policy v2 for configuration writes, `ProposalDigest`-bound commit
+  approvals and config-commit audit (CFG-5a, off by default)**: adds policy
+  document version 2 with optional rule `surfaces` (1..=64 byte ids/globs)
+  and `option_paths` patterns using the same quoting as `OptionPath::
+  display_dotted` (unquoted `*` matches one segment with policy glob
+  semantics, quoted segments literal, `**` and unquoted `?` rejected; pure
+  domain `OptionPathPattern` with `within`/`overlaps`). Validation fails
+  closed (version 1 fields rejected "requires policy version 2",
+  present-but-empty lists rejected, ≤64 patterns/rule, 1..=32 segments and
+  ≤256 bytes per pattern, rules must match `config_propose`/`config_commit`/
+  `config_handover`/`config_freeze`; older binaries reject version 2; v1
+  signing bytes and `policy_digest` golden unchanged). Config subjects
+  (`ConfigPolicySubject` surface/systems/paths, bounded 1,024 paths and 256
+  systems, never truncated) come from compiled intents and resolved
+  `scope.systems` for `config_propose` (authorized before lock/write/proof),
+  `config_handover` (before patch), `config_freeze` (before write) and
+  `config_commit` (after head/tree/clean checks, before commit; evidence
+  digest mismatch `config.evidence_mismatch`); read-only `config_check`/
+  `explain`/`export`/`gate`/`init` stay capability-only. Policy v2 matching is
+  effect-dependent: `allow` requires every path `within` some pattern and
+  every system in scope; `deny`/`require_approval` matches any overlapping
+  path (either prefix of the other) or any scoped system; absent subjects
+  never match restricted dimensions; v1 ignores `config` and stays
+  byte-identical. `config_commit` catalog approval metadata becomes
+  plan-required binding the bare 64-hex `ProposalDigest` in the unchanged v3
+  approval store; CLI adds `nod config commit --approval ID` and `nod approve
+  --proposal-digest <hex>` (`conflicts_with = "plan_hash"`); reprove binds
+  approval to the fresh computed digest; `config_handover --commit` refuses
+  `policy.approval_required` with the commit `--approval` hint; approver
+  actors carrying an `agent` identity are refused for `config_*` capabilities
+  (reason `agent_not_allowed`); v1 `require_approval` commits become
+  satisfiable with a matching approval. Under a policy v2 document one signed
+  audit entry (`operation: config`, outcome `committed` or `failed` if an
+  approval was consumed but commit failed, capability `config_commit`,
+  optional `approval_id`, revision commit id, ≤4 KiB redacted canonical JSON
+  detail with `proposal_digest`/`intent_set_digest`/`lock_digest`/
+  `loader_digest`/`environment_digest`/`surface`/`systems[≤64]`/`paths[≤64]`/
+  `truncated`) is recorded after commit; audit failure adds receipt warning
+  `config.audit_unavailable` without rollback; signed audit v5 format and
+  approval v3 format unchanged. New config refusal codes
+  `config.policy_subject_too_large`, `config.policy_subject_unavailable`,
+  `config.evidence_mismatch` map refused/exit 3. Additive schemas
+  (`config_commit.input`, `config_commit.output`/`config_handover.output`
+  `CommitReceipt.warnings`, protocol `PolicyDocument` policy_update);
+  catalog counts (69/67/35 default, 78/69/70/67/38 enabled), MCP, `.nod.toml`,
+  NixOS module, NodeConfig and state layout unchanged. Contract: spec §23
+  G1–G9 + A1–A6 (trigger recorded as maintainer direction 2027-01-01,
+  nixfiles use of Policy v2/approvals unverified; ADR-051 self-approval
+  caveat weakens own-operations claim; no ADR-100; CFG-5b–5e deferred).
+  Proof: domain/application/infrastructure/CLI tests, schema snapshots,
+  ignored real-Nix `config_cfg5a_e2e` (propose → commit refused
+  `policy.approval_required` → uid:1 approval in private user namespace →
+  commit succeeds with config audit entry → approval replay refused `used`;
+  3.62 s warm), root contracts and Nix checks recorded in the verification
+  matrix.
 - **Repo-own option preference, in-scope brings and counterfactual comparison
   (CFG-4d, off by default)**: derives declaration provenance (`declared_in`,
   `declaration_files`, `DeclarationOrigin`) from option declarations; adds the

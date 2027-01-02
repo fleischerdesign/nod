@@ -385,6 +385,127 @@ Feature: Unattended daemon activities defer when policy forbids them
 
 ---
 
+## Feature: Policy v2 configuration subjects (CFG-5a)
+
+```gherkin
+@governance @policy @config @adr-051 @adr-095
+Feature: Policy v2 rules match resolved option paths, surfaces and systems
+
+  Scenario: policy v2 documents are validated fail-closed
+    Given a policy document with version 2
+    Then optional rule surfaces and option_paths are accepted
+    And version 1 rules with surfaces or option_paths are rejected
+      ("requires policy version 2")
+    And present-but-empty surfaces or option_paths lists are rejected
+    And more than 64 patterns per rule, more than 32 segments or 256 bytes per
+      option-path pattern, or surfaces outside 1..=64 bytes fail at load
+    And a rule with surfaces or option_paths must match a subject-bearing
+      capability (config_propose, config_commit, config_handover, config_freeze)
+    And an older binary rejects version 2
+
+  Scenario: option-path patterns use explain quoting
+    Given dotted patterns with optional JSON-quoted segments
+    Then unquoted segments may contain `*` matched against one segment with
+      policy glob semantics (only `*` is a wildcard)
+    When the path is displayed by config explain
+    Then non-glob patterns paste back and match their exact path
+    And quoted segments are literal (including `*` and `?`)
+    And `**`, empty or whitespace segments and malformed quoting are rejected
+
+  Scenario: matching is effect-dependent on resolved paths and systems
+    Given a version 2 rule with option_paths and a config subject
+    And a config subject comes from compiled intents and resolved scope.systems
+      (never from typed words), bounded to 1,024 paths and 256 systems
+    Then an allow rule matches only when every subject path lies within some
+      pattern and every system matches scope
+    And a deny or require_approval rule matches when any path overlaps a
+      pattern (either is a prefix of the other) or any system matches scope
+    And a require_approval boot rule cannot be bypassed by adding a harmless
+      path
+    And surfaces match the subject surface by glob
+    And max_hosts counts subject systems
+    And first-match order, windows, defaults, conjunction and explicit peer
+      grants are unchanged
+
+  Scenario: restricted dimensions never match an absent subject
+    Given a version 2 rule with surfaces or option_paths
+    When the request has no config subject
+    Then the rule does not match
+    And version 1 documents ignore config and keep byte-identical decisions
+    And version 2 without v2 fields decides like version 1
+    And v1 signing bytes and policy_digest are unchanged
+
+  Scenario: config operations carry policy subjects at defined times
+    Given config_propose with changes
+    When input validation and selector resolution succeed
+    Then the subject is authorized before lock, write or proof evaluation
+    And config_handover authorizes named intents before patch apply
+    And config_freeze authorizes all intents before write
+    And config_commit authorizes touched intents after head/tree/clean checks
+      and before commit
+    And config_check/explain/export/gate/init stay capability-only
+    And intents unreadable for a subject fail closed with
+      `config.policy_subject_unavailable`
+    And subjects over bounds refuse `config.policy_subject_too_large`
+```
+
+---
+
+## Feature: Config commit approvals and audit (CFG-5a)
+
+```gherkin
+@governance @approval @audit @config @adr-051 @adr-060 @adr-061
+Feature: config_commit approvals bind ProposalDigest and config commits are audited under v2
+
+  Scenario: config_commit approval metadata and digest binding
+    Given the catalog operation config_commit
+    Then its approval target accepts approvals with a required plan hash
+    And the plan hash must be the bare 64-hex ProposalDigest
+    And approval store v3 format, TTL bounds, pending limits, single use,
+      expiry and self-approval checks are unchanged
+    And a matching approval permits commit under v1 or v2 require_approval
+    And a missing approval returns `policy.approval_required` with a hint to
+      run `nod config commit --approval`
+    And expired, used, wrong-capability and wrong-digest approvals return
+      `policy.approval_invalid` with `expired`, `used`, `capability_mismatch`
+      or `plan_mismatch`
+    And a request without a digest under require_plan returns `plan.required`
+    And evidence intent-set digest mismatch returns `config.evidence_mismatch`
+
+  Scenario: reprove computes a fresh digest
+    Given config_commit --reprove with no evidence record
+    Then the fresh ProposalDigest is computed and a supplied digest or approval
+      must match it
+    And config_handover --commit carries no approval id and refuses
+      `policy.approval_required` with the commit --approval hint
+
+  Scenario: agents cannot approve config capabilities
+    Given an approver actor with an agent identity
+    When it approves a config_* capability (direct create or pending request)
+    Then it is refused with reason `agent_not_allowed`
+    And platform-signed ApprovalAssertion keeps existing behavior
+
+  Scenario: one bounded signed audit entry per version-2 config commit
+    Given a version 2 policy document is loaded
+    When config_commit succeeds
+    Then one audit entry is recorded with operation `config`, outcome
+      `committed`, capability `config_commit`, the consumed approval id when
+      present, revision = commit id and redacted canonical JSON detail
+      {proposal_digest, intent_set_digest, lock_digest, loader_digest,
+      environment_digest, surface, systems[≤64], paths[≤64], truncated}
+      of at most 4 KiB
+    And no signed audit format/version change is made
+    And the detail lists truncate at 64 items and set truncated=true
+    And a failing audit write reports warning `config.audit_unavailable` on
+      the commit receipt without rolling back the commit
+    When an approval was consumed but the commit failed
+    Then one audit entry with outcome `failed` is recorded
+    And when no version 2 document is loaded no audit entry is recorded and
+      behavior is unchanged
+```
+
+---
+
 ## Feature: Configuration surface
 
 ```gherkin
