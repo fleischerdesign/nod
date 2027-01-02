@@ -728,8 +728,9 @@ against 7.1.1 and the split between this repository and the hosted service:
   compiler (`device-container` template, loader v1, `config_propose`,
   `config_check --full`, `vm-config-intents`), CFG-4a existing-repository
   compiler and CFG-4b schema/loader v2 (exclude-module, snapshot
-  remove/freeze, selectors/refresh, package kind, `init --upgrade`)
-  implemented off by default; CFG-4c/4d pending** — typed intent data + vendored loader/anchor, paired
+  remove/freeze, selectors/refresh, package kind, `init --upgrade`), CFG-4c
+  hand boundary/rollout/apply gate implemented off by default; CFG-4d
+  repo-own preference/in-scope brings in progress** — typed intent data + vendored loader/anchor, paired
   evaluation proof, hand-written Nix first-class; in-place writing model from
   [ADR-094](../adr/094-intent-based-configuration-layer.md) superseded,
   check/evidence direction retained)

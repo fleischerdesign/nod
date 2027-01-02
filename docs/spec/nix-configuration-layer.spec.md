@@ -4604,3 +4604,188 @@ Limits: `config_gate` proof implementation is direct rather than sharing
 is checked in `fleet_plan`/`deploy_apply` and refused in sync reconciler, with
 no real deploy-refusal VM; policy v1 still cannot distinguish release from
 detach and no audit record/daemon route/MCP writes (CFG-5/7).
+
+## 22. CFG-4d implementation contract — repo-own option preference and in-scope brings
+
+> **Status:** in progress on `develop` (2027-01-02; see §22.3 for
+> implementation notes filled in with the slice). Trigger: **maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet)** — recorded as maintainer direction, not as a verified need; CFG-1 R9 evidence (spec §11.3) shows the repo-feature bypass pattern in nixfiles; nixfiles use of brings/preference output is unverified. This section is the normative contract; there is no ADR-100.
+> ADR-095 status records that "prefer" is implemented as reporting. No new
+> stored state, catalog operation, schema version, loader change or
+> NodeConfig/NixOS module/`.nod.toml` key is added by this slice.
+
+### 22.1 Scope, trigger and contract F1–F18
+
+- **F1 Scope.** In: (a) declaration provenance on option descriptors;
+  (b) in-scope brings: option diff plus in-scope derivation root causes via
+  `config_check --full --brings` and `config_propose --brings`; (c)
+  repo-alternative ("bypass") findings: on by default in propose and explain,
+  in `check --full` only with `--brings`; (d) opt-in counterfactual comparison
+  `--compare-alternatives`. Out: natural-language resolver/ranking/`nod add`
+  and Policy v2 enforcement (CFG-5/7); blocking gate on bypass; brings in
+  `config_gate`/apply gate/export/handover; out-of-scope brings beyond CFG-4c
+  I3 attribution; whole-inventory option diff for hand-only changes;
+  HM/darwin; stored preference data; brings on by default.
+- **F2 Trigger record.** The trigger sentence above is recorded in this
+  section status, the roadmap row/record and ADR-095 status before the first
+  code commit; no ADR-100; ADR-095 status records that "prefer" is implemented
+  as reporting. No new stored state.
+- **F3/F4 Declaration provenance (derived per system).** `option_lambda` and
+  the admissibility lambda also return `declarations` (no extra evaluation).
+  Infrastructure normalizes each declaration file like definition owners
+  (`evaluation.rs` `normalize_origin_file`/`classify_owner`): inside the
+  source root becomes a repository-relative path; otherwise
+  `<external>/…` with the `/nix/store/<hash>-<name>` prefix stripped; a
+  missing file is unknown. Pure domain function
+  `declaration_origin(files) -> repo | external | mixed | nod | unknown`;
+  `nod` = every repository-side file is on the existing `NodPath` allowlist
+  (`nod/loader.nix`). No option names or conventions live in
+  domain/application. Across systems an option counts as `repo` only when it
+  is `repo` on every evaluated system. `OptionDescriptor` gains
+  `#[serde(default)] declared_in: Option<DeclarationOrigin>` and
+  `declaration_files: Vec<String>` (at most 8, sorted). Additive.
+- **F5 Flags.** `ConfigCheckInput.brings` requires `depth: full`, else
+  `config.brings_requires_full` (exit 2). `ConfigProposeInput.brings` and
+  `compare_alternatives`; `compare_alternatives` requires `brings`, else
+  `config.compare_requires_brings` (exit 2). CLI: `--brings` and
+  `--compare-alternatives` on `nod config check --full` and on every write
+  command that goes through propose.
+- **F6 Evaluations compared.** Propose compares P versus Q on resolved
+  in-scope systems (P/Q differ only in nod paths, so non-source-coupling diff
+  is caused by the change). `check --full` compares base versus candidate on
+  S = union of scopes of intents differing between base and candidate intent
+  sets, plus the `--on` system when given; if S is empty the brings result is
+  `not_evaluated(no_intent_change)`. The gate's changed-intent logic moves to
+  a shared pure `intent_set_delta(before, after) -> {ids, systems, paths}`
+  (from `gate_config.rs`); the gate is refactored to use it with tests
+  unchanged.
+- **F7 New query.** `SurfaceQuery::OptionSnapshot { bounds, counterfactual:
+  Vec<IntentDocument> }` returns `Observation::OptionSnapshot { entries,
+  scanned, truncated, failed_namespaces }`.
+  - Entry: `{path, highest_prio, files (≤8, owner-classified), value:
+    ValueRepr, value_truncated, declared_in}`.
+  - Selection: non-internal options with at least one definition.
+  - Bounded serializer written in Nix: depth ≤4; ≤64 items per level; strings
+    longer than 1 KiB replaced by a hash; derivation shown as a name-only
+    marker (no `outPath`/instantiation); functions and truncated parts become
+    markers. Each option value is wrapped in `tryEval`.
+  - Errors `tryEval` cannot catch (R7): retry once per top-level option
+    namespace and list failing namespaces → `unprovable(
+    option_snapshot_incomplete)`.
+  - Limits: 25,000 options, 32 MiB output, `closure_timeout_secs`.
+  - Values are redacted by the existing redactor before `ValueRepr` is built.
+  - Base view uses `with_base_view`; counterfactual uses `extendModules` with
+    frozen renderer output.
+- **F8 Pure diff.** `nod-domain/src/config_brings.rs` `diff_snapshots`:
+  entries matched by path; changes `added`/`removed`/`modified` (bounded value
+  differs). Source coupling: strings compared after substituting the base
+  source path with the candidate source path (same as CFG-4c); entries that
+  become equal are counted as `source_coupled`, not listed. Definition-only
+  changes (files/priority change, value equal) are counted, not listed.
+  Attribution first match wins: `direct` (path is the target of a changed
+  intent applied on that system); `intent` (winning definition comes from
+  another nod file); `repo` (winning definition in a hand-owned repository
+  file; for removals use base); `external` (all winning definitions outside
+  the repository); `unknown`. Each entry carries `declared_in`. Listing sorted
+  by path segments, at most 256 per system, exact `options_total`, `truncated`
+  flag. Per-system result: `proven` when both snapshots complete;
+  `unprovable` on scan truncation/failed namespaces; `not_evaluated(timeout |
+  …)`.
+- **F9 Closure brings.** `derivation_diff_for(P drv, Q drv)` on in-scope
+  systems reusing the CFG-4c diff bounds/redaction. Q `drvPath` is reused from
+  level 4; P costs one extra `drvPath` evaluation per in-scope system. Only
+  with `--brings`.
+- **F10 Repo-alternative preference (R9).** Trigger: set/add/override/
+  remove/adopt change whose target T is `external` or `mixed` on in-scope
+  systems. An option declared in the repository never produces a finding.
+  Steps: query T on the P base view of up to 16 other discovered systems
+  sorted by name; keep winning definitions that are hand-owned,
+  repository-relative, outside the intents directory and not on `NodPath`; if
+  any remain, run one new `SurfaceQuery::RepoOptionIndex` on the first
+  reference system (options declared in the repository with files/types);
+  candidates must be declared in the reference file, declared in the
+  repository on both reference and target systems, `bool` or serializable
+  scalar, different on reference than target in P, at most 4.
+  - Finding: `RepoAlternative { target_path, reference_systems,
+    reference_files, candidates[{path, type_name, value_on_reference,
+    value_on_target}], basis: same_file_declaration | repo_definition_only,
+    comparison? }`. `same_file_declaration` is labelled a heuristic, not
+    proof. If the repo module is already active on the target, the existing
+    `overrules_hand`/`shadowed` states cover it, so no finding is emitted.
+  - Appears (never blocking; status/write gate/`config_gate`/exit codes
+    unchanged): `ProposeReport.preference`; `ExplainReport.preference` from
+    existing reach data plus at most one index query; `check --full --brings`.
+- **F11 Comparison (`--compare-alternatives`, opt-in).** For at most 2
+  candidates, run admissibility of transient `set R = value_on_reference` on
+  the P base view plus secret scan; refusal drops the candidate with
+  `alternative_not_admissible`. OptionSnapshot of P plus the counterfactual
+  (never written, no lock) is diffed against P. Result
+  `AlternativeComparison { verified, common, bypassed (≤64), extra (≤64),
+  result }`; `verified` means T appears in the alternative's brings with the
+  same value. Method label `rendered_extension`. Out-of-scope effects are not
+  computed (limitation `alternative_out_of_scope_not_evaluated`).
+- **F12 Outputs.** `CheckReport.brings: Option<BringsReport>` skipped when
+  `None`; `OptionDescriptor` provenance fields; `ExplainReport.preference`;
+  `ProposeReport.preference` skipped when empty; report `schema_version` stays
+  1. Limitations: `option_diff_deferred` is replaced by
+  `option_diff_not_requested` when `--brings` is not set; with brings add
+  `brings_definition_bearing_only`.
+- **F13 New proof reasons.** `option_snapshot_incomplete`,
+  `option_snapshot_bound_exceeded`, `option_snapshot_unavailable`,
+  `no_intent_change`, `alternative_not_admissible`,
+  `alternative_value_unrepresentable`.
+- **F14 Budget.** Existing total timeouts (propose 900 s); timeout becomes a
+  per-system `not_evaluated(timeout)`, never a check failure.
+- **F15 Catalog/interfaces.** No new operation and no new CLI command;
+  `cli_policy` unchanged; counts stay 69 default (MCP 67 / 35 read-only) and
+  78 enabled (MCP 70 / 38). `config_check`/`config_explain` stay read-only MCP
+  tools with the new fields; `config_propose` stays off MCP. Regenerate
+  schemas: `config_check.{input,output}`, `config_propose.{input,output}`,
+  `config_explain.output`, and any other snapshot embedding
+  `OptionDescriptor`.
+- **F16 State/policy.** No change to stored artifacts, evidence/gate records,
+  `ProposalDigest`, v1/v2 intent bytes/ids/loader, NodeConfig/NixOS module/
+  `.nod.toml`, Policy v1 (same capabilities; `require_approval` fails closed),
+  no audit record.
+- **F17 Security.** Evaluation pure, IFD off, `--no-update-lock-file`;
+  evaluating drvPaths writes `.drv` only and builds nothing; values are
+  redacted and bounded, no descriptions; counterfactual intents are never
+  written; secret-like alternative values drop the candidate.
+- **F18 R9 case.** Synthetic fixture without nixfiles names: repo feature
+  module declares a repo-own bool and defines upstream options under `mkIf`;
+  reference system has the feature on. An intent on the upstream path gives
+  `same_file_declaration`; comparison `bypassed` includes backup/contract
+  (monitoring) options. An intent on the repo option lists those options as
+  brings attributed `repo` or `external`. Monitoring on another host stays
+  CFG-4c `cross_system_reference` with a dependency path.
+
+### 22.2 Proof and verification
+
+Domain property/unit tests for `declaration_origin` truth table,
+`diff_snapshots` matching/source substitution/definition-only/attribution
+order/bounds/truncation/determinism, `intent_set_delta` (gate refactor with
+existing tests unchanged), candidate guards and comparison set algebra.
+Application fake-adapter tests for brings on/off plus the two exit-2 errors,
+`no_intent_change`/timeout/incomplete snapshot, preference finding each
+basis/none/reference truncation/non-blocking status and gate, comparison
+verified/not verified/not admissible, feature off, policy deny before
+evaluation and no writes during comparison. Infrastructure goldens for
+snapshot/index/declarations lambdas, serializer bounds/markers, namespace
+retry and rendered-extension quoting. Ignored real-Nix e2e
+`config_cfg4d_e2e`: synthetic fixture with repo feature module, two hosts
+(reference on, target off) and aggregator host; upstream-path proposal gives
+the finding and comparison `bypassed` includes backup+contract; repo-option
+proposal lists expected brings; `flake.lock` unchanged; budget <120 s warm.
+No new Nix check and no VM. Existing `intent-loader`, `intent-loader-v2`,
+`intent-existing-repo`, `intent-existing-repo-v2`, `module-eval`,
+`state_compat`, `config_cli`, `mcp_server`, `cli_contract`, schema snapshots
+and CFG-2/3/4a/4b/4c e2e tests stay green.
+**Measurement gate:** warm snapshot time, RSS and entry count on the fixture
+plus a nixfiles scratch copy (read-only, no getFlake on the checkout,
+preferably hom-wrk-01). If >60 s warm per system or >2 GB RSS: stop at the
+measurement commit and report measurement plus fallback (definition index
+files/priority without values + one batched value query for ≤256 changed
+paths); do not silently redesign.
+
+### 22.3 Implementation notes
+
+Filled in with the implemented slice on `develop` (2027-01-02).

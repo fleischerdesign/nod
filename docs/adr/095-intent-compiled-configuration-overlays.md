@@ -48,6 +48,16 @@
   `config_gate` and the apply gate; v1/v2 intent bytes, ids, loader and
   `ProposalDigest` stay unchanged. No ADR-100 is created for this slice
   either.
+  **CFG-4d repo-own option preference and in-scope brings slice is in
+  progress on `develop` (2027-01-02) as specified in spec §22** (trigger:
+  maintainer direction 2027-01-01, autonomous roadmap execution, own
+  operations: existing nixfiles fleet — recorded as maintainer direction, not
+  as a verified need; CFG-1 R9 evidence (spec §11.3) shows the repo-feature
+  bypass pattern in nixfiles; nixfiles use of brings/preference output is
+  unverified). "Prefer" is implemented as reporting only (non-blocking, no
+  stored preference state); no new catalog operation, schema version, loader
+  change or stored state is added. No ADR-100 is created for this slice
+  either.
 - **Date:** 2026-12-31 (revision 2; original 2026-12-30)
 - **Deciders:** maintainers
 - **Supersedes (writing model):** [ADR-094](094-intent-based-configuration-layer.md)
