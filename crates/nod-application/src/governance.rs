@@ -473,6 +473,12 @@ fn validate_approval_assertion(
     assertion
         .validate_fields()
         .map_err(|error| PolicyFailure::approval_invalid(error.to_string(), "invalid_assertion"))?;
+    if assertion.approver.kind == PrincipalKind::LocalAgent {
+        return Err(PolicyFailure::approval_invalid(
+            "agent principal cannot approve capabilities",
+            "agent_not_allowed",
+        ));
+    }
     if check.now >= assertion.expires_at {
         return Err(PolicyFailure::approval_invalid(
             "approval assertion has expired",
@@ -530,7 +536,9 @@ fn validate_approval_assertion(
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use nod_domain::capability::NodeCapabilityId;
     use nod_domain::governance::{PolicyDocument, PolicyEffect, PolicyRule};
+    use nod_domain::identity::{NodeKeypair, Nonce, Signature};
     use nod_domain::ports::approval_store::{Approval, ApprovalError};
     use nod_domain::time::from_unix_secs;
 
@@ -774,6 +782,41 @@ mod tests {
             .count();
         assert_eq!(successes, 1);
         assert_eq!(used, 1);
+    }
+
+    #[tokio::test]
+    async fn local_agent_approval_assertion_is_refused() {
+        let key = NodeKeypair::from_secret_bytes([7; 32]);
+        let assertion = ApprovalAssertion {
+            approval_id: "approval-agent".into(),
+            requester: None,
+            approver: Principal::local_agent("ci", Some("alice".into())),
+            capability: NodeCapabilityId::parse("exec.activate").unwrap(),
+            plan_hash: "sha256:abc".into(),
+            tenant: None,
+            trust_domain: None,
+            issued_at: from_unix_secs(1),
+            expires_at: from_unix_secs(100),
+            nonce: Nonce::from_bytes([3; 32]),
+            signer: key.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        let error = enforce_destructive(DestructiveCheck {
+            capability: "deploy_apply".into(),
+            permit: permit(true, false),
+            approvers: vec!["*".into()],
+            computed_plan_hash: Some("sha256:abc".into()),
+            provided_plan_hash: None,
+            approval_id: None,
+            approval_assertion: Some(assertion),
+            plan_supported: true,
+            now: from_unix_secs(10),
+            approvals: None,
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "policy.approval_invalid");
+        assert_eq!(error.reason.as_deref(), Some("agent_not_allowed"));
     }
 
     #[test]

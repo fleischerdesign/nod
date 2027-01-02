@@ -193,7 +193,7 @@ pub enum ApprovalError {
     NotApprover(String),
     /// The approver is the same identity as the requester.
     SelfApproval(String),
-    /// An agent actor may not approve a `config_*` capability.
+    /// An agent actor may not approve any capability.
     AgentNotAllowed(String),
     /// The capability does not accept approvals.
     UnsupportedCapability(String),
@@ -269,10 +269,7 @@ impl std::fmt::Display for ApprovalError {
                 write!(f, "approver '{actor}' cannot approve their own request")
             }
             ApprovalError::AgentNotAllowed(actor) => {
-                write!(
-                    f,
-                    "agent actor '{actor}' cannot approve config capabilities"
-                )
+                write!(f, "agent actor '{actor}' cannot approve capabilities")
             }
             ApprovalError::UnsupportedCapability(capability) => {
                 write!(f, "capability '{capability}' does not accept approvals")
@@ -333,7 +330,7 @@ pub fn validate_approval(approval: &Approval, check: &ApprovalCheck) -> Result<(
             actual: check.plan_hash.clone(),
         });
     }
-    if approval.capability.starts_with("config_") && approval.created_by.agent.is_some() {
+    if approval.created_by.agent.is_some() {
         return Err(ApprovalError::AgentNotAllowed(
             approval.created_by.user.clone(),
         ));
@@ -436,7 +433,7 @@ pub fn validate_request_approval(
     if request.is_expired(now) {
         return Err(ApprovalError::Expired);
     }
-    if request.capability.starts_with("config_") && approver.agent.is_some() {
+    if approver.agent.is_some() {
         return Err(ApprovalError::AgentNotAllowed(approver.user.clone()));
     }
     if request.requester.same_identity(approver) {
@@ -662,6 +659,40 @@ mod tests {
         assert_eq!(
             err_reason(&ApprovalError::AgentNotAllowed("bob".into())),
             "agent_not_allowed"
+        );
+    }
+
+    #[test]
+    fn agents_are_refused_as_approvers_for_every_capability() {
+        let mut approval = approval();
+        approval.created_by.agent = Some("ci".into());
+        let mut approval_check = check(&approval, actor(1001, "bob"));
+        approval_check.approvers = vec!["*".into()];
+        assert_eq!(
+            validate_approval(&approval, &approval_check),
+            Err(ApprovalError::AgentNotAllowed("alice".into()))
+        );
+
+        let mut request = ApprovalRequest {
+            id: uuid::Uuid::new_v4(),
+            capability: "deploy_apply".into(),
+            plan_hash: Some("sha256:abc".into()),
+            requester: actor(1000, "alice"),
+            reason: "approve deploy".into(),
+            created_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_900),
+            status: ApprovalRequestStatus::Pending,
+        };
+        let mut agent = actor(1001, "bob");
+        agent.agent = Some("ci".into());
+        assert_eq!(
+            validate_request_approval(&request, &agent, from_unix_secs(1_700_000_100)),
+            Err(ApprovalError::AgentNotAllowed("bob".into()))
+        );
+        request.status = ApprovalRequestStatus::Pending;
+        assert_eq!(
+            validate_request_approval(&request, &actor(1001, "bob"), from_unix_secs(1_700_000_100)),
+            Ok(())
         );
     }
 

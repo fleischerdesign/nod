@@ -53,11 +53,7 @@ impl ApprovalService {
         let Some(policy) = policy else {
             return Err(ApprovalError::PolicyRequired);
         };
-        if capability
-            .filter(|value| !value.is_empty())
-            .is_some_and(|capability| capability.starts_with("config_"))
-            && actor.agent.is_some()
-        {
+        if actor.agent.is_some() {
             return Err(ApprovalError::AgentNotAllowed(actor.user.clone()));
         }
         if !actor.matches_any(policy.approvers()) {
@@ -71,7 +67,7 @@ impl ApprovalService {
                 .await
                 .map_err(|error| ApprovalError::Io(error.to_string()))?
                 .ok_or_else(|| ApprovalError::NotFound(request_id.to_string()))?;
-            if request.capability.starts_with("config_") && actor.agent.is_some() {
+            if actor.agent.is_some() {
                 return Err(ApprovalError::AgentNotAllowed(actor.user.clone()));
             }
             if let Some(capability) = capability.filter(|value| !value.is_empty()) {
@@ -751,5 +747,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(created.plan_hash.as_deref(), Some(digest.as_str()));
+    }
+
+    #[tokio::test]
+    async fn agents_never_approve_any_capability_but_may_request_and_consume() {
+        let (service, _) = service();
+        let alice = actor(1000, "alice");
+        let mut agent = actor(1001, "bob");
+        agent.agent = Some("ci".into());
+        let now = from_unix_secs(1_700_000_000);
+        let policy = PolicySet::from_document(
+            PolicyDocument::from_toml_str(
+                "version = 1\ndefault = \"allow\"\napprovers = [\"*\"]\n",
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            service
+                .create(
+                    &agent,
+                    Some("deploy_apply"),
+                    Some("sha256:abc"),
+                    None,
+                    None,
+                    Some(&policy),
+                    now
+                )
+                .await
+                .unwrap_err(),
+            ApprovalError::AgentNotAllowed(_)
+        ));
+        assert!(matches!(
+            service
+                .create(
+                    &agent,
+                    Some("rollback_apply"),
+                    None,
+                    None,
+                    None,
+                    Some(&policy),
+                    now
+                )
+                .await
+                .unwrap_err(),
+            ApprovalError::AgentNotAllowed(_)
+        ));
+        let request = service
+            .request(
+                &alice,
+                "deploy_apply",
+                Some("sha256:abc"),
+                "approve deploy",
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            service
+                .create(
+                    &agent,
+                    None,
+                    None,
+                    None,
+                    Some(request.id),
+                    Some(&policy),
+                    now
+                )
+                .await
+                .unwrap_err(),
+            ApprovalError::AgentNotAllowed(_)
+        ));
+
+        // Agents may request approvals and consume approvals issued to them.
+        let agent_request = service
+            .request(
+                &agent,
+                "deploy_apply",
+                Some("sha256:abc"),
+                "agent requests approval",
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        let approval = service
+            .create(
+                &alice,
+                None,
+                None,
+                None,
+                Some(agent_request.id),
+                Some(&policy),
+                now,
+            )
+            .await
+            .unwrap();
+        let consumed = service
+            .consume(
+                &agent,
+                approval.id,
+                "deploy_apply",
+                Some("sha256:abc"),
+                Some(&policy),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(consumed.used_at, Some(now));
     }
 }

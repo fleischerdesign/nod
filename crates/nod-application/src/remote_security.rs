@@ -35,8 +35,8 @@ use nod_domain::release_authorization::{
 };
 use nod_domain::time::Timestamp;
 use nod_domain::trust::{
-    ApprovalAssertion, ConsumedGrantSet, Principal, ReplayGuard, RequestScope, SignedRequest,
-    TrustError, VerifiedRequest, DEFAULT_REPLAY_CAPACITY,
+    ApprovalAssertion, ConsumedGrantSet, Principal, PrincipalKind, ReplayGuard, RequestScope,
+    SignedRequest, TrustError, VerifiedRequest, DEFAULT_REPLAY_CAPACITY,
 };
 use nod_protocol::messages::{
     AuditAck, AuditForward, DesiredStateUpdate, LeaseRenew, LeaseRevoke, TrustUpdate,
@@ -543,6 +543,13 @@ impl RemoteSecurityService {
         principal: &Principal,
         assertion: &ApprovalAssertion,
     ) -> Result<(), NodError> {
+        if assertion.approver.kind == PrincipalKind::LocalAgent {
+            return Err(NodError::policy_with_reason(
+                "policy.approval_invalid",
+                "agent principal cannot approve capabilities",
+                "agent_not_allowed",
+            ));
+        }
         if let Some(policy) = policy {
             if !policy.principal_is_approver(&assertion.approver) {
                 return Err(approval_error(ApprovalError::NotApprover(
