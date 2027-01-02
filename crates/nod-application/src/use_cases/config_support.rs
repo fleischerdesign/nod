@@ -300,6 +300,93 @@ pub(crate) fn commit_audit_detail(
     encoded
 }
 
+/// Inputs for the bounded governed-apply audit detail (CFG-5b-1 F4).
+#[derive(Clone)]
+pub(crate) struct ApplyAuditDetail {
+    /// Gate record digest from the plan binding.
+    pub gate_digest: String,
+    /// GitOps plan hash the approval bound.
+    pub plan_hash: String,
+    /// Base revision from the plan binding.
+    pub base_revision: String,
+    /// Gate revision commit.
+    pub revision: String,
+    /// Revision intent-set digest.
+    pub intent_set_digest: String,
+    /// Changed intent ids (already sorted).
+    pub changed_ids: Vec<String>,
+    /// Subject surface id.
+    pub surface: String,
+    /// Subject system names (already sorted).
+    pub systems: Vec<String>,
+    /// Subject option paths as `display_dotted` (already sorted).
+    pub paths: Vec<String>,
+    /// `delta` or `revision_full`.
+    pub subject_basis: String,
+}
+
+/// Builds the bounded, redacted canonical JSON detail for a governed
+/// `deploy_apply` audit entry (≤4 KiB).
+pub(crate) fn apply_audit_detail(redaction: &RedactionRules, detail: &ApplyAuditDetail) -> String {
+    let mut truncated = false;
+    let mut take_vec = |values: &[String]| -> Vec<String> {
+        if values.len() > MAX_COMMIT_AUDIT_LIST_ITEMS {
+            truncated = true;
+        }
+        values
+            .iter()
+            .take(MAX_COMMIT_AUDIT_LIST_ITEMS)
+            .map(|value| redacted_scalar(redaction, value).0)
+            .collect()
+    };
+    let (gate_digest, _) = redacted_scalar(redaction, &detail.gate_digest);
+    let (plan_hash, _) = redacted_scalar(redaction, &detail.plan_hash);
+    let (base_revision, _) = redacted_scalar(redaction, &detail.base_revision);
+    let (revision, _) = redacted_scalar(redaction, &detail.revision);
+    let (intent_set_digest, _) = redacted_scalar(redaction, &detail.intent_set_digest);
+    let (surface, _) = redacted_scalar(redaction, &detail.surface);
+    let (subject_basis, _) = redacted_scalar(redaction, &detail.subject_basis);
+    let mut changed_ids = take_vec(&detail.changed_ids);
+    let mut systems = take_vec(&detail.systems);
+    let mut paths = take_vec(&detail.paths);
+    let encode =
+        |truncated: bool, changed_ids: &[String], systems: &[String], paths: &[String]| -> String {
+            let value = json!({
+                "gate_digest": gate_digest,
+                "plan_hash": plan_hash,
+                "base_revision": base_revision,
+                "revision": revision,
+                "intent_set_digest": intent_set_digest,
+                "changed_ids": changed_ids,
+                "surface": surface,
+                "systems": systems,
+                "paths": paths,
+                "subject_basis": subject_basis,
+                "truncated": truncated,
+            });
+            nod_domain::canonical::canonical_json(&value)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .unwrap_or_default()
+        };
+    let mut encoded = encode(truncated, &changed_ids, &systems, &paths);
+    while encoded.len() > MAX_COMMIT_AUDIT_DETAIL_BYTES {
+        truncated = true;
+        if !paths.is_empty() {
+            paths.pop();
+        } else if !systems.is_empty() {
+            systems.pop();
+        } else if !changed_ids.is_empty() {
+            changed_ids.pop();
+        } else {
+            encoded.truncate(MAX_COMMIT_AUDIT_DETAIL_BYTES);
+            break;
+        }
+        encoded = encode(truncated, &changed_ids, &systems, &paths);
+    }
+    encoded
+}
+
 /// Loader summary derived from file detection.
 pub(crate) fn loader_summary_from_detection(detection: &LoaderFileDetection) -> LoaderSummary {
     match detection {
@@ -720,5 +807,57 @@ mod tests {
             policy_subject_with_inventory("nixos", systems, BTreeSet::new(), &[]).unwrap_err();
         assert_eq!(error.body.code, "config.policy_subject_unavailable");
         assert!(error.body.message.contains("alpha"));
+    }
+
+    #[test]
+    fn apply_audit_detail_is_bounded_canonical_and_redacted() {
+        let redaction = RedactionRules::default();
+        let short = ApplyAuditDetail {
+            gate_digest: "a".repeat(64),
+            plan_hash: "sha256:plan".into(),
+            base_revision: "base".into(),
+            revision: "rev".into(),
+            intent_set_digest: "b".repeat(64),
+            changed_ids: vec!["boot".into()],
+            surface: "nixos".into(),
+            systems: vec!["alpha".into()],
+            paths: vec!["boot.loader".into()],
+            subject_basis: "delta".into(),
+        };
+        let rendered = apply_audit_detail(&redaction, &short);
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["truncated"], false);
+        assert_eq!(parsed["subject_basis"], "delta");
+        assert_eq!(parsed["paths"], serde_json::json!(["boot.loader"]));
+        assert_eq!(
+            rendered.as_bytes().to_vec(),
+            nod_domain::canonical::canonical_json(&parsed).unwrap()
+        );
+
+        let many_ids: Vec<String> = (0..100).map(|index| format!("id-{index}")).collect();
+        let long_paths: Vec<String> = (0..100)
+            .map(|index| format!("services.\"svc-{index}-{}\"", "x".repeat(200)))
+            .collect();
+        let large = ApplyAuditDetail {
+            changed_ids: many_ids,
+            systems: vec!["password=hunter2".into(), "alpha".into()],
+            paths: long_paths,
+            ..short
+        };
+        let rendered = apply_audit_detail(&redaction, &large);
+        assert!(rendered.len() <= MAX_COMMIT_AUDIT_DETAIL_BYTES);
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["truncated"], true);
+        assert!(parsed["systems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "[REDACTED]"));
+        assert!(parsed["paths"].as_array().unwrap().len() <= MAX_COMMIT_AUDIT_LIST_ITEMS);
+        assert!(parsed["changed_ids"].as_array().unwrap().len() <= MAX_COMMIT_AUDIT_LIST_ITEMS);
+        assert_eq!(
+            rendered.as_bytes().to_vec(),
+            nod_domain::canonical::canonical_json(&parsed).unwrap()
+        );
     }
 }

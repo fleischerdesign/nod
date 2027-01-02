@@ -616,14 +616,50 @@ async fn deploy_apply_v2_restricted_rule_requires_plan_bound_approval() {
     assert!(stored[0].used_at.is_some());
     assert_eq!(fixture.deployments.load(Ordering::SeqCst), 1);
 
-    // Audit entries exist (deploy entries; extra apply audit is covered by
-    // the audit contract tests).
+    // Deploy entries plus one governed apply audit entry in the v5 shape.
     let entries = AuditStorePort::entries(fixture.audit.as_ref(), None, None)
         .await
         .unwrap();
     assert!(entries
         .iter()
         .any(|entry| entry.operation.as_str() == "deploy"));
+    let apply_entry = entries
+        .iter()
+        .find(|entry| entry.operation.as_str() == "config")
+        .expect("governed apply audit entry");
+    assert_eq!(apply_entry.outcome, "applied");
+    assert_eq!(apply_entry.host, "local");
+    assert_eq!(apply_entry.capability.as_deref(), Some("deploy_apply"));
+    assert_eq!(apply_entry.revision.as_deref(), Some("rev"));
+    let approval_id = approval.id.to_string();
+    assert_eq!(
+        apply_entry.approval_id.as_deref(),
+        Some(approval_id.as_str())
+    );
+    assert_eq!(
+        apply_entry.run_id.as_ref().map(|run| run.as_str()),
+        Some(output.run_id.as_str())
+    );
+    let detail = apply_entry.detail.as_deref().expect("apply audit detail");
+    assert!(detail.len() <= 4096);
+    let detail: serde_json::Value = serde_json::from_str(detail).unwrap();
+    assert_eq!(detail["gate_digest"], fixture.record.gate_digest);
+    assert_eq!(detail["plan_hash"], fixture.plan_hash);
+    assert_eq!(detail["base_revision"], "base");
+    assert_eq!(detail["revision"], "rev");
+    assert_eq!(
+        detail["intent_set_digest"],
+        fixture.record.intent_set_digest
+    );
+    assert_eq!(detail["changed_ids"], serde_json::json!(["boot", "svc"]));
+    assert_eq!(detail["surface"], "nixos");
+    assert_eq!(detail["systems"], serde_json::json!(["alpha"]));
+    assert_eq!(
+        detail["paths"],
+        serde_json::json!(["boot.loader", "other.opt"])
+    );
+    assert_eq!(detail["subject_basis"], "delta");
+    assert_eq!(detail["truncated"], false);
 }
 
 #[tokio::test]

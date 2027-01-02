@@ -27,7 +27,7 @@ use crate::rollout::{RolloutPermitContext, RolloutRecorder};
 use crate::selection::{DefaultScope, TargetRequirement};
 use crate::use_cases::apply_gate::verify_resumed_apply_gate;
 use crate::use_cases::apply_subject::{derive_apply_subject, ApplySubject};
-use crate::use_cases::config_support::subject_unavailable;
+use crate::use_cases::config_support::{apply_audit_detail, subject_unavailable, ApplyAuditDetail};
 use crate::use_cases::deploy_fleet::{DeployFleetUseCase, FleetSummary};
 use crate::use_cases::detect_drift::DetectDriftUseCase;
 use crate::use_cases::generate_plan::GeneratePlanUseCase;
@@ -1135,6 +1135,60 @@ pub async fn deploy_apply_inner(
                     .with_run_id(Some(run_id.clone()));
             if let Some(failure) = &outcome.failure {
                 entry = entry.with_detail(failure.clone());
+            }
+            if let Err(error) = super::audit::record_strict(ctx, entry).await {
+                audit_error.get_or_insert(error);
+            }
+        }
+        if let (Some(subject), Some(plan_hash)) = (&apply_subject, &apply_plan_hash) {
+            let outcome = if !summary.aborted
+                && summary
+                    .outcomes
+                    .iter()
+                    .all(|outcome| outcome.state == DeploymentState::Completed && outcome.ok)
+            {
+                "applied"
+            } else {
+                "failed"
+            };
+            let detail = ApplyAuditDetail {
+                gate_digest: subject.gate_digest.clone(),
+                plan_hash: plan_hash.clone(),
+                base_revision: subject.base_revision.clone(),
+                revision: subject.revision.clone(),
+                intent_set_digest: subject.intent_set_digest.clone(),
+                changed_ids: subject.changed_ids.clone(),
+                surface: subject.subject.surface.clone(),
+                systems: subject
+                    .subject
+                    .systems
+                    .iter()
+                    .map(|host| host.name.clone())
+                    .collect(),
+                paths: subject
+                    .subject
+                    .paths
+                    .iter()
+                    .map(|path| path.display_dotted())
+                    .collect(),
+                subject_basis: subject.basis.as_str().to_string(),
+            };
+            let redaction = app
+                .config_layer()
+                .map(|service| service.redaction_rules().clone())
+                .unwrap_or_default();
+            let rendered = apply_audit_detail(&redaction, &detail);
+            let mut entry = AuditEntry::new("local", AuditOperation::config(), outcome)
+                .with_actor(Some(ctx.actor()))
+                .with_capability(CapabilityId::DeployApply.as_str())
+                .with_revision(subject.revision.clone())
+                .with_run_id(Some(run_id.clone()))
+                .with_detail(rendered);
+            if let Some(approval_id) = input.approval_id.clone().or_else(|| {
+                ctx.approval_assertion()
+                    .map(|assertion| assertion.approval_id)
+            }) {
+                entry = entry.with_approval_id(approval_id);
             }
             if let Err(error) = super::audit::record_strict(ctx, entry).await {
                 audit_error.get_or_insert(error);
