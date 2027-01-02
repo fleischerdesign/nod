@@ -1188,7 +1188,7 @@ async fn real_nix_cfg3_full_check_levels_proven_and_attribution() {
     assert!(report
         .coverage
         .limitations
-        .contains(&"option_diff_deferred".to_string()));
+        .contains(&"option_diff_not_requested".to_string()));
     assert_eq!(std::fs::read(repo.join("flake.lock")).unwrap(), lock_before);
 
     // Shadowed/overrules-hand: base hand optScalar at priority 100, intent override.
