@@ -474,7 +474,7 @@ CFG-4b is one slice with one loader bump (trigger: maintainer direction
 fleet; the fleet's need for tags/packages/exclusions was not separately
 verified). The normative contract is
 [spec §20](../spec/nix-configuration-layer.spec.md#20-cfg-4b-implementation-contract--intent-schema-v2-and-loader-v2);
-no ADR-100 is created.
+no new ADR is created.
 
 - **Schema v2 (superset of v1):** `schema_version: 2` is written only when a
   document uses `op:"exclude-module"`, `module`, `freeze`,
@@ -633,7 +633,7 @@ CFG-4d derives facts only: no stored preference data, no new catalog operation
 or count change (69 default / 78 enabled / MCP 70/67 / read-only 38), no
 loader or schema-version change, no NodeConfig/NixOS module/`.nod.toml`
 change. The normative contract is spec §22 F1–F18 plus the approved §22.4
-fallback F19–F30 (no ADR-100). Trigger recorded as maintainer direction
+fallback F19–F30 (no new ADR). Trigger recorded as maintainer direction
 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles
 fleet), not a verified need; R9 evidence spec §11.3; nixfiles use of
 brings/preference output unverified.

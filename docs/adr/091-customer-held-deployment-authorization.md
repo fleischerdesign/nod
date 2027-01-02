@@ -6,7 +6,7 @@
   (unreleased local commits, 2027-01-01)
 - **Deciders:** maintainers
 - **Refines:** ADR-068 (remote trust and authority), ADR-079 (signed pull permits)
-- **Related:** ADR-064 (identity), ADR-069 (self-hosted boundary), ADR-078 (rollout authority), ADR-084 (store-path distribution), [ADR-092](092-remote-device-enrollment.md), [customer-held-deployment-authority.spec.md](../spec/customer-held-deployment-authority.spec.md)
+- **Related:** ADR-064 (identity), ADR-069 (self-hosted boundary), ADR-078 (rollout authority), ADR-084 (store-path distribution), [ADR-092](092-remote-device-enrollment.md), [ADR-100](100-trusted-builder-operation-and-build-location.md) (trusted-builder operation and build location, DEC-3), [customer-held-deployment-authority.spec.md](../spec/customer-held-deployment-authority.spec.md)
 - **CFG-5b-1 note (2027-01-02, implemented off by default on `develop`):**
   apply-side Policy v2 uses the existing
   `GitOpsPlan.plan_hash`, which covers the optional `config_gate` binding
@@ -17,8 +17,8 @@
   maintainer direction 2027-01-01 (autonomous roadmap execution; own
   operations: existing nixfiles fleet) — recorded as maintainer direction,
   not as a verified need; nixfiles use of Policy v2/approvals/apply gate
-  unverified; maintainer continued autonomous execution 2027-01-02; no
-  ADR-100.
+  unverified; maintainer continued autonomous execution 2027-01-02; no new
+  ADR for that slice.
 
 ## Context
 
@@ -177,8 +177,13 @@ specification.
   builder signs a release statement containing the summary, targets and
   digests. The signing application verifies that statement, displays only its
   content, and signs exactly those digests. The hosted service cannot substitute
-  the statement. Who operates the trusted builder for customers without their
-  own builder remains open in DEC-3.
+  the statement. The operator, isolation and quota model for customers without
+  their own builder is decided in
+  [ADR-100](100-trusted-builder-operation-and-build-location.md) (DEC-3
+  resolved 2027-01-02): the builder is customer-appointed, a customer-owned
+  builder/CI is the default and preferred route, a customer without one uses
+  one dedicated single-customer builder per pilot, and no shared multi-tenant
+  build farm is offered now.
 - The first installation is the root of trust. The customer's own tool must
   verify the image or insert the authorization keys locally, because a
   manipulated image could contain foreign keys.
@@ -214,9 +219,11 @@ specification.
   authorization documents stored in `release-authorizations.json`; local
   rollback state stays in `pull-local-rollback.json`; the coordinator loads
   customer authorizations from `[gitops] release_authorizations_dir`.
-  DEC-3 (operated trusted-builder location/isolation) remains open; signing
-  GUI/desktop application, hosted UI, provisioning and physical-hardware
-  proof remain outside this core implementation.
+  DEC-3 (operated trusted-builder location/isolation) was resolved 2027-01-02
+  by [ADR-100](100-trusted-builder-operation-and-build-location.md) without
+  changing this contract; signing GUI/desktop application, hosted UI,
+  provisioning and physical-hardware proof remain outside this core
+  implementation.
 
 ## Rejected alternatives
 
@@ -274,12 +281,19 @@ format while v1 accepts exactly one. These are detailed in the specification.
 
 Remaining open items:
 
-1. **DEC-3:** who operates the trusted builder for customers without their own
-   builder. The trusted-builder statement contract is fixed; its operator
-   location and operated-builder isolation/quotas remain open.
-2. Future multi-signature/threshold policy, P-256/phone hardware keys, HSM/key
+1. Future multi-signature/threshold policy, P-256/phone hardware keys, HSM/key
    services and a phone signing application (additive after validation).
-3. Managed mode (service holds deployment authority): later explicit opt-in with
+2. Managed mode (service holds deployment authority): later explicit opt-in with
    permanent UI disclosure; not implemented or specified here.
-4. Revisiting local rollback as a default for non-customer-held pull targets
+3. Revisiting local rollback as a default for non-customer-held pull targets
    after the first customer-held implementation.
+
+DEC-3 (who operates the trusted builder for customers without their own
+builder) is resolved by
+[ADR-100](100-trusted-builder-operation-and-build-location.md) (product
+decision 2027-01-02, delegated by the maintainer): customer-appointed trusted
+builder; customer-owned builder/CI is the default and preferred route; a
+customer without one uses one dedicated single-customer builder per pilot, not a
+shared multi-tenant build farm; an operated cache is allowed without replacing
+builder trust. The trusted-builder statement contract, wire formats, schemas and
+existing code are unchanged.

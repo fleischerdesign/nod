@@ -16,7 +16,7 @@
   v1 and loader v1 are unchanged, and the B12 frozen-module format records a
   deliberate deviation from §8 of this ADR (freeze keeps the anchor and
   hand-owned `nod/loader.nix` call interface instead of removing
-  loader/anchor; recorded in spec §19). No ADR-100 is created for this
+  loader/anchor; recorded in spec §19). No new ADR is created for this
   slice.
   **CFG-4b intent schema v2 + loader v2 slice is specified in spec §20 and
   implemented off by default (2027-01-01)** (trigger: maintainer direction
@@ -33,7 +33,7 @@
   inventory (flake `config.nod` labels plus `.nod.toml` cascade per AGENTS
   invariants 3/4), not purely base evaluation. v1 intents/loader v1 stay
   byte-identical and readable; repositories migrate to v2 via `nod config
-  init --upgrade`. No ADR-100 is created for this slice either.
+  init --upgrade`. No new ADR is created for this slice either.
   **CFG-4c hand boundary and rollout slice is implemented off by default
   (2027-01-01) as specified in spec §21** (trigger: maintainer direction
   2027-01-01, autonomous roadmap execution, own operations: existing nixfiles
@@ -46,7 +46,7 @@
   rollout/sync refusals). It adds adopt claim, the verified patch path,
   release/detach handover, source-coupling-aware equivalence gates,
   `config_gate` and the apply gate; v1/v2 intent bytes, ids, loader and
-  `ProposalDigest` stay unchanged. No ADR-100 is created for this slice
+  `ProposalDigest` stay unchanged. No new ADR is created for this slice
   either.
   **CFG-4d repo-own option preference and in-scope brings slice is
   implemented off by default on `develop` (2027-01-02) as specified in spec
@@ -57,7 +57,7 @@
   bypass pattern in nixfiles; nixfiles use of brings/preference output is
   unverified). "Prefer" is implemented as reporting only (non-blocking, no
   stored preference state); no new catalog operation, schema version, loader
-  change or stored state is added. No ADR-100 is created for this slice
+  change or stored state is added. No new ADR is created for this slice
   either.
   **CFG-5a Policy v2, commit approvals and config-commit audit slice is
   implemented off by default (2027-01-02) as specified in spec §23** (trigger:
@@ -71,7 +71,7 @@
   `ProposalDigest`, refuses agent approvers for `config_*` capabilities and
   records one signed audit entry per version-2 config commit. CFG-5b–CFG-5e
   (apply-side policy v2/structured audit, forms/descriptor metadata,
-  `secret` kind, service integration) stay deferred. No ADR-100 is created
+  `secret` kind, service integration) stay deferred. No new ADR is created
   for this slice either.
   **CFG-5b-1 apply-side Policy v2, plan-hash approval, global agent-approver
   ban and apply audit slice is implemented off by default (2027-01-02) as
@@ -86,7 +86,7 @@
   all capabilities and records one signed v5 audit entry under v2. CFG-5b-2
   (structured audit v6/ADR-061 amendment, ADR-091 gate-digest wire field),
   CFG-5c (forms/descriptor metadata), CFG-5d (`secret` kind) and CFG-5e
-  (service integration) stay deferred; no ADR-100.
+  (service integration) stay deferred; no new ADR.
 - **Date:** 2026-12-31 (revision 2; original 2026-12-30)
 - **Deciders:** maintainers
 - **Supersedes (writing model):** [ADR-094](094-intent-based-configuration-layer.md)

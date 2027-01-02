@@ -11,6 +11,8 @@
 > [ADR-079](../adr/079-signed-pull-permits-and-target-execution.md),
 > [ADR-084](../adr/084-store-path-distribution.md),
 > [ADR-091](../adr/091-customer-held-deployment-authorization.md) (accepted),
+> [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md)
+> (trusted-builder operation and build location, DEC-3),
 > [gitops pull permits](gitops-pull-permits.spec.md),
 > [coordinator authority](coordinator-authority-and-harness.spec.md),
 > [node protocol and trust](node-protocol-identity-and-trust.spec.md),
@@ -102,10 +104,15 @@ later be referenced by provenance without depending on it.
   customer keys requires physical re-provisioning.
 - No managed mode (service holding deployment authority) in this milestone; if
   offered later it is an explicit opt-in with permanent UI disclosure.
-- **DEC-3 remains open:** who operates the trusted builder for customers without
-  their own builder. This specification fixes the trusted-builder statement
-  contract and verification boundary, not the builder's operator, isolation or
-  quota model.
+- **DEC-3 resolved 2027-01-02 by
+  [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md):** who
+  operates the trusted builder for customers without their own builder, and
+  that builder's isolation and quota model, are decided in ADR-100. This
+  specification fixes the trusted-builder statement contract and verification
+  boundary; the contract, wire formats and schemas are unchanged by that
+  decision (customer-owned builder/CI is the default; a customer without one
+  uses one dedicated single-customer builder per pilot; no shared multi-tenant
+  build farm is offered now).
 
 ## Design decisions (accepted 2026-12-31)
 
@@ -148,7 +155,9 @@ later be referenced by provenance without depending on it.
   signed by a current primary or backup key; no hosted recovery.
 - **Trusted builder:** builder signs summary, targets and digests; hosted
   service cannot substitute the statement; signer obtains digests from a
-  trusted builder. Operator location is DEC-3.
+  trusted builder. Operator, isolation and quota model are in
+  [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md)
+  (DEC-3 resolved 2027-01-02; contract unchanged).
 - **Managed mode:** may be offered later only as explicit opt-in with permanent
   UI disclosure; not part of this milestone.
 
@@ -436,7 +445,7 @@ fail closed rather than ignoring extra entries. Unknown fields fail closed.
 Future algorithms are additive only after validation and MUST use explicit
 algorithm ids (for example a P-256 id), not reuse `ed25519`.
 
-### Trusted-builder release statement (contract; operator is DEC-3)
+### Trusted-builder release statement (contract; operator, isolation and quota model in ADR-100)
 
 The signer MUST NOT display a summary taken from the hosted service. It
 verifies a statement signed by a builder key the customer pins locally, then
@@ -498,9 +507,19 @@ operator-controlled wire message in this specification):
   to sign if the statement does not verify or contains no valid target matching
   the intended release.
 - The builder operator, isolation and quota model for customers without their
-  own builder are **open in DEC-3**; no default operator is claimed here. The
-  contract above is the same whether the builder is customer-run or operated by
-  another trusted party.
+  own builder are decided in
+  [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md)
+  (DEC-3 resolved 2027-01-02; product decision under maintainer delegation):
+  every release is built by a customer-appointed trusted builder;
+  customer-owned builder/CI is the default and preferred route; a customer
+  without one uses one dedicated single-customer builder per pilot (separate
+  machine/VM, no shared store or cache, no coordinator/signer/customer secrets,
+  sandboxed untrusted evaluation, restricted outbound network, resource bounds,
+  pinned revision and `flake.lock`, builder Ed25519 key pinned via
+  `--builder-key`, service only stores/relays statement bytes); no shared
+  multi-tenant build farm is offered now. The contract above is the same
+  whether the builder is customer-run or operated by another trusted party and
+  is unchanged by that decision; wire formats and schemas do not change.
 
 ## Target verification and release rules
 
@@ -928,8 +947,11 @@ snapshot process.
    public keys are placed in target `[authority].authorization_keys`. A fresh
    device/image must be verified or have keys inserted locally (first
    installation is root of trust); never accept keys from the hosted service.
-2. **Builder statement:** the trusted builder (operator per DEC-3; customer may
-   run its own) builds the release and signs a
+2. **Builder statement:** the trusted builder (operator, isolation and quota
+   model in
+   [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md);
+   customer may run its own; a customer without one uses one dedicated
+   single-customer builder per pilot) builds the release and signs a
    `BuilderReleaseStatement` containing the plain-language summary, targets,
    closure paths/digests, actions, revision, checks, preparer and undo
    information. The statement is obtained from/verified against the customer's
@@ -1049,8 +1071,23 @@ milestone. No emergency remote commands exist through the hosted service.
   release/config change. No compatibility shim accepts unsigned customer-held
   activation.
 - **Trust/builder:** trusted builder statement contract is fixed here; its
-  operator location (DEC-3) and any future operated-builder isolation/quota
-  model are migration items for that decision, not silently assumed.
+  operator, isolation and quota model are decided in
+  [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md)
+  (DEC-3 resolved 2027-01-02; customer-owned builder default, dedicated
+  single-customer builder per pilot when none, no shared build farm; a future
+  shared operated builder needs the ADR-100 trigger and an accepted spec/ADR
+  update). No wire, schema or state change.
+- **Hosted-to-self-hosted history portability (DEC-6 product commitment,
+  2027-01-02; not yet specified or implemented):** moving from hosted to
+  self-hosted MUST keep history in full, including signatures. Signed
+  audit-chain entries and rollout history MUST be exportable in a documented,
+  versioned, self-verifying format and importable into self-hosted nod;
+  customer-held signatures stay valid and the service MUST NOT re-sign them.
+  The service may store and serve history but MUST NOT be its sole holder. Core
+  owns the format and verifier; the format and import/export MUST be specified
+  implementation-ready (new specification or ADR amendment if data formats
+  change) and implemented before any self-hosted/exit claim (M4.3). This is a
+  product commitment, not implemented today.
 
 ## Proof and verification plan (negative tests)
 
@@ -1128,11 +1165,21 @@ checks pass). Required negative and adversarial cases:
 
 ## Risks, limits and open items
 
-- **DEC-3 (open):** trusted-builder operator/location for customers without
-  their own builder; operated-builder untrusted-code isolation, separation,
-  quotas and provenance interaction remain unresolved. The signer's trusted
-  builder statement contract and "hosted service cannot substitute it" rule
-  are normative here regardless of operator.
+- **DEC-3 (resolved 2027-01-02 by
+  [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md)):**
+  trusted-builder operator/location and the dedicated-builder
+  isolation/trust/quota model for customers without their own builder
+  (separate machine/VM per customer, no shared store/cache, no
+  coordinator/signer/customer secrets, sandboxed untrusted evaluation,
+  restricted network, resource bounds, pinned revision/`flake.lock`, builder
+  Ed25519 key pinned by the customer, service stores/relays statement bytes
+  only; no reproducibility claim). A shared multi-tenant operated builder is
+  deferred with a recorded trigger and requires an accepted spec/ADR update
+  with ephemeral per-build isolation, isolated stores/caches, hard quotas,
+  builder keys and signed statements, provenance, audit/abuse controls and an
+  external security review. The signer's trusted builder statement contract and
+  "hosted service cannot substitute it" rule are normative here regardless of
+  operator and are unchanged by that decision.
 - **Future additive work:** multi-signature/threshold policies (wire list
   reserved; v1 exactly one entry), P-256/phone hardware keys (explicit
   algorithm ids; validate before adding), phone wallet, HSM/key services and

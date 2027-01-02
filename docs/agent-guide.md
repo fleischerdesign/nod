@@ -969,7 +969,7 @@ and repository coverage
 
 CFG-4b is one loader bump holding four features; the normative contract is
 [spec §20](../spec/nix-configuration-layer.spec.md#20-cfg-4b-implementation-contract--intent-schema-v2-and-loader-v2)
-(no ADR-100). v1 intents and loader v1 stay byte-identical and readable.
+(no new ADR). v1 intents and loader v1 stay byte-identical and readable.
 `nod` writes `schema_version: 2` only when a document uses a v2 feature
 (`exclude-module`, `module`, `freeze`, `scope.selector`, or
 `kind:"package"`); otherwise v1 bytes are unchanged. Loader v2

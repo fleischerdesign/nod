@@ -45,7 +45,7 @@
 > agent-approver refusal to every capability with reason `agent_not_allowed`.
 > Structured audit v6/ADR-061 amendment, the ADR-091 gate-digest wire field,
 > forms/descriptor metadata, `secret` value kind and service integration defer
-> to CFG-5b-2–5e; no ADR-100. Contract: spec §23.2 F1–F6. ADR-060 (approvals
+> to CFG-5b-2–5e; no new ADR. Contract: spec §23.2 F1–F6. ADR-060 (approvals
 > v3) and ADR-061 (audit v5) stay unchanged.
 
 > **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. Approvals moved to the daemon-private `approvals.json` v3 with requests/assertions, policy became a strict system/local/platform conjunction with fail-closed reload, and audit became the signed v5 chain — see ADR-058–061.

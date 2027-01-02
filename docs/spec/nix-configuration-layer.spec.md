@@ -20,9 +20,9 @@
 > 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles
 > fleet; nixfiles need for tags/packages/exclusions not separately verified).
 > v1 intents and loader v1 stay byte-identical; `config init --upgrade`
-> migrates by equal drvPath. No ADR-100.
-> **CFG-4c hand boundary and rollout contract is implemented off by default in §21 (2027-01-01):** trigger recorded as maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet) — recorded as maintainer direction, not as a verified need; nixfiles use of adopt/release/detach or an apply gate is unverified. The lead accepts under ADR-095 D5/D6: (a) optional `GitOpsPlan.config_gate` field and `.nod.toml` key `[config_layer] apply_gate`; (b) the D5 deviation (E8/E20 in §21: derivation-diff attribution before building, with no second build pipeline); (c) the §7.6 deviation (E16 in §21: plan-hash-bound apply gate and its rollout/sync refusals). No ADR-100.
-> **CFG-4d, CFG-5a and CFG-5b-1 are implemented off by default on `develop` (2027-01-02):** CFG-4d repo-own option preference/brings/in-scope diff (§22), CFG-5a Policy v2 config-write subjects, `ProposalDigest` commit approvals and config-commit audit (§23 G1–G9, A1–A6), and the bounded CFG-5b-1 slice (§23.2 F1–F6: apply-side Policy v2 for `deploy_apply`, one deploy approval bound to `GitOpsPlan.plan_hash`, global agent-approver ban, signed v5 apply audit entry and CFG-5a gap fixes). Trigger recorded as maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet) — recorded as maintainer direction, not as a verified need; nixfiles use of Policy v2/approvals/apply gate unverified; maintainer continued autonomous execution 2027-01-02; ADR-051 self-approval caveat applies; no ADR-100; CFG-5b-2/CFG-5c/CFG-5d/CFG-5e deferred.
+> migrates by equal drvPath. No new ADR.
+> **CFG-4c hand boundary and rollout contract is implemented off by default in §21 (2027-01-01):** trigger recorded as maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet) — recorded as maintainer direction, not as a verified need; nixfiles use of adopt/release/detach or an apply gate is unverified. The lead accepts under ADR-095 D5/D6: (a) optional `GitOpsPlan.config_gate` field and `.nod.toml` key `[config_layer] apply_gate`; (b) the D5 deviation (E8/E20 in §21: derivation-diff attribution before building, with no second build pipeline); (c) the §7.6 deviation (E16 in §21: plan-hash-bound apply gate and its rollout/sync refusals). No new ADR.
+> **CFG-4d, CFG-5a and CFG-5b-1 are implemented off by default on `develop` (2027-01-02):** CFG-4d repo-own option preference/brings/in-scope diff (§22), CFG-5a Policy v2 config-write subjects, `ProposalDigest` commit approvals and config-commit audit (§23 G1–G9, A1–A6), and the bounded CFG-5b-1 slice (§23.2 F1–F6: apply-side Policy v2 for `deploy_apply`, one deploy approval bound to `GitOpsPlan.plan_hash`, global agent-approver ban, signed v5 apply audit entry and CFG-5a gap fixes). Trigger recorded as maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet) — recorded as maintainer direction, not as a verified need; nixfiles use of Policy v2/approvals/apply gate unverified; maintainer continued autonomous execution 2027-01-02; ADR-051 self-approval caveat applies; no new ADR; CFG-5b-2/CFG-5c/CFG-5d/CFG-5e deferred.
 > **Date:** 2026-12-31 (CFG-3 contract §18 added and implemented 2027-01-01; CFG-4b contract §20 added 2027-01-01; CFG-4c contract §21 added 2027-01-01; CFG-4d contract §22 and CFG-5a contract §23 added 2027-01-01/02; CFG-5b-1 contract §23.2 added 2027-01-02)
 > **Revision:** CFG-0 deep-design revision 2 + CFG-1 spike results. This
 > document and [ADR-095](../adr/095-intent-compiled-configuration-overlays.md)
@@ -1943,7 +1943,13 @@ CFG-1 spike gates pass.
   R7 decides; do not claim before.
 - Do the proposed R1–R4 thresholds fit maintainers' expectations?
 - Who maintains the first block set, and what quality/signature promise applies?
-- Where do customers without builders build? (DEC-3, product question)
+- ~~Where do customers without builders build? (DEC-3, product question)~~
+  **Resolved 2027-01-02 (DEC-3,
+  [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md)):**
+  customer-owned builder/CI is the default; a customer without one uses one
+  dedicated single-customer builder per pilot; no shared multi-tenant build
+  farm (deferred with trigger); operated cache allowed without replacing
+  builder trust; contract unchanged.
 - Should `nod undo` also offer system generation rollback, or keep config undo
   and generation rollback separate commands? (Suggested: separate, explicit.)
 
@@ -3669,7 +3675,7 @@ definitions under an override need `nod config check --full` in CI (F3).
 > slice, off by default behind `.nod.toml [config_layer] enabled = true`.
 > Trigger: **maintainer direction 2027-01-01 (own operations: existing
 > nixfiles fleet)**, recorded like CFG-2. This section is the normative
-> contract; there is no ADR-100. ADR-095 remains accepted with its status
+> contract; there is no new ADR for that slice. ADR-095 remains accepted with its status
 > note recording the B12 freeze deviation. Layout v1 (`nod/loader.nix`,
 > `nod/intents/`) and loader v1 bytes/digest are unchanged; no migration is
 > performed by CFG-4a. CFG-4b (intent schema v2 + loader v2: exclude-module,
@@ -3984,7 +3990,7 @@ test --test schema_snapshots`.
 > operations: existing nixfiles fleet)** — recorded as maintainer direction,
 > not as verified user need (nixfiles need for tags, packages or exclusions is
 > unverified). This section is the normative contract for the single CFG-4b
-> slice; there is no ADR-100. Resolutions C1–C24 are normative; implementation
+> slice; there is no new ADR for that slice. Resolutions C1–C24 are normative; implementation
 > notes follow in §20.3. v1 intents and the v1 loader stay byte-identical and
 > readable; repositories move to v2 through the reviewable upgrade commit
 > proven by equal drvPaths.
@@ -4287,7 +4293,7 @@ set/add/override; `nod config refresh <ID>… --reason T`; `nod config init
 > roadmap execution; own operations: existing nixfiles fleet)** — recorded as
 > maintainer direction, not as a verified need; nixfiles use of
 > adopt/release/detach or an apply gate is unverified. This section is the
-> normative contract; there is no ADR-100. The lead accepts under ADR-095
+> normative contract; there is no new ADR for that slice. The lead accepts under ADR-095
 > D5/D6: (a) optional `GitOpsPlan.config_gate` field and `.nod.toml` key
 > `[config_layer] apply_gate`; (b) the D5 deviation recorded in E8/E20
 > (derivation-diff attribution before building; no second build pipeline);
@@ -4308,7 +4314,7 @@ set/add/override; `nod config refresh <ID>… --reason T`; `nod config init
   building anything. No new CFG-1 evidence needed.
 - **E2 Trigger record.** The trigger sentence above is recorded in this
   section, the roadmap row/record and ADR-095 status before first code
-  commit; no ADR-100; ADR-076 records the optional plan field.
+  commit; no new ADR; ADR-076 records the optional plan field.
 - **E3 Definitions.** Build on §7.5/§7.6 and ADR-095 §1: *Nod-owned* =
   definition whose file is `nod/intents/<id>.json`; *Hand-owned* = every
   other definition; ownership is always derived from evaluated
@@ -4623,7 +4629,7 @@ detach and no audit record/daemon route/MCP writes (CFG-5/7).
 > **Status:** implemented off by default on `develop` (2027-01-02): F1–F18
 > with the approved F19–F30 definition-index/batched-values fallback and
 > F26 measurement gate passed (see §22.3 implementation notes, deviations and
-> limits). Trigger: **maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet)** — recorded as maintainer direction, not as a verified need; CFG-1 R9 evidence (spec §11.3) shows the repo-feature bypass pattern in nixfiles; nixfiles use of brings/preference output is unverified. This section is the normative contract; there is no ADR-100.
+> limits). Trigger: **maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet)** — recorded as maintainer direction, not as a verified need; CFG-1 R9 evidence (spec §11.3) shows the repo-feature bypass pattern in nixfiles; nixfiles use of brings/preference output is unverified. This section is the normative contract; there is no new ADR for that slice.
 > ADR-095 status records that "prefer" is implemented as reporting. No new
 > stored state, catalog operation, schema version, loader change or
 > NodeConfig/NixOS module/`.nod.toml` key is added by this slice.
@@ -4642,7 +4648,7 @@ detach and no audit record/daemon route/MCP writes (CFG-5/7).
   HM/darwin; stored preference data; brings on by default.
 - **F2 Trigger record.** The trigger sentence above is recorded in this
   section status, the roadmap row/record and ADR-095 status before the first
-  code commit; no ADR-100; ADR-095 status records that "prefer" is implemented
+  code commit; no new ADR; ADR-095 status records that "prefer" is implemented
   as reporting. No new stored state.
 - **F3/F4 Declaration provenance (derived per system).** `option_lambda` and
   the admissibility lambda also return `declarations` (no extra evaluation).
@@ -5124,7 +5130,7 @@ with a second local identity, weakening the own-operations claim more than
 CFG-4 did. CFG-5b (apply-side Policy v2 and structured audit fields),
 CFG-5c (forms/descriptor metadata and read-only catalog op/MCP), CFG-5d
 (`secret` value kind) and CFG-5e (service tenant integration) stay deferred;
-no ADR-100 is created for this slice.
+no new ADR is created for this slice.
 
 ### 23.1 CFG-5a resolutions G1–G9 and A1–A6
 
@@ -5134,7 +5140,7 @@ Deferred: CFG-5b (apply-side Policy v2, plan/gate digest binding, ADR-091
 bound to gate digest, structured audit entry v6, agents never approve any
 capability globally); CFG-5c (forms/descriptor metadata and read-only catalog
 operation/MCP); CFG-5d (`secret` value kind); CFG-5e (service tenant
-integration, service repo). No ADR-100. ADR-051's header flips to an accepted
+integration, service repo). No new ADR. ADR-051's header flips to an accepted
 amendment (CFG-5a, 2027-01-02, maintainer direction) linking this section;
 ADR-095 gets a status paragraph; ADR-060 (approvals v3) and ADR-061 (audit v5)
 stay unchanged because their formats stay unchanged.
@@ -5297,7 +5303,7 @@ a second local identity). Deferred: CFG-5b-2 (structured audit entry v6 and
 the ADR-061 amendment; the ADR-091 gate-digest wire field), CFG-5c (forms and
 descriptor metadata), CFG-5d (`secret` value kind) and CFG-5e (service tenant
 integration). ADR-060 (approvals v3) and ADR-061 (audit v5) stay unchanged;
-no ADR-100 is created for this slice. No catalog operation, machine DTO, CLI
+no new ADR is created for this slice. No catalog operation, machine DTO, CLI
 flag, MCP tool, NixOS module, `.nod.toml`, NodeConfig, stored state or schema
 snapshot changes.
 
