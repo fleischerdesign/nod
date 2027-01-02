@@ -23,12 +23,14 @@ pub const MAX_CONFIG_POLICY_PATHS: usize = 1024;
 /// Maximum systems in one policy config subject.
 pub const MAX_CONFIG_POLICY_SYSTEMS: usize = 256;
 
-/// Capabilities that carry a configuration policy subject in CFG-5a.
-pub const CONFIG_SUBJECT_CAPABILITIES: [&str; 4] = [
+/// Capabilities that carry a configuration policy subject (CFG-5a, plus
+/// `deploy_apply` apply-side in CFG-5b-1).
+pub const CONFIG_SUBJECT_CAPABILITIES: [&str; 5] = [
     "config_propose",
     "config_commit",
     "config_handover",
     "config_freeze",
+    "deploy_apply",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

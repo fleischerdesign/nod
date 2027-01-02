@@ -805,5 +805,20 @@ mod config_gate_hash_tests {
         none.plan_hash.clear();
         let first_hash = none.clone().with_hash().plan_hash;
         assert_eq!(none.with_hash().plan_hash, first_hash);
+
+        // Every config_gate field is covered by the plan hash.
+        let base = gated_plan.clone();
+        for mutate in [
+            (|gate: &mut GitOpsPlanConfigGate| gate.gate_digest = "b".repeat(64)),
+            (|gate: &mut GitOpsPlanConfigGate| gate.base_revision = "base-2".into()),
+            (|gate: &mut GitOpsPlanConfigGate| gate.revision = "rev-2".into()),
+            (|gate: &mut GitOpsPlanConfigGate| gate.base_unverified = false),
+        ] {
+            let mut changed = base.clone();
+            mutate(changed.config_gate.as_mut().unwrap());
+            changed.plan_hash.clear();
+            let changed = changed.with_hash();
+            assert_ne!(changed.plan_hash, base.plan_hash);
+        }
     }
 }

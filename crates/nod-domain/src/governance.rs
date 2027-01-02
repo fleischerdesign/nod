@@ -1059,6 +1059,25 @@ impl PolicySet {
         self.documents().any(|document| document.version >= 2)
     }
 
+    /// Whether any version-2 rule restricts `capability` for `actor` through
+    /// `surfaces` or `option_paths` dimensions.
+    ///
+    /// Apply-side checks use this to fail closed when a restricted rule
+    /// applies to an operation that has no configuration subject.
+    pub fn config_subject_required(&self, actor: &Actor, capability: &str) -> bool {
+        self.documents()
+            .filter(|document| document.version >= 2)
+            .flat_map(|document| document.rules.iter())
+            .any(|rule| {
+                (!rule.surfaces.is_empty() || !rule.option_paths.is_empty())
+                    && rule.actors.iter().any(|pattern| actor.matches(pattern))
+                    && rule
+                        .capabilities
+                        .iter()
+                        .any(|pattern| glob_match(pattern, capability))
+            })
+    }
+
     /// Documents in evaluation order (system, local, platform).
     pub fn documents(&self) -> impl Iterator<Item = &PolicyDocument> {
         self.system
@@ -2503,8 +2522,7 @@ effect = "require_approval"
         for body in [
             "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\nsurfaces = []\n",
             "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\noption_paths = []\n",
-            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"deploy_apply\"]\neffect = \"allow\"\nsurfaces = [\"nixos\"]\n",
-            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"deploy_apply\"]\neffect = \"allow\"\noption_paths = [\"boot.*\"]\n",
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"sync_apply\"]\neffect = \"allow\"\nsurfaces = [\"nixos\"]\n",
             "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"allow\"\noption_paths = [\"boot.**\"]\n",
             "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"allow\"\nsurfaces = [\"x\"]\nsurfaces = [\"x\"]\n",
         ] {
@@ -2894,6 +2912,48 @@ effect = "require_approval"
             set.evaluate(&config_request("config_commit", Some(bad))),
             PolicyDecision::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn config_subject_required_matches_restricted_apply_rules() {
+        let alice = actor(1000, "alice", &[]);
+        let bob = actor(1001, "bob", &[]);
+        let restricted = PolicySet::from_document(
+            PolicyDocument::from_toml_str(
+                "version = 2\ndefault = \"allow\"\n[[rules]]\nid = \"apply-paths\"\nactors = [\"user:alice\"]\ncapabilities = [\"deploy_apply\"]\neffect = \"require_approval\"\noption_paths = [\"boot.*\"]\n",
+            )
+            .unwrap(),
+        );
+        assert!(restricted.config_subject_required(&alice, "deploy_apply"));
+        assert!(!restricted.config_subject_required(&alice, "sync_apply"));
+        assert!(!restricted.config_subject_required(&bob, "deploy_apply"));
+
+        let wildcard = PolicySet::from_document(
+            PolicyDocument::from_toml_str(
+                "version = 2\ndefault = \"allow\"\n[[rules]]\nid = \"all\"\nactors = [\"*\"]\ncapabilities = [\"*\"]\neffect = \"deny\"\nsurfaces = [\"nixos\"]\n",
+            )
+            .unwrap(),
+        );
+        assert!(wildcard.config_subject_required(&alice, "deploy_apply"));
+        assert!(wildcard.config_subject_required(&alice, "sync_apply"));
+
+        let combined = PolicySet::from_document(
+            PolicyDocument::from_toml_str(
+                "version = 2\ndefault = \"allow\"\n[[rules]]\nid = \"combined\"\nactors = [\"*\"]\ncapabilities = [\"sync_apply\", \"deploy_apply\"]\neffect = \"allow\"\noption_paths = [\"boot.*\"]\n",
+            )
+            .unwrap(),
+        );
+        assert!(combined.config_subject_required(&alice, "sync_apply"));
+        assert!(combined.config_subject_required(&alice, "deploy_apply"));
+
+        let unrestricted = PolicySet::from_document(
+            PolicyDocument::from_toml_str(
+                "version = 2\ndefault = \"allow\"\n[[rules]]\nid = \"plain\"\nactors = [\"*\"]\ncapabilities = [\"*\"]\neffect = \"allow\"\n",
+            )
+            .unwrap(),
+        );
+        assert!(!unrestricted.config_subject_required(&alice, "deploy_apply"));
+        assert!(!unrestricted.config_subject_required(&alice, "sync_apply"));
     }
 
     #[test]
