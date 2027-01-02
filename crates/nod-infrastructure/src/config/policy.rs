@@ -180,4 +180,33 @@ mod tests {
         assert!(set.system.is_none());
         assert!(set.local.is_some());
     }
+
+    #[test]
+    fn policy_v2_toml_parses_golden_rules_and_v1_fails_closed() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("policy.toml");
+        std::fs::write(
+            &path,
+            "version = 2\ndefault = \"deny\"\napprovers = [\"user:alice\"]\n[[rules]]\nid = \"paths\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"require_approval\"\noption_paths = [\"boot.*\", \"services.\\\"nginx*\\\"\"]\nsurfaces = [\"nixos\"]\n",
+        )
+        .unwrap();
+        let document = load_policy(&path).unwrap();
+        assert_eq!(document.version, 2);
+        assert_eq!(document.rules[0].option_paths.len(), 2);
+        assert_eq!(document.rules[0].surfaces, vec!["nixos".to_string()]);
+
+        std::fs::write(
+            &path,
+            "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"paths\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"allow\"\noption_paths = [\"boot.*\"]\n",
+        )
+        .unwrap();
+        assert!(load_policy(&path).is_err());
+
+        std::fs::write(
+            &path,
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"paths\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"allow\"\noption_paths = []\n",
+        )
+        .unwrap();
+        assert!(load_policy(&path).is_err());
+    }
 }

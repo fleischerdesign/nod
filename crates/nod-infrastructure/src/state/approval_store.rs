@@ -532,6 +532,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_commit_approval_round_trips_with_unchanged_v3_format() {
+        let dir = tempdir().unwrap();
+        let store = PrivateApprovalStore::new(dir.path());
+        let digest = "a".repeat(64);
+        let approval = approval("config_commit", Some(&digest));
+        store.create(approval.clone()).await.unwrap();
+        let raw = fs::read_to_string(store.path()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["version"], PRIVATE_APPROVALS_FORMAT_VERSION);
+        assert_eq!(value["approvals"][0]["capability"], "config_commit");
+        assert_eq!(value["approvals"][0]["plan_hash"], digest);
+        assert_eq!(
+            store.consume(check(&approval)).await.unwrap().capability,
+            "config_commit"
+        );
+        assert_eq!(
+            store.consume(check(&approval)).await.unwrap_err(),
+            ApprovalError::Used
+        );
+    }
+
+    #[tokio::test]
     async fn corrupt_or_unsupported_file_is_a_config_error() {
         let dir = tempdir().unwrap();
         let store = PrivateApprovalStore::new(dir.path());
