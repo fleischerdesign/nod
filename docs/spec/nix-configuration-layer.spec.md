@@ -4607,11 +4607,10 @@ detach and no audit record/daemon route/MCP writes (CFG-5/7).
 
 ## 22. CFG-4d implementation contract — repo-own option preference and in-scope brings
 
-> **Status:** in progress on `develop` (2027-01-02): declaration provenance,
-> the F19–F26 definition-index/batched-values fallback, pure index diff,
-> `RepoOptionIndex`, `intent_set_delta` and gate refactor are implemented;
-> the original F7 snapshot measurement gate was exceeded and replaced by the
-> approved §22.4 amendment. Trigger: **maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet)** — recorded as maintainer direction, not as a verified need; CFG-1 R9 evidence (spec §11.3) shows the repo-feature bypass pattern in nixfiles; nixfiles use of brings/preference output is unverified. This section is the normative contract; there is no ADR-100.
+> **Status:** implemented off by default on `develop` (2027-01-02): F1–F18
+> with the approved F19–F30 definition-index/batched-values fallback and
+> F26 measurement gate passed (see §22.3 implementation notes, deviations and
+> limits). Trigger: **maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet)** — recorded as maintainer direction, not as a verified need; CFG-1 R9 evidence (spec §11.3) shows the repo-feature bypass pattern in nixfiles; nixfiles use of brings/preference output is unverified. This section is the normative contract; there is no ADR-100.
 > ADR-095 status records that "prefer" is implemented as reporting. No new
 > stored state, catalog operation, schema version, loader change or
 > NodeConfig/NixOS module/`.nod.toml` key is added by this slice.
@@ -4870,6 +4869,95 @@ working tree after `d379637`, scratch copy `/tmp/opencode/nixfiles-cfg4d-scratch
   795,392 kB (~777 MiB). The metadata-only index avoided forcing values and
   did not hit the earlier IFD failure; no `not_evaluated` was needed here.
 - Gate result: accepted, continue from commit 2b. No hard stop.
+
+**Final implementation (2027-01-02; commits `eb0bf42`, `72ac7f9`, `663b8c5`):**
+- **Check/explain/propose/comparison:** `ConfigCheckInput { brings,
+  compare_alternatives }` and `ConfigProposeInput { brings,
+  compare_alternatives }` enforce `config.brings_requires_full` and
+  `config.compare_requires_brings` (exit 2) before evaluation; CLI `--brings`
+  and `--compare-alternatives` exist on `config check --full` and every write
+  command through propose (set/add/override/exclude-module/remove/refresh/
+  retract/adopt/undo/propose `--file`). `check --full --brings` computes S
+  from shared `intent_set_delta` plus `--on`, compares the two sides with
+  `DefinitionIndex` + `OptionValues`, adds per-system `derivation_diff`
+  (P drvPath extra evaluation; Q reused from level 4), maps index/value
+  timeouts to per-system `not_evaluated(timeout)` and failures to the F23
+  reasons, emits `BringsReport` (`option_diff` with `candidates_total`,
+  `unclassified`, `coverage = "explicit_definition_changes"`, `source_coupled`,
+  `definition_only`), and computes preference findings only with `--brings`.
+  Limitations replace `option_diff_deferred` with `option_diff_not_requested`
+  when brings is off, and add `brings_definition_bearing_only`,
+  `brings_value_only_changes_not_listed` and
+  `brings_source_coupling_fetched_only` when on; `--compare-alternatives` adds
+  `alternative_out_of_scope_not_evaluated`.
+- **Preference (F10/F24):** on by default in propose and explain; in
+  `check --full` only with `--brings`. Trigger requires a descriptor
+  `declared_in` external/mixed on in-scope systems (repo/nod-owned options
+  never produce findings); active hand repo definitions on target suppress it.
+  Reference search queries T on P base view for target systems and up to 16
+  other discovered systems sorted; winning hand repo definitions are collected;
+  one `RepoOptionIndex` query on the first reference system feeds candidates
+  (reference file match → `same_file_declaration`, fallback repo-declared →
+  `repo_definition_only`); two `OptionValues` calls (reference candidate view,
+  target P base view, ≤4 candidates) guard scalar/bool values, different
+  values and secret patterns. Explain reuses existing reach observations plus
+  at most one index query. Findings are reporting-only (status, gate,
+  `config_gate` and exit codes unchanged).
+- **Comparison (F11/F25):** `--compare-alternatives` tries at most 2
+  candidates: secret scan and admissibility of transient `set R =
+  value_on_reference` on P base view, one `DefinitionIndex` with
+  counterfactual frozen-renderer output, one `OptionValues` with
+  counterfactual (plus P base values), `index_candidates`/`classify_brings`,
+  set algebra against the proposal's brings (`common`, `bypassed ≤64`,
+  `extra ≤64`), `verified` from T's alternative candidate value, method
+  `rendered_extension`, limitation `alternative_out_of_scope_not_evaluated`;
+  refused candidates are dropped with `alternative_not_admissible` (or
+  unrepresentable) and never written/staged/locked. `view_eval_lambda`
+  composes `with_base_view` and `extendModules` over the frozen renderer.
+- **Outputs/reasons:** `CheckReport.brings` (`skip_serializing_if None`),
+  `ExplainReport.preference`, `ProposeReport.preference` (skip empty),
+  `OptionDiff` fields above, additive `OptionDescriptor` provenance; schemas
+  regenerated for `config_check.{input,output}`,
+  `config_propose.{input,output}`, `config_explain.output` (no other schema
+  embeds the old snapshot types). No new catalog operation, no count change
+  (69 default / 78 enabled / MCP 70/67 / read-only 38), no loader/schema
+  version/stored state/NodeConfig/NixOS module/`.nod.toml` change, no audit
+  record; policy v1 unchanged (`require_approval` fails closed).
+- **Deviations/interpretations recorded:** (a) F23 domain functions landed in
+  `eb0bf42` with the fallback types (commit plan item 3 folded into fallback
+  commit; app surface landed in `72ac7f9`); (b) selection uses
+  `highestPrio < 1500` (explicit definitions; default-only options omitted;
+  direct intent targets always fetched), as allowed in F20; (c) preference
+  target repo-declaration is established from the shared repo reference index
+  plus target `OptionValues` presence/difference (no second target
+  `RepoOptionIndex`, keeping one metadata index call per F24); (d) comparison
+  computes one P base `DefinitionIndex` per finding and reuses it across
+  candidates; a second candidate is tried only when the first is refused or
+  not verified (at most 2); P base values are fetched per candidate batch
+  rather than reused from proposal normal-view brings; (e) explain preference
+  uses existing reach (candidate-view) observations as F24 permits;
+  (f) `existing` preference dropped reasons use the F28 reason constants
+  internally without adding a new output field.
+- **Proof (local `mob-nb-01`, Lix 2.95.4):** measurement accepted (fixture
+  `DefinitionIndex` warm 2.173 s, 486 entries, `failed: []`, 577,040 kB child
+  RSS; `OptionValues` 256 paths 0.673 s, evaluations 1; nixfiles scratch
+  `cld-edge-01` warm 3.114 s, `failed: []`, 744,072 kB; `mob-nb-01` warm
+  3.821 s, `failed: []`, 795,392 kB). Domain 530 lib tests (5
+  `config_layer_properties`, 7 `config_intent_properties`); application lib
+  540 tests (including F22 bring/budget/error and preference basis/guard
+  fakes, exit-2 contract tests); infrastructure config_layer 43 lib tests and
+  9 non-ignored integration tests (goldens, parser/redaction, bisection, cap,
+  output bound, index retry, repo index, files digest/quoting); schema
+  snapshots 2/2; ignored `config_cfg4d_e2e` 1/1 (8.25 s warm: upstream intent
+  finding `same_file_declaration`, verified comparison bypassing
+  `upstream.backup`/`upstream.contract`, repo-option brings with
+  repo/external attribution, empty preference, unchanged `flake.lock`).
+  Limits: F27 coverage tokens apply (metadata-identical value-only changes
+  and source coupling of unfetched paths are not listed; closure brings F9 is
+  the backstop); comparison out-of-scope effects not computed; default-only
+  options omitted; IFD/error hosts surface `not_evaluated(
+  definition_index_unavailable)` or `unprovable(definition_index_incomplete)`;
+  no full `cargo test --workspace`; Nix checks rerun on the clean docs tree.
 
 ### 22.4 CFG-4d fallback amendment — definition index and batched option values (F19–F30)
 

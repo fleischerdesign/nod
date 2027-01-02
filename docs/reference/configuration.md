@@ -74,7 +74,7 @@ absence only for `intermittent` hosts; always-on offline/missing/stale hosts
 and any observed defect block verification and rollback verification (ADR-090).
 `gone_after_secs` remains only a status label and probe-memory threshold.
 
-### Configuration layer (`[config_layer]`, CFG-2 read-only, CFG-3 greenfield intents, CFG-4a/4b/4c existing-repository intents)
+### Configuration layer (`[config_layer]`, CFG-2 read-only, CFG-3 greenfield intents, CFG-4a/4b/4c/4d existing-repository intents)
 
 CFG-2 adds two read-only operations, `config_check` and `config_explain`,
 CFG-3 adds the state-changing `config_propose` operation and full-depth
@@ -111,7 +111,8 @@ CLI (under the existing `nod config` command):
 
 ```text
 nod config check [--flake PATH] [--base REV] [--on SYSTEM] [--path OPTION]...
-                 [--surface ID] [--raw] [--full]
+                 [--surface ID] [--raw] [--full [--brings]
+                 [--compare-alternatives]]
 nod config explain <OPTION> [--flake PATH] [--base REV] [--on SYSTEM]
                   [--surface ID] [--raw]
 nod config set|add|override <OPTION> <JSON|--str VALUE> --on SYSTEM...
@@ -464,7 +465,7 @@ names starting with `-`. Honest limits: freeze refuses source-coupled repos
 versus plumbing; no apply gate/push/PR/forge; no audit record; a crash
 mid-write leaves staged drafts; CFG-4b (schema/loader v2) is implemented
 off by default below; CFG-4c (hand boundary/rollout) and CFG-4d (repo-own
-preference/in-scope diff) are not implemented.
+preference/in-scope diff) are implemented off by default below.
 
 ### Intent schema v2, loader v2 and CFG-4b changes
 
@@ -622,8 +623,99 @@ no ADR-100 is created.
   flake inputs/outputs, package-list override/remove, name-glob/group/
   include-exclude selectors, secret/block/template/default kinds, HM/darwin,
   push/PR/forge/apply gate (CFG-4c) and repo-own preference/in-scope diff
-  (CFG-4d) are deferred; selector intents do not follow label changes until
-  `refresh` but CI `check --full` reports selector drift.
+  (CFG-4d) are implemented off by default below; selector intents do not
+  follow label changes until `refresh` but CI `check --full` reports selector
+  drift.
+
+### Repo-own option preference, in-scope brings and comparison (CFG-4d, experimental, off by default)
+
+CFG-4d derives facts only: no stored preference data, no new catalog operation
+or count change (69 default / 78 enabled / MCP 70/67 / read-only 38), no
+loader or schema-version change, no NodeConfig/NixOS module/`.nod.toml`
+change. The normative contract is spec §22 F1–F18 plus the approved §22.4
+fallback F19–F30 (no ADR-100). Trigger recorded as maintainer direction
+2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles
+fleet), not a verified need; R9 evidence spec §11.3; nixfiles use of
+brings/preference output unverified.
+
+- **Declaration provenance:** `OptionDescriptor` gains additive
+  `declared_in` (`repo|external|mixed|nod|unknown`) and `declaration_files`
+  (≤8 sorted normalized files); `option_lambda`, admissibility and
+  `descriptorFor` return `declarations` without extra evaluation. Pure
+  `declaration_origin` checks the existing `NodPath` allowlist; across systems
+  an option counts as repo only when repo on every evaluated system.
+- **Definition index + batched values fallback:** `SurfaceQuery::DefinitionIndex
+  { counterfactual }` is metadata-only (never forces `.value`, apply or
+  defaults; explicit definitions `highestPrio < 1500`; per-option `tryEval`
+  with failed namespaces; one namespace retry on evaluator failure; 25k
+  options/32 MiB/closure timeout; output >32 MiB maps to
+  `definition_index_bound_exceeded`). `SurfaceQuery::OptionValues { paths
+  (1..=256 sorted unique), bounds, counterfactual }` returns bounded/redacted
+  values (depth 4, 64 items/level, >1 KiB strings hash markers, derivation
+  name-only markers, 8 MiB output bound; bisection on uncatchable failures,
+  24-call cap, aborted paths `value_query_aborted`). This replaced the
+  original `OptionSnapshot` after its warm measurement exceeded 60 s.
+- **`nod config check --full --brings`:** compares base vs candidate on S =
+  union of scopes of changed intents (`intent_set_delta`) plus `--on`; empty S
+  yields `not_evaluated(no_intent_change)`. Adds per-system `option_diff`
+  (added/removed/modified, `definition_only`, `source_coupled`,
+  `candidates_total`, `unclassified`, `coverage:
+  explicit_definition_changes`, ≤256 listed) and `derivation_diff` reusing
+  CFG-4c bounds/redaction; preference findings are included only with
+  `--brings`. Timeouts become per-system `not_evaluated(timeout)` and never
+  change check status/gate/exit codes. Limitations:
+  `option_diff_not_requested` without brings; with brings
+  `brings_definition_bearing_only`, `brings_value_only_changes_not_listed`,
+  `brings_source_coupling_fetched_only`; with compare
+  `alternative_out_of_scope_not_evaluated`.
+- **Preference reporting (R9):** set/add/override/remove/adopt target declared
+  external/mixed on in-scope systems; repo/nod-declared options never produce
+  a finding; active repo module on target suppresses it (existing
+  `overrules_hand`/`shadowed` apply). Queries T on P base view for target
+  systems plus up to 16 other discovered systems; winning hand repo files form
+  `reference_systems`/`reference_files`; one `RepoOptionIndex` query on the
+  first reference system; two `OptionValues` calls (reference candidate view,
+  target P base view, ≤4 candidates) guards scalar/bool, different values and
+  secret patterns. `RepoAlternative` has `basis:
+  same_file_declaration|repo_definition_only` and `candidates`; it is
+  non-blocking and appears in `ProposeReport.preference` (on by default),
+  `ExplainReport.preference` (reach data + at most one index query) and
+  `CheckReport.brings.preference` (check --full --brings). Candidate values
+  unavailable/aborted are dropped; non-serializable kept out
+  (`alternative_value_unrepresentable`).
+- **`--compare-alternatives` (requires `--brings`):** tries at most 2
+  candidates; secret scan + admissibility of transient `set R =
+  value_on_reference` on P base view (refusal drops candidate with
+  `alternative_not_admissible`); `DefinitionIndex{counterfactual}` on P base
+  view with frozen-renderer `extendModules` output; `OptionValues` with
+  counterfactual; `index_candidates`/`classify_brings`; result
+  `AlternativeComparison { verified, common, bypassed ≤64, extra ≤64,
+  result, method: rendered_extension, limitations }`; out-of-scope effects
+  not computed. Counterfactuals are never written, staged or locked.
+- **Errors/reasons:** `config.brings_requires_full` and
+  `config.compare_requires_brings` (exit 2 before evaluation). Proof reasons
+  added: `definition_index_incomplete`, `definition_index_bound_exceeded`,
+  `definition_index_unavailable`, `brings_value_budget_exceeded`,
+  `option_values_incomplete`, `option_values_bound_exceeded`,
+  `alternative_value_unavailable`, kept `no_intent_change`,
+  `alternative_not_admissible`, `alternative_value_unrepresentable`.
+  Schemas regenerated for `config_check.{input,output}`,
+  `config_propose.{input,output}` and `config_explain.output`.
+- **CLI:** `nod config check --full [--brings] [--compare-alternatives]`;
+  `--brings`/`--compare-alternatives` on `set`, `add`, `override`,
+  `exclude-module`, `remove`, `refresh`, `retract`, `adopt`, `undo` and
+  `propose --file` (compare requires brings; both exit 2 otherwise).
+- **Limits:** default-only options are omitted (`highestPrio < 1500`);
+  metadata-identical value-only changes and source coupling of unfetched paths
+  are not listed (F9 closure brings remains the backstop); preference target
+  repo-declaration is checked via the shared repo index plus target values;
+  IFD/error hosts surface `not_evaluated(definition_index_unavailable)` or
+  `unprovable(definition_index_incomplete)`; measurement accepted on
+  `mob-nb-01` (fixture index warm 2.173 s / 486 entries / failed [] / 577 MB
+  child RSS; OptionValues 256 paths 0.673 s; nixfiles scratch `cld-edge-01`
+  warm 3.114 s failed []; `mob-nb-01` warm 3.821 s failed []); ignored
+  real-Nix e2e `config_cfg4d_e2e` 8.25 s warm. No audit record; policy v1
+  unchanged (`require_approval` fails closed).
 
 ### GitOps runtime, plan, build placement and distribution
 

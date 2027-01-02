@@ -205,7 +205,8 @@ claim implementation:
    (init/verify, coverage, propose evidence/undo, local commit/undo,
    freeze/export) and CFG-4b schema/loader v2 (exclude-module, snapshot
    remove/freeze, selectors/refresh, package kind, `init --upgrade`)
-   implemented off by default; CFG-4c/4d and CFG-5+ pending.**
+   implemented off by default; CFG-4c and CFG-4d implemented off by default;
+   CFG-5+ pending.**
 
 Design decisions for the first two are accepted in
 [ADR-091](../adr/091-customer-held-deployment-authorization.md) and

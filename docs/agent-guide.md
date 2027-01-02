@@ -592,12 +592,12 @@ node peers, Nix builds or the store, provider APIs or remote daemon endpoints �
 and false for purely local metadata, audit, approval-request or coordinator
 snapshot operations.
 
-## Configuration layer (`nod config check` / `explain` / `init` / `set|add|override|remove|exclude-module|refresh|retract|propose|adopt|release|detach` / `commit` / `undo` / `export` / `freeze` / `gate`, CFG-2/CFG-3/CFG-4a/CFG-4b/CFG-4c)
+## Configuration layer (`nod config check` / `explain` / `init` / `set|add|override|remove|exclude-module|refresh|retract|propose|adopt|release|detach` / `commit` / `undo` / `export` / `freeze` / `gate`, CFG-2/CFG-3/CFG-4a/CFG-4b/CFG-4c/CFG-4d)
 
 CFG-2 read-only check/explain, the CFG-3 greenfield intent compiler, the
 CFG-4a existing-repository intent compiler, the CFG-4b intent schema v2/loader
-v2 slice and the CFG-4c hand boundary/apply gate slice are an experimental
-surface,
+v2 slice, the CFG-4c hand boundary/apply gate slice and the CFG-4d repo-own
+option preference/in-scope brings slice are an experimental surface,
 **off by default**, enabled only by strict project configuration in
 `.nod.toml`:
 
@@ -827,7 +827,8 @@ nod state.
   gate requires levels 0–2 proven, I2 proven or vacuous, and level 4 proven on
   in-scope systems; any fail/unprovable/timeout reverts. Out-of-scope I3 is
   reported and not blocking until CFG-4. In-scope option diffs/effects/brings
-  are deferred (`option_diff_deferred` coverage limitation).
+  were deferred (`option_diff_deferred`); CFG-4d replaces this with
+  `option_diff_not_requested` or the opt-in `--brings` report.
 
 ### Existing-repository intent compiler (CFG-4a)
 
@@ -1020,7 +1021,8 @@ requires the evaluated version to match the detected file version.
   lazy-trees path-key identity is untested; exclusion by module key, package
   refs into flake inputs/outputs, package-list override/remove, name-glob/
   group/include-exclude selectors, secret/block/template/default kinds,
-  HM/darwin, CFG-4c/CFG-4d and push/PR/forge remain deferred.
+  HM/darwin, push/PR/forge remain deferred; CFG-4c and CFG-4d are
+  implemented off by default above.
 
 ## Output contract
 
@@ -3019,3 +3021,66 @@ error envelopes.
 - Attribution/equivalence/check flags: `init --verify` reports
   `source_coupling_attributed` versus `hand_change`; freeze/upgrade accept
   `SourceCouplingOnly`; `config_export --intent ID...` filters intents.
+
+### Repo-own preference, brings and comparison (CFG-4d)
+
+- **Provenance:** `OptionDescriptor.declared_in` (`repo|external|mixed|nod|
+  unknown`) and `declaration_files` (≤8 sorted) come from option
+  declarations; `declaration_origin` checks the existing `NodPath` allowlist.
+  Across systems an option counts as repo only when repo on every evaluated
+  system.
+- **Brings (opt-in):** `nod config check --full --brings` compares base vs
+  candidate on S = scopes of changed intents plus `--on`
+  (`intent_set_delta`); empty S gives `not_evaluated(no_intent_change)`.
+  `nod config set|add|override|remove|exclude-module|refresh|retract|adopt|
+  undo|propose --brings` includes the same in-scope option diff and
+  derivation root causes in `ProposeReport.check.brings`. Outputs include
+  `option_diff` (added/removed/modified, `definition_only`, `source_coupled`,
+  `candidates_total`, `unclassified`, `coverage:
+  explicit_definition_changes`, ≤256 listed) and per-system
+  `derivation_diff`; timeouts become per-system `not_evaluated(timeout)` and
+  never change status/gate/exit codes. Limitations:
+  `option_diff_not_requested` without brings; with brings
+  `brings_definition_bearing_only`,
+  `brings_value_only_changes_not_listed`,
+  `brings_source_coupling_fetched_only`; with compare
+  `alternative_out_of_scope_not_evaluated`. Implementation uses metadata-only
+  `DefinitionIndex` (never forces values/apply/defaults; explicit definitions
+  `highestPrio < 1500`; failed namespaces/incomplete, 25k/32 MiB bounds) plus
+  batched `OptionValues` (≤256 sorted paths, bounded/redacted values,
+  bisection with 24-call cap, 8 MiB output bound; aborted values keep
+  `value_query_aborted`).
+- **Preference findings (non-blocking, on by default in propose and explain;
+  check --full only with --brings):** a set/add/override/remove/adopt target
+  declared external/mixed on in-scope systems yields a `RepoAlternative`
+  (`target_path`, `reference_systems` up to 16, `reference_files`,
+  `candidates[{path,type_name,value_on_reference,value_on_target}]`, `basis:
+  same_file_declaration|repo_definition_only`, optional `comparison`).
+  Repo/nod-declared targets never produce findings; an already-active repo
+  module on target suppresses it. Never blocks or changes status, write gate,
+  `config_gate` or exit codes. Explain derives findings from existing reach
+  data plus at most one `RepoOptionIndex` query.
+- **Comparison (opt-in):** `--compare-alternatives` requires `--brings`.
+  For at most 2 candidates it checks secret scan + admissibility of transient
+  `set R = value_on_reference` on P base view (refusal drops candidate with
+  `alternative_not_admissible`/`alternative_value_unrepresentable`), runs a
+  counterfactual `DefinitionIndex`/`OptionValues` via frozen-renderer
+  `extendModules` (`rendered_extension`) and returns
+  `AlternativeComparison { verified, common, bypassed ≤64, extra ≤64,
+  result, method, limitations }`; `verified` means T appears in the
+  alternative's brings with the same value. Counterfactuals are never
+  written/staged/locked; out-of-scope effects are not computed.
+- **Input errors:** `--brings` on check requires `--full`
+  (`config.brings_requires_full`, exit 2); `--compare-alternatives` requires
+  `--brings` (`config.compare_requires_brings`, exit 2).
+- **Limits:** default-only options omitted; metadata-identical value-only
+  changes and unfetched source coupling not listed (closure brings is the
+  backstop); preference candidates are checked against the shared repo index
+  plus target values; hosts with IFD/index errors report
+  `not_evaluated(definition_index_unavailable)` or
+  `unprovable(definition_index_incomplete)`; no new catalog operation or
+  count (69/78, MCP 70/67, read-only 38), no stored preference state, loader,
+  schema version, `.nod.toml` or NodeConfig change. Measurement on
+  `mob-nb-01` accepted: fixture index warm 2.173 s / 486 entries / failed [] /
+  577 MB; OptionValues 256 paths 0.673 s; nixfiles scratch `cld-edge-01`
+  warm 3.114 s and `mob-nb-01` warm 3.821 s, failed [].

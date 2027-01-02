@@ -305,8 +305,8 @@
   no image pruning, no nod-delivered credentials, no Podman native
   `--health-cmd`/container logs, rollback does not restore application data,
   no generated forms/UI or existing-repository overlays beyond the
-  off-by-default CFG-4a/CFG-4b existing-repository slices (CFG-4c–CFG-4d and
-  CFG-5; CFG-4b adds schema/loader v2, exclude-module, snapshot
+  off-by-default CFG-4a/CFG-4b/CFG-4c/CFG-4d existing-repository slices
+  (CFG-5; CFG-4b adds schema/loader v2, exclude-module, snapshot
   remove/freeze, selectors/refresh and package kind; the off-by-default CFG-3
   `device-container` template and intent compiler cover greenfield
   hand-written `nod.deviceProfile`), no reproducibility claim.
@@ -729,8 +729,8 @@ against 7.1.1 and the split between this repository and the hosted service:
   `config_check --full`, `vm-config-intents`), CFG-4a existing-repository
   compiler and CFG-4b schema/loader v2 (exclude-module, snapshot
   remove/freeze, selectors/refresh, package kind, `init --upgrade`), CFG-4c
-  hand boundary/rollout/apply gate implemented off by default; CFG-4d
-  repo-own preference/in-scope brings in progress** — typed intent data + vendored loader/anchor, paired
+  hand boundary/rollout/apply gate and CFG-4d repo-own preference/in-scope
+  brings implemented off by default** — typed intent data + vendored loader/anchor, paired
   evaluation proof, hand-written Nix first-class; in-place writing model from
   [ADR-094](../adr/094-intent-based-configuration-layer.md) superseded,
   check/evidence direction retained)

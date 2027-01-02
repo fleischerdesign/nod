@@ -48,9 +48,10 @@
   `config_gate` and the apply gate; v1/v2 intent bytes, ids, loader and
   `ProposalDigest` stay unchanged. No ADR-100 is created for this slice
   either.
-  **CFG-4d repo-own option preference and in-scope brings slice is in
-  progress on `develop` (2027-01-02) as specified in spec §22** (trigger:
-  maintainer direction 2027-01-01, autonomous roadmap execution, own
+  **CFG-4d repo-own option preference and in-scope brings slice is
+  implemented off by default on `develop` (2027-01-02) as specified in spec
+  §22 and the approved §22.4 definition-index/batched-values amendment**
+  (trigger: maintainer direction 2027-01-01, autonomous roadmap execution, own
   operations: existing nixfiles fleet — recorded as maintainer direction, not
   as a verified need; CFG-1 R9 evidence (spec §11.3) shows the repo-feature
   bypass pattern in nixfiles; nixfiles use of brings/preference output is

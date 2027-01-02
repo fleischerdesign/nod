@@ -11,6 +11,41 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **Repo-own option preference, in-scope brings and counterfactual comparison
+  (CFG-4d, off by default)**: derives declaration provenance (`declared_in`,
+  `declaration_files`, `DeclarationOrigin`) from option declarations; adds the
+  approved definition-index/batched-values fallback (`DefinitionIndex` +
+  `OptionValues` with bisection, 24-call cap, 8 MiB output bound) after the
+  original `OptionSnapshot` measurement exceeded 60 s; `nod config check
+  --full --brings` and `nod config propose --brings` report in-scope option
+  diffs (index candidates, fetched values, `definition_only`/`source_coupled`,
+  attribution direct/intent/repo/external/unknown, `candidates_total`,
+  `unclassified`, coverage `explicit_definition_changes`) and in-scope
+  derivation root causes; repo-alternative findings (`RepoAlternative` with
+  `same_file_declaration`/`repo_definition_only`, candidates, at most one
+  `RepoOptionIndex` query + two `OptionValues` calls) appear on by default in
+  propose and explain and in `check --full --brings`, never blocking status,
+  gate or exit codes; `--compare-alternatives` runs up to two transient
+  `set R = value_on_reference` counterfactuals via `rendered_extension` with
+  `verified`/`common`/`bypassed`/`extra`; `DeclarationOrigin` provenance is
+  additive on `OptionDescriptor` and `AdmissibilityObservation`; F27
+  limitations (`brings_definition_bearing_only`,
+  `option_diff_not_requested`, `brings_value_only_changes_not_listed`,
+  `brings_source_coupling_fetched_only`,
+  `alternative_out_of_scope_not_evaluated`) and F13/F28 proof reasons are
+  added. No new catalog operation (counts stay 69/78, MCP 70/67, read-only
+  38), no schema version/loader/stored state/NodeConfig/NixOS module/
+  `.nod.toml` change, no audit record; policy v1 unchanged. Contract: spec §22
+  F1–F18 + approved §22.4 F19–F30 (trigger recorded as maintainer direction
+  2027-01-01, nixfiles use unverified; no ADR-100; "prefer" is reporting
+  only). Proof: domain/app/infrastructure tests, schema snapshots, ignored
+  real-Nix `config_cfg4d_e2e` (8.25 s warm), F26 measurement accepted on
+  `mob-nb-01` (fixture index warm 2.173 s, 486 entries, failed [], 577 MB;
+  OptionValues 256 paths 0.673 s; nixfiles scratch `cld-edge-01` warm 3.114 s,
+  `mob-nb-01` 3.821 s, failed []). Limits: value-only changes without metadata
+  changes and unfetched source coupling are not listed (closure brings
+  backstop), default-only options omitted, comparison out-of-scope effects not
+  computed.
 - **Base/runtime update path and boot assessment (DEC-4, ADR-099)**: makes
   the customer-signed NixOS system closure the single update unit for nod,
   nixpkgs, kernel, initrd, systemd, systemd-boot and the device's contracts,
