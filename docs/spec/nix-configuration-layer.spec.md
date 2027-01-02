@@ -4607,8 +4607,12 @@ detach and no audit record/daemon route/MCP writes (CFG-5/7).
 
 ## 22. CFG-4d implementation contract — repo-own option preference and in-scope brings
 
-> **Status:** in progress on `develop` (2027-01-02; see §22.3 for
-> implementation notes filled in with the slice). Trigger: **maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet)** — recorded as maintainer direction, not as a verified need; CFG-1 R9 evidence (spec §11.3) shows the repo-feature bypass pattern in nixfiles; nixfiles use of brings/preference output is unverified. This section is the normative contract; there is no ADR-100.
+> **Status:** partial on `develop` (2027-01-02) — stopped at the CFG-4d
+> measurement gate (§22.3): declaration provenance, the F7/F8 snapshot query
+> and pure diff, `RepoOptionIndex`, `intent_set_delta` and taken gate
+> refactor are implemented; F5/F6/F9–F12 application/CLI/compare/output work
+> is not started because the measured warm snapshot exceeded 60 s per system
+> (fallback recorded in §22.3). Trigger: **maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet)** — recorded as maintainer direction, not as a verified need; CFG-1 R9 evidence (spec §11.3) shows the repo-feature bypass pattern in nixfiles; nixfiles use of brings/preference output is unverified. This section is the normative contract; there is no ADR-100.
 > ADR-095 status records that "prefer" is implemented as reporting. No new
 > stored state, catalog operation, schema version, loader change or
 > NodeConfig/NixOS module/`.nod.toml` key is added by this slice.
@@ -4788,4 +4792,69 @@ paths); do not silently redesign.
 
 ### 22.3 Implementation notes
 
-Filled in with the implemented slice on `develop` (2027-01-02).
+Stopped at the measurement gate on `develop` (2027-01-02, `mob-nb-01`,
+Lix 2.95.4).
+
+Implemented:
+- **Domain (commit 1):** `DeclarationOrigin` and pure
+  `declaration_origin(files)` / `declaration_origin_across_systems` (truth
+  table: repo/external/mixed/nod/unknown; `nod` checks the existing
+  `NodPath` allowlist); additive `OptionDescriptor.declared_in` /
+  `declaration_files` (≤8 sorted) and `AdmissibilityObservation` provenance;
+  new `SurfaceQuery::{OptionSnapshot{ bounds, counterfactual },
+  RepoOptionIndex}` and `Observation::{OptionSnapshot, RepoOptionIndex}`
+  DTOs; pure `config_brings` (`diff_snapshots` matching, source-path
+  substitution, source-coupled/definition-only counters, first-match
+  attribution direct/intent/repo/external/unknown, 256-entry listing bound
+  with exact `options_total`, candidate guards, comparison set algebra,
+  `alternative_verified`); shared `intent_set_delta` in `config_intent.rs`
+  with `config_gate` refactored onto it (existing gate test unchanged);
+  unit/property tests (domain lib 532 passed; `config_layer_properties` 5,
+  `config_intent_properties` 7).
+- **Infrastructure (commit 2):** `option_lambda`, admissibility lambda and
+  `descriptorFor` return option `declarations` with no extra evaluation;
+  normalized repo-relative / `<external>/…` declaration files with
+  `/nix/store/<hash>-<name>` prefix stripped and owner classification;
+  bounded snapshot Nix serializer (depth 4, 64 items/level, strings >1 KiB
+  hash markers, derivation name-only markers, function/unserializable/depth/
+  items markers, `tryEval` + `seq`/`toJSON` around each option value,
+  redactor before `ValueRepr`); `OptionSnapshot` uses `with_base_view` and
+  `extendModules` with frozen renderer output for counterfactuals, closure
+  timeout, 25k options/32 MiB output bounds, namespace listing and one
+  retry per top-level namespace on evaluator failure with
+  `failed_namespaces`; `RepoOptionIndex` walks non-internal repo-declared
+  options with files/types; golden and parser tests for lambdas, bounds,
+  normalization, owner/declaration/redaction parsing, namespace retry,
+  `rendered_extension` quoting and index parsing.
+  **Selection deviation/interpretation:** NixOS represents option defaults
+  as priority-1500 definitions; forcing default-only options forces their
+  default expressions (including broken ones) and caused R7 failures. The
+  snapshot therefore selects definition-bearing options with
+  `highestPrio < 1500` (explicit definitions), omitting default-only
+  options. Intent add/remove still surfaces as added/removed because the
+  other side is explicit; definition-only and source-coupled counters cover
+  the rest. This is recorded as a deviation for review.
+  **Observed R7 limit:** on the synthetic fixture `services` failed even in
+  the per-namespace retry because Nixpkgs' obsolete-option abort
+  (`services.grafana-image-renderer.settings.rendering.args` renamed to
+  `browser.flag`) is not catchable by `tryEval`; the result carries
+  `failed_namespaces=["services"]`, which F8 maps to
+  `unprovable(option_snapshot_incomplete)`.
+
+**Measurement gate (exceeded; stopped):**
+- Synthetic fixture (two hosts, repo feature module, `OptionSnapshot`
+  base view false, default bounds, resolved source snapshot):
+  cold 63.188 s, **warm 62.867 s per system**, entries 152 / scanned 152,
+  truncated false, failed_namespaces 1 (`services`), test-process VmHWM
+  10,760 kB. The warm time is dominated by the per-namespace retry required
+  after the R7 `services` failure; it exceeds the 60 s warm threshold.
+- nixfiles scratch copy (`/tmp/opencode/nixfiles-cfg4d-scratch`, read-only
+  copy, never evaluating the checkout itself, `mob-nb-01`): full snapshot
+  evaluation aborted with the expected IFD-disabled error
+  (`openchamber-bun-deps.nix` during evaluation, `allow-import-from-derivation=false`);
+  no complete warm snapshot/time was produced. The cold attempt took about
+  85–105 s including path fetch before failing.
+- **Fallback recorded (not implemented):** definition index (files/priority,
+  no values) + one batched value query for ≤256 changed paths. F5/F6/F9–F12
+  application/CLI/counterfactual/output work remains open; no new catalog
+  operation, schema version, loader, stored state or policy change yet.

@@ -1326,3 +1326,189 @@ async fn real_nix_cfg3_full_check_untracked_intent_no_false_mismatch() {
     );
     assert!(matches!(report.proof.structural, ProofResult::Proven));
 }
+
+#[tokio::test]
+async fn fake_nix_option_snapshot_parses_owner_and_declarations_and_redacts() {
+    use nod_domain::config_layer::{
+        DeclarationOrigin, DefinitionOwner, OptionSnapshotBounds, OptionSnapshotObservation,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("source");
+    std::fs::create_dir_all(&source_path).unwrap();
+    std::fs::write(
+        source_path.join("flake.lock"),
+        r#"{"nodes":{"root":{}},"root":"root"}"#,
+    )
+    .unwrap();
+    let response = r#"{
+  "entries": [
+    {
+      "path": ["a", "b"],
+      "highestPrio": 100,
+      "files": ["nod/intents/one.json", "modules/feature.nix", "/nix/store/abc-nixpkgs/nixos/modules/m.nix"],
+      "value": {"kind": "json", "json": "\"password=hunter2\"", "reason": null, "truncated": false},
+      "declarations": ["modules/feature.nix", "<external>/nixos/modules/m.nix"]
+    },
+    {
+      "path": ["c"],
+      "highestPrio": null,
+      "files": [],
+      "value": {"kind": "json", "json": "{\"$nod\":\"truncated_string\",\"sha256\":\"abc\",\"bytes\":2000}", "reason": null, "truncated": true},
+      "declarations": []
+    }
+  ],
+  "scanned": 2,
+  "truncated": false,
+  "failedNamespaces": []
+}"#;
+    let script = write_script(dir.path(), &eval_script(dir.path(), response));
+    let evaluation = NixCliEvaluation::new(
+        EvalLimits::default(),
+        Some(RedactionRules::default()),
+        "nod/intents",
+    )
+    .with_binary(script.display().to_string());
+    let source = source_state(&source_path, "cand");
+    let observation = evaluation
+        .execute(request(
+            &source,
+            SurfaceQuery::OptionSnapshot {
+                bounds: OptionSnapshotBounds::default(),
+                counterfactual: Vec::new(),
+            },
+            false,
+        ))
+        .await
+        .unwrap();
+    let Observation::OptionSnapshot(OptionSnapshotObservation {
+        entries,
+        scanned,
+        truncated,
+        failed_namespaces,
+    }) = observation
+    else {
+        panic!("expected option snapshot");
+    };
+    assert_eq!(scanned, 2);
+    assert!(!truncated);
+    assert!(failed_namespaces.is_empty());
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].declared_in, Some(DeclarationOrigin::Mixed));
+    assert!(entries[0].files.iter().any(|file| {
+        file.file.as_deref() == Some("nod/intents/one.json") && file.owner == DefinitionOwner::Nod
+    }));
+    assert!(entries[0].files.iter().any(|file| {
+        file.file.as_deref() == Some("<external>/nixos/modules/m.nix")
+            && file.owner == DefinitionOwner::Hand
+    }));
+    assert!(matches!(
+        entries[0].value,
+        nod_domain::config_layer::ValueRepr::Redacted { .. }
+    ));
+    assert_eq!(entries[1].declared_in, Some(DeclarationOrigin::Unknown));
+    assert!(entries[1].value_truncated);
+}
+
+#[tokio::test]
+async fn fake_nix_option_snapshot_retries_failing_namespaces() {
+    use nod_domain::config_layer::OptionSnapshotBounds;
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("source");
+    std::fs::create_dir_all(&source_path).unwrap();
+    std::fs::write(
+        source_path.join("flake.lock"),
+        r#"{"nodes":{"root":{}},"root":"root"}"#,
+    )
+    .unwrap();
+    let body = r#"if [ "$1" = "--version" ]; then
+  printf 'nix (Lix, like Nix) 2.95.4\n'
+elif [ "$1" = "eval" ]; then
+  if printf '%s' "$*" | grep -qF 'builtins.attrNames optRoot'; then
+    printf '["alpha","services"]\n'
+  elif printf '%s' "$*" | grep -qF 'only = null;'; then
+    echo "uncaught namespace error" >&2
+    exit 1
+  elif printf '%s' "$*" | grep -qF 'only = "alpha";'; then
+    echo "uncaught alpha error" >&2
+    exit 1
+  elif printf '%s' "$*" | grep -qF 'only = "services";'; then
+    printf '%s\n' '{"entries":[{"path":["services","demo"],"highestPrio":100,"files":["modules/demo.nix"],"value":{"kind":"json","json":"true","reason":null,"truncated":false},"declarations":["modules/demo.nix"]}],"scanned":1,"truncated":false,"failedNamespaces":[]}'
+  else
+    echo "unexpected eval" >&2
+    exit 2
+  fi
+else
+  echo "unexpected fake nix invocation: $*" >&2
+  exit 2
+fi"#;
+    let script = write_script(dir.path(), body);
+    let evaluation = NixCliEvaluation::new(
+        EvalLimits::default(),
+        Some(RedactionRules::default()),
+        "nod/intents",
+    )
+    .with_binary(script.display().to_string());
+    let source = source_state(&source_path, "cand");
+    let observation = evaluation
+        .execute(request(
+            &source,
+            SurfaceQuery::OptionSnapshot {
+                bounds: OptionSnapshotBounds::default(),
+                counterfactual: Vec::new(),
+            },
+            false,
+        ))
+        .await
+        .unwrap();
+    let Observation::OptionSnapshot(observation) = observation else {
+        panic!("expected option snapshot");
+    };
+    assert_eq!(observation.failed_namespaces, vec!["alpha".to_string()]);
+    assert_eq!(observation.entries.len(), 1);
+    assert_eq!(
+        observation.entries[0].path,
+        OptionPath::new(vec!["services".into(), "demo".into()]).unwrap()
+    );
+    assert_eq!(observation.scanned, 1);
+}
+
+#[tokio::test]
+async fn fake_nix_repo_option_index_parses_files_and_types() {
+    use nod_domain::config_layer::RepoOptionIndexObservation;
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("source");
+    std::fs::create_dir_all(&source_path).unwrap();
+    std::fs::write(
+        source_path.join("flake.lock"),
+        r#"{"nodes":{"root":{}},"root":"root"}"#,
+    )
+    .unwrap();
+    let response = r#"{
+  "entries": [
+    {"path": ["feature", "enable"], "declarations": ["modules/feature.nix"], "typeName": "bool"},
+    {"path": ["feature", "backup"], "declarations": ["modules/feature.nix"], "typeName": "bool"}
+  ],
+  "truncated": false
+}"#;
+    let script = write_script(dir.path(), &eval_script(dir.path(), response));
+    let evaluation = NixCliEvaluation::new(
+        EvalLimits::default(),
+        Some(RedactionRules::default()),
+        "nod/intents",
+    )
+    .with_binary(script.display().to_string());
+    let source = source_state(&source_path, "cand");
+    let observation = evaluation
+        .execute(request(&source, SurfaceQuery::RepoOptionIndex, false))
+        .await
+        .unwrap();
+    let Observation::RepoOptionIndex(RepoOptionIndexObservation { entries, truncated }) =
+        observation
+    else {
+        panic!("expected repo option index");
+    };
+    assert!(!truncated);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].type_name, "bool");
+    assert_eq!(entries[0].files, vec!["modules/feature.nix".to_string()]);
+}

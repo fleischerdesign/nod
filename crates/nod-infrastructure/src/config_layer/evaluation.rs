@@ -15,14 +15,16 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 use nod_domain::config_intent::{
-    AdmissibilityObservation, Collection, IntentDocument, IntentOp, IntentValue, ModuleKind,
-    ModuleRef,
+    AdmissibilityObservation, Collection, IntentDocument, IntentOp, IntentSet, IntentValue,
+    ModuleKind, ModuleRef,
 };
 use nod_domain::config_layer::{
-    reason, Definition, DefinitionOwner, EvalEnvironment, EvalLimits, EvalRequest,
-    LoaderInfoObservation, MarkerObservation, ModuleGraphEntry, ModuleGraphObservation,
-    Observation, ObservationSummary, OptionDescriptor, OptionPath, OriginStatus,
-    PackageValueObservation, RawDetail, RedactionRules, SurfaceCapabilities, SurfaceQuery,
+    declaration_origin, reason, Definition, DefinitionOwner, EvalEnvironment, EvalLimits,
+    EvalRequest, LoaderInfoObservation, MarkerObservation, ModuleGraphEntry,
+    ModuleGraphObservation, Observation, ObservationSummary, OptionDescriptor, OptionPath,
+    OptionSnapshotBounds, OptionSnapshotEntry, OptionSnapshotObservation, OriginStatus,
+    PackageValueObservation, RawDetail, RedactionRules, RepoOptionIndexEntry,
+    RepoOptionIndexObservation, SnapshotFile, SurfaceCapabilities, SurfaceQuery,
     SystemClosureObservation, SystemRef, ValuePath, ValueRepr, CONFIG_LAYER_QUERY_PROTOCOL_VERSION,
     CONFIG_LAYER_SCHEMA_VERSION,
 };
@@ -542,6 +544,7 @@ in {{
   typeAccepts = if !resolved.found then false else typeCheck;
   highestPrio = highest;
   files = files;
+  declarations = if resolved.option != null then declarationFiles resolved.option else [ ];
   packageError = packageResolved.error;
   packageMissing = packageResolved.missing;
 }}"#
@@ -575,6 +578,219 @@ in {{
   evaluationFailed = present && !drvEval.success;
 }}"#
     )
+}
+
+const SNAPSHOT_LOOKUP_HELPER_PREFIX: &str = r#"
+  snapshotSerString = maxString: s:
+    if builtins.stringLength s > maxString then
+      let h = builtins.tryEval (builtins.hashString "sha256" s); in
+      { value = { "$nod" = "truncated_string"; sha256 = (if h.success then h.value else "unavailable"); bytes = builtins.stringLength s; }; truncated = true; }
+    else { value = s; truncated = false; };
+"#;
+
+/// Generates the bounded option snapshot Nix lambda (CFG-4d F7).
+pub(crate) fn option_snapshot_lambda(
+    bounds: &OptionSnapshotBounds,
+    only_namespace: Option<&str>,
+) -> String {
+    let only_expr = match only_namespace {
+        Some(namespace) => quote_nix_string(namespace),
+        None => "null".to_string(),
+    };
+    let template = r#"cfg: let
+{LOOKUP_HELPER}
+  maxDepth = __MAX_DEPTH__;
+  maxItems = __MAX_ITEMS__;
+  maxString = __MAX_STRING__;
+  maxOptions = __MAX_OPTIONS__;
+{snapshotSerString}
+  ser = depth: v:
+    let t = builtins.typeOf v; in
+    if t == "string" then snapshotSerString maxString v
+    else if t == "int" || t == "float" || t == "bool" || t == "null" then
+      { value = v; truncated = false; }
+    else if t == "path" then snapshotSerString maxString (toString v)
+    else if t == "lambda" then
+      { value = { "$nod" = "function"; }; truncated = false; }
+    else if builtins.isAttrs v && (v ? type) && (let d = builtins.tryEval (v.type == "derivation"); in d.success && d.value) then
+      { value = { "$nod" = "derivation"; name = if v ? name && builtins.isString v.name then v.name else "unknown"; }; truncated = false; }
+    else if depth >= maxDepth then
+      { value = { "$nod" = "depth_truncated"; }; truncated = true; }
+    else if builtins.isList v then
+      let n = builtins.length v; in
+      if n > maxItems then
+        let keep = maxItems - 1;
+            results = builtins.genList (i: let r = ser (depth + 1) (builtins.elemAt v i); in { inherit (r) value; truncated = r.truncated; }) keep;
+        in { value = map (r: r.value) results ++ [ { "$nod" = "items_truncated"; omitted = n - keep; } ]; truncated = true; }
+      else
+        let results = map (item: let r = ser (depth + 1) item; in { inherit (r) value; truncated = r.truncated; }) v; in
+        { value = map (r: r.value) results; truncated = builtins.any (r: r.truncated) results; }
+    else if builtins.isAttrs v then
+      let names = builtins.attrNames v; n = builtins.length names; in
+      if n > maxItems then
+        let keep = maxItems - 1;
+            kept = builtins.genList (i: builtins.elemAt names i) keep;
+            results = map (name: let r = ser (depth + 1) (builtins.getAttr name v); in { inherit name; value = r.value; truncated = r.truncated; }) kept;
+        in { value = builtins.listToAttrs (map (r: { inherit (r) name value; }) results) // { "$nod_truncated" = { omitted = n - keep; }; }; truncated = true; }
+      else
+        let results = map (name: let r = ser (depth + 1) (builtins.getAttr name v); in { inherit name; value = r.value; truncated = r.truncated; }) names; in
+        { value = builtins.listToAttrs (map (r: { inherit (r) name value; }) results); truncated = builtins.any (r: r.truncated) results; }
+    else
+      { value = { "$nod" = "unserializable"; type = t; }; truncated = false; };
+  isInternalOption = v: builtins.isAttrs v && ((v ? internal && v.internal == true) || (v ? visible && v.visible == false));
+  hasDefinition = v:
+    let p = if v ? highestPrio && builtins.isInt v.highestPrio then v.highestPrio else null; in
+    p != null && p < 1500;
+  entryFor = path: opt:
+    let
+      defs =
+        if opt ? definitionsWithLocations then opt.definitionsWithLocations
+        else if opt ? definitions then map (v: { file = null; value = v; priority = null; }) opt.definitions
+        else [ ];
+      defCount = builtins.length defs;
+      rawFiles = builtins.concatMap (d: if builtins.isAttrs d && d ? file && builtins.isString d.file then [ d.file ] else [ ]) defs;
+      uniqueFiles = builtins.attrNames (builtins.listToAttrs (map (file: { name = file; value = true; }) rawFiles));
+      fileCount = builtins.length uniqueFiles;
+      files = builtins.genList (i: builtins.elemAt uniqueFiles i) (if fileCount > 8 then 8 else fileCount);
+      highest = if opt ? highestPrio && builtins.isInt opt.highestPrio then opt.highestPrio else null;
+      valueResult =
+        if !(opt ? value) then { kind = "unavailable"; json = ""; reason = "option_not_declared"; truncated = false; }
+        else let
+          ev = builtins.tryEval (
+            let r = ser 0 opt.value;
+                json = builtins.toJSON r.value;
+            in builtins.seq json { kind = "json"; json = json; reason = null; truncated = r.truncated; }
+          );
+        in
+        if ev.success then ev.value
+        else { kind = "unavailable"; json = ""; reason = (if defCount >= 2 then "conflicting_definitions" else "evaluation_failed"); truncated = false; };
+      declarations = declarationFiles opt;
+    in {
+      path = path;
+      highestPrio = highest;
+      files = files;
+      value = valueResult;
+      declarations = declarations;
+    };
+  optRoot = cfg.options or {};
+  collect = set: prefix:
+    if !builtins.isAttrs set then [ ]
+    else builtins.concatMap (name:
+      if builtins.substring 0 1 name == "_" then [ ]
+      else let v = builtins.getAttr name set; in
+        if isOption v then
+          if isInternalOption v || !(hasDefinition v) then [ ]
+          else [ (entryFor (prefix ++ [ name ]) v) ]
+        else if builtins.isAttrs v then collect v (prefix ++ [ name ])
+        else [ ]) (builtins.attrNames set);
+  only = __ONLY__;
+  allEntries =
+    if only != null then
+      if builtins.isAttrs optRoot && builtins.hasAttr only optRoot then
+        let v = builtins.getAttr only optRoot; in
+        if isOption v then
+          (if isInternalOption v || !(hasDefinition v) then [ ] else [ (entryFor [ only ] v) ])
+        else if builtins.isAttrs v then collect v [ only ]
+        else [ ]
+      else [ ]
+    else if builtins.isAttrs optRoot then collect optRoot [ ]
+    else [ ];
+  scanned = builtins.length allEntries;
+  entries = if scanned > maxOptions then builtins.genList (i: builtins.elemAt allEntries i) maxOptions else allEntries;
+in {
+  entries = entries;
+  scanned = scanned;
+  truncated = scanned > maxOptions;
+  failedNamespaces = [ ];
+}"#;
+    template
+        .replace("{LOOKUP_HELPER}", LOOKUP_HELPER)
+        .replace("{snapshotSerString}", SNAPSHOT_LOOKUP_HELPER_PREFIX)
+        .replace("__MAX_DEPTH__", &bounds.max_depth.to_string())
+        .replace("__MAX_ITEMS__", &bounds.max_items_per_level.to_string())
+        .replace("__MAX_STRING__", &bounds.max_string_bytes.to_string())
+        .replace("__MAX_OPTIONS__", &bounds.max_options.to_string())
+        .replace("__ONLY__", &only_expr)
+}
+
+/// Wraps a lambda with base-view and/or counterfactual `extendModules`
+/// composition (CFG-4d F7).
+pub(crate) fn snapshot_eval_lambda(
+    inner: String,
+    base_view: bool,
+    counterfactual_frozen: Option<&str>,
+    system_name: &str,
+) -> String {
+    let base_expr = if base_view {
+        r#"let
+  hasLoaderOption =
+    cfg ? options && builtins.isAttrs cfg.options
+    && cfg.options ? nod && builtins.isAttrs cfg.options.nod
+    && cfg.options.nod ? intents && builtins.isAttrs cfg.options.nod.intents
+    && cfg.options.nod.intents ? enable;
+  base = if hasLoaderOption && cfg ? extendModules
+    then cfg.extendModules {
+      specialArgs = { nodIntentsBaseView = true; };
+      modules = [ ({ lib, ... }: { nod.intents.enable = lib.mkForce false; }) ];
+    }
+    else cfg;
+in base"#
+    } else {
+        "cfg"
+    };
+    match counterfactual_frozen {
+        Some(frozen) => {
+            let system = quote_nix_string(system_name);
+            format!(
+                "cfg: let base = {base_expr}; target = if base ? extendModules then base.extendModules {{ modules = [ (((\n{frozen}\n)) {{ system = {system}; }}) ]; }} else base; in ({inner}) target"
+            )
+        }
+        None if base_view => with_base_view(inner, true),
+        None => inner,
+    }
+}
+
+fn option_snapshot_namespaces_lambda() -> String {
+    r#"cfg: let
+  optRoot = cfg.options or {};
+in if builtins.isAttrs optRoot then builtins.filter (name: builtins.substring 0 1 name != "_") (builtins.attrNames optRoot) else [ ]"#
+        .to_string()
+}
+
+/// Generates the repository-declared option index Nix lambda (CFG-4d F10).
+pub(crate) fn repo_option_index_lambda(source_root: &str) -> String {
+    let root = quote_nix_string(source_root);
+    let template = r#"cfg: let
+{LOOKUP_HELPER}
+  root = __ROOT__;
+  rootPrefix = root + "/";
+  isRepoDecl = f:
+    builtins.isString f
+    && (let n = builtins.stringLength rootPrefix; len = builtins.stringLength f; in
+      (len >= n && builtins.substring 0 n f == rootPrefix)
+      || (builtins.substring 0 1 f != "/" && builtins.substring 0 10 f != "<external>"));
+  optRoot = cfg.options or {};
+  isInternalOption = v: builtins.isAttrs v && ((v ? internal && v.internal == true) || (v ? visible && v.visible == false));
+  walk = set: prefix:
+    if !builtins.isAttrs set then [ ]
+    else builtins.concatMap (name:
+      if builtins.substring 0 1 name == "_" then [ ]
+      else let v = builtins.getAttr name set; in
+        if isOption v then
+          if isInternalOption v then [ ]
+          else let decls = declarationFilesRaw v; repo = builtins.filter isRepoDecl decls; in
+            if repo == [ ] then [ ]
+            else [ { path = prefix ++ [ name ]; declarations = declarationFiles v; typeName = typeNameFor v; } ]
+        else if builtins.isAttrs v then walk v (prefix ++ [ name ])
+        else [ ]) (builtins.attrNames set);
+  all = if builtins.isAttrs optRoot then walk optRoot [ ] else [ ];
+  maxOptions = 25000;
+  scanned = builtins.length all;
+  entries = if scanned > maxOptions then builtins.genList (i: builtins.elemAt all i) maxOptions else all;
+in { entries = entries; truncated = scanned > maxOptions; }"#;
+    template
+        .replace("{LOOKUP_HELPER}", LOOKUP_HELPER)
+        .replace("__ROOT__", &root)
 }
 
 #[async_trait]
@@ -701,15 +917,32 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                     *include_definitions,
                     false,
                 )?;
-                let descriptor = if *include_descriptor {
+                let mut descriptor = if *include_descriptor {
                     value
                         .get("descriptor")
                         .filter(|descriptor| !descriptor.is_null())
-                        .map(parse_descriptor)
+                        .map(|descriptor| {
+                            parse_descriptor(
+                                descriptor,
+                                source_path,
+                                &request.source.snapshot.source_path,
+                            )
+                        })
                         .transpose()?
                 } else {
                     None
                 };
+                if let Some(descriptor) = descriptor.as_mut() {
+                    if let Some(declarations) = value.get("declarations") {
+                        descriptor.declaration_files = parse_declaration_files(
+                            Some(declarations),
+                            source_path,
+                            &request.source.snapshot.source_path,
+                        );
+                        descriptor.declared_in =
+                            Some(declaration_origin(&descriptor.declaration_files));
+                    }
+                }
                 let raw = if request.raw {
                     self.raw_detail(&stdout)
                 } else {
@@ -770,6 +1003,8 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                         entry
                             .get("descriptor")
                             .ok_or_else(|| malformed("inventory descriptor"))?,
+                        source_path,
+                        &request.source.snapshot.source_path,
                     )?;
                     pairs.push((path, descriptor));
                 }
@@ -893,14 +1128,22 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
+                let declarations_present = value.get("declarations").is_some();
+                let declaration_files = parse_declaration_files(
+                    value.get("declarations"),
+                    source_path,
+                    &request.source.snapshot.source_path,
+                );
+                let declared_in =
+                    declarations_present.then(|| declaration_origin(&declaration_files));
                 Ok(Observation::Admissibility(AdmissibilityObservation {
                     declared,
                     collection,
                     type_accepts,
                     base_priority,
                     blocking_files,
-                    declared_in: None,
-                    declaration_files: Vec::new(),
+                    declared_in,
+                    declaration_files,
                 }))
             }
             SurfaceQuery::ModuleGraph { modules } => {
@@ -1036,11 +1279,26 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                         .map(str::to_string),
                 }))
             }
-            SurfaceQuery::OptionSnapshot { .. } | SurfaceQuery::RepoOptionIndex => {
-                Err(NodError::config_layer(
-                    "config.query_unsupported",
-                    "option snapshot queries are added in CFG-4d",
-                ))
+            SurfaceQuery::OptionSnapshot {
+                bounds,
+                counterfactual,
+            } => {
+                let observation = self
+                    .query_option_snapshot(
+                        &request.source,
+                        system,
+                        bounds,
+                        counterfactual,
+                        request.base_view,
+                    )
+                    .await?;
+                Ok(Observation::OptionSnapshot(observation))
+            }
+            SurfaceQuery::RepoOptionIndex => {
+                let observation = self
+                    .query_repo_option_index(&request.source, system, request.base_view)
+                    .await?;
+                Ok(Observation::RepoOptionIndex(observation))
             }
             SurfaceQuery::SystemClosure { include_assertions } => {
                 let lambda = with_base_view(closure_lambda(*include_assertions), request.base_view);
@@ -1190,6 +1448,327 @@ impl NixCliEvaluation {
         self.intents_dir.clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn eval_snapshot_once(
+        &self,
+        source: &nod_domain::config_layer::SourceState,
+        system: &SystemRef,
+        bounds: &OptionSnapshotBounds,
+        base_view: bool,
+        frozen: Option<&str>,
+        only_namespace: Option<&str>,
+    ) -> Result<OptionSnapshotObservation, NodError> {
+        let source_path = &source.snapshot.source_path;
+        let inner = option_snapshot_lambda(bounds, only_namespace);
+        let lambda = snapshot_eval_lambda(inner, base_view, frozen, &system.name);
+        let installable = Self::flake_installable(source_path, system)?;
+        let args = Self::eval_args(&installable, &lambda);
+        let output = self.run_nix(&args, self.closure_timeout()).await?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        if !output.status.success() {
+            let detail = self.redact_detail(&String::from_utf8_lossy(&output.stderr), 1024);
+            return Err(NodError::config_layer(
+                "config.evaluation_failed",
+                format!("evaluation failed: {detail}"),
+            ));
+        }
+        if stdout.len() as u64 > bounds.max_output_bytes {
+            return Ok(OptionSnapshotObservation {
+                entries: Vec::new(),
+                scanned: 0,
+                truncated: true,
+                failed_namespaces: Vec::new(),
+            });
+        }
+        let value = serde_json::from_str::<Value>(&stdout).map_err(|_| {
+            NodError::config_layer(
+                "config.invalid_result",
+                "evaluator returned malformed JSON for an option snapshot",
+            )
+        })?;
+        self.parse_option_snapshot(&value, source_path, &source.snapshot.source_path, bounds)
+    }
+
+    fn parse_option_snapshot(
+        &self,
+        value: &Value,
+        source_path: &Path,
+        snapshot_path: &Path,
+        bounds: &OptionSnapshotBounds,
+    ) -> Result<OptionSnapshotObservation, NodError> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| malformed("option snapshot"))?;
+        let items = object
+            .get("entries")
+            .and_then(Value::as_array)
+            .ok_or_else(|| malformed("option snapshot entries"))?;
+        let mut entries = Vec::with_capacity(items.len());
+        for item in items {
+            let path = item
+                .get("path")
+                .ok_or_else(|| malformed("option snapshot path"))
+                .and_then(parse_option_path_value)?;
+            let highest_prio = item.get("highestPrio").and_then(Value::as_i64);
+            let files = parse_snapshot_files(
+                item.get("files"),
+                source_path,
+                snapshot_path,
+                &self.intents_dir,
+            );
+            let declarations =
+                parse_declaration_files(item.get("declarations"), source_path, snapshot_path);
+            let declared_in = Some(declaration_origin(&declarations));
+            let value_obj = item
+                .get("value")
+                .ok_or_else(|| malformed("option snapshot value"))?;
+            let value_repr = self.parse_value_repr(Some(value_obj))?;
+            let value_truncated = value_obj
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            entries.push(OptionSnapshotEntry {
+                path,
+                highest_prio,
+                files,
+                value: value_repr,
+                value_truncated,
+                declared_in,
+            });
+        }
+        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        entries.dedup_by(|left, right| left.path == right.path);
+        let scanned = object
+            .get("scanned")
+            .and_then(Value::as_u64)
+            .unwrap_or(entries.len() as u64);
+        let mut truncated = object
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if entries.len() > bounds.max_options as usize {
+            entries.truncate(bounds.max_options as usize);
+            truncated = true;
+        }
+        let mut failed_namespaces: Vec<String> = object
+            .get("failedNamespaces")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        failed_namespaces.sort();
+        failed_namespaces.dedup();
+        Ok(OptionSnapshotObservation {
+            entries,
+            scanned,
+            truncated,
+            failed_namespaces,
+        })
+    }
+
+    async fn eval_snapshot_namespaces(
+        &self,
+        source: &nod_domain::config_layer::SourceState,
+        system: &SystemRef,
+    ) -> Result<Vec<String>, NodError> {
+        let lambda = option_snapshot_namespaces_lambda();
+        let installable = Self::flake_installable(&source.snapshot.source_path, system)?;
+        let args = Self::eval_args(&installable, &lambda);
+        let output = self.run_nix(&args, self.closure_timeout()).await?;
+        if !output.status.success() {
+            let detail = self.redact_detail(&String::from_utf8_lossy(&output.stderr), 1024);
+            return Err(NodError::config_layer(
+                "config.evaluation_failed",
+                format!("namespace listing failed: {detail}"),
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let value = serde_json::from_str::<Value>(&stdout).map_err(|_| {
+            NodError::config_layer(
+                "config.invalid_result",
+                "evaluator returned malformed JSON for option namespaces",
+            )
+        })?;
+        let mut names: Vec<String> = value
+            .as_array()
+            .ok_or_else(|| malformed("option namespace list"))?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
+    async fn query_option_snapshot(
+        &self,
+        source: &nod_domain::config_layer::SourceState,
+        system: &SystemRef,
+        bounds: &OptionSnapshotBounds,
+        counterfactual: &[IntentDocument],
+        base_view: bool,
+    ) -> Result<OptionSnapshotObservation, NodError> {
+        let frozen = if counterfactual.is_empty() {
+            None
+        } else {
+            let set = IntentSet::from_documents(counterfactual.to_vec()).map_err(|error| {
+                NodError::config_layer(
+                    "config.invalid_result",
+                    format!("counterfactual intent set is invalid: {error}"),
+                )
+            })?;
+            Some(super::render::render_frozen_module(
+                &set,
+                std::slice::from_ref(&system.name),
+            ))
+        };
+        match self
+            .eval_snapshot_once(source, system, bounds, base_view, frozen.as_deref(), None)
+            .await
+        {
+            Ok(observation) => Ok(observation),
+            Err(error) => {
+                let retryable = matches!(
+                    &error,
+                    NodError::ConfigLayer { code, .. }
+                        if code == "config.evaluation_failed" || code == "config.invalid_result"
+                );
+                if !retryable {
+                    return Err(error);
+                }
+                let namespaces = self.eval_snapshot_namespaces(source, system).await?;
+                if namespaces.is_empty() {
+                    return Err(error);
+                }
+                let mut entries = Vec::new();
+                let mut scanned = 0u64;
+                let mut truncated = false;
+                let mut failed: Vec<String> = Vec::new();
+                for namespace in namespaces {
+                    match self
+                        .eval_snapshot_once(
+                            source,
+                            system,
+                            bounds,
+                            base_view,
+                            frozen.as_deref(),
+                            Some(&namespace),
+                        )
+                        .await
+                    {
+                        Ok(observation) => {
+                            entries.extend(observation.entries);
+                            scanned = scanned.saturating_add(observation.scanned);
+                            truncated |= observation.truncated;
+                            failed.extend(observation.failed_namespaces);
+                        }
+                        Err(namespace_error) => {
+                            if matches!(
+                                &namespace_error,
+                                NodError::ConfigLayer { code, .. }
+                                    if code == "config.evaluation_timeout"
+                            ) {
+                                return Err(namespace_error);
+                            }
+                            failed.push(namespace);
+                        }
+                    }
+                }
+                entries.sort_by(|left, right| left.path.cmp(&right.path));
+                entries.dedup_by(|left, right| left.path == right.path);
+                if entries.len() > bounds.max_options as usize {
+                    entries.truncate(bounds.max_options as usize);
+                    truncated = true;
+                }
+                failed.sort();
+                failed.dedup();
+                Ok(OptionSnapshotObservation {
+                    entries,
+                    scanned,
+                    truncated,
+                    failed_namespaces: failed,
+                })
+            }
+        }
+    }
+
+    async fn query_repo_option_index(
+        &self,
+        source: &nod_domain::config_layer::SourceState,
+        system: &SystemRef,
+        base_view: bool,
+    ) -> Result<RepoOptionIndexObservation, NodError> {
+        let root = source.snapshot.source_path.display().to_string();
+        let lambda = with_base_view(repo_option_index_lambda(&root), base_view);
+        let installable = Self::flake_installable(&source.snapshot.source_path, system)?;
+        let args = Self::eval_args(&installable, &lambda);
+        let output = self.run_nix(&args, self.closure_timeout()).await?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        if !output.status.success() {
+            let detail = self.redact_detail(&String::from_utf8_lossy(&output.stderr), 1024);
+            return Err(NodError::config_layer(
+                "config.evaluation_failed",
+                format!("repo option index evaluation failed: {detail}"),
+            ));
+        }
+        if stdout.len() as u64 > 32 * 1024 * 1024 {
+            return Ok(RepoOptionIndexObservation {
+                entries: Vec::new(),
+                truncated: true,
+            });
+        }
+        let value = serde_json::from_str::<Value>(&stdout).map_err(|_| {
+            NodError::config_layer(
+                "config.invalid_result",
+                "evaluator returned malformed JSON for a repo option index",
+            )
+        })?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| malformed("repo option index"))?;
+        let mut entries = Vec::new();
+        if let Some(items) = object.get("entries").and_then(Value::as_array) {
+            for item in items {
+                let path = item
+                    .get("path")
+                    .ok_or_else(|| malformed("repo option index path"))
+                    .and_then(parse_option_path_value)?;
+                let declarations = parse_declaration_files(
+                    item.get("declarations"),
+                    &source.snapshot.source_path,
+                    &source.snapshot.source_path,
+                );
+                let type_name = item
+                    .get("typeName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                entries.push(RepoOptionIndexEntry {
+                    path,
+                    files: declarations,
+                    type_name,
+                });
+            }
+        }
+        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        entries.dedup_by(|left, right| left.path == right.path);
+        let mut truncated = object
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if entries.len() > 25_000 {
+            entries.truncate(25_000);
+            truncated = true;
+        }
+        Ok(RepoOptionIndexObservation { entries, truncated })
+    }
+
     fn parse_value_repr(&self, value: Option<&Value>) -> Result<ValueRepr, NodError> {
         let Some(value) = value else {
             return Ok(ValueRepr::unavailable("unavailable"));
@@ -1257,7 +1836,11 @@ fn normalize_origin_file(file: &str, source_path: &Path, snapshot_path: &Path) -
     normalized
 }
 
-fn parse_descriptor(value: &Value) -> Result<OptionDescriptor, NodError> {
+fn parse_descriptor(
+    value: &Value,
+    source_path: &Path,
+    snapshot_path: &Path,
+) -> Result<OptionDescriptor, NodError> {
     let object = value
         .as_object()
         .ok_or_else(|| malformed("option descriptor"))?;
@@ -1270,6 +1853,10 @@ fn parse_descriptor(value: &Value) -> Result<OptionDescriptor, NodError> {
     };
     let bool_field =
         |key: &str| -> bool { object.get(key).and_then(Value::as_bool).unwrap_or(false) };
+    let declarations_present = object.contains_key("declarations");
+    let declaration_files =
+        parse_declaration_files(object.get("declarations"), source_path, snapshot_path);
+    let declared_in = declarations_present.then(|| declaration_origin(&declaration_files));
     Ok(OptionDescriptor {
         type_name: string_field("typeName"),
         structured: bool_field("structured"),
@@ -1282,9 +1869,111 @@ fn parse_descriptor(value: &Value) -> Result<OptionDescriptor, NodError> {
             .get("description")
             .and_then(Value::as_str)
             .map(str::to_string),
-        declared_in: None,
-        declaration_files: Vec::new(),
+        declared_in,
+        declaration_files,
     })
+}
+
+fn parse_declaration_files(
+    value: Option<&Value>,
+    source_path: &Path,
+    snapshot_path: &Path,
+) -> Vec<String> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut files: Vec<String> = items
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|file| normalize_snapshot_file(file, source_path, snapshot_path))
+        .collect();
+    files.sort();
+    files.dedup();
+    files.truncate(8);
+    files
+}
+
+fn normalize_snapshot_file(file: &str, source_path: &Path, snapshot_path: &Path) -> Option<String> {
+    let trimmed = file.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("<external>") {
+        return Some(trimmed.to_string());
+    }
+    let normalized = normalize_origin_file(trimmed, source_path, snapshot_path);
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized.starts_with('/') {
+        return Some(external_origin_marker(&normalized));
+    }
+    Some(normalized)
+}
+
+fn parse_option_path_value(value: &Value) -> Result<OptionPath, NodError> {
+    let segments = value
+        .as_array()
+        .ok_or_else(|| malformed("option path segments"))?
+        .iter()
+        .map(|segment| {
+            segment
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| malformed("option path segment"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    OptionPath::new(segments)
+}
+
+fn parse_snapshot_files(
+    value: Option<&Value>,
+    source_path: &Path,
+    snapshot_path: &Path,
+    intents_dir: &str,
+) -> Vec<SnapshotFile> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut files: Vec<SnapshotFile> = items
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|file| normalize_snapshot_file(file, source_path, snapshot_path))
+        .map(|file| {
+            let owner = classify_owner(&file, intents_dir);
+            SnapshotFile {
+                file: Some(file),
+                owner,
+            }
+        })
+        .collect();
+    files.sort_by(|left, right| {
+        left.file
+            .cmp(&right.file)
+            .then(left.owner.cmp(&right.owner))
+    });
+    files.dedup();
+    files.truncate(8);
+    files
+}
+
+fn external_origin_marker(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/nix/store/") {
+        if let Some((_store_name, tail)) = rest.split_once('/') {
+            let tail = tail.trim_start_matches('/');
+            if tail.is_empty() {
+                return "<external>".to_string();
+            }
+            return format!("<external>/{tail}");
+        }
+        return "<external>".to_string();
+    }
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        "<external>".to_string()
+    } else {
+        format!("<external>/{trimmed}")
+    }
 }
 
 fn truncate_tail(text: &str, cap: usize) -> String {
@@ -1346,21 +2035,32 @@ const LOOKUP_HELPER: &str = r#"
   in go set path;
   isOption = v: builtins.isAttrs v && ((v ? _type && v._type == "option") || (v ? type && (v ? declarations || v ? definitions)));
   valuePathsAllowedFor = n: builtins.elem n [ "attrsOf" "lazyAttrsOf" "freeform" ] || (builtins.match ".*attrsOf.*" n != null) || (builtins.match ".*freeform.*" n != null);
-  descriptorFor = v: let
+  declarationFilesRaw = v:
+    if !(builtins.isAttrs v) || !(v ? declarations) || !(builtins.isList v.declarations) then [ ]
+    else builtins.concatMap (d:
+      if builtins.isAttrs d && d ? file && builtins.isString d.file then [ d.file ]
+      else if builtins.isString d then [ d ]
+      else [ ]) v.declarations;
+  declarationFiles = v:
+    builtins.attrNames (builtins.listToAttrs (map (file: { name = file; value = true; }) (declarationFilesRaw v)));
+  typeNameFor = v: let
     t = if v ? type then v.type else null;
     baseName = if builtins.isAttrs t && t ? name && builtins.isString t.name then t.name else "unknown";
     elemName = if builtins.isAttrs t && t ? nestedTypes && builtins.isAttrs t.nestedTypes
       && t.nestedTypes ? elemType && builtins.isAttrs t.nestedTypes.elemType
       && t.nestedTypes.elemType ? name && builtins.isString t.nestedTypes.elemType.name
       then t.nestedTypes.elemType.name else "";
-    n = if elemName != "" && builtins.match ".*package.*" elemName != null
-      then baseName + " " + elemName else baseName;
+  in if elemName != "" && builtins.match ".*package.*" elemName != null
+    then baseName + " " + elemName else baseName;
+  descriptorFor = v: let
+    n = typeNameFor v;
     in {
       typeName = n;
       structured = v ? type && builtins.isAttrs v.type;
       readOnly = v ? readOnly && builtins.isBool v.readOnly && v.readOnly;
       description = if v ? description && builtins.isString v.description then v.description else null;
       valuePathsAllowed = valuePathsAllowedFor n;
+      declarations = declarationFiles v;
     };
   valRepr = v:
     let
@@ -1446,9 +2146,11 @@ fn option_lambda(option: &OptionPath, value_path: Option<&ValuePath>, is_value: 
          else {{ kind = "unavailable"; json = ""; reason = "evaluation_failed"; }})
       else valRepr forced.value;
   originAvailable = optPresent && ((optR.value ? definitionsWithLocations) || (optR.value ? definitions));
+  declarations = if optPresent then declarationFiles optR.value else [ ];
 in {{
   present = optPresent;
   descriptor = if optPresent then descriptorFor optR.value else null;
+  declarations = declarations;
   value = valueRepr;
   defined = if isValueQuery then valR.found else builtins.length defs > 0;
   valueExists = valR.found;
@@ -1832,5 +2534,107 @@ mod tests {
         let (flavour, version) = parse_nix_version("nix (Nix) 2.24.0");
         assert_eq!(flavour, "cppnix");
         assert_eq!(version, "2.24.0");
+    }
+    #[test]
+    fn snapshot_and_index_lambdas_goldens_bounds_and_quoting() {
+        let bounds = OptionSnapshotBounds::default();
+        let lambda = option_snapshot_lambda(&bounds, None);
+        assert!(lambda.contains("maxDepth = 4;"));
+        assert!(lambda.contains("maxItems = 64;"));
+        assert!(lambda.contains("maxString = 1024;"));
+        assert!(lambda.contains("maxOptions = 25000;"));
+        assert!(lambda.contains("only = null;"));
+        assert!(lambda.contains("\"$nod\" = \"truncated_string\""));
+        assert!(lambda.contains("\"$nod\" = \"derivation\""));
+        assert!(lambda.contains("\"$nod\" = \"function\""));
+        assert!(lambda.contains("\"$nod\" = \"depth_truncated\""));
+        assert!(lambda.contains("\"$nod\" = \"items_truncated\""));
+        assert!(lambda.contains("builtins.tryEval"));
+        assert!(lambda.contains("isInternalOption"));
+        assert!(lambda.contains("declarations = declarationFiles opt"));
+        assert!(lambda.contains("hasDefinition"));
+        let scoped = option_snapshot_lambda(&bounds, Some("services \"quoted\" ${x}"));
+        assert!(scoped.contains("only = \"services \\\"quoted\\\" \\${x}\";"));
+        let index = repo_option_index_lambda("/tmp/repo \"x\" ${y}");
+        assert!(index.contains("root = \"/tmp/repo \\\"x\\\" \\${y}\";"));
+        assert!(index.contains("rootPrefix = root + \"/\";"));
+        assert!(index.contains("declarationFilesRaw"));
+        assert!(index.contains("typeNameFor"));
+        assert!(index.contains("maxOptions = 25000;"));
+        assert!(index.contains("truncated = scanned > maxOptions"));
+    }
+
+    #[test]
+    fn declaration_lambdas_return_declarations_without_extra_query() {
+        let path = OptionPath::new(vec!["a".into()]).unwrap();
+        let option = option_lambda(&path, None, false);
+        assert!(option
+            .contains("declarations = if optPresent then declarationFiles optR.value else [ ]"));
+        assert!(option.contains("declarationFilesRaw"));
+        let admission = admissibility_lambda(
+            &path,
+            IntentOp::Set,
+            &IntentValue::literal(serde_json::json!(true)),
+        );
+        assert!(admission.contains(
+            "declarations = if resolved.option != null then declarationFiles resolved.option else [ ]"
+        ));
+        let inventory = inventory_lambda(None);
+        assert!(inventory.contains("descriptorFor"));
+        assert!(LOOKUP_HELPER.contains("declarations = declarationFiles v;"));
+    }
+
+    #[test]
+    fn snapshot_eval_lambda_composes_base_view_and_rendered_extension() {
+        let frozen = "# nod frozen module\n{ system, ... }:\n{ lib, ... }:\n{ imports = [ ]; }\n";
+        let lambda = snapshot_eval_lambda("cfg: { }".to_string(), false, Some(frozen), "a\"b${c}");
+        assert!(lambda.contains(frozen));
+        assert!(lambda.contains("system = \"a\\\"b\\${c}\""));
+        assert!(lambda.contains("base.extendModules"));
+        assert!(lambda.contains("((\n# nod frozen module"));
+        let base = snapshot_eval_lambda("cfg: { }".to_string(), true, None, "alpha");
+        assert!(base.contains("nodIntentsBaseView"));
+        assert!(base.contains("extendModules"));
+        let combined = snapshot_eval_lambda("cfg: { }".to_string(), true, Some(frozen), "alpha");
+        assert!(combined.contains("nodIntentsBaseView"));
+        assert!(combined.contains("base.extendModules"));
+        assert!(combined.contains(frozen));
+    }
+
+    #[test]
+    fn snapshot_file_normalization_marks_external_and_repo_files() {
+        let root = Path::new("/tmp/repo");
+        let snapshot = Path::new("/nix/store/abc-source");
+        assert_eq!(
+            normalize_snapshot_file("/tmp/repo/modules/a.nix", root, snapshot).as_deref(),
+            Some("modules/a.nix")
+        );
+        assert_eq!(
+            normalize_snapshot_file("/nix/store/abc-source/modules/a.nix", root, snapshot)
+                .as_deref(),
+            Some("modules/a.nix")
+        );
+        assert_eq!(
+            normalize_snapshot_file(
+                "/nix/store/xyz123-nixpkgs/nixos/modules/system.nix",
+                root,
+                snapshot
+            )
+            .as_deref(),
+            Some("<external>/nixos/modules/system.nix")
+        );
+        assert_eq!(
+            normalize_snapshot_file("/nix/store/xyz123-nixpkgs.nix", root, snapshot).as_deref(),
+            Some("<external>")
+        );
+        assert_eq!(normalize_snapshot_file("", root, snapshot), None);
+    }
+
+    #[test]
+    fn repo_option_index_lambda_filters_by_source_root() {
+        let index = repo_option_index_lambda("/tmp/repo");
+        assert!(index.contains("(len >= n && builtins.substring 0 n f == rootPrefix)"));
+        assert!(index.contains("builtins.substring 0 1 f != \"/\""));
+        assert!(index.contains("builtins.substring 0 10 f != \"<external>\""));
     }
 }
