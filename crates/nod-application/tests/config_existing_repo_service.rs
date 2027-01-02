@@ -3121,6 +3121,7 @@ async fn cfg5a_commit_policy_v2_subject_allow_deny_window_max_hosts_and_mismatch
     assert_eq!(error.body.code, "policy.denied");
     assert!(error.body.message.contains("deny-opt"));
     assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
     assert_eq!(shared.lock().commit_calls, 0);
 
     // Closed window.
@@ -3141,6 +3142,7 @@ async fn cfg5a_commit_policy_v2_subject_allow_deny_window_max_hosts_and_mismatch
         .unwrap_err();
     assert_eq!(error.body.code, "policy.window_closed");
     assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
     assert_eq!(shared.lock().commit_calls, 0);
 
     // max_hosts counts subject systems.
@@ -3160,6 +3162,7 @@ async fn cfg5a_commit_policy_v2_subject_allow_deny_window_max_hosts_and_mismatch
         .unwrap_err();
     assert_eq!(error.body.code, "policy.max_hosts");
     assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
     assert_eq!(shared.lock().commit_calls, 0);
 
     // Evidence digest mismatch fails closed before policy/commit.
@@ -3179,6 +3182,7 @@ async fn cfg5a_commit_policy_v2_subject_allow_deny_window_max_hosts_and_mismatch
         .unwrap_err();
     assert_eq!(error.body.code, "config.evidence_mismatch");
     assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
     assert_eq!(shared.lock().commit_calls, 0);
 
     // Intents unreadable for the subject fails closed.
@@ -3200,6 +3204,7 @@ async fn cfg5a_commit_policy_v2_subject_allow_deny_window_max_hosts_and_mismatch
         .unwrap_err();
     assert_eq!(error.body.code, "config.policy_subject_unavailable");
     assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
     assert_eq!(shared.lock().commit_calls, 0);
 
     // Feature gate before policy.
@@ -3252,6 +3257,7 @@ async fn cfg5a_commit_approvals_bind_proposal_digest_and_refuse_agents() {
         .unwrap_or("")
         .contains("config commit --approval"));
     assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
     assert_eq!(shared.lock().commit_calls, 0);
 
     // Valid approval bound to the proposal digest succeeds and is consumed.
@@ -3413,6 +3419,7 @@ async fn cfg5a_commit_approvals_bind_proposal_digest_and_refuse_agents() {
             "reason {reason}"
         );
         assert_eq!(error.exit_code(), 3);
+        assert_eq!(shared.lock().lock_calls, 0, "reason {reason}");
         assert_eq!(shared.lock().commit_calls, 0, "reason {reason}");
     }
 
@@ -3443,6 +3450,7 @@ async fn cfg5a_commit_approvals_bind_proposal_digest_and_refuse_agents() {
     .unwrap_err();
     assert_eq!(error.body.code, "plan.required");
     assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
     assert_eq!(shared.lock().commit_calls, 0);
 
     // v1 require_approval commit is satisfiable with a matching approval (A5).

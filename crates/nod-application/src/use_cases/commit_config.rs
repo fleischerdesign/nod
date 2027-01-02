@@ -220,6 +220,91 @@ async fn record_commit_audit(
     true
 }
 
+async fn record_failed_commit_audit(
+    service: &ConfigLayerService,
+    ctx: Option<&OperationsContext>,
+    request: &CommitRequest,
+    detail: Option<&CommitAuditDetail>,
+    approval_consumed: bool,
+) {
+    if !approval_consumed {
+        return;
+    }
+    if let (Some(ctx), Some(detail)) = (ctx, detail) {
+        let approval_id = commit_audit_approval_id(request, ctx);
+        let _ = record_commit_audit(
+            service,
+            ctx,
+            detail.clone(),
+            "failed",
+            None,
+            approval_id.as_deref(),
+        )
+        .await;
+    }
+}
+
+async fn ensure_locked_commit_state(
+    repo_port: &Arc<dyn IntentRepoPort>,
+    request: &CommitRequest,
+    record: &EvidenceRecord,
+    target: &CommitTarget,
+) -> Result<(), ApiError> {
+    let locked_head = repo_port.head_ref(&request.repo).await?;
+    if locked_head.commit != record.head_commit {
+        return Err(NodError::config_layer(
+            "config.head_moved",
+            format!(
+                "HEAD moved from {} to {} since the proposal was proved",
+                record.head_commit, locked_head.commit
+            ),
+        )
+        .into());
+    }
+    if matches!(target, CommitTarget::CurrentBranch) && locked_head.branch.is_none() {
+        return Err(NodError::config_layer(
+            "config.head_detached",
+            "HEAD is detached; use --branch or check out a branch before committing",
+        )
+        .into());
+    }
+    if let CommitTarget::NewBranch(branch) = target {
+        if repo_port
+            .rev_info(&request.repo, &branch.ref_name())
+            .await
+            .is_ok()
+        {
+            return Err(NodError::config_layer(
+                "config.branch_exists",
+                format!("branch `{branch}` already exists"),
+            )
+            .into());
+        }
+    }
+    let locked_tree = repo_port.index_tree(&request.repo).await?;
+    if locked_tree != record.proven_tree {
+        return Err(NodError::config_layer(
+            "config.commit_tree_mismatch",
+            format!(
+                "index tree {} does not equal the proven tree {}",
+                locked_tree, record.proven_tree
+            ),
+        )
+        .into());
+    }
+    let locked_clean = repo_port
+        .tracked_clean_except(&request.repo, &record.touched_paths)
+        .await?;
+    if !locked_clean {
+        return Err(NodError::config_layer(
+            "config.commit_tree_mismatch",
+            "working tree has unstaged edits on touched paths or tracked changes outside touched paths",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Builds the config policy subject for `config_commit` from the evidence
 /// record's touched intents (before and after documents) and verifies the
 /// working-tree intent-set digest against the record.
@@ -337,9 +422,6 @@ async fn execute_internal(
         }
     }
     let deadline = Instant::now() + Duration::from_secs(PROPOSE_TOTAL_TIMEOUT_SECS);
-    let _lock = repo_port
-        .lock(&request.repo, Duration::from_secs(5))
-        .await?;
     let record = match request.proposal_digest.as_deref() {
         Some(digest) => evidence_store.get(&request.repo, digest).await?,
         None => evidence_store.latest(&request.repo).await?,
@@ -403,6 +485,9 @@ async fn commit_with_record(
                 if info.tree == record.proven_tree
                     && info.parents == vec![record.head_commit.clone()]
                 {
+                    let _recovery_lock = repo_port
+                        .lock(&request.repo, Duration::from_secs(5))
+                        .await?;
                     return finish_recovery(
                         repo_port,
                         evidence_store,
@@ -445,6 +530,9 @@ async fn commit_with_record(
         }
         if let Ok(info) = repo_port.rev_info(&request.repo, &branch.ref_name()).await {
             if info.tree == record.proven_tree && info.parents == vec![record.head_commit.clone()] {
+                let _recovery_lock = repo_port
+                    .lock(&request.repo, Duration::from_secs(5))
+                    .await?;
                 return finish_recovery(
                     repo_port,
                     evidence_store,
@@ -555,6 +643,31 @@ async fn commit_with_record(
         .map_err(map_commit_policy_failure)?;
         approval_consumed = request.approval_id.is_some() || ctx.approval_assertion().is_some();
     }
+    let _lock = match repo_port.lock(&request.repo, Duration::from_secs(5)).await {
+        Ok(guard) => guard,
+        Err(error) => {
+            record_failed_commit_audit(
+                service,
+                ctx,
+                request,
+                audit_detail.as_ref(),
+                approval_consumed,
+            )
+            .await;
+            return Err(error.into());
+        }
+    };
+    if let Err(error) = ensure_locked_commit_state(repo_port, request, &record, &target).await {
+        record_failed_commit_audit(
+            service,
+            ctx,
+            request,
+            audit_detail.as_ref(),
+            approval_consumed,
+        )
+        .await;
+        return Err(error);
+    }
     let spec = CommitSpec {
         head: record.head_commit.clone(),
         tree: index_tree,
@@ -569,20 +682,14 @@ async fn commit_with_record(
     let mut receipt = match repo_port.commit(&request.repo, &spec).await {
         Ok(receipt) => receipt,
         Err(error) => {
-            if let (Some(ctx), Some(detail)) = (ctx, audit_detail.as_ref()) {
-                if approval_consumed {
-                    let approval_id = commit_audit_approval_id(request, ctx);
-                    let _ = record_commit_audit(
-                        service,
-                        ctx,
-                        detail.clone(),
-                        "failed",
-                        None,
-                        approval_id.as_deref(),
-                    )
-                    .await;
-                }
-            }
+            record_failed_commit_audit(
+                service,
+                ctx,
+                request,
+                audit_detail.as_ref(),
+                approval_consumed,
+            )
+            .await;
             return Err(error.into());
         }
     };
@@ -813,6 +920,9 @@ async fn execute_reprove(
     )
     .await?;
     ensure_complete(&anchor_report)?;
+    let _lock = repo_port
+        .lock(&request.repo, Duration::from_secs(5))
+        .await?;
     let mut writes = Vec::with_capacity(touched_ids.len());
     for id in &touched_ids {
         let path = NodPath::intent(id);
