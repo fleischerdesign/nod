@@ -899,6 +899,8 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                     type_accepts,
                     base_priority,
                     blocking_files,
+                    declared_in: None,
+                    declaration_files: Vec::new(),
                 }))
             }
             SurfaceQuery::ModuleGraph { modules } => {
@@ -1033,6 +1035,12 @@ impl nod_domain::ports::config_layer::EvaluationPort for NixCliEvaluation {
                         .and_then(Value::as_str)
                         .map(str::to_string),
                 }))
+            }
+            SurfaceQuery::OptionSnapshot { .. } | SurfaceQuery::RepoOptionIndex => {
+                Err(NodError::config_layer(
+                    "config.query_unsupported",
+                    "option snapshot queries are added in CFG-4d",
+                ))
             }
             SurfaceQuery::SystemClosure { include_assertions } => {
                 let lambda = with_base_view(closure_lambda(*include_assertions), request.base_view);
@@ -1274,6 +1282,8 @@ fn parse_descriptor(value: &Value) -> Result<OptionDescriptor, NodError> {
             .get("description")
             .and_then(Value::as_str)
             .map(str::to_string),
+        declared_in: None,
+        declaration_files: Vec::new(),
     })
 }
 

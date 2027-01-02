@@ -753,7 +753,7 @@ impl JsonSchema for Selector {
 }
 
 /// Snapshot freeze acknowledgment (CFG-4b C12).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Freeze {
     /// SHA-256 of canonical compact JSON of the base-view value at P.
@@ -817,8 +817,54 @@ pub struct IntentProvenance {
     pub template: String,
 }
 
+/// Shared changed-intent delta between two intent sets (CFG-4d F6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IntentSetDelta {
+    /// Changed intent ids, sorted by id.
+    pub ids: Vec<IntentId>,
+    /// Union of scopes of changed intents (before and after), sorted.
+    #[serde(default)]
+    pub systems: Vec<String>,
+    /// Union of target option paths of changed intents, sorted.
+    #[serde(default)]
+    pub paths: Vec<crate::config_layer::OptionPath>,
+}
+
+/// Computes the changed-intent delta shared by `config_gate` and CFG-4d
+/// brings (spec §22 F6). An intent changed when its before document differs
+/// from its after document (including added/removed documents).
+pub fn intent_set_delta(before: &IntentSet, after: &IntentSet) -> IntentSetDelta {
+    let mut ids: Vec<IntentId> = Vec::new();
+    let mut systems: BTreeSet<String> = BTreeSet::new();
+    let mut paths: BTreeSet<crate::config_layer::OptionPath> = BTreeSet::new();
+    let mut all_ids: BTreeSet<IntentId> = BTreeSet::new();
+    for id in before.documents.keys().chain(after.documents.keys()) {
+        all_ids.insert(id.clone());
+    }
+    for id in all_ids {
+        let before_doc = before.get(&id);
+        let after_doc = after.get(&id);
+        if before_doc == after_doc {
+            continue;
+        }
+        ids.push(id);
+        for document in before_doc.into_iter().chain(after_doc) {
+            systems.extend(document.scope.systems.iter().cloned());
+            if let Some(path) = &document.path {
+                paths.insert(path.clone());
+            }
+        }
+    }
+    ids.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+    IntentSetDelta {
+        ids,
+        systems: systems.into_iter().collect(),
+        paths: paths.into_iter().collect(),
+    }
+}
+
 /// One schema-versioned intent document (schema v1 or v2 superset).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct IntentDocument {
     /// Schema version (1 or 2; nod writes the lowest version that fits).
     pub schema_version: u32,
@@ -2007,6 +2053,12 @@ pub struct AdmissibilityObservation {
     /// Definition origin files at the winning base priority.
     #[serde(default)]
     pub blocking_files: Vec<String>,
+    /// Declaration origin of the target option (CFG-4d F3/F4).
+    #[serde(default)]
+    pub declared_in: Option<crate::config_layer::DeclarationOrigin>,
+    /// Normalized declaration files (CFG-4d F3/F4).
+    #[serde(default)]
+    pub declaration_files: Vec<String>,
 }
 
 /// Applies pre-write refusals (A8/A9). `base_priority: None` means priority
@@ -2939,6 +2991,8 @@ mod tests {
             type_accepts,
             base_priority: Some(100),
             blocking_files: vec!["hand.nix".into()],
+            declared_in: None,
+            declaration_files: Vec::new(),
         };
         let value = Value::Bool(true);
         assert_eq!(
@@ -3721,5 +3775,43 @@ mod tests {
             .blocking
             .iter()
             .any(|failure| failure.code == "selector_resolution_unstable"));
+    }
+    #[test]
+    fn intent_set_delta_collects_ids_systems_and_paths() {
+        let a = doc("set-a", &["x"], IntentOp::Set, Value::Bool(true));
+        let mut b = doc("set-b", &["y"], IntentOp::Set, Value::Bool(false));
+        b.scope = scope(&["other"]);
+        let mut before = IntentSet::new();
+        before.set_document(a.clone());
+        let mut after = IntentSet::new();
+        let mut a_changed = a.clone();
+        a_changed.reason = "changed reason".to_string();
+        after.set_document(a_changed);
+        after.set_document(b);
+        let delta = intent_set_delta(&before, &after);
+        assert_eq!(
+            delta.ids,
+            vec![
+                IntentId::parse("set-a").unwrap(),
+                IntentId::parse("set-b").unwrap()
+            ]
+        );
+        assert_eq!(
+            delta.systems,
+            vec!["device".to_string(), "other".to_string()]
+        );
+        assert_eq!(delta.paths, vec![path(&["x"]), path(&["y"])]);
+        assert_eq!(
+            intent_set_delta(&before, &before),
+            IntentSetDelta {
+                ids: Vec::new(),
+                systems: Vec::new(),
+                paths: Vec::new(),
+            }
+        );
+        let removed = intent_set_delta(&before, &IntentSet::new());
+        assert_eq!(removed.ids, vec![IntentId::parse("set-a").unwrap()]);
+        assert_eq!(removed.systems, vec!["device".to_string()]);
+        assert_eq!(removed.paths, vec![path(&["x"])]);
     }
 }

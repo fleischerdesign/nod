@@ -337,6 +337,36 @@
       ],
       "type": "object"
     },
+    "DeclarationOrigin": {
+      "description": "Origin class of the option declarations (CFG-4d F3/F4).",
+      "oneOf": [
+        {
+          "const": "repo",
+          "description": "Every declaration file is a repository-relative hand file.",
+          "type": "string"
+        },
+        {
+          "const": "external",
+          "description": "Every declaration file is outside the evaluated repository.",
+          "type": "string"
+        },
+        {
+          "const": "mixed",
+          "description": "Declarations mix repository-relative and external files.",
+          "type": "string"
+        },
+        {
+          "const": "nod",
+          "description": "Every repository-side declaration file is on the `NodPath` allowlist.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Declaration files are absent or unknown.",
+          "type": "string"
+        }
+      ]
+    },
     "Definition": {
       "description": "One definition contributing to an option.",
       "properties": {
@@ -1293,6 +1323,26 @@
     "OptionDescriptor": {
       "description": "Subset of option metadata needed by CFG-2.",
       "properties": {
+        "declaration_files": {
+          "default": [],
+          "description": "Sorted unique normalized declaration files, bounded to 8.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "declared_in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeclarationOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Declaration origin derived from declaration files (CFG-4d F4)."
+        },
         "description": {
           "default": null,
           "description": "Untrusted description text (presentation escapes it).",

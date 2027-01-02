@@ -167,6 +167,27 @@ pub mod reason {
     pub const DETACH_OWNERSHIP_NOT_MOVED: &str = "detach_ownership_not_moved";
     /// CFG-4c: no rollout baseline existed to verify the gate base against.
     pub const BASE_UNVERIFIED: &str = "base_unverified";
+    /// CFG-4d: full-depth option diff/brings was not requested.
+    pub const OPTION_DIFF_NOT_REQUESTED: &str = "option_diff_not_requested";
+    /// CFG-4d: brings covers definition-bearing options only.
+    pub const BRINGS_DEFINITION_BEARING_ONLY: &str = "brings_definition_bearing_only";
+    /// CFG-4d: option snapshot could not be completed because a namespace
+    /// failed despite `tryEval`.
+    pub const OPTION_SNAPSHOT_INCOMPLETE: &str = "option_snapshot_incomplete";
+    /// CFG-4d: option snapshot exceeded its option/output bound.
+    pub const OPTION_SNAPSHOT_BOUND_EXCEEDED: &str = "option_snapshot_bound_exceeded";
+    /// CFG-4d: option snapshot query is unavailable/failed.
+    pub const OPTION_SNAPSHOT_UNAVAILABLE: &str = "option_snapshot_unavailable";
+    /// CFG-4d: no intent changed between the compared intent sets.
+    pub const NO_INTENT_CHANGE: &str = "no_intent_change";
+    /// CFG-4d: alternative counterfactual was refused by admissibility or
+    /// secret scan and dropped.
+    pub const ALTERNATIVE_NOT_ADMISSIBLE: &str = "alternative_not_admissible";
+    /// CFG-4d: alternative value cannot be represented as a JSON literal.
+    pub const ALTERNATIVE_VALUE_UNREPRESENTABLE: &str = "alternative_value_unrepresentable";
+    /// CFG-4d: out-of-scope effects of an alternative were not computed.
+    pub const ALTERNATIVE_OUT_OF_SCOPE_NOT_EVALUATED: &str =
+        "alternative_out_of_scope_not_evaluated";
 }
 
 /// Validated non-empty option path (segments).
@@ -387,6 +408,131 @@ impl ConfigPath {
     }
 }
 
+/// Origin class of the option declarations (CFG-4d F3/F4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeclarationOrigin {
+    /// Every declaration file is a repository-relative hand file.
+    Repo,
+    /// Every declaration file is outside the evaluated repository.
+    External,
+    /// Declarations mix repository-relative and external files.
+    Mixed,
+    /// Every repository-side declaration file is on the `NodPath` allowlist.
+    Nod,
+    /// Declaration files are absent or unknown.
+    Unknown,
+}
+
+impl DeclarationOrigin {
+    /// Stable token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Repo => "repo",
+            Self::External => "external",
+            Self::Mixed => "mixed",
+            Self::Nod => "nod",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Whether the option is declared in the repository (including the
+    /// nod-owned loader/intent allowlist).
+    pub fn is_repo_side(self) -> bool {
+        matches!(self, Self::Repo | Self::Nod)
+    }
+
+    /// Whether the option is declared in a repository hand file only.
+    pub fn is_repo(self) -> bool {
+        matches!(self, Self::Repo)
+    }
+
+    /// Whether the option is external or mixed (a bypass candidate).
+    pub fn is_external_or_mixed(self) -> bool {
+        matches!(self, Self::External | Self::Mixed)
+    }
+}
+
+/// Whether a normalized origin path refers to a file outside the repository.
+pub fn is_external_origin_file(file: &str) -> bool {
+    file == "<external>"
+        || file.starts_with("<external>/")
+        || file.starts_with('/')
+        || file.starts_with("\\")
+}
+
+/// Whether a normalized origin path is a repository-relative file.
+pub fn is_repo_origin_file(file: &str) -> bool {
+    !file.is_empty() && !is_external_origin_file(file)
+}
+
+/// Derives the declaration origin from normalized declaration files (CFG-4d
+/// F4). `nod` requires every repository-side file to be on the existing
+/// `NodPath` allowlist; no option names or conventions are used.
+pub fn declaration_origin(files: &[String]) -> DeclarationOrigin {
+    let mut has_external = false;
+    let mut repo_files: Vec<&String> = Vec::new();
+    for file in files {
+        let trimmed = file.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_external_origin_file(trimmed) {
+            has_external = true;
+        } else {
+            repo_files.push(file);
+        }
+    }
+    if repo_files.is_empty() {
+        return if has_external {
+            DeclarationOrigin::External
+        } else {
+            DeclarationOrigin::Unknown
+        };
+    }
+    if has_external {
+        return DeclarationOrigin::Mixed;
+    }
+    if repo_files
+        .iter()
+        .all(|file| crate::config_workspace::NodPath::parse(file).is_ok())
+    {
+        DeclarationOrigin::Nod
+    } else {
+        DeclarationOrigin::Repo
+    }
+}
+
+/// Combines per-system declaration origins: an option counts as `repo` only
+/// when it is `repo` on every evaluated system.
+pub fn declaration_origin_across_systems(origins: &[DeclarationOrigin]) -> DeclarationOrigin {
+    if origins.is_empty() {
+        return DeclarationOrigin::Unknown;
+    }
+    if origins
+        .iter()
+        .all(|origin| *origin == DeclarationOrigin::Repo)
+    {
+        return DeclarationOrigin::Repo;
+    }
+    if origins
+        .iter()
+        .all(|origin| *origin == DeclarationOrigin::Nod)
+    {
+        return DeclarationOrigin::Nod;
+    }
+    if origins
+        .iter()
+        .all(|origin| *origin == DeclarationOrigin::External)
+    {
+        return DeclarationOrigin::External;
+    }
+    if origins.iter().all(|origin| origin.is_external_or_mixed()) {
+        return DeclarationOrigin::Mixed;
+    }
+    DeclarationOrigin::Unknown
+}
+
 /// Subset of option metadata needed by CFG-2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OptionDescriptor {
@@ -407,6 +553,12 @@ pub struct OptionDescriptor {
     /// Untrusted description text (presentation escapes it).
     #[serde(default)]
     pub description: Option<String>,
+    /// Declaration origin derived from declaration files (CFG-4d F4).
+    #[serde(default)]
+    pub declared_in: Option<DeclarationOrigin>,
+    /// Sorted unique normalized declaration files, bounded to 8.
+    #[serde(default)]
+    pub declaration_files: Vec<String>,
 }
 
 /// Non-secret or redacted value representation.
@@ -1135,6 +1287,17 @@ pub enum SurfaceQuery {
         /// Option path.
         path: OptionPath,
     },
+    /// Bounded option snapshot with optional transient counterfactual intents
+    /// (CFG-4d F7).
+    OptionSnapshot {
+        /// Serializer bounds and option/output limits.
+        bounds: OptionSnapshotBounds,
+        /// Transient intents composed through `extendModules`; never written.
+        #[serde(default)]
+        counterfactual: Vec<crate::config_intent::IntentDocument>,
+    },
+    /// Index of repository-declared options with files/types (CFG-4d F10).
+    RepoOptionIndex,
 }
 
 /// Structural marker observation.
@@ -1267,7 +1430,106 @@ pub struct ModuleGraphObservation {
     pub entries: Vec<ModuleGraphEntry>,
 }
 
-/// Effective and expected package drvPath observation (C21).
+/// Snapshot serializer bounds and option/output caps (CFG-4d F7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OptionSnapshotBounds {
+    /// Maximum serialization depth (default 4).
+    pub max_depth: u32,
+    /// Maximum items per list/attrs level (default 64).
+    pub max_items_per_level: u32,
+    /// Maximum string byte length before hashing (default 1024).
+    pub max_string_bytes: u32,
+    /// Maximum options included in one snapshot (default 25000).
+    pub max_options: u32,
+    /// Maximum evaluator JSON output bytes (default 32 MiB).
+    pub max_output_bytes: u64,
+}
+
+impl Default for OptionSnapshotBounds {
+    fn default() -> Self {
+        Self {
+            max_depth: 4,
+            max_items_per_level: 64,
+            max_string_bytes: 1024,
+            max_options: 25_000,
+            max_output_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+/// One winning-definition file in an option snapshot entry, classified by
+/// owner like regular definition metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SnapshotFile {
+    /// Repository-relative or `<external>/…` normalized path.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// Owner classification (nod, hand or unknown).
+    pub owner: DefinitionOwner,
+}
+
+/// One option entry in a bounded option snapshot (CFG-4d F7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OptionSnapshotEntry {
+    /// Option path.
+    pub path: OptionPath,
+    /// Effective/highest Nix priority when available.
+    #[serde(default)]
+    pub highest_prio: Option<i64>,
+    /// Winning definition files, sorted, bounded to 8.
+    #[serde(default)]
+    pub files: Vec<SnapshotFile>,
+    /// Bounded/redacted value representation.
+    pub value: ValueRepr,
+    /// Whether the value was truncated by the bounded serializer.
+    #[serde(default)]
+    pub value_truncated: bool,
+    /// Declaration origin derived from normalized declaration files.
+    #[serde(default)]
+    pub declared_in: Option<DeclarationOrigin>,
+}
+
+/// Bounded option snapshot observation (CFG-4d F7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OptionSnapshotObservation {
+    /// Entries sorted by option path.
+    #[serde(default)]
+    pub entries: Vec<OptionSnapshotEntry>,
+    /// Number of options scanned before bounds were applied.
+    #[serde(default)]
+    pub scanned: u64,
+    /// Whether the snapshot was truncated by an option/output bound.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Top-level option namespaces whose retry failed (R7 errors).
+    #[serde(default)]
+    pub failed_namespaces: Vec<String>,
+}
+
+/// One entry of the repository-declared option index (CFG-4d F10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RepoOptionIndexEntry {
+    /// Option path.
+    pub path: OptionPath,
+    /// Sorted normalized declaration files, bounded to 8.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Adapter-provided type token.
+    pub type_name: String,
+}
+
+/// Repository-declared option index observation (CFG-4d F10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RepoOptionIndexObservation {
+    /// Entries sorted by option path.
+    #[serde(default)]
+    pub entries: Vec<RepoOptionIndexEntry>,
+    /// Whether the index was truncated by its bound.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Package value observation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PackageValueObservation {
     /// Whether the option path exists on this system.
@@ -1343,6 +1605,10 @@ pub enum Observation {
     },
     /// Package value observation.
     PackageValue(PackageValueObservation),
+    /// Bounded option snapshot observation.
+    OptionSnapshot(OptionSnapshotObservation),
+    /// Repository-declared option index observation.
+    RepoOptionIndex(RepoOptionIndexObservation),
 }
 
 /// Typed evaluation request for [`crate::ports::config_layer::EvaluationPort`].
@@ -2372,7 +2638,90 @@ mod tests {
             privileged: false,
             value_paths_allowed: false,
             description: None,
+            declared_in: None,
+            declaration_files: Vec::new(),
         }
+    }
+
+    #[test]
+    fn declaration_origin_truth_table() {
+        let files = |values: &[&str]| -> Vec<String> {
+            values.iter().map(|value| value.to_string()).collect()
+        };
+        assert_eq!(declaration_origin(&[]), DeclarationOrigin::Unknown);
+        assert_eq!(
+            declaration_origin(&files(&[""])),
+            DeclarationOrigin::Unknown
+        );
+        assert_eq!(
+            declaration_origin(&files(&["modules/feature.nix"])),
+            DeclarationOrigin::Repo
+        );
+        assert_eq!(
+            declaration_origin(&files(&["<external>/nixos/modules/x.nix"])),
+            DeclarationOrigin::External
+        );
+        assert_eq!(
+            declaration_origin(&files(&["/nix/store/a-x/modules/y.nix"])),
+            DeclarationOrigin::External
+        );
+        assert_eq!(
+            declaration_origin(&files(&[
+                "modules/feature.nix",
+                "<external>/nixos/modules/x.nix"
+            ])),
+            DeclarationOrigin::Mixed
+        );
+        assert_eq!(
+            declaration_origin(&files(&["nod/loader.nix"])),
+            DeclarationOrigin::Nod
+        );
+        assert_eq!(
+            declaration_origin(&files(&[
+                "nod/loader.nix",
+                "nod/intents/one.json",
+                "nod/intents/.gitkeep"
+            ])),
+            DeclarationOrigin::Nod
+        );
+        assert_eq!(
+            declaration_origin(&files(&["nod/loader.nix", "modules/feature.nix"])),
+            DeclarationOrigin::Repo
+        );
+        assert_eq!(
+            declaration_origin(&files(&["nod/intents/Bad_File.json"])),
+            DeclarationOrigin::Repo
+        );
+        assert_eq!(
+            declaration_origin(&files(&["nod/loader.nix", "<external>/x.nix"])),
+            DeclarationOrigin::Mixed
+        );
+    }
+
+    #[test]
+    fn declaration_origin_across_systems_requires_repo_everywhere() {
+        assert_eq!(
+            declaration_origin_across_systems(&[DeclarationOrigin::Repo, DeclarationOrigin::Repo]),
+            DeclarationOrigin::Repo
+        );
+        assert_eq!(
+            declaration_origin_across_systems(&[
+                DeclarationOrigin::Repo,
+                DeclarationOrigin::External
+            ]),
+            DeclarationOrigin::Unknown
+        );
+        assert_eq!(
+            declaration_origin_across_systems(&[
+                DeclarationOrigin::External,
+                DeclarationOrigin::Mixed
+            ]),
+            DeclarationOrigin::Mixed
+        );
+        assert_eq!(
+            declaration_origin_across_systems(&[]),
+            DeclarationOrigin::Unknown
+        );
     }
 
     #[test]

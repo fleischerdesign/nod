@@ -17,6 +17,7 @@ pub mod canonical;
 pub mod capability;
 pub mod closure;
 pub mod config;
+pub mod config_brings;
 pub mod config_drv_diff;
 pub mod config_gate;
 pub mod config_handover;

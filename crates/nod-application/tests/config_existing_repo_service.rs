@@ -905,6 +905,8 @@ impl FakeSurface {
                     type_accepts: true,
                     base_priority: Some(100),
                     blocking_files: vec!["hand.nix".into()],
+                    declared_in: None,
+                    declaration_files: Vec::new(),
                 }))
             }
             SurfaceQuery::Option { path, .. } => Ok(Observation::Option {
@@ -923,6 +925,8 @@ impl FakeSurface {
                     privileged: false,
                     value_paths_allowed: false,
                     description: None,
+                    declared_in: None,
+                    declaration_files: Vec::new(),
                 }),
                 observation: self.observation(path, base_view, &rev, &system.name),
                 raw: None,
@@ -988,6 +992,12 @@ impl FakeSurface {
                         expected_error: None,
                     },
                 )))
+            }
+            SurfaceQuery::OptionSnapshot { .. } | SurfaceQuery::RepoOptionIndex => {
+                Err(NodError::config_layer(
+                    "config.query_unsupported",
+                    "fake surface does not implement CFG-4d queries",
+                ))
             }
         }
     }

@@ -604,6 +604,8 @@ impl FakeSurface {
                         type_accepts: true,
                         base_priority: Some(100),
                         blocking_files: vec!["hand.nix".into()],
+                        declared_in: None,
+                        declaration_files: Vec::new(),
                     },
                 ))
             }
@@ -641,6 +643,8 @@ impl FakeSurface {
                         privileged: false,
                         value_paths_allowed: false,
                         description: None,
+                        declared_in: None,
+                        declaration_files: Vec::new(),
                     }),
                     observation,
                     raw: None,
@@ -691,6 +695,12 @@ impl FakeSurface {
                     expected_error: None,
                 },
             )),
+            SurfaceQuery::OptionSnapshot { .. } | SurfaceQuery::RepoOptionIndex => {
+                Err(nod_domain::errors::NodError::config_layer(
+                    "config.query_unsupported",
+                    "fake surface does not implement CFG-4d queries",
+                ))
+            }
         }
     }
 }
@@ -1231,6 +1241,8 @@ async fn every_prewrite_refusal_code() {
                 type_accepts: true,
                 base_priority: Some(100),
                 blocking_files: Vec::new(),
+                declared_in: None,
+                declaration_files: Vec::new(),
             },
         );
         let ctx = make_context(
@@ -1256,6 +1268,8 @@ async fn every_prewrite_refusal_code() {
                 type_accepts: false,
                 base_priority: Some(100),
                 blocking_files: Vec::new(),
+                declared_in: None,
+                declaration_files: Vec::new(),
             },
         );
         let ctx = make_context(
@@ -1288,6 +1302,8 @@ async fn every_prewrite_refusal_code() {
                 type_accepts: true,
                 base_priority: Some(priority),
                 blocking_files: vec!["hand.nix".into()],
+                declared_in: None,
+                declaration_files: Vec::new(),
             },
         );
         let ctx = make_context(

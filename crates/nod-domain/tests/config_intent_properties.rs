@@ -180,6 +180,8 @@ fn admissibility_never_accepts_type_mismatch_or_reserved() {
             type_accepts,
             base_priority,
             blocking_files: vec!["hand.nix".into()],
+            declared_in: None,
+            declaration_files: Vec::new(),
         };
         let result = admit(op, &value, &observation, base_priority, reserved);
         if result.is_ok() {

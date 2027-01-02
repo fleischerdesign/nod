@@ -43,6 +43,8 @@ fn descriptor() -> OptionDescriptor {
         privileged: false,
         value_paths_allowed: false,
         description: None,
+        declared_in: None,
+        declaration_files: Vec::new(),
     }
 }
 

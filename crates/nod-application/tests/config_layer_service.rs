@@ -190,6 +190,8 @@ fn query_key(system: &str, query: &SurfaceQuery) -> String {
         SurfaceQuery::PackageValue { path } => {
             format!("package_value:{}", path.display_dotted())
         }
+        SurfaceQuery::OptionSnapshot { .. } => "option_snapshot".to_string(),
+        SurfaceQuery::RepoOptionIndex => "repo_option_index".to_string(),
     };
     format!("{system}|{suffix}")
 }
@@ -446,6 +448,8 @@ fn descriptor() -> OptionDescriptor {
         privileged: false,
         value_paths_allowed: false,
         description: Some("Option description".to_string()),
+        declared_in: None,
+        declaration_files: Vec::new(),
     }
 }
 

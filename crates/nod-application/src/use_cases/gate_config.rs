@@ -18,8 +18,8 @@ use nod_domain::config_gate::{
     GateAccepts, GateRecord, GateReport, GateSystemRecord, GateSystemReport, GATE_SCHEMA_VERSION,
 };
 use nod_domain::config_intent::{
-    check_claims, environment_digest, expected_markers, intent_set_digest, is_reserved_path,
-    validate_document, ClosureAttribution, GateDecision, IntentId, IntentOp,
+    check_claims, environment_digest, expected_markers, intent_set_delta, intent_set_digest,
+    is_reserved_path, validate_document, ClosureAttribution, GateDecision, IntentId, IntentOp,
 };
 use nod_domain::config_layer::{
     reason, DerivedState, EvalEnvironment, LoaderFileDetection, Observation, ObservationSummary,
@@ -248,36 +248,12 @@ pub async fn execute(
     let base_set = service.read_intent_set(&base_source).await?;
     let revision_set = service.read_intent_set(&revision_source).await?;
 
-    let mut changed_ids: Vec<String> = Vec::new();
-    let mut changed_id_set: BTreeSet<IntentId> = BTreeSet::new();
-    let mut in_scope: BTreeSet<String> = BTreeSet::new();
-    let mut changed_paths: BTreeSet<OptionPath> = BTreeSet::new();
-    let mut all_ids: BTreeSet<IntentId> = BTreeSet::new();
-    for id in base_set
-        .documents
-        .keys()
-        .chain(revision_set.documents.keys())
-    {
-        all_ids.insert(id.clone());
-    }
-    for id in all_ids {
-        let before = base_set.get(&id);
-        let after = revision_set.get(&id);
-        if before == after {
-            continue;
-        }
-        changed_ids.push(id.as_str().to_string());
-        changed_id_set.insert(id.clone());
-        for document in before.into_iter().chain(after) {
-            in_scope.extend(document.scope.systems.iter().cloned());
-            if let Some(path) = &document.path {
-                changed_paths.insert(path.clone());
-            }
-        }
-    }
-    changed_ids.sort();
-    let in_scope_systems: Vec<String> = in_scope.iter().cloned().collect();
-    let changed_paths: Vec<OptionPath> = changed_paths.into_iter().collect();
+    let delta = intent_set_delta(&base_set, &revision_set);
+    let changed_ids: Vec<String> = delta.ids.iter().map(|id| id.as_str().to_string()).collect();
+    let changed_id_set: BTreeSet<IntentId> = delta.ids.iter().cloned().collect();
+    let in_scope_systems: Vec<String> = delta.systems.clone();
+    let in_scope: BTreeSet<String> = in_scope_systems.iter().cloned().collect();
+    let changed_paths: Vec<OptionPath> = delta.paths.clone();
     let accepts = GateAccepts {
         accept_cross_system: {
             let mut values = request.accept_cross_system.clone();
