@@ -52,6 +52,7 @@ pub mod ownership;
 pub mod permit;
 pub mod plan;
 pub mod policy;
+pub mod policy_paths;
 pub mod ports;
 pub mod provider;
 pub mod provision;

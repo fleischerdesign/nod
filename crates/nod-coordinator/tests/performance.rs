@@ -285,6 +285,9 @@ async fn iroh_transport_and_coordinator_baseline() {
             windows: Vec::new(),
             canary_hold_secs: None,
             require_canary_healthy: false,
+
+            surfaces: Vec::new(),
+            option_paths: Vec::new(),
         }],
     });
     let request = PolicyRequest {
@@ -297,6 +300,8 @@ async fn iroh_transport_and_coordinator_baseline() {
         capability: "exec.probe".into(),
         hosts: Vec::new(),
         now: now(),
+
+        config: None,
     };
     let started = Instant::now();
     for _ in 0..10_000 {

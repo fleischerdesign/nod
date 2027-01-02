@@ -7,16 +7,22 @@
 use chrono::{Datelike, Duration as ChronoDuration, NaiveTime, TimeZone, Utc, Weekday};
 use chrono_tz::Tz;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use crate::actor::Actor;
 use crate::canonical::canonical_json_without_fields;
+use crate::config_layer::OptionPath;
 use crate::errors::NodError;
 use crate::host::HostEntity;
 use crate::identity::{NodeId, NodeKeypair, Nonce, Signature, TrustAnchors};
 use crate::policy::glob_match;
+use crate::policy_paths::{
+    OptionPathPattern, CONFIG_SUBJECT_CAPABILITIES, MAX_CONFIG_POLICY_PATHS,
+    MAX_CONFIG_POLICY_SYSTEMS, MAX_POLICY_PATTERNS_PER_RULE, MAX_SURFACE_PATTERN_BYTES,
+};
 use crate::provider::{Change, ChangeKind};
 use crate::time::Timestamp;
 use crate::trust::{Principal, TrustError, MAX_CLOCK_SKEW_SECS};
@@ -183,37 +189,53 @@ pub struct PolicyScopeRule {
 }
 
 impl PolicyScopeRule {
+    /// Whether any dimension restricts the scope.
+    pub fn restricted(&self) -> bool {
+        !self.hosts.is_empty() || !self.tags.is_empty() || !self.roles.is_empty()
+    }
+
+    fn matches_host(&self, host: &PolicyHost) -> bool {
+        let host_ok = self.hosts.is_empty()
+            || self
+                .hosts
+                .iter()
+                .any(|pattern| glob_match(pattern, &host.name));
+        let tag_ok = self.tags.is_empty()
+            || self
+                .tags
+                .iter()
+                .any(|wanted| host.tags.iter().any(|tag| tag == wanted));
+        let role_ok = self.roles.is_empty()
+            || self.roles.iter().any(|wanted| {
+                host.roles
+                    .iter()
+                    .any(|role| role.eq_ignore_ascii_case(wanted))
+            });
+        host_ok && tag_ok && role_ok
+    }
+
     /// Whether this rule matches every host in `hosts`.
     ///
     /// An unrestricted scope matches any set, including an empty one. A
     /// restricted scope never matches an empty host set.
     pub fn matches(&self, hosts: &[PolicyHost]) -> bool {
-        let restricted = !self.hosts.is_empty() || !self.tags.is_empty() || !self.roles.is_empty();
-        if !restricted {
+        if !self.restricted() {
             return true;
         }
         if hosts.is_empty() {
             return false;
         }
-        hosts.iter().all(|host| {
-            let host_ok = self.hosts.is_empty()
-                || self
-                    .hosts
-                    .iter()
-                    .any(|pattern| glob_match(pattern, &host.name));
-            let tag_ok = self.tags.is_empty()
-                || self
-                    .tags
-                    .iter()
-                    .any(|wanted| host.tags.iter().any(|tag| tag == wanted));
-            let role_ok = self.roles.is_empty()
-                || self.roles.iter().any(|wanted| {
-                    host.roles
-                        .iter()
-                        .any(|role| role.eq_ignore_ascii_case(wanted))
-                });
-            host_ok && tag_ok && role_ok
-        })
+        hosts.iter().all(|host| self.matches_host(host))
+    }
+
+    /// Whether any host in `hosts` matches this restricted scope.
+    ///
+    /// Used by the effect-dependent v2 `deny`/`require_approval` matching.
+    pub fn any_host_matches(&self, hosts: &[PolicyHost]) -> bool {
+        if !self.restricted() {
+            return true;
+        }
+        hosts.iter().any(|host| self.matches_host(host))
     }
 }
 
@@ -247,6 +269,46 @@ pub struct PolicyRule {
     /// Require the canary host to remain healthy before promoting remaining waves.
     #[serde(default)]
     pub require_canary_healthy: bool,
+    /// Policy v2 surface ids/globs (open ids, 1..=64 bytes each).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_surfaces",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub surfaces: Vec<String>,
+    /// Policy v2 option-path patterns (same quoting as `OptionPath::display_dotted`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_option_paths",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub option_paths: Vec<String>,
+}
+
+fn deserialize_surfaces<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = Vec::<String>::deserialize(deserializer)?;
+    if values.is_empty() {
+        return Err(serde::de::Error::custom(
+            "policy rule surfaces must not be empty when present",
+        ));
+    }
+    Ok(values)
+}
+
+fn deserialize_option_paths<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = Vec::<String>::deserialize(deserializer)?;
+    if values.is_empty() {
+        return Err(serde::de::Error::custom(
+            "policy rule option_paths must not be empty when present",
+        ));
+    }
+    Ok(values)
 }
 
 enum PolicySubject<'a> {
@@ -264,22 +326,151 @@ impl PolicySubject<'_> {
 }
 
 impl PolicyRule {
+    fn surfaces_match(&self, surface: &str) -> bool {
+        self.surfaces.is_empty()
+            || self
+                .surfaces
+                .iter()
+                .any(|pattern| glob_match(pattern, surface))
+    }
+
+    /// `allow` matches only when every subject path lies within some pattern.
+    fn paths_allow(&self, paths: &BTreeSet<OptionPath>) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        paths.iter().all(|path| {
+            self.option_paths.iter().any(|pattern| {
+                OptionPathPattern::parse(pattern).is_ok_and(|parsed| parsed.within(path))
+            })
+        })
+    }
+
+    /// `deny`/`require_approval` match when any subject path overlaps a pattern.
+    fn paths_overlap_any(&self, paths: &BTreeSet<OptionPath>) -> bool {
+        paths.iter().any(|path| {
+            self.option_paths.iter().any(|pattern| {
+                OptionPathPattern::parse(pattern).is_ok_and(|parsed| parsed.overlaps(path))
+            })
+        })
+    }
+
     /// Matches subject and capability; `check_scope` controls whether the host
     /// scope restriction participates. Daemon control authorization ignores
     /// host scope because the operation layer enforces it client-side.
+    ///
+    /// `config` is `Some` only for a version-2 document evaluated with a
+    /// config subject; v1 documents and v2 requests without a subject use the
+    /// v1 host-scope semantics unchanged.
     fn matches_subject(
         &self,
         subject: &PolicySubject<'_>,
         capability: &str,
         hosts: &[PolicyHost],
         check_scope: bool,
+        config: Option<&ConfigPolicySubject>,
     ) -> bool {
-        self.actors.iter().any(|pattern| subject.matches(pattern))
-            && self
+        if !self.actors.iter().any(|pattern| subject.matches(pattern))
+            || !self
                 .capabilities
                 .iter()
                 .any(|pattern| glob_match(pattern, capability))
-            && (!check_scope || self.scope.as_ref().is_none_or(|scope| scope.matches(hosts)))
+        {
+            return false;
+        }
+        let Some(config) = config else {
+            if !self.surfaces.is_empty() || !self.option_paths.is_empty() {
+                return false;
+            }
+            return !check_scope || self.scope.as_ref().is_none_or(|scope| scope.matches(hosts));
+        };
+        if !self.surfaces_match(&config.surface) {
+            return false;
+        }
+        let scope_restricted =
+            check_scope && self.scope.as_ref().is_some_and(|scope| scope.restricted());
+        let paths_restricted = !self.option_paths.is_empty();
+        match self.effect {
+            PolicyEffect::Allow => {
+                if paths_restricted && !self.paths_allow(&config.paths) {
+                    return false;
+                }
+                if scope_restricted {
+                    let Some(scope) = self.scope.as_ref() else {
+                        return false;
+                    };
+                    if !scope.matches(&config.systems) {
+                        return false;
+                    }
+                }
+                true
+            }
+            PolicyEffect::Deny | PolicyEffect::RequireApproval => {
+                if !paths_restricted && !scope_restricted {
+                    return true;
+                }
+                let path_ok = paths_restricted && self.paths_overlap_any(&config.paths);
+                let scope_ok = scope_restricted
+                    && self
+                        .scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.any_host_matches(&config.systems));
+                path_ok || scope_ok
+            }
+        }
+    }
+}
+
+/// Resolved config-layer subject for Policy v2 path/surface matching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigPolicySubject {
+    /// Surface id (`nixos`).
+    pub surface: String,
+    /// Resolved systems with inventory tags/roles.
+    #[serde(default)]
+    pub systems: Vec<PolicyHost>,
+    /// Resolved option paths.
+    #[serde(default)]
+    pub paths: BTreeSet<OptionPath>,
+}
+
+impl ConfigPolicySubject {
+    /// Builds a bounded subject; refuses instead of truncating.
+    pub fn new(
+        surface: impl Into<String>,
+        mut systems: Vec<PolicyHost>,
+        paths: BTreeSet<OptionPath>,
+    ) -> Result<Self, NodError> {
+        if paths.len() > MAX_CONFIG_POLICY_PATHS || systems.len() > MAX_CONFIG_POLICY_SYSTEMS {
+            return Err(NodError::config_layer(
+                "config.policy_subject_too_large",
+                format!(
+                    "policy subject has {} paths (max {}) and {} systems (max {})",
+                    paths.len(),
+                    MAX_CONFIG_POLICY_PATHS,
+                    systems.len(),
+                    MAX_CONFIG_POLICY_SYSTEMS
+                ),
+            ));
+        }
+        systems.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.tags.cmp(&right.tags))
+                .then_with(|| left.roles.cmp(&right.roles))
+        });
+        systems.dedup();
+        Ok(Self {
+            surface: surface.into(),
+            systems,
+            paths,
+        })
+    }
+
+    /// Number of systems in the subject.
+    pub fn system_count(&self) -> usize {
+        self.systems.len()
     }
 }
 
@@ -353,6 +544,9 @@ pub struct PolicyRequest {
     pub hosts: Vec<PolicyHost>,
     /// Wall-clock evaluation time.
     pub now: Timestamp,
+    /// Policy v2 config-layer subject (option paths/surface/systems).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ConfigPolicySubject>,
 }
 
 /// Result of evaluating a policy request.
@@ -426,9 +620,9 @@ impl PolicyDocument {
 
     /// Validates structural invariants.
     pub fn validate(&self) -> Result<(), NodError> {
-        if self.version != 1 {
+        if !(1..=2).contains(&self.version) {
             return Err(NodError::config(format!(
-                "unsupported policy version {} (expected 1)",
+                "unsupported policy version {} (expected 1 or 2)",
                 self.version
             )));
         }
@@ -507,6 +701,53 @@ impl PolicyDocument {
                     NodError::config(format!("policy rule '{}': {reason}", rule.id))
                 })?;
             }
+            if self.version == 1 && (!rule.surfaces.is_empty() || !rule.option_paths.is_empty()) {
+                return Err(NodError::config(format!(
+                    "policy rule '{}' uses surfaces or option_paths, which requires policy version 2",
+                    rule.id
+                )));
+            }
+            if rule.surfaces.len() > MAX_POLICY_PATTERNS_PER_RULE {
+                return Err(NodError::config(format!(
+                    "policy rule '{}' lists more than {MAX_POLICY_PATTERNS_PER_RULE} surfaces",
+                    rule.id
+                )));
+            }
+            for surface in &rule.surfaces {
+                if surface.is_empty()
+                    || surface.len() > MAX_SURFACE_PATTERN_BYTES
+                    || surface.chars().any(char::is_control)
+                {
+                    return Err(NodError::config(format!(
+                        "policy rule '{}' has surface pattern {surface:?} outside 1..={MAX_SURFACE_PATTERN_BYTES} bytes or containing control characters",
+                        rule.id
+                    )));
+                }
+            }
+            if rule.option_paths.len() > MAX_POLICY_PATTERNS_PER_RULE {
+                return Err(NodError::config(format!(
+                    "policy rule '{}' lists more than {MAX_POLICY_PATTERNS_PER_RULE} option_paths",
+                    rule.id
+                )));
+            }
+            for pattern in &rule.option_paths {
+                OptionPathPattern::parse(pattern).map_err(|error| {
+                    NodError::config(format!("policy rule '{}': {error}", rule.id))
+                })?;
+            }
+            if (!rule.surfaces.is_empty() || !rule.option_paths.is_empty())
+                && !rule.capabilities.iter().any(|pattern| {
+                    CONFIG_SUBJECT_CAPABILITIES
+                        .iter()
+                        .any(|capability| glob_match(pattern, capability))
+                })
+            {
+                return Err(NodError::config(format!(
+                    "policy rule '{}' restricts surfaces or option_paths but matches no subject-bearing capability ({})",
+                    rule.id,
+                    CONFIG_SUBJECT_CAPABILITIES.join(", ")
+                )));
+            }
         }
         Ok(())
     }
@@ -536,6 +777,7 @@ impl PolicyDocument {
             capability: capability.to_string(),
             hosts: Vec::new(),
             now,
+            config: None,
         };
         self.evaluate_with_scope(&request, false)
     }
@@ -548,10 +790,12 @@ impl PolicyDocument {
             &request.hosts,
             request.now,
             check_scope,
+            request.config.as_ref(),
         )
         .0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_subject_with_scope(
         &self,
         subject: &PolicySubject<'_>,
@@ -559,11 +803,12 @@ impl PolicyDocument {
         hosts: &[PolicyHost],
         now: Timestamp,
         check_scope: bool,
+        config: Option<&ConfigPolicySubject>,
     ) -> (PolicyDecision, bool) {
-        let matching = self
-            .rules
-            .iter()
-            .find(|rule| rule.matches_subject(subject, capability, hosts, check_scope));
+        let effective_config = if self.version >= 2 { config } else { None };
+        let matching = self.rules.iter().find(|rule| {
+            rule.matches_subject(subject, capability, hosts, check_scope, effective_config)
+        });
         let Some(rule) = matching else {
             return (
                 decision_for_effect(self.default, PolicyConstraints::default(), "default"),
@@ -590,16 +835,18 @@ impl PolicyDocument {
             );
         }
 
+        let target_host_count = match (self.version >= 2, effective_config) {
+            (true, Some(config)) => config.systems.len(),
+            _ => hosts.len(),
+        };
         if let Some(limit) = rule.max_hosts {
-            if hosts.len() as u32 > limit {
+            if target_host_count as u32 > limit {
                 return (
                     PolicyDecision::Deny {
                         code: "policy.max_hosts".to_string(),
                         reason: format!(
                             "rule '{}' allows at most {} host(s), request targets {}",
-                            rule.id,
-                            limit,
-                            hosts.len()
+                            rule.id, limit, target_host_count
                         ),
                         retry_at: None,
                     },
@@ -807,6 +1054,11 @@ impl PolicySet {
         self.system.is_some()
     }
 
+    /// Whether any loaded document uses policy version 2 (or later).
+    pub fn has_v2_document(&self) -> bool {
+        self.documents().any(|document| document.version >= 2)
+    }
+
     /// Documents in evaluation order (system, local, platform).
     pub fn documents(&self) -> impl Iterator<Item = &PolicyDocument> {
         self.system
@@ -869,8 +1121,20 @@ impl PolicySet {
         hosts: &[PolicyHost],
         now: Timestamp,
     ) -> PolicyDecision {
+        self.evaluate_principal_candidates_with_config(principal, capabilities, hosts, None, now)
+    }
+
+    /// Evaluates a principal with an optional Policy v2 config subject.
+    pub fn evaluate_principal_candidates_with_config(
+        &self,
+        principal: &Principal,
+        capabilities: &[&str],
+        hosts: &[PolicyHost],
+        config: Option<&ConfigPolicySubject>,
+        now: Timestamp,
+    ) -> PolicyDecision {
         let subject = PolicySubject::Principal(principal);
-        self.evaluate_candidates(&subject, capabilities, hosts, now, true, false)
+        self.evaluate_candidates(&subject, capabilities, hosts, now, true, false, config)
     }
 
     /// Evaluates a remote/platform/peer principal ignoring host scope.
@@ -881,7 +1145,7 @@ impl PolicySet {
         now: Timestamp,
     ) -> PolicyDecision {
         let subject = PolicySubject::Principal(principal);
-        self.evaluate_candidates(&subject, &[capability], &[], now, false, false)
+        self.evaluate_candidates(&subject, &[capability], &[], now, false, false, None)
     }
 
     /// Evaluates peer/platform access requiring an explicit matching grant.
@@ -908,8 +1172,20 @@ impl PolicySet {
         hosts: &[PolicyHost],
         now: Timestamp,
     ) -> PolicyDecision {
+        self.evaluate_peer_candidates_with_config(principal, capabilities, hosts, None, now)
+    }
+
+    /// Evaluates peer/platform access with an optional Policy v2 config subject.
+    pub fn evaluate_peer_candidates_with_config(
+        &self,
+        principal: &Principal,
+        capabilities: &[&str],
+        hosts: &[PolicyHost],
+        config: Option<&ConfigPolicySubject>,
+        now: Timestamp,
+    ) -> PolicyDecision {
         let subject = PolicySubject::Principal(principal);
-        self.evaluate_candidates(&subject, capabilities, hosts, now, true, true)
+        self.evaluate_candidates(&subject, capabilities, hosts, now, true, true, config)
     }
 
     /// Evaluates the request across all documents.
@@ -929,6 +1205,7 @@ impl PolicySet {
             capability: capability.to_string(),
             hosts: Vec::new(),
             now,
+            config: None,
         };
         self.evaluate_with_scope(&request, false)
     }
@@ -942,6 +1219,7 @@ impl PolicySet {
             request.now,
             check_scope,
             false,
+            request.config.as_ref(),
         )
     }
 
@@ -954,6 +1232,7 @@ impl PolicySet {
         now: Timestamp,
         check_scope: bool,
         explicit_only: bool,
+        config: Option<&ConfigPolicySubject>,
     ) -> PolicyDecision {
         if let Some(platform) = &self.platform {
             if now < platform.issued_at
@@ -1002,6 +1281,7 @@ impl PolicySet {
                     hosts,
                     now,
                     check_scope,
+                    config,
                 );
                 if !matched {
                     continue;
@@ -1346,6 +1626,7 @@ mod tests {
             capability: capability.to_string(),
             hosts,
             now: from_unix_secs(1_700_000_000),
+            config: None,
         }
     }
 
@@ -1487,6 +1768,8 @@ windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/
             capability: "deploy_apply".to_string(),
             hosts: vec![],
             now,
+
+            config: None,
         });
         match decision {
             PolicyDecision::Deny { code, retry_at, .. } => {
@@ -1518,6 +1801,8 @@ windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/
             capability: "deploy_apply".to_string(),
             hosts: vec![],
             now,
+
+            config: None,
         });
         assert!(matches!(decision, PolicyDecision::Allow { .. }));
     }
@@ -1540,7 +1825,8 @@ windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/
 
     #[test]
     fn validation_rejects_unknown_fields_and_bad_windows() {
-        assert!(PolicyDocument::from_toml_str("version = 2").is_err());
+        assert!(PolicyDocument::from_toml_str("version = 2").is_ok());
+        assert!(PolicyDocument::from_toml_str("version = 99").is_err());
         assert!(PolicyDocument::from_toml_str(
             "[[rules]]\nid = \"x\"\nactors = []\ncapabilities = [\"a\"]\neffect = \"allow\"\n"
         )
@@ -1780,6 +2066,8 @@ windows = [{ days = ["Mon"], start = "03:00", end = "05:00", timezone = "Europe/
             capability: "deploy_apply".into(),
             hosts: vec![],
             now,
+
+            config: None,
         });
         match decision {
             PolicyDecision::Deny {
@@ -1868,6 +2156,8 @@ effect = "deny"
                 capability: "deploy_apply".into(),
                 hosts: vec![],
                 now,
+
+                config: None,
             }) {
                 PolicyDecision::Deny { code, .. } => assert_eq!(code, "policy.denied"),
                 other => panic!("expected hard deny, got {other:?}"),
@@ -1949,6 +2239,8 @@ windows = [{ days = ["Mon"], start = "02:00", end = "04:00", timezone = "Europe/
             capability: "daemon_trigger".to_string(),
             hosts: Vec::new(),
             now,
+
+            config: None,
         });
         assert!(matches!(
             scoped,
@@ -2146,6 +2438,8 @@ effect = "require_approval"
                 capability: "deploy_apply".into(),
                 hosts: vec![],
                 now: from_unix_secs(1_700_000_010),
+
+                config: None,
             }),
             PolicyDecision::Allow { .. }
         ));
@@ -2154,6 +2448,8 @@ effect = "require_approval"
             capability: "deploy_apply".into(),
             hosts: vec![],
             now: from_unix_secs(1_700_000_600),
+
+            config: None,
         });
         assert!(
             matches!(expired, PolicyDecision::Deny { ref code, .. } if code == "policy.platform_expired")
@@ -2163,9 +2459,512 @@ effect = "require_approval"
             capability: "deploy_apply".into(),
             hosts: vec![],
             now: from_unix_secs(1_699_999_000),
+
+            config: None,
         });
         assert!(
             matches!(not_yet, PolicyDecision::Deny { ref code, .. } if code == "policy.platform_invalid")
         );
+    }
+
+    fn subject(surface: &str, systems: Vec<PolicyHost>, paths: &[&[&str]]) -> ConfigPolicySubject {
+        let paths: BTreeSet<OptionPath> = paths
+            .iter()
+            .map(|segments| {
+                OptionPath::from_validated(segments.iter().map(|s| s.to_string()).collect())
+            })
+            .collect();
+        ConfigPolicySubject::new(surface, systems, paths).unwrap()
+    }
+
+    fn config_request(capability: &str, subject: Option<ConfigPolicySubject>) -> PolicyRequest {
+        PolicyRequest {
+            actor: actor(1000, "alice", &[]),
+            capability: capability.to_string(),
+            hosts: vec![],
+            now: from_unix_secs(1_700_000_000),
+            config: subject,
+        }
+    }
+
+    #[test]
+    fn v2_validation_requires_version_two_and_rejects_bad_lists_and_patterns() {
+        let v1_surface = PolicyDocument::from_toml_str(
+            "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\nsurfaces = [\"nixos\"]\n",
+        )
+        .unwrap_err();
+        assert!(v1_surface.to_string().contains("requires policy version 2"));
+        let v1_path = PolicyDocument::from_toml_str(
+            "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\noption_paths = [\"boot.*\"]\n",
+        )
+        .unwrap_err();
+        assert!(v1_path.to_string().contains("requires policy version 2"));
+
+        for body in [
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\nsurfaces = []\n",
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\noption_paths = []\n",
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"deploy_apply\"]\neffect = \"allow\"\nsurfaces = [\"nixos\"]\n",
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"deploy_apply\"]\neffect = \"allow\"\noption_paths = [\"boot.*\"]\n",
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"allow\"\noption_paths = [\"boot.**\"]\n",
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"allow\"\nsurfaces = [\"x\"]\nsurfaces = [\"x\"]\n",
+        ] {
+            assert!(
+                PolicyDocument::from_toml_str(body).is_err(),
+                "policy should fail: {body}"
+            );
+        }
+
+        let too_many = (0..=MAX_POLICY_PATTERNS_PER_RULE)
+            .map(|index| format!("\"s{index}.*\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = format!(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\noption_paths = [{too_many}]\n"
+        );
+        assert!(PolicyDocument::from_toml_str(&body).is_err());
+
+        let long_pattern = format!("a{}", "b".repeat(256));
+        let body = format!(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\noption_paths = [\"{long_pattern}\"]\n"
+        );
+        assert!(PolicyDocument::from_toml_str(&body).is_err());
+
+        let deep = (0..=32)
+            .map(|index| format!("s{index}"))
+            .collect::<Vec<_>>()
+            .join(".");
+        let body = format!(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\noption_paths = [\"{deep}\"]\n"
+        );
+        assert!(PolicyDocument::from_toml_str(&body).is_err());
+
+        let long_surface = "x".repeat(65);
+        let body = format!(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\nsurfaces = [\"{long_surface}\"]\n"
+        );
+        assert!(PolicyDocument::from_toml_str(&body).is_err());
+
+        for capability in CONFIG_SUBJECT_CAPABILITIES {
+            let body = format!(
+                "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"{capability}\"]\neffect = \"allow\"\nsurfaces = [\"nixos\"]\noption_paths = [\"services.nginx.*\"]\n"
+            );
+            let doc = PolicyDocument::from_toml_str(&body).unwrap();
+            assert_eq!(doc.version, 2);
+        }
+        let wildcard = PolicyDocument::from_toml_str(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_*\"]\neffect = \"allow\"\noption_paths = [\"boot.*\"]\n",
+        )
+        .unwrap();
+        assert_eq!(wildcard.rules[0].option_paths, vec!["boot.*".to_string()]);
+    }
+
+    #[test]
+    fn v1_documents_ignore_config_and_v2_without_fields_decides_like_v1() {
+        for version in [1, 2] {
+            let doc = PolicyDocument::from_toml_str(&format!(
+                "version = {version}\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\nscope = {{ hosts = [\"web-*\"] }}\nmax_hosts = 1\n"
+            ))
+            .unwrap();
+            let web = host("web-1", &["edge"], "server");
+            let cfg = subject("nixos", vec![web.clone()], &[&["boot", "loader", "enable"]]);
+
+            // Config operations are hostless; without a subject a restricted
+            // scope never matches an empty host set.
+            let without_config = doc.evaluate(&PolicyRequest {
+                actor: actor(1000, "alice", &[]),
+                capability: "config_propose".into(),
+                hosts: vec![],
+                now: from_unix_secs(1_700_000_000),
+                config: None,
+            });
+            let with_config = doc.evaluate(&config_request("config_propose", Some(cfg.clone())));
+            if version == 1 {
+                // Policy v1 ignores `config`; request hosts are empty so the
+                // restricted scope never matches.
+                let v1_with_config = doc.evaluate(&PolicyRequest {
+                    actor: actor(1000, "alice", &[]),
+                    capability: "config_propose".into(),
+                    hosts: vec![],
+                    now: from_unix_secs(1_700_000_000),
+                    config: Some(cfg.clone()),
+                });
+                assert!(matches!(
+                    v1_with_config,
+                    PolicyDecision::Deny { ref code, .. } if code == "policy.denied"
+                ));
+                assert_eq!(v1_with_config, without_config);
+            } else {
+                // v2 with a subject uses subject systems for scope and counts.
+                assert!(matches!(with_config, PolicyDecision::Allow { .. }));
+                assert!(matches!(
+                    without_config,
+                    PolicyDecision::Deny { ref code, .. } if code == "policy.denied"
+                ));
+            }
+        }
+
+        // Property-style loop: v1 decisions are identical with and without a
+        // config subject for every combination.
+        let actors = [actor(1000, "alice", &["ops"]), actor(1001, "bob", &["dev"])];
+        let capabilities = ["config_propose", "config_commit", "deploy_apply", "other"];
+        let path_sets: [&[&[&str]]; 3] = [
+            &[],
+            &[&["boot", "loader", "enable"]],
+            &[
+                &["services", "nginx", "enable"],
+                &["boot", "loader", "enable"],
+            ],
+        ];
+        let system_sets = [
+            vec![],
+            vec![host("web-1", &["edge"], "server")],
+            vec![
+                host("web-1", &["edge"], "server"),
+                host("db-1", &["core"], "database"),
+            ],
+        ];
+        let snippets = [
+            "version = 1\ndefault = \"deny\"\n",
+            "version = 1\ndefault = \"allow\"\n",
+            "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"a\"\nactors = [\"*\"]\ncapabilities = [\"config_*\"]\neffect = \"allow\"\n",
+            "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"s\"\nactors = [\"user:alice\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\nscope = { tags = [\"edge\"] }\n",
+            "version = 1\ndefault = \"allow\"\n[[rules]]\nid = \"m\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"require_approval\"\nmax_hosts = 1\n",
+        ];
+        for snippet in snippets {
+            let doc = PolicyDocument::from_toml_str(snippet).unwrap();
+            for actor in &actors {
+                for capability in capabilities {
+                    for paths in path_sets {
+                        for systems in &system_sets {
+                            let cfg = subject("nixos", systems.clone(), paths);
+                            let now = from_unix_secs(1_700_000_000);
+                            let base = PolicyRequest {
+                                actor: actor.clone(),
+                                capability: capability.into(),
+                                hosts: systems.clone(),
+                                now,
+                                config: None,
+                            };
+                            let with_cfg = PolicyRequest {
+                                config: Some(cfg),
+                                ..base.clone()
+                            };
+                            assert_eq!(
+                                doc.evaluate(&base),
+                                doc.evaluate(&with_cfg),
+                                "v1 doc {snippet} actor {actor:?} cap {capability}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Property-style loop: v2 documents without v2 fields decide like v1
+        // for hostless/config-less requests.
+        for version in [1, 2] {
+            let doc = PolicyDocument::from_toml_str(&format!(
+                "version = {version}\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\nscope = {{ tags = [\"edge\"] }}\n"
+            ))
+            .unwrap();
+            for hosts in [vec![], vec![host("web-1", &["edge"], "server")]] {
+                let decision = doc.evaluate(&PolicyRequest {
+                    actor: actor(1000, "alice", &[]),
+                    capability: "config_propose".into(),
+                    hosts: hosts.clone(),
+                    now: from_unix_secs(1_700_000_000),
+                    config: None,
+                });
+                let baseline = PolicyDocument::from_toml_str(
+                    "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\nscope = { tags = [\"edge\"] }\n",
+                )
+                .unwrap()
+                .evaluate(&PolicyRequest {
+                    actor: actor(1000, "alice", &[]),
+                    capability: "config_propose".into(),
+                    hosts,
+                    now: from_unix_secs(1_700_000_000),
+                    config: None,
+                });
+                assert_eq!(decision, baseline, "version {version}");
+            }
+        }
+    }
+
+    #[test]
+    fn v2_restricted_dimensions_never_match_without_subject() {
+        let doc = PolicyDocument::from_toml_str(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"paths\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\noption_paths = [\"boot.*\"]\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            doc.evaluate(&config_request("config_propose", None)),
+            PolicyDecision::Deny { ref code, .. } if code == "policy.denied"
+        ));
+        assert!(matches!(
+            doc.evaluate(&config_request(
+                "config_propose",
+                Some(subject("nixos", vec![], &[&["boot", "loader"]])),
+            )),
+            PolicyDecision::Allow { .. }
+        ));
+
+        let surfaces = PolicyDocument::from_toml_str(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"surface\"\nactors = [\"*\"]\ncapabilities = [\"config_freeze\"]\neffect = \"allow\"\nsurfaces = [\"nixos\"]\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            surfaces.evaluate(&config_request("config_freeze", None)),
+            PolicyDecision::Deny { ref code, .. } if code == "policy.denied"
+        ));
+        assert!(matches!(
+            surfaces.evaluate(&config_request(
+                "config_freeze",
+                Some(subject("nixos", vec![], &[])),
+            )),
+            PolicyDecision::Allow { .. }
+        ));
+        assert!(matches!(
+            surfaces.evaluate(&config_request(
+                "config_freeze",
+                Some(subject("home-manager", vec![], &[])),
+            )),
+            PolicyDecision::Deny { ref code, .. } if code == "policy.denied"
+        ));
+    }
+
+    #[test]
+    fn v2_effect_dependent_path_matching_allow_every_and_deny_any() {
+        let allow_doc = PolicyDocument::from_toml_str(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"nginx-only\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\noption_paths = [\"services.nginx.*\"]\n",
+        )
+        .unwrap();
+        let nginx = subject(
+            "nixos",
+            vec![host("web-1", &["edge"], "server")],
+            &[&["services", "nginx", "enable"]],
+        );
+        assert!(matches!(
+            allow_doc.evaluate(&config_request("config_propose", Some(nginx))),
+            PolicyDecision::Allow { .. }
+        ));
+        let mixed = subject(
+            "nixos",
+            vec![host("web-1", &["edge"], "server")],
+            &[
+                &["boot", "loader", "enable"],
+                &["services", "nginx", "enable"],
+            ],
+        );
+        assert!(matches!(
+            allow_doc.evaluate(&config_request("config_propose", Some(mixed.clone()))),
+            PolicyDecision::Deny { ref code, .. } if code == "policy.denied"
+        ));
+        let empty_paths = subject("nixos", vec![host("web-1", &["edge"], "server")], &[]);
+        assert!(matches!(
+            allow_doc.evaluate(&config_request("config_propose", Some(empty_paths))),
+            PolicyDecision::Deny { ref code, .. } if code == "policy.denied"
+        ));
+
+        // A require_approval boot rule cannot be bypassed by adding a harmless
+        // path: any overlapping path matches the rule.
+        let gate_doc = PolicyDocument::from_toml_str(
+            "version = 2\ndefault = \"allow\"\n[[rules]]\nid = \"boot-gate\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"require_approval\"\noption_paths = [\"boot.*\"]\n",
+        )
+        .unwrap();
+        let boot_only = subject("nixos", vec![], &[&["boot", "loader", "enable"]]);
+        assert!(matches!(
+            gate_doc.evaluate(&config_request("config_propose", Some(boot_only))),
+            PolicyDecision::RequireApproval { .. }
+        ));
+        assert!(matches!(
+            gate_doc.evaluate(&config_request("config_propose", Some(mixed.clone()))),
+            PolicyDecision::RequireApproval { .. }
+        ));
+        let nginx_only = subject("nixos", vec![], &[&["services", "nginx", "enable"]]);
+        assert!(matches!(
+            gate_doc.evaluate(&config_request("config_propose", Some(nginx_only))),
+            PolicyDecision::Allow { .. }
+        ));
+
+        // Patterns overlap when either is a prefix of the other.
+        let deny_services = PolicyDocument::from_toml_str(
+            "version = 2\ndefault = \"allow\"\n[[rules]]\nid = \"no-services\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"deny\"\noption_paths = [\"services.nginx\"]\n",
+        )
+        .unwrap();
+        for path in [
+            vec!["services", "nginx"],
+            vec!["services", "nginx", "enable"],
+            vec!["services"],
+        ] {
+            let subj = subject("nixos", vec![], &[path.as_slice()]);
+            assert!(matches!(
+                deny_services.evaluate(&config_request("config_propose", Some(subj))),
+                PolicyDecision::Deny { ref code, .. } if code == "policy.denied"
+            ));
+        }
+        let unrelated = subject("nixos", vec![], &[&["boot", "loader", "enable"]]);
+        assert!(matches!(
+            deny_services.evaluate(&config_request("config_propose", Some(unrelated))),
+            PolicyDecision::Allow { .. }
+        ));
+    }
+
+    #[test]
+    fn v2_scope_max_hosts_and_conjunction_use_subject_systems() {
+        let scoped_deny = PolicyDocument::from_toml_str(
+            "version = 2\ndefault = \"allow\"\n[[rules]]\nid = \"edge-gate\"\nactors = [\"*\"]\ncapabilities = [\"config_freeze\"]\neffect = \"deny\"\nscope = { tags = [\"edge\"] }\n",
+        )
+        .unwrap();
+        let mixed_systems = subject(
+            "nixos",
+            vec![
+                host("web-1", &["edge"], "server"),
+                host("db-1", &["core"], "database"),
+            ],
+            &[&["boot", "loader"]],
+        );
+        assert!(matches!(
+            scoped_deny.evaluate(&config_request("config_freeze", Some(mixed_systems.clone()))),
+            PolicyDecision::Deny { ref code, .. } if code == "policy.denied"
+        ));
+
+        let scoped_allow = PolicyDocument::from_toml_str(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"edge-only\"\nactors = [\"*\"]\ncapabilities = [\"config_freeze\"]\neffect = \"allow\"\nscope = { tags = [\"edge\"] }\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            scoped_allow.evaluate(&config_request("config_freeze", Some(mixed_systems))),
+            PolicyDecision::Deny { ref code, .. } if code == "policy.denied"
+        ));
+        let edge_only = subject(
+            "nixos",
+            vec![host("web-1", &["edge"], "server")],
+            &[&["boot", "loader"]],
+        );
+        assert!(matches!(
+            scoped_allow.evaluate(&config_request("config_freeze", Some(edge_only))),
+            PolicyDecision::Allow { .. }
+        ));
+
+        let max_hosts = PolicyDocument::from_toml_str(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"one\"\nactors = [\"*\"]\ncapabilities = [\"config_handover\"]\neffect = \"allow\"\nmax_hosts = 1\n",
+        )
+        .unwrap();
+        let two = subject(
+            "nixos",
+            vec![
+                host("web-1", &["edge"], "server"),
+                host("db-1", &["core"], "database"),
+            ],
+            &[&["boot", "loader"]],
+        );
+        // Request hosts stay empty; max_hosts must count subject systems.
+        assert!(matches!(
+            max_hosts.evaluate(&config_request("config_handover", Some(two))),
+            PolicyDecision::Deny { ref code, .. } if code == "policy.max_hosts"
+        ));
+        let one = subject(
+            "nixos",
+            vec![host("web-1", &["edge"], "server")],
+            &[&["boot", "loader"]],
+        );
+        assert!(matches!(
+            max_hosts.evaluate(&config_request("config_handover", Some(one))),
+            PolicyDecision::Allow { .. }
+        ));
+
+        // System v1 document + local v2 document are a strict conjunction.
+        let system = PolicyDocument::from_toml_str(
+            "version = 1\ndefault = \"deny\"\n[[rules]]\nid = \"system\"\nactors = [\"user:alice\"]\ncapabilities = [\"config_commit\"]\neffect = \"allow\"\n",
+        )
+        .unwrap();
+        let local = PolicyDocument::from_toml_str(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"local\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"allow\"\noption_paths = [\"boot.*\"]\n",
+        )
+        .unwrap();
+        let set = PolicySet::new(Some(system), Some(local));
+        let good = subject("nixos", vec![], &[&["boot", "loader", "enable"]]);
+        let bad = subject("nixos", vec![], &[&["services", "nginx", "enable"]]);
+        assert!(matches!(
+            set.evaluate(&config_request("config_commit", Some(good))),
+            PolicyDecision::Allow { .. }
+        ));
+        assert!(matches!(
+            set.evaluate(&config_request("config_commit", Some(bad))),
+            PolicyDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn subject_bounds_refuse_instead_of_truncating() {
+        let many_paths: BTreeSet<OptionPath> = (0..=MAX_CONFIG_POLICY_PATHS)
+            .map(|index| OptionPath::from_validated(vec![format!("s{index}")]))
+            .collect();
+        let error = ConfigPolicySubject::new("nixos", vec![], many_paths).unwrap_err();
+        assert_eq!(
+            match error {
+                NodError::ConfigLayer { code, .. } => code,
+                other => other.to_string(),
+            },
+            "config.policy_subject_too_large"
+        );
+        let many_systems: Vec<PolicyHost> = (0..=MAX_CONFIG_POLICY_SYSTEMS)
+            .map(|index| host(&format!("h{index}"), &[], "server"))
+            .collect();
+        let error = ConfigPolicySubject::new("nixos", many_systems, BTreeSet::new()).unwrap_err();
+        assert!(matches!(
+            error,
+            NodError::ConfigLayer { ref code, .. } if code == "config.policy_subject_too_large"
+        ));
+    }
+
+    #[test]
+    fn v1_signing_bytes_and_policy_digest_golden_are_unchanged() {
+        let doc = PolicyDocument::from_toml_str(
+            "version = 1\ndefault = \"deny\"\napprovers = [\"user:alice\"]\n[[rules]]\nid = \"allow-deploy\"\nactors = [\"*\"]\ncapabilities = [\"deploy_apply\"]\neffect = \"allow\"\nrequire_plan = true\nmax_hosts = 2\n",
+        )
+        .unwrap();
+        let expected_policy_json = r#"{"approvers":["user:alice"],"default":"deny","rules":[{"actors":["*"],"canary_hold_secs":null,"capabilities":["deploy_apply"],"effect":"allow","id":"allow-deploy","max_hosts":2,"require_canary_healthy":false,"require_plan":true,"scope":null,"windows":[]}],"version":1}"#;
+        assert_eq!(
+            crate::canonical::canonical_json(&doc).unwrap(),
+            expected_policy_json.as_bytes()
+        );
+        let key = NodeKeypair::from_secret_bytes([7; 32]);
+        let layer = SignedPolicyLayer {
+            version: 1,
+            policy: doc,
+            tenant: Some("acme".into()),
+            trust_domain: Some("default".into()),
+            issued_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_600),
+            nonce: Nonce::from_bytes([3; 32]),
+            signer: key.node_id(),
+            signature: Signature::from_bytes([0; 64]),
+        };
+        let expected_signing = format!(
+            r#"{{"expires_at":"2023-11-14T22:23:20Z","issued_at":"2023-11-14T22:13:20Z","nonce":"{}","policy":{},"signer":"{}","tenant":"acme","trust_domain":"default","version":1}}"#,
+            "03".repeat(32),
+            expected_policy_json,
+            key.node_id().to_hex()
+        );
+        assert_eq!(layer.signing_bytes().unwrap(), expected_signing.as_bytes());
+        assert_eq!(
+            layer.policy_digest(),
+            "dbdc38134e4297a91adb68eb879fc56e0a0c2f29ab0dc0221ee35c3a030d5a52"
+        );
+        // v2 fields are skipped when empty and present when set.
+        let v2 = PolicyDocument::from_toml_str(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"r\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\nsurfaces = [\"nixos\"]\noption_paths = [\"boot.*\"]\n",
+        )
+        .unwrap();
+        let value = serde_json::to_value(&v2).unwrap();
+        assert_eq!(value["rules"][0]["surfaces"], serde_json::json!(["nixos"]));
+        assert_eq!(
+            value["rules"][0]["option_paths"],
+            serde_json::json!(["boot.*"])
+        );
+        let roundtrip: PolicyDocument = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip, v2);
     }
 }

@@ -744,6 +744,9 @@ pub fn allow_policy(actors: &[String], capabilities: &[String]) -> PolicySet {
             windows: Vec::new(),
             canary_hold_secs: None,
             require_canary_healthy: false,
+
+            surfaces: Vec::new(),
+            option_paths: Vec::new(),
         }],
     })
 }

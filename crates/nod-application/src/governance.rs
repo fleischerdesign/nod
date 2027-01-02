@@ -290,6 +290,8 @@ pub fn evaluate_policy(
         capability: capability.to_string(),
         hosts: hosts.to_vec(),
         now,
+
+        config: None,
     });
     match decision {
         PolicyDecision::Allow { constraints } => Ok(PolicyPermit {
@@ -528,6 +530,9 @@ mod tests {
                 windows: vec![],
                 canary_hold_secs: None,
                 require_canary_healthy: false,
+
+                surfaces: Vec::new(),
+                option_paths: Vec::new(),
             }],
         })
     }

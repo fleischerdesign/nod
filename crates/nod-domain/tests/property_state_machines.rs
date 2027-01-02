@@ -464,6 +464,9 @@ fn revocation_lists_and_policy_conjunction_are_deterministic() {
                 windows: Vec::new(),
                 canary_hold_secs: None,
                 require_canary_healthy: false,
+
+                surfaces: Vec::new(),
+                option_paths: Vec::new(),
             }],
         };
         let allow_all = PolicyDocument {
@@ -487,6 +490,8 @@ fn revocation_lists_and_policy_conjunction_are_deterministic() {
                 roles: vec!["server".into()],
             }],
             now: now(),
+
+            config: None,
         };
         let strict = PolicySet::new(Some(deny_all), Some(allow_all.clone()));
         assert!(matches!(

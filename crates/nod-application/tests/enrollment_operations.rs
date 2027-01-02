@@ -289,6 +289,9 @@ async fn policy_deny_and_required_approval_are_enforced_and_audited() {
             windows: Vec::new(),
             canary_hold_secs: None,
             require_canary_healthy: false,
+
+            surfaces: Vec::new(),
+            option_paths: Vec::new(),
         }],
     });
     let deny_harness = harness(Some(deny_policy));
@@ -318,6 +321,9 @@ async fn policy_deny_and_required_approval_are_enforced_and_audited() {
             windows: Vec::new(),
             canary_hold_secs: None,
             require_canary_healthy: false,
+
+            surfaces: Vec::new(),
+            option_paths: Vec::new(),
         }],
     });
     let approval_harness = harness(Some(approval_policy));

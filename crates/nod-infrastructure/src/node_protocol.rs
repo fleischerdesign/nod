@@ -2923,6 +2923,9 @@ mod tests {
                     windows: Vec::new(),
                     canary_hold_secs: None,
                     require_canary_healthy: false,
+
+                    surfaces: Vec::new(),
+                    option_paths: Vec::new(),
                 })
                 .collect(),
         })
@@ -3549,6 +3552,9 @@ mod tests {
                     windows: Vec::new(),
                     canary_hold_secs: None,
                     require_canary_healthy: false,
+
+                    surfaces: Vec::new(),
+                    option_paths: Vec::new(),
                 }],
             },
         );
@@ -3826,6 +3832,9 @@ mod tests {
                     windows: Vec::new(),
                     canary_hold_secs: None,
                     require_canary_healthy: false,
+
+                    surfaces: Vec::new(),
+                    option_paths: Vec::new(),
                 },
                 nod_domain::governance::PolicyRule {
                     id: "rollback".into(),
@@ -3838,6 +3847,9 @@ mod tests {
                     windows: Vec::new(),
                     canary_hold_secs: None,
                     require_canary_healthy: false,
+
+                    surfaces: Vec::new(),
+                    option_paths: Vec::new(),
                 },
             ],
         };

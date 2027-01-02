@@ -2319,6 +2319,9 @@ require_plan = true
                 windows: vec![],
                 canary_hold_secs: None,
                 require_canary_healthy: false,
+
+                surfaces: Vec::new(),
+                option_paths: Vec::new(),
             }],
         }));
         let unsupported = rollback_apply(

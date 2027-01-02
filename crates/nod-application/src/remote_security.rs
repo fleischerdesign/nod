@@ -2077,6 +2077,9 @@ mod tests {
                 windows: Vec::new(),
                 canary_hold_secs: None,
                 require_canary_healthy: false,
+
+                surfaces: Vec::new(),
+                option_paths: Vec::new(),
             }],
         })
     }
