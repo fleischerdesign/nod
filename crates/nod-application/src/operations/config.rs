@@ -704,6 +704,10 @@ pub struct ConfigCommitInput {
     /// Re-prove the working tree when no evidence record exists.
     #[serde(default)]
     pub reprove: bool,
+    /// Approval id bound to the proposal digest (required by a
+    /// `require_approval` rule for `config_commit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
 }
 
 /// Output for `config_commit`.
@@ -793,9 +797,22 @@ pub async fn config_commit(
     if !ctx.features().config_layer_enabled() {
         return Err(feature_error());
     }
-    authorize_config(ctx, CapabilityId::ConfigCommit.as_str())?;
+    if !ctx.policy_uses_v2() {
+        // Step 1 v1-style authorization stays before any commit lookup/write.
+        let permit = ctx.authorize(CapabilityId::ConfigCommit.as_str(), &[], now())?;
+        if permit.requires_approval
+            && input.approval_id.is_none()
+            && ctx.approval_assertion().is_none()
+        {
+            return Err(ApiError::policy_approval_required(format!(
+                "capability '{}' requires an approval",
+                CapabilityId::ConfigCommit.as_str()
+            ))
+            .with_hint(commit_config::commit_approval_hint()));
+        }
+    }
     let service = ctx.config_layer()?;
-    let report = commit_config::execute(
+    let report = commit_config::execute_with_context(
         &service,
         commit_config::CommitRequest {
             repo: ctx.flake_path().to_path_buf(),
@@ -804,7 +821,9 @@ pub async fn config_commit(
             message: input.message,
             reprove: input.reprove,
             actor: actor_label(ctx),
+            approval_id: input.approval_id,
         },
+        ctx,
     )
     .await?;
     Ok(ConfigCommitOutput { report })
@@ -1054,6 +1073,7 @@ pub async fn config_handover(
                 branch: None,
                 message: None,
                 reprove: false,
+                approval_id: None,
             },
         )
         .await?;

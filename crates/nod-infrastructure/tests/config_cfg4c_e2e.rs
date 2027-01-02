@@ -305,6 +305,8 @@ async fn real_nix_cfg4c_adopt_release_detach_gate_and_source_coupled_freeze() {
             message: Some("e2e adopt".into()),
             reprove: false,
             actor: "user:e2e".into(),
+
+            approval_id: None,
         },
     )
     .await
@@ -399,6 +401,8 @@ async fn real_nix_cfg4c_adopt_release_detach_gate_and_source_coupled_freeze() {
             message: Some("e2e release".into()),
             reprove: false,
             actor: "user:e2e".into(),
+
+            approval_id: None,
         },
     )
     .await
@@ -471,6 +475,8 @@ async fn real_nix_cfg4c_adopt_release_detach_gate_and_source_coupled_freeze() {
             message: Some("e2e detach".into()),
             reprove: false,
             actor: "user:e2e".into(),
+
+            approval_id: None,
         },
     )
     .await
@@ -531,6 +537,8 @@ async fn real_nix_cfg4c_adopt_release_detach_gate_and_source_coupled_freeze() {
             message: Some("adopt bool".into()),
             reprove: false,
             actor: "user:e2e".into(),
+
+            approval_id: None,
         },
     )
     .await

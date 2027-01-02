@@ -101,6 +101,13 @@
             "null"
           ]
         },
+        "option_paths": {
+          "description": "Policy v2 option-path patterns (same quoting as `OptionPath::display_dotted`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "require_canary_healthy": {
           "default": false,
           "description": "Require the canary host to remain healthy before promoting remaining waves.",
@@ -122,6 +129,13 @@
           ],
           "default": null,
           "description": "Optional host scope restriction."
+        },
+        "surfaces": {
+          "description": "Policy v2 surface ids/globs (open ids, 1..=64 bytes each).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "windows": {
           "default": [],

@@ -3,6 +3,13 @@
   "additionalProperties": false,
   "description": "Input for `config_commit`.",
   "properties": {
+    "approval_id": {
+      "description": "Approval id bound to the proposal digest (required by a\n`require_approval` rule for `config_commit`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "branch": {
       "default": null,
       "description": "Target branch: omitted commits to the current branch; an empty string\ncreates `nod/<12 hex digest>`; a name creates that branch selectively.",

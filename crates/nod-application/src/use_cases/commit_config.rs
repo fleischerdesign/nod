@@ -7,13 +7,18 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::catalog::CapabilityId;
 use crate::config_layer::{ConfigLayerService, LAYOUT_V1_INTENTS_DIR, PROPOSE_TOTAL_TIMEOUT_SECS};
 use crate::contract::ApiError;
+use crate::governance::{enforce_destructive, DestructiveCheck, PolicyFailure, PolicyPermit};
+use crate::operations::OperationsContext;
 use crate::use_cases::check_config::{self, CheckRequest};
 use crate::use_cases::config_support::{
-    anchor_coverage_for, discover_with_env, ensure_complete, ensure_not_frozen,
-    loader_summary_from_detection, system_names,
+    anchor_coverage_for, collect_stored_document_subject, discover_with_env, ensure_complete,
+    ensure_not_frozen, loader_summary_from_detection, policy_subject_inventory,
+    policy_subject_with_inventory, subject_unavailable, system_names,
 };
+use nod_domain::actor::Actor;
 use nod_domain::config_intent::{
     canonical_bytes, environment_digest, expected_markers, intent_set_digest, validate_document,
     IntentId, ProposalDigest, ProposalDigestInput,
@@ -26,7 +31,9 @@ use nod_domain::config_workspace::{
     TRAILER_REVERTS,
 };
 use nod_domain::errors::NodError;
+use nod_domain::governance::PolicyConstraints;
 use nod_domain::ports::config_layer::{EvidenceStorePort, IntentRepoPort, SurfaceAdapterPort};
+use nod_domain::time::now;
 
 /// Request for `config_commit`.
 pub struct CommitRequest {
@@ -43,6 +50,8 @@ pub struct CommitRequest {
     pub reprove: bool,
     /// Actor label for the commit message trailer (reprove only).
     pub actor: String,
+    /// Approval id bound to the proposal digest.
+    pub approval_id: Option<String>,
 }
 
 fn default_subject(operation: &str, touched_count: usize) -> String {
@@ -127,10 +136,107 @@ fn build_message(
     Ok(message)
 }
 
+pub(crate) fn commit_approval_hint() -> &'static str {
+    "run `nod approve --capability config_commit --proposal-digest <proposal-digest>`, then `nod config commit --approval <id>`"
+}
+
+fn map_commit_policy_failure(failure: PolicyFailure) -> ApiError {
+    let needs_hint = failure.code == "policy.approval_required";
+    let api = failure.to_api_error();
+    if needs_hint {
+        api.with_hint(commit_approval_hint())
+    } else {
+        api
+    }
+}
+
+/// Builds the config policy subject for `config_commit` from the evidence
+/// record's touched intents (before and after documents) and verifies the
+/// working-tree intent-set digest against the record.
+async fn derive_commit_subject(
+    service: &ConfigLayerService,
+    surface_id: &str,
+    repo_port: &Arc<dyn IntentRepoPort>,
+    request: &CommitRequest,
+    record: &EvidenceRecord,
+    ctx: &OperationsContext,
+) -> Result<nod_domain::governance::ConfigPolicySubject, ApiError> {
+    let before_source = service
+        .source_fetch
+        .source_at_revision(&request.repo, &record.head_commit)
+        .await
+        .map_err(|error| {
+            subject_unavailable(format!("cannot read evidence head intent set: {error}"))
+        })?;
+    let before_set = repo_port
+        .read_intents(&before_source)
+        .await
+        .map_err(|error| {
+            subject_unavailable(format!("cannot read intents at evidence head: {error}"))
+        })?;
+    let after_source = service
+        .source_fetch
+        .working_tree_source(&request.repo)
+        .await
+        .map_err(|error| subject_unavailable(format!("working tree source failed: {error}")))?;
+    let after_set = repo_port
+        .read_intents(&after_source)
+        .await
+        .map_err(|error| {
+            subject_unavailable(format!("cannot read working-tree intents: {error}"))
+        })?;
+    let actual_digest = intent_set_digest(&after_set);
+    if actual_digest != record.intent_set_digest {
+        return Err(NodError::config_layer(
+            "config.evidence_mismatch",
+            format!(
+                "working-tree intent set digest `{actual_digest}` does not match evidence record `{}`",
+                record.intent_set_digest
+            ),
+        )
+        .into());
+    }
+    let touched_ids: BTreeSet<IntentId> = record
+        .touched_paths
+        .iter()
+        .filter_map(|path| NodPath::parse(path).ok().and_then(|path| path.intent_id()))
+        .collect();
+    let mut systems = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    for id in &touched_ids {
+        if let Some(document) = before_set.get(id) {
+            collect_stored_document_subject(document, &mut systems, &mut paths);
+        }
+        if let Some(document) = after_set.get(id) {
+            collect_stored_document_subject(document, &mut systems, &mut paths);
+        }
+    }
+    let inventory = policy_subject_inventory(ctx).await?;
+    policy_subject_with_inventory(surface_id, systems, paths, &inventory)
+}
+
 /// Executes `config_commit`.
 pub async fn execute(
     service: &ConfigLayerService,
     request: CommitRequest,
+) -> Result<CommitReceipt, ApiError> {
+    execute_internal(service, request, None).await
+}
+
+/// Executes `config_commit` with governance context (policy, approvals,
+/// audit and host inventory).
+pub async fn execute_with_context(
+    service: &ConfigLayerService,
+    request: CommitRequest,
+    ctx: &OperationsContext,
+) -> Result<CommitReceipt, ApiError> {
+    execute_internal(service, request, Some(ctx)).await
+}
+
+async fn execute_internal(
+    service: &ConfigLayerService,
+    request: CommitRequest,
+    ctx: Option<&OperationsContext>,
 ) -> Result<CommitReceipt, ApiError> {
     if service.intents_dir.trim_matches('/') != LAYOUT_V1_INTENTS_DIR {
         return Err(NodError::config_layer(
@@ -170,7 +276,7 @@ pub async fn execute(
     };
     let Some(record) = record else {
         if request.reprove {
-            return execute_reprove(service, &surface, &repo_port, &request, deadline).await;
+            return execute_reprove(service, &surface, &repo_port, &request, deadline, ctx).await;
         }
         return Err(ApiError::from(NodError::config_layer(
             "config.evidence_missing",
@@ -188,6 +294,7 @@ pub async fn execute(
         &request,
         record,
         deadline,
+        ctx,
     )
     .await
 }
@@ -201,6 +308,7 @@ async fn commit_with_record(
     request: &CommitRequest,
     record: EvidenceRecord,
     deadline: Instant,
+    ctx: Option<&OperationsContext>,
 ) -> Result<CommitReceipt, ApiError> {
     let target = resolve_target(&request.branch, &record.proposal_digest)?;
     let message = build_message(
@@ -307,6 +415,36 @@ async fn commit_with_record(
         )
         .into());
     }
+    // A2: derive the subject from touched intents, verify the working-tree
+    // intent-set digest and evaluate Policy v2 before anchor coverage/commit.
+    let (permit, _policy_v2) = match ctx {
+        Some(ctx) if ctx.policy_uses_v2() => {
+            let subject = derive_commit_subject(
+                service,
+                surface.surface_id(),
+                repo_port,
+                request,
+                &record,
+                ctx,
+            )
+            .await?;
+            let permit =
+                ctx.authorize_config_subject(CapabilityId::ConfigCommit.as_str(), &subject)?;
+            (permit, true)
+        }
+        Some(ctx) => {
+            let permit = ctx.authorize(CapabilityId::ConfigCommit.as_str(), &[], now())?;
+            (permit, false)
+        }
+        None => (
+            PolicyPermit {
+                actor: Actor::unknown(),
+                constraints: PolicyConstraints::default(),
+                requires_approval: false,
+            },
+            false,
+        ),
+    };
     // B4: every write requires complete anchor coverage before the write.
     let source = service
         .source_fetch
@@ -317,6 +455,23 @@ async fn commit_with_record(
     let anchor_report =
         anchor_coverage_for(service, surface, &source, &systems, &env, deadline).await?;
     ensure_complete(&anchor_report)?;
+    if let Some(ctx) = ctx {
+        let enforce_now = now();
+        enforce_destructive(DestructiveCheck {
+            capability: CapabilityId::ConfigCommit.as_str().to_string(),
+            permit: permit.clone(),
+            approvers: ctx.approvers(),
+            computed_plan_hash: Some(record.proposal_digest.clone()),
+            provided_plan_hash: request.proposal_digest.clone(),
+            approval_id: request.approval_id.clone(),
+            approval_assertion: ctx.approval_assertion(),
+            plan_supported: true,
+            now: enforce_now,
+            approvals: ctx.approvals(),
+        })
+        .await
+        .map_err(map_commit_policy_failure)?;
+    }
     let spec = CommitSpec {
         head: record.head_commit.clone(),
         tree: index_tree,
@@ -379,6 +534,7 @@ async fn execute_reprove(
     repo_port: &Arc<dyn IntentRepoPort>,
     request: &CommitRequest,
     deadline: Instant,
+    ctx: Option<&OperationsContext>,
 ) -> Result<CommitReceipt, ApiError> {
     let candidate_source = service
         .source_fetch
@@ -440,6 +596,78 @@ async fn execute_reprove(
     }
     let in_scope_vec: Vec<String> = in_scope.into_iter().collect();
     let target_paths_vec: Vec<_> = target_paths.into_iter().collect();
+    let (permit, _policy_v2) = match ctx {
+        Some(ctx) if ctx.policy_uses_v2() => {
+            let mut subject_systems = BTreeSet::new();
+            let mut subject_paths = BTreeSet::new();
+            for id in &touched_ids {
+                if let Some(document) = before_set.get(id) {
+                    collect_stored_document_subject(
+                        document,
+                        &mut subject_systems,
+                        &mut subject_paths,
+                    );
+                }
+                if let Some(document) = after_set.get(id) {
+                    collect_stored_document_subject(
+                        document,
+                        &mut subject_systems,
+                        &mut subject_paths,
+                    );
+                }
+            }
+            let inventory = policy_subject_inventory(ctx).await?;
+            let subject = policy_subject_with_inventory(
+                surface.surface_id(),
+                subject_systems,
+                subject_paths,
+                &inventory,
+            )?;
+            let permit =
+                ctx.authorize_config_subject(CapabilityId::ConfigCommit.as_str(), &subject)?;
+            (permit, true)
+        }
+        Some(ctx) => {
+            let permit = ctx.authorize(CapabilityId::ConfigCommit.as_str(), &[], now())?;
+            (permit, false)
+        }
+        None => (
+            PolicyPermit {
+                actor: Actor::unknown(),
+                constraints: PolicyConstraints::default(),
+                requires_approval: false,
+            },
+            false,
+        ),
+    };
+    if let Some(ctx) = ctx {
+        if permit.requires_approval
+            && request.approval_id.is_none()
+            && ctx.approval_assertion().is_none()
+        {
+            return Err(map_commit_policy_failure(PolicyFailure::approval_required(
+                format!(
+                    "capability '{}' requires an approval",
+                    CapabilityId::ConfigCommit.as_str()
+                ),
+            )));
+        }
+        if permit.constraints.plan_required
+            && request
+                .proposal_digest
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(map_commit_policy_failure(PolicyFailure::plan_required(
+                format!(
+                    "policy requires a plan hash for '{}'",
+                    CapabilityId::ConfigCommit.as_str()
+                ),
+            )));
+        }
+    }
     let (env, systems) = discover_with_env(service, surface, &candidate_source, deadline).await?;
     for system in &in_scope_vec {
         if !systems.iter().any(|entry| entry.name == *system) {
@@ -546,11 +774,7 @@ async fn execute_reprove(
         environment_digest: environment_digest(&check.environment),
     };
     let computed_digest = ProposalDigest::compute(&digest_input);
-    let proposal_digest = request
-        .proposal_digest
-        .clone()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| computed_digest.as_str().to_string());
+    let proposal_digest = computed_digest.as_str().to_string();
     let target = resolve_target(&request.branch, &proposal_digest)?;
     let reasons: Vec<String> = touched_ids
         .iter()
@@ -599,6 +823,26 @@ async fn execute_reprove(
             return Err(error.into());
         }
     };
+    if let Some(ctx) = ctx {
+        let enforce_now = now();
+        if let Err(failure) = enforce_destructive(DestructiveCheck {
+            capability: CapabilityId::ConfigCommit.as_str().to_string(),
+            permit: permit.clone(),
+            approvers: ctx.approvers(),
+            computed_plan_hash: Some(computed_digest.as_str().to_string()),
+            provided_plan_hash: request.proposal_digest.clone(),
+            approval_id: request.approval_id.clone(),
+            approval_assertion: ctx.approval_assertion(),
+            plan_supported: true,
+            now: enforce_now,
+            approvals: ctx.approvals(),
+        })
+        .await
+        {
+            let _ = repo_port.restore(&request.repo, &receipt).await;
+            return Err(map_commit_policy_failure(failure));
+        }
+    }
     let spec = CommitSpec {
         head: head.commit.clone(),
         tree: index_tree,

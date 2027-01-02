@@ -368,6 +368,8 @@ async fn commit_proposal(service: &ConfigLayerService, repo: &Path, digest: &str
             message: Some(message.to_string()),
             reprove: false,
             actor: "user:e2e".into(),
+
+            approval_id: None,
         },
     )
     .await

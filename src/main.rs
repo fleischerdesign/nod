@@ -1420,6 +1420,7 @@ async fn run(
                 branch,
                 message,
                 reprove,
+                approval_id: None,
             };
             let code = nod::commands::config_lifecycle::execute_commit(ctx, input, output).await?;
             return Ok(code);

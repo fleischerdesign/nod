@@ -1256,7 +1256,7 @@ define_catalog! {
         output_schema: || envelope_schema::<ConfigInitOutput>(),
     }, handler: crate::operations::config::config_init, input: ConfigInitInput, output: ConfigInitOutput;
     ConfigCommit => "config_commit", {
-        approval: ApprovalTargetPolicy::unsupported(),
+        approval: ApprovalTargetPolicy::plan_required(),
         title: "Commit configuration intent proposal",
         description:
         "Commit a proved intent proposal through local Git compare-and-set, optionally create a branch or reprove the working tree.",
@@ -2657,6 +2657,10 @@ mod tests {
         assert_eq!(
             approval_policy_for("plugin.custom_action"),
             ApprovalTargetPolicy::open()
+        );
+        assert_eq!(
+            approval_policy_for("config_commit"),
+            ApprovalTargetPolicy::plan_required()
         );
         assert_eq!(
             approval_policy_for("deploy_apply"),

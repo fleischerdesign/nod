@@ -493,6 +493,8 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             message: Some("e2e apply intents".into()),
             reprove: false,
             actor: "user:e2e".into(),
+
+            approval_id: None,
         },
     )
     .await
@@ -555,6 +557,8 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             message: Some("e2e undo intents".into()),
             reprove: false,
             actor: "user:e2e".into(),
+
+            approval_id: None,
         },
     )
     .await
@@ -604,6 +608,8 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             message: None,
             reprove: false,
             actor: "user:e2e".into(),
+
+            approval_id: None,
         },
     )
     .await

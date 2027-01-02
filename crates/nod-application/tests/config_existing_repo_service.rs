@@ -16,10 +16,12 @@ use nod_application::operations::config::{
     ConfigProposeInput, ProposeChangeInput, ProposeOp,
 };
 use nod_application::operations::OperationsContext;
+use nod_domain::actor::Actor;
 use nod_domain::config_handover::HandoverKind;
 use nod_domain::config_intent::{
-    base_digest, expected_markers, AdmissibilityObservation, IntentDocument, IntentId, IntentOp,
-    IntentScope, IntentSet, IntentValue, IntentWrite, ProposeOutcome, RestoreReport, WriteReceipt,
+    base_digest, expected_markers, intent_set_digest, AdmissibilityObservation, IntentDocument,
+    IntentId, IntentOp, IntentScope, IntentSet, IntentValue, IntentWrite, ProposeOutcome,
+    RestoreReport, WriteReceipt,
 };
 use nod_domain::config_layer::{
     Definition, DefinitionOwner, EvalEnvironment, EvalLimits, LoaderFileDetection,
@@ -36,12 +38,16 @@ use nod_domain::errors::NodError;
 use nod_domain::gitops::SourceSnapshot;
 use nod_domain::governance::{PolicyDocument, PolicySet};
 use nod_domain::host::{BuilderHost, HostEntity};
+use nod_domain::ports::approval_store::{
+    validate_approval, Approval, ApprovalCheck, ApprovalError, ApprovalStorePort,
+};
 use nod_domain::ports::config_layer::{
     EvidenceStorePort, IntentLockGuard, IntentRecord, IntentRepoPort, IntentScan, SourceFetchPort,
     SurfaceAdapterPort,
 };
 use nod_domain::ports::deployer::DeployerPort;
 use nod_domain::ports::evaluator::EvaluatorPort;
+use nod_domain::time::{now, Timestamp};
 
 struct NoEvaluator;
 #[async_trait]
@@ -139,6 +145,8 @@ struct State {
     package_q: Option<PackageValueObservation>,
     package_v: Option<PackageValueObservation>,
     admissibility_error: Option<NodError>,
+    read_intents_error: Option<NodError>,
+    commit_error: Option<NodError>,
 }
 
 impl State {
@@ -190,6 +198,8 @@ impl State {
             package_q: None,
             package_v: None,
             admissibility_error: None,
+            read_intents_error: None,
+            commit_error: None,
         }
     }
 
@@ -338,6 +348,9 @@ impl SourceFetchPort for FakeSource {
     }
     async fn read_intent_set(&self, source: &SourceState) -> Result<IntentSet, NodError> {
         let state = self.0.lock();
+        if let Some(error) = state.read_intents_error.clone() {
+            return Err(error);
+        }
         Ok(if source.snapshot.revision == "base" {
             state.base_set.clone()
         } else {
@@ -381,6 +394,9 @@ impl IntentRepoPort for FakeRepo {
     }
     async fn read_intents(&self, source: &SourceState) -> Result<IntentSet, NodError> {
         let state = self.0.lock();
+        if let Some(error) = state.read_intents_error.clone() {
+            return Err(error);
+        }
         Ok(if source.snapshot.revision == "base" {
             state.base_set.clone()
         } else {
@@ -526,6 +542,9 @@ impl IntentRepoPort for FakeRepo {
         let mut state = self.0.lock();
         state.commit_calls += 1;
         state.committed_specs.push(spec.clone());
+        if let Some(error) = state.commit_error.clone() {
+            return Err(error);
+        }
         match &spec.target {
             CommitTarget::CurrentBranch => {
                 if state.head_commit != spec.head {
@@ -1502,6 +1521,7 @@ async fn commit_evidence_binding_recovery_branch_and_reprove() {
             branch: None,
             message: Some("apply intent".into()),
             reprove: false,
+            approval_id: None,
         },
     )
     .await
@@ -1541,6 +1561,7 @@ async fn commit_evidence_binding_recovery_branch_and_reprove() {
             branch: None,
             message: None,
             reprove: false,
+            approval_id: None,
         },
     )
     .await
@@ -1577,6 +1598,7 @@ async fn commit_evidence_binding_recovery_branch_and_reprove() {
             branch: None,
             message: None,
             reprove: false,
+            approval_id: None,
         },
     )
     .await
@@ -1621,6 +1643,7 @@ async fn commit_evidence_binding_recovery_branch_and_reprove() {
             branch: Some("".into()),
             message: None,
             reprove: false,
+            approval_id: None,
         },
     )
     .await
@@ -1658,6 +1681,7 @@ async fn commit_evidence_binding_recovery_branch_and_reprove() {
             branch: Some(branch.clone()),
             message: None,
             reprove: false,
+            approval_id: None,
         },
     )
     .await
@@ -1688,6 +1712,7 @@ async fn commit_evidence_binding_recovery_branch_and_reprove() {
             branch: None,
             message: Some("token=ghp_1234567890abcdefghijklmnopqrstuvwxyz".into()),
             reprove: false,
+            approval_id: None,
         },
     )
     .await
@@ -1712,6 +1737,7 @@ async fn commit_evidence_binding_recovery_branch_and_reprove() {
             branch: None,
             message: Some("hand edit".into()),
             reprove: true,
+            approval_id: None,
         },
     )
     .await
@@ -1969,6 +1995,7 @@ async fn commit_remaining_refusals_and_undo_unsupported() {
             branch: None,
             message: None,
             reprove: false,
+            approval_id: None,
         },
     )
     .await
@@ -2005,6 +2032,7 @@ async fn commit_remaining_refusals_and_undo_unsupported() {
             branch: Some("feature".into()),
             message: None,
             reprove: false,
+            approval_id: None,
         },
     )
     .await
@@ -2021,6 +2049,7 @@ async fn commit_remaining_refusals_and_undo_unsupported() {
             branch: Some("-bad".into()),
             message: None,
             reprove: false,
+            approval_id: None,
         },
     )
     .await
@@ -2050,6 +2079,7 @@ async fn commit_remaining_refusals_and_undo_unsupported() {
             branch: None,
             message: None,
             reprove: false,
+            approval_id: None,
         },
     )
     .await
@@ -2081,6 +2111,7 @@ async fn commit_remaining_refusals_and_undo_unsupported() {
             branch: None,
             message: None,
             reprove: false,
+            approval_id: None,
         },
     )
     .await
@@ -2849,6 +2880,546 @@ async fn cfg5a_freeze_and_handover_authorize_policy_v2_subject_before_write() {
         );
     }
     assert_eq!(shared.lock().lock_calls, 1);
+}
+
+struct MemoryApprovals {
+    approvals: Mutex<Vec<Approval>>,
+}
+
+impl MemoryApprovals {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            approvals: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed(
+        &self,
+        capability: &str,
+        plan_hash: Option<&str>,
+        created_by: Actor,
+        created_at: Timestamp,
+        expires_at: Timestamp,
+        used_at: Option<Timestamp>,
+    ) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        self.approvals.lock().unwrap().push(Approval {
+            id,
+            capability: capability.to_string(),
+            plan_hash: plan_hash.map(str::to_string),
+            created_by,
+            created_at,
+            expires_at,
+            used_at,
+        });
+        id
+    }
+
+    fn get(&self, id: uuid::Uuid) -> Option<Approval> {
+        self.approvals
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|approval| approval.id == id)
+            .cloned()
+    }
+}
+
+#[async_trait]
+impl ApprovalStorePort for MemoryApprovals {
+    async fn create(&self, approval: Approval) -> Result<(), NodError> {
+        self.approvals.lock().unwrap().push(approval);
+        Ok(())
+    }
+
+    async fn consume(&self, check: ApprovalCheck) -> Result<Approval, ApprovalError> {
+        let mut approvals = self.approvals.lock().unwrap();
+        let approval = approvals
+            .iter_mut()
+            .find(|approval| approval.id == check.approval_id)
+            .ok_or_else(|| ApprovalError::NotFound(check.approval_id.to_string()))?;
+        validate_approval(approval, &check)?;
+        approval.used_at = Some(check.now);
+        Ok(approval.clone())
+    }
+
+    async fn list(&self) -> Result<Vec<Approval>, NodError> {
+        Ok(self.approvals.lock().unwrap().clone())
+    }
+}
+
+fn test_actor(uid: u32, user: &str) -> Actor {
+    Actor {
+        uid,
+        user: user.to_string(),
+        groups: Vec::new(),
+        agent: None,
+    }
+}
+
+fn make_governed_context(
+    shared: &Shared,
+    policy: PolicySet,
+    actor: Actor,
+    approvals: Option<Arc<dyn ApprovalStorePort>>,
+) -> OperationsContext {
+    let ctx = make_context(shared, FeatureSet::with_config_layer(), Some(policy)).with_actor(actor);
+    match approvals {
+        Some(approvals) => ctx.with_approvals(Some(approvals)),
+        None => ctx,
+    }
+}
+
+fn seed_commit_evidence(
+    shared: &Shared,
+    proposal_digest: &str,
+    systems: &[&str],
+) -> EvidenceRecord {
+    let mut state = shared.lock();
+    let doc = document("set-opt", &["opt"], json!(true), systems);
+    state.current_set.set_document(doc);
+    let digest = intent_set_digest(&state.current_set);
+    let mut record = evidence_record(
+        proposal_digest,
+        "head-commit",
+        "proven-tree",
+        &["nod/intents/set-opt.json"],
+    );
+    record.intent_set_digest = digest;
+    state
+        .evidence
+        .insert(proposal_digest.to_string(), record.clone());
+    record
+}
+
+fn commit_input(digest: &str, approval_id: Option<uuid::Uuid>) -> ConfigCommitInput {
+    ConfigCommitInput {
+        proposal_digest: Some(digest.to_string()),
+        branch: None,
+        message: None,
+        reprove: false,
+        approval_id: approval_id.map(|id| id.to_string()),
+    }
+}
+
+fn v2_policy(body: &str) -> PolicySet {
+    PolicySet::from_document(PolicyDocument::from_toml_str(body).unwrap())
+}
+
+fn closed_window_day() -> &'static str {
+    let tomorrow = chrono::Utc::now().date_naive() + chrono::Duration::days(1);
+    match chrono::Datelike::weekday(&tomorrow) {
+        chrono::Weekday::Mon => "Mon",
+        chrono::Weekday::Tue => "Tue",
+        chrono::Weekday::Wed => "Wed",
+        chrono::Weekday::Thu => "Thu",
+        chrono::Weekday::Fri => "Fri",
+        chrono::Weekday::Sat => "Sat",
+        chrono::Weekday::Sun => "Sun",
+    }
+}
+
+#[tokio::test]
+async fn cfg5a_commit_policy_v2_subject_allow_deny_window_max_hosts_and_mismatch() {
+    let requester = test_actor(1000, "alice");
+    let digest = "a".repeat(64);
+
+    // Allow on the touched intent path/systems (inventory tags/roles).
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    seed_commit_evidence(&shared, &digest, &["alpha"]);
+    let ctx = make_governed_context(
+        &shared,
+        v2_policy(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"allow-opt\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"allow\"\noption_paths = [\"opt\"]\nscope = { tags = [\"edge\"] }\n",
+        ),
+        requester.clone(),
+        None,
+    );
+    let result = config_commit(&ctx, commit_input(&digest, None))
+        .await
+        .unwrap();
+    assert_eq!(result.report.commit, "commit");
+    assert_eq!(shared.lock().commit_calls, 1);
+    assert!(shared.lock().evidence.is_empty());
+
+    // Explicit deny rule matches any overlapping path; reason includes rule id.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    seed_commit_evidence(&shared, &digest, &["alpha"]);
+    let ctx = make_governed_context(
+        &shared,
+        v2_policy(
+            "version = 2\ndefault = \"allow\"\n[[rules]]\nid = \"deny-opt\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"deny\"\noption_paths = [\"opt\"]\n",
+        ),
+        requester.clone(),
+        None,
+    );
+    let error = config_commit(&ctx, commit_input(&digest, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.body.code, "policy.denied");
+    assert!(error.body.message.contains("deny-opt"));
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().commit_calls, 0);
+
+    // Closed window.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    seed_commit_evidence(&shared, &digest, &["alpha"]);
+    let day = closed_window_day();
+    let ctx = make_governed_context(
+        &shared,
+        v2_policy(&format!(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"window\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"allow\"\noption_paths = [\"opt\"]\nwindows = [{{ days = [\"{day}\"], start = \"00:00\", end = \"23:59\", timezone = \"UTC\" }}]\n"
+        )),
+        requester.clone(),
+        None,
+    );
+    let error = config_commit(&ctx, commit_input(&digest, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.body.code, "policy.window_closed");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().commit_calls, 0);
+
+    // max_hosts counts subject systems.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    seed_commit_evidence(&shared, &digest, &["alpha", "beta"]);
+    let ctx = make_governed_context(
+        &shared,
+        v2_policy(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"one\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"allow\"\noption_paths = [\"opt\"]\nmax_hosts = 1\n",
+        ),
+        requester.clone(),
+        None,
+    );
+    let error = config_commit(&ctx, commit_input(&digest, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.body.code, "policy.max_hosts");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().commit_calls, 0);
+
+    // Evidence digest mismatch fails closed before policy/commit.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    let mut record = seed_commit_evidence(&shared, &digest, &["alpha"]);
+    record.intent_set_digest = "wrong-digest".into();
+    shared.lock().evidence.insert(digest.clone(), record);
+    let ctx = make_governed_context(
+        &shared,
+        v2_policy("version = 2\ndefault = \"allow\"\n"),
+        requester.clone(),
+        None,
+    );
+    let error = config_commit(&ctx, commit_input(&digest, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.body.code, "config.evidence_mismatch");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().commit_calls, 0);
+
+    // Intents unreadable for the subject fails closed.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    seed_commit_evidence(&shared, &digest, &["alpha"]);
+    shared.lock().read_intents_error = Some(NodError::config_layer(
+        "config.repository_unsupported",
+        "intents unreadable",
+    ));
+    let ctx = make_governed_context(
+        &shared,
+        v2_policy("version = 2\ndefault = \"allow\"\n"),
+        requester.clone(),
+        None,
+    );
+    let error = config_commit(&ctx, commit_input(&digest, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.body.code, "config.policy_subject_unavailable");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().commit_calls, 0);
+
+    // Feature gate before policy.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::none(),
+        Some(v2_policy("version = 2\ndefault = \"deny\"\n")),
+    )
+    .with_actor(requester.clone());
+    let error = config_commit(&ctx, commit_input(&digest, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.body.code, "config.feature_disabled");
+    assert_eq!(error.exit_code(), 2);
+    assert_eq!(shared.lock().lock_calls, 0);
+}
+
+#[tokio::test]
+async fn cfg5a_commit_approvals_bind_proposal_digest_and_refuse_agents() {
+    let requester = test_actor(1000, "alice");
+    let approver = test_actor(1001, "bob");
+    let digest = "a".repeat(64);
+    let other_digest = "b".repeat(64);
+    let require_policy = v2_policy(
+        "version = 2\ndefault = \"deny\"\napprovers = [\"user:bob\", \"user:alice\"]\n[[rules]]\nid = \"approve\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"require_approval\"\noption_paths = [\"opt\"]\n",
+    );
+    let base_time = now();
+    let approval_deadline = base_time + chrono::Duration::seconds(900);
+
+    // Missing approval refuses with a hint and no commit.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    seed_commit_evidence(&shared, &digest, &["alpha"]);
+    let approvals = MemoryApprovals::new();
+    let ctx = make_governed_context(
+        &shared,
+        require_policy.clone(),
+        requester.clone(),
+        Some(approvals.clone()),
+    );
+    let error = config_commit(&ctx, commit_input(&digest, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.body.code, "policy.approval_required");
+    assert!(error
+        .body
+        .hint
+        .as_deref()
+        .unwrap_or("")
+        .contains("config commit --approval"));
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().commit_calls, 0);
+
+    // Valid approval bound to the proposal digest succeeds and is consumed.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    seed_commit_evidence(&shared, &digest, &["alpha"]);
+    let approvals = MemoryApprovals::new();
+    let approval_id = approvals.seed(
+        "config_commit",
+        Some(&digest),
+        approver.clone(),
+        base_time,
+        approval_deadline,
+        None,
+    );
+    let ctx = make_governed_context(
+        &shared,
+        require_policy.clone(),
+        requester.clone(),
+        Some(approvals.clone()),
+    );
+    let result = config_commit(&ctx, commit_input(&digest, Some(approval_id)))
+        .await
+        .unwrap();
+    assert_eq!(result.report.commit, "commit");
+    assert!(approvals.get(approval_id).unwrap().used_at.is_some());
+    assert_eq!(shared.lock().commit_calls, 1);
+
+    // Failure matrix: each invalid approval refuses without commit.
+    type ApprovalSeed = Box<dyn Fn(&MemoryApprovals) -> uuid::Uuid>;
+    let cases: Vec<(&str, ApprovalSeed)> = vec![
+        ("used", {
+            let digest = digest.clone();
+            let approver = approver.clone();
+            Box::new(move |store| {
+                store.seed(
+                    "config_commit",
+                    Some(&digest),
+                    approver.clone(),
+                    base_time,
+                    approval_deadline,
+                    Some(base_time),
+                )
+            })
+        }),
+        ("expired", {
+            let digest = digest.clone();
+            let approver = approver.clone();
+            Box::new(move |store| {
+                store.seed(
+                    "config_commit",
+                    Some(&digest),
+                    approver.clone(),
+                    base_time - chrono::Duration::seconds(2000),
+                    base_time - chrono::Duration::seconds(1000),
+                    None,
+                )
+            })
+        }),
+        ("capability_mismatch", {
+            let digest = digest.clone();
+            let approver = approver.clone();
+            Box::new(move |store| {
+                store.seed(
+                    "deploy_apply",
+                    Some(&digest),
+                    approver.clone(),
+                    base_time,
+                    approval_deadline,
+                    None,
+                )
+            })
+        }),
+        ("plan_mismatch", {
+            let other_digest = other_digest.clone();
+            let approver = approver.clone();
+            Box::new(move |store| {
+                store.seed(
+                    "config_commit",
+                    Some(&other_digest),
+                    approver.clone(),
+                    base_time,
+                    approval_deadline,
+                    None,
+                )
+            })
+        }),
+        ("not_approver", {
+            let digest = digest.clone();
+            Box::new(move |store| {
+                store.seed(
+                    "config_commit",
+                    Some(&digest),
+                    test_actor(1002, "mallory"),
+                    base_time,
+                    approval_deadline,
+                    None,
+                )
+            })
+        }),
+        ("self_approval", {
+            let digest = digest.clone();
+            let requester = requester.clone();
+            Box::new(move |store| {
+                store.seed(
+                    "config_commit",
+                    Some(&digest),
+                    requester.clone(),
+                    base_time,
+                    approval_deadline,
+                    None,
+                )
+            })
+        }),
+        ("agent_not_allowed", {
+            let digest = digest.clone();
+            let approver = approver.clone();
+            Box::new(move |store| {
+                let mut agent = approver.clone();
+                agent.agent = Some("ci".into());
+                store.seed(
+                    "config_commit",
+                    Some(&digest),
+                    agent,
+                    base_time,
+                    approval_deadline,
+                    None,
+                )
+            })
+        }),
+    ];
+    for (reason, seed) in cases {
+        let shared = Shared(Arc::new(Mutex::new(State::new())));
+        seed_commit_evidence(&shared, &digest, &["alpha"]);
+        let approvals = MemoryApprovals::new();
+        let approval_id = seed(&approvals);
+        let ctx = make_governed_context(
+            &shared,
+            require_policy.clone(),
+            requester.clone(),
+            Some(approvals),
+        );
+        let error = config_commit(&ctx, commit_input(&digest, Some(approval_id)))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.body.code, "policy.approval_invalid",
+            "reason {reason}"
+        );
+        assert_eq!(
+            error
+                .body
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(|value| value.as_str()),
+            Some(reason),
+            "reason {reason}"
+        );
+        assert_eq!(error.exit_code(), 3);
+        assert_eq!(shared.lock().commit_calls, 0, "reason {reason}");
+    }
+
+    // require_plan with an omitted digest refuses plan.required (no fallback
+    // to the latest evidence record's digest).
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    seed_commit_evidence(&shared, &digest, &["alpha"]);
+    let ctx = make_governed_context(
+        &shared,
+        v2_policy(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"plan\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"allow\"\noption_paths = [\"opt\"]\nrequire_plan = true\n",
+        ),
+        requester.clone(),
+        None,
+    );
+    let error = config_commit(
+        &ctx,
+        ConfigCommitInput {
+            proposal_digest: None,
+            branch: None,
+            message: None,
+            reprove: false,
+            approval_id: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "plan.required");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().commit_calls, 0);
+
+    // v1 require_approval commit is satisfiable with a matching approval (A5).
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    seed_commit_evidence(&shared, &digest, &["alpha"]);
+    let approvals = MemoryApprovals::new();
+    let approval_id = approvals.seed(
+        "config_commit",
+        Some(&digest),
+        approver.clone(),
+        base_time,
+        approval_deadline,
+        None,
+    );
+    let ctx = make_governed_context(
+        &shared,
+        v2_policy(
+            "version = 1\ndefault = \"deny\"\napprovers = [\"user:bob\"]\n[[rules]]\nid = \"approve\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"require_approval\"\n",
+        ),
+        requester.clone(),
+        Some(approvals),
+    );
+    let result = config_commit(&ctx, commit_input(&digest, Some(approval_id)))
+        .await
+        .unwrap();
+    assert_eq!(result.report.commit, "commit");
+    assert_eq!(shared.lock().commit_calls, 1);
+
+    // v1 missing approval keeps the same code (`policy.approval_required`).
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    seed_commit_evidence(&shared, &digest, &["alpha"]);
+    let ctx = make_governed_context(
+        &shared,
+        v2_policy(
+            "version = 1\ndefault = \"deny\"\napprovers = [\"user:bob\"]\n[[rules]]\nid = \"approve\"\nactors = [\"*\"]\ncapabilities = [\"config_commit\"]\neffect = \"require_approval\"\n",
+        ),
+        requester,
+        Some(MemoryApprovals::new()),
+    );
+    let error = config_commit(&ctx, commit_input(&digest, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.body.code, "policy.approval_required");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
+    assert_eq!(shared.lock().commit_calls, 0);
 }
 
 #[tokio::test]

@@ -491,6 +491,7 @@ async fn run(
                 branch,
                 message: None,
                 reprove: false,
+                approval_id: None,
             },
         )
         .await?;

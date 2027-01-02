@@ -193,6 +193,8 @@ pub enum ApprovalError {
     NotApprover(String),
     /// The approver is the same identity as the requester.
     SelfApproval(String),
+    /// An agent actor may not approve a `config_*` capability.
+    AgentNotAllowed(String),
     /// The capability does not accept approvals.
     UnsupportedCapability(String),
     /// The capability requires a plan hash but none was supplied.
@@ -231,6 +233,7 @@ impl ApprovalError {
             ApprovalError::PlanMismatch { .. } => "plan_mismatch",
             ApprovalError::NotApprover(_) => "not_approver",
             ApprovalError::SelfApproval(_) => "self_approval",
+            ApprovalError::AgentNotAllowed(_) => "agent_not_allowed",
             ApprovalError::UnsupportedCapability(_) => "unsupported_capability",
             ApprovalError::PlanRequired(_) => "plan_required",
             ApprovalError::PlanNotAllowed(_) => "plan_unsupported",
@@ -264,6 +267,12 @@ impl std::fmt::Display for ApprovalError {
             }
             ApprovalError::SelfApproval(actor) => {
                 write!(f, "approver '{actor}' cannot approve their own request")
+            }
+            ApprovalError::AgentNotAllowed(actor) => {
+                write!(
+                    f,
+                    "agent actor '{actor}' cannot approve config capabilities"
+                )
             }
             ApprovalError::UnsupportedCapability(capability) => {
                 write!(f, "capability '{capability}' does not accept approvals")
@@ -324,6 +333,11 @@ pub fn validate_approval(approval: &Approval, check: &ApprovalCheck) -> Result<(
             actual: check.plan_hash.clone(),
         });
     }
+    if approval.capability.starts_with("config_") && approval.created_by.agent.is_some() {
+        return Err(ApprovalError::AgentNotAllowed(
+            approval.created_by.user.clone(),
+        ));
+    }
     if !check
         .approvers
         .iter()
@@ -367,8 +381,18 @@ pub fn validate_approval_target(
             }
         }
         ApprovalPlanPolicy::Required => {
-            if plan_hash.map(str::trim).unwrap_or("").is_empty() {
+            let Some(plan_hash) = plan_hash.map(str::trim).filter(|value| !value.is_empty()) else {
                 return Err(ApprovalError::PlanRequired(capability.to_string()));
+            };
+            if capability == "config_commit"
+                && (plan_hash.len() != 64
+                    || !plan_hash
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+            {
+                return Err(ApprovalError::InvalidInput(
+                    "plan hash for config_commit must be a bare 64-hex proposal digest".to_string(),
+                ));
             }
         }
         ApprovalPlanPolicy::Optional => {
@@ -411,6 +435,9 @@ pub fn validate_request_approval(
     }
     if request.is_expired(now) {
         return Err(ApprovalError::Expired);
+    }
+    if request.capability.starts_with("config_") && approver.agent.is_some() {
+        return Err(ApprovalError::AgentNotAllowed(approver.user.clone()));
     }
     if request.requester.same_identity(approver) {
         return Err(ApprovalError::SelfApproval(approver.user.clone()));
@@ -583,5 +610,62 @@ mod tests {
         rollback_check.capability = "rollback_apply".into();
         rollback_check.plan_hash = None;
         assert!(validate_approval(&approval, &rollback_check).is_ok());
+    }
+
+    #[test]
+    fn config_commit_approvals_bind_bare_hex_and_refuse_agent_approvers() {
+        let policy = ApprovalTargetPolicy::plan_required();
+        let digest = "a".repeat(64);
+        assert!(validate_approval_target("config_commit", Some(&digest), policy).is_ok());
+        assert!(matches!(
+            validate_approval_target("config_commit", None, policy),
+            Err(ApprovalError::PlanRequired(_))
+        ));
+        assert!(matches!(
+            validate_approval_target("config_commit", Some("sha256:abc"), policy),
+            Err(ApprovalError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            validate_approval_target("config_commit", Some("A".repeat(64).as_str()), policy),
+            Err(ApprovalError::InvalidInput(_))
+        ));
+
+        let mut approval = approval();
+        approval.capability = "config_commit".into();
+        approval.plan_hash = Some(digest.clone());
+        approval.created_by.agent = Some("ci".into());
+        let mut approval_check = check(&approval, actor(1001, "bob"));
+        approval_check.capability = "config_commit".into();
+        approval_check.plan_hash = Some(digest.clone());
+        approval_check.approvers = vec!["*".into()];
+        assert_eq!(
+            validate_approval(&approval, &approval_check),
+            Err(ApprovalError::AgentNotAllowed("alice".into()))
+        );
+
+        let request = ApprovalRequest {
+            id: uuid::Uuid::new_v4(),
+            capability: "config_commit".into(),
+            plan_hash: Some(digest),
+            requester: actor(1000, "alice"),
+            reason: "approve".into(),
+            created_at: from_unix_secs(1_700_000_000),
+            expires_at: from_unix_secs(1_700_000_900),
+            status: ApprovalRequestStatus::Pending,
+        };
+        let mut agent = actor(1001, "bob");
+        agent.agent = Some("ci".into());
+        assert_eq!(
+            validate_request_approval(&request, &agent, from_unix_secs(1_700_000_100)),
+            Err(ApprovalError::AgentNotAllowed("bob".into()))
+        );
+        assert_eq!(
+            err_reason(&ApprovalError::AgentNotAllowed("bob".into())),
+            "agent_not_allowed"
+        );
+    }
+
+    fn err_reason(error: &ApprovalError) -> &str {
+        error.reason()
     }
 }

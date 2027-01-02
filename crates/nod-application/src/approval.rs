@@ -53,6 +53,13 @@ impl ApprovalService {
         let Some(policy) = policy else {
             return Err(ApprovalError::PolicyRequired);
         };
+        if capability
+            .filter(|value| !value.is_empty())
+            .is_some_and(|capability| capability.starts_with("config_"))
+            && actor.agent.is_some()
+        {
+            return Err(ApprovalError::AgentNotAllowed(actor.user.clone()));
+        }
         if !actor.matches_any(policy.approvers()) {
             return Err(ApprovalError::NotApprover(actor.user.clone()));
         }
@@ -64,6 +71,9 @@ impl ApprovalService {
                 .await
                 .map_err(|error| ApprovalError::Io(error.to_string()))?
                 .ok_or_else(|| ApprovalError::NotFound(request_id.to_string()))?;
+            if request.capability.starts_with("config_") && actor.agent.is_some() {
+                return Err(ApprovalError::AgentNotAllowed(actor.user.clone()));
+            }
             if let Some(capability) = capability.filter(|value| !value.is_empty()) {
                 if capability != request.capability {
                     return Err(ApprovalError::CapabilityMismatch {
@@ -663,5 +673,83 @@ mod tests {
             ApprovalError::Used
         ));
         assert_eq!(store.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn config_commit_approvals_refuse_agent_approvers() {
+        let (service, _) = service();
+        let alice = actor(1000, "alice");
+        let mut agent = actor(1001, "bob");
+        agent.agent = Some("ci".into());
+        let now = from_unix_secs(1_700_000_000);
+        let digest = "a".repeat(64);
+        let policy = PolicySet::from_document(
+            PolicyDocument::from_toml_str(
+                "version = 1\ndefault = \"allow\"\napprovers = [\"*\"]\n",
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            service
+                .create(
+                    &agent,
+                    Some("config_commit"),
+                    Some(&digest),
+                    None,
+                    None,
+                    Some(&policy),
+                    now
+                )
+                .await
+                .unwrap_err(),
+            ApprovalError::AgentNotAllowed(_)
+        ));
+        let request = service
+            .request(
+                &alice,
+                "config_commit",
+                Some(&digest),
+                "approve me",
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            service
+                .create(
+                    &agent,
+                    None,
+                    None,
+                    None,
+                    Some(request.id),
+                    Some(&policy),
+                    now
+                )
+                .await
+                .unwrap_err(),
+            ApprovalError::AgentNotAllowed(_)
+        ));
+        assert_eq!(
+            service
+                .request(&alice, "config_commit", Some(&digest), "again", None, now)
+                .await
+                .unwrap()
+                .capability,
+            "config_commit"
+        );
+        let created = service
+            .create(
+                &actor(1001, "bob"),
+                Some("config_commit"),
+                Some(&digest),
+                None,
+                None,
+                Some(&policy),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.plan_hash.as_deref(), Some(digest.as_str()));
     }
 }

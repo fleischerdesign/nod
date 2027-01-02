@@ -28,7 +28,7 @@ use nod_domain::governance::{ConfigPolicySubject, PolicyHost};
 use nod_domain::host::HostEntity;
 use nod_domain::ports::config_layer::SurfaceAdapterPort;
 
-fn subject_unavailable(detail: impl std::fmt::Display) -> ApiError {
+pub(crate) fn subject_unavailable(detail: impl std::fmt::Display) -> ApiError {
     ApiError::from(NodError::config_layer(
         "config.policy_subject_unavailable",
         format!("cannot derive policy subject: {detail}"),
