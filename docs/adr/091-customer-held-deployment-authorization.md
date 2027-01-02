@@ -7,7 +7,8 @@
 - **Deciders:** maintainers
 - **Refines:** ADR-068 (remote trust and authority), ADR-079 (signed pull permits)
 - **Related:** ADR-064 (identity), ADR-069 (self-hosted boundary), ADR-078 (rollout authority), ADR-084 (store-path distribution), [ADR-092](092-remote-device-enrollment.md), [customer-held-deployment-authority.spec.md](../spec/customer-held-deployment-authority.spec.md)
-- **CFG-5b-1 note (2027-01-02):** apply-side Policy v2 uses the existing
+- **CFG-5b-1 note (2027-01-02, implemented off by default on `develop`):**
+  apply-side Policy v2 uses the existing
   `GitOpsPlan.plan_hash`, which covers the optional `config_gate` binding
   (`gate_digest`, `base_revision`, `revision`, `base_unverified`). The
   documented gate evidence convention is `{name: "config_gate",

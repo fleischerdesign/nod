@@ -592,13 +592,14 @@ node peers, Nix builds or the store, provider APIs or remote daemon endpoints �
 and false for purely local metadata, audit, approval-request or coordinator
 snapshot operations.
 
-## Configuration layer (`nod config check` / `explain` / `init` / `set|add|override|remove|exclude-module|refresh|retract|propose|adopt|release|detach` / `commit` / `undo` / `export` / `freeze` / `gate`, CFG-2/CFG-3/CFG-4a/CFG-4b/CFG-4c/CFG-4d/CFG-5a)
+## Configuration layer (`nod config check` / `explain` / `init` / `set|add|override|remove|exclude-module|refresh|retract|propose|adopt|release|detach` / `commit` / `undo` / `export` / `freeze` / `gate`, CFG-2/CFG-3/CFG-4a/CFG-4b/CFG-4c/CFG-4d/CFG-5a/CFG-5b-1)
 
 CFG-2 read-only check/explain, the CFG-3 greenfield intent compiler, the
 CFG-4a existing-repository intent compiler, the CFG-4b intent schema v2/loader
 v2 slice, the CFG-4c hand boundary/apply gate slice, the CFG-4d repo-own
-option preference/in-scope brings slice and the CFG-5a Policy v2/commit
-approval/config audit slice are an experimental surface,
+option preference/in-scope brings slice, the CFG-5a Policy v2/commit
+approval/config audit slice and the CFG-5b-1 apply-side Policy v2/apply audit
+slice are an experimental surface,
 **off by default**, enabled only by strict project configuration in
 `.nod.toml`:
 
@@ -768,17 +769,38 @@ commit with two independent policy authorizations (`--branch` requires
   --approval`), a missing digest under `require_plan` is `plan.required`, and
   evidence intent-set digest mismatch is `config.evidence_mismatch`. Only
   `nod approve` and daemon pending requests create approvals; an approver
-  actor with an `agent` identity is refused for `config_*` capabilities with
-  reason `agent_not_allowed`. Under a version 2 policy one signed audit entry
-  (`operation: config`, `outcome: committed` or `failed` when an approval was
-  consumed but commit failed, capability `config_commit`, approval id,
-  revision commit id, redacted canonical JSON detail ≤4 KiB) is recorded per
-  config commit; a missing/failing audit store adds warning
+  actor with an `agent` identity is refused for every capability with reason
+  `agent_not_allowed` (CFG-5b-1 global ban; stored old agent approvals and
+  signed ApprovalAssertions with a LocalAgent approver are refused too;
+  agents may request and consume approvals). Under a version 2 policy one
+  signed audit entry (`operation: config`, `outcome: committed` or `failed`
+  when an approval was consumed but commit failed, capability `config_commit`,
+  approval id, revision commit id, redacted canonical JSON detail ≤4 KiB) is
+  recorded per config commit; a missing/failing audit store adds warning
   `config.audit_unavailable` to the receipt and never rolls back. Intents
   unreadable for a subject fail closed (`config.policy_subject_unavailable`).
-  Apply-side Policy v2, structured audit v6, `config_propose`/`handover`/
-  `freeze` approvals, descriptor metadata/forms, the `secret` kind and
-  service integration stay deferred (CFG-5b–5e).
+  CFG-5b-1 extends Policy v2 to `deploy_apply`: step 1 authorization stays
+  unchanged; when a version 2 document is loaded and the plan carries
+  `config_gate`, the apply subject is derived from the verified gate record
+  (surface, plan target hosts with inventory tags/roles, changed paths delta
+  or all revision paths with `subject_basis: revision_full` when the record
+  or verified base is unavailable), digest/changed-id mismatches refuse
+  `config.evidence_mismatch`, and its permit tightens step 1 (approval OR,
+  plan OR, `max_hosts` min, canary constraints). Restricted rules matching
+  `deploy_apply` without a subject (including `*`/combined globs) refuse
+  `config.policy_subject_unavailable`; `sync_apply` fails closed the same way
+  while its gate-required refusal stays `config.apply_gate_path_unsupported`;
+  rollback paths are exempt. One deploy approval remains bound to the
+  existing `GitOpsPlan.plan_hash` (which covers `config_gate`), and a governed
+  apply under v2 writes one signed v5 audit entry (`operation: config`,
+  `outcome: applied|failed`, capability `deploy_apply`, host `local`, gate
+  revision, approval id, deploy `run_id`, bounded ≤4 KiB redacted canonical
+  detail `{gate_digest, plan_hash, base_revision, revision,
+  intent_set_digest, changed_ids[≤64], surface, systems[≤64], paths[≤64],
+  subject_basis, truncated}`). Structured audit v6, the ADR-091 gate wire
+  field, `config_propose`/`handover`/`freeze` approvals, descriptor
+  metadata/forms, the `secret` kind and service integration stay deferred
+  (CFG-5b-2/5c–5e).
 
 ### Greenfield intent compiler (CFG-3)
 
@@ -930,16 +952,18 @@ and repository coverage
   `config_freeze`, `config_export`; `config_propose` for undo) with empty host
   list; `require_approval` fails closed for non-commit config operations,
   while CFG-5a (above) makes `config_commit` approvals bound to the proposal
-  digest satisfiable and adds Policy v2 subjects and v2 config-commit audit
-  (v2 is applied only when a version 2 document is loaded; v1 behavior is
-  unchanged). Only `config_export` is MCP-exposed and read-only; MCP never
+  digest satisfiable and adds Policy v2 subjects and v2 config-commit audit,
+  and CFG-5b-1 adds apply-side Policy v2 for `deploy_apply`, one plan-hash
+  deploy approval and governed apply audit (v2 is applied only when a
+  version 2 document is loaded; v1 behavior is unchanged). Only
+  `config_export` is MCP-exposed and read-only; MCP never
   exposes state-changing config writes. The commit is an ordinary commit for
   deploy/GitOps/ADR-091 (CI should run `nod config check --full --base
   <deployed-rev>`; no apply gate in 4a). Limits: freeze fails on
   source-coupled repos; verify warning is not attributed; no
   push/PR/forge/apply gate; crash mid-write leaves staged drafts; only the
-  NixOS flake surface is supported; CFG-4b/c/d are implemented above;
-  CFG-5b–CFG-5e remain deferred.
+  NixOS flake surface is supported; CFG-4b/c/d, CFG-5a and CFG-5b-1 are
+  implemented above; CFG-5b-2/5c–5e remain deferred.
 
 ### Intent schema v2, loader v2 and CFG-4b (experimental, off by default)
 
@@ -1360,10 +1384,15 @@ binding comes from the catalog descriptor (`deploy_apply`, `sync_apply`,
 hash; `rollback_apply`, `integration_rollback` forbid one; open/plugin ids
 accept optional plan hash). `--proposal-digest <hex>` is a `conflicts_with =
 "plan_hash"` alias that writes the same field for `config_commit`; the value
-must be the bare 64-hex proposal digest. For `config_*` capabilities an
-approver actor carrying an `agent` identity is refused with reason
-`agent_not_allowed` (direct create or pending-request approval; agents may
-request approval but never approve config commits). `--request ID` approves
+must be the bare 64-hex proposal digest. An approver actor carrying an `agent`
+identity is refused for every capability with reason `agent_not_allowed`
+(direct create, pending-request approval or stored old approval; signed
+ApprovalAssertions with a LocalAgent approver are refused
+`policy.approval_invalid` reason `agent_not_allowed`; agents may request
+approvals and consume approvals issued to them). One deploy approval stays
+bound to `GitOpsPlan.plan_hash` (which covers `config_gate`); a governed
+`deploy_apply` under Policy v2 writes one signed v5 `config` audit entry
+with capability `deploy_apply`. `--request ID` approves
 a pending request created through the `approval_request` catalog operation
 (MCP tool; no dedicated CLI leaf), checking approver policy, pending/unexpired
 state, scope match and distinct identity. An approval is single-use, bound to its capability and
@@ -1382,7 +1411,10 @@ entry (`operation: config`, `outcome: committed|failed`, capability
 `config_commit`, optional `approval_id`, revision commit id, bounded redacted
 canonical JSON detail) and reports `config.audit_unavailable` as a receipt
 warning if the audit write fails (no rollback); v1/no-policy commits record
-no config audit entry.
+no config audit entry. Governed `deploy_apply` under v2 records one signed
+v5 `config` audit entry (`capability: deploy_apply`, `outcome: applied` or
+`failed`, gate revision, approval id and deploy `run_id`) through the same
+audit store after `preflight_audit`.
 
 **Policy reload.** Policy reload is atomic and fail-closed. `nod mcp` reloads
 the effective policy per tool call (an invalid policy fails the call before

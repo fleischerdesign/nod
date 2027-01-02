@@ -1,4 +1,4 @@
-# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 implemented; CFG-4a implemented; CFG-4b implemented; CFG-4c implemented)
+# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 implemented; CFG-4a implemented; CFG-4b implemented; CFG-4c implemented; CFG-4d implemented; CFG-5a implemented; CFG-5b-1 implemented)
 
 > **Status:** Accepted — ADR-095 revision 2 accepted with conditions
 > (2026-12-31); CFG-1 spike complete with outcome **GO with conditions**
@@ -22,7 +22,8 @@
 > v1 intents and loader v1 stay byte-identical; `config init --upgrade`
 > migrates by equal drvPath. No ADR-100.
 > **CFG-4c hand boundary and rollout contract is implemented off by default in §21 (2027-01-01):** trigger recorded as maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet) — recorded as maintainer direction, not as a verified need; nixfiles use of adopt/release/detach or an apply gate is unverified. The lead accepts under ADR-095 D5/D6: (a) optional `GitOpsPlan.config_gate` field and `.nod.toml` key `[config_layer] apply_gate`; (b) the D5 deviation (E8/E20 in §21: derivation-diff attribution before building, with no second build pipeline); (c) the §7.6 deviation (E16 in §21: plan-hash-bound apply gate and its rollout/sync refusals). No ADR-100.
-> **Date:** 2026-12-31 (CFG-3 contract §18 added and implemented 2027-01-01; CFG-4b contract §20 added 2027-01-01; CFG-4c contract §21 added 2027-01-01)
+> **CFG-4d, CFG-5a and CFG-5b-1 are implemented off by default on `develop` (2027-01-02):** CFG-4d repo-own option preference/brings/in-scope diff (§22), CFG-5a Policy v2 config-write subjects, `ProposalDigest` commit approvals and config-commit audit (§23 G1–G9, A1–A6), and the bounded CFG-5b-1 slice (§23.2 F1–F6: apply-side Policy v2 for `deploy_apply`, one deploy approval bound to `GitOpsPlan.plan_hash`, global agent-approver ban, signed v5 apply audit entry and CFG-5a gap fixes). Trigger recorded as maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet) — recorded as maintainer direction, not as a verified need; nixfiles use of Policy v2/approvals/apply gate unverified; maintainer continued autonomous execution 2027-01-02; ADR-051 self-approval caveat applies; no ADR-100; CFG-5b-2/CFG-5c/CFG-5d/CFG-5e deferred.
+> **Date:** 2026-12-31 (CFG-3 contract §18 added and implemented 2027-01-01; CFG-4b contract §20 added 2027-01-01; CFG-4c contract §21 added 2027-01-01; CFG-4d contract §22 and CFG-5a contract §23 added 2027-01-01/02; CFG-5b-1 contract §23.2 added 2027-01-02)
 > **Revision:** CFG-0 deep-design revision 2 + CFG-1 spike results. This
 > document and [ADR-095](../adr/095-intent-compiled-configuration-overlays.md)
 > replace the earlier intent-compiled overlay draft (generated Nix modules
@@ -5392,3 +5393,12 @@ bypassed, including `capabilities = ["*"]` and combined globs.
 code 3 for refused operations and no new `ApiError` detail fields. Policy v1
 decisions, signing bytes and `policy_digest`, gate-off plan bytes/hashes and
 the v5 audit format stay byte-identical when v2/apply gate are unused.
+
+**Implementation and proof status (CFG-5b-1).** Implemented off by default on
+`develop` (2027-01-02) with the trigger recorded above; proof and residual
+detail is recorded in
+[`docs/verification-matrix.md`](../../verification-matrix.md) and
+[`docs/architecture/implementation-roadmap.md`](../../architecture/implementation-roadmap.md).
+CFG-5b-2, CFG-5c, CFG-5d and CFG-5e remain deferred; ADR-060 (approvals v3),
+ADR-061 (audit v5), catalog counts/MCP, `.nod.toml`, NixOS module, NodeConfig,
+state layout and schema snapshots are unchanged.

@@ -74,7 +74,8 @@
   `secret` kind, service integration) stay deferred. No ADR-100 is created
   for this slice either.
   **CFG-5b-1 apply-side Policy v2, plan-hash approval, global agent-approver
-  ban and apply audit slice is specified in spec §23.2 F1–F6** (trigger:
+  ban and apply audit slice is implemented off by default (2027-01-02) as
+  specified in spec §23.2 F1–F6** (trigger:
   maintainer direction 2027-01-01 (autonomous roadmap execution; own
   operations: existing nixfiles fleet) — recorded as maintainer direction,
   not as a verified need; nixfiles use of Policy v2/approvals/apply gate

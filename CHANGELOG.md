@@ -11,6 +11,51 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **Apply-side Policy v2 for `deploy_apply`, plan-hash deploy approval, global
+  agent-approver ban and apply audit (CFG-5b-1, off by default)**: extends
+  Policy v2 restricted rules to `deploy_apply` (added to
+  `CONFIG_SUBJECT_CAPABILITIES`; `PolicySet::config_subject_required` matches
+  restricted v2 rules by actor/capability globs including `*` and combined
+  globs). Step-1 authorization is unchanged; when a version-2 document is
+  loaded and the plan carries `GitOpsPlan.config_gate`, `deploy_apply` loads
+  the gate record by digest (`verify_digest`), reads base/revision intents,
+  verifies the revision intent-set digest and `intent_set_delta` ids
+  (`config.evidence_mismatch` on mismatch), derives a bounded subject (surface,
+  plan target hosts with inventory tags/roles, changed paths `delta` or all
+  revision paths `revision_full` when the record/verified base is
+  unavailable), authorizes with the config-subject API and merges permits
+  (approval OR, plan OR, `max_hosts` min, canary constraints). Restricted
+  rules matching `deploy_apply` without a subject (including wildcard/combined
+  globs) fail closed `config.policy_subject_unavailable`; `sync_apply` fails
+  closed the same way while keeping `config.apply_gate_path_unsupported`;
+  rollback paths are exempt. One deploy approval stays bound to the existing
+  `GitOpsPlan.plan_hash` (which covers `config_gate{gate_digest,base_revision,
+  revision,base_unverified}`); no new approval field/store/TTL/protocol; the
+  ADR-091 gate-digest convention is documented and its wire field deferred to
+  CFG-5b-2. Global agent-approver ban: actors with an agent identity are
+  refused for every capability with reason `agent_not_allowed` (direct
+  approval, pending request, stored old approval use) and signed
+  `ApprovalAssertion` with a LocalAgent approver is refused
+  `policy.approval_invalid`; agents may request and consume approvals.
+  Governed `deploy_apply` under v2 writes one signed v5 audit entry
+  (`operation: config`, `outcome: applied|failed`, host `local`,
+  `capability: deploy_apply`, gate revision, approval id, deploy `run_id`,
+  ≤4 KiB redacted canonical JSON detail `{gate_digest, plan_hash,
+  base_revision, revision, intent_set_digest, changed_ids[≤64], surface,
+  systems[≤64], paths[≤64], subject_basis, truncated}`) with `record_strict`
+  after `preflight_audit`; v1/no-subject applies write none. CFG-5a gap fixes:
+  missing inventory systems fail closed, only Completed non-empty rollout
+  revisions verify a gate base, and restricted-rule helper closes apply bypass.
+  No catalog/DTO/CLI/MCP/module/`.nod.toml`/state/schema change; ADR-060/061
+  unchanged; v1 behaviors/signing/plan bytes unchanged. Trigger recorded as
+  maintainer direction 2027-01-01 (autonomous roadmap execution; own
+  operations: existing nixfiles fleet) — recorded as maintainer direction, not
+  as a verified need; nixfiles use of Policy v2/approvals/apply gate
+  unverified; maintainer continued autonomous execution 2027-01-02; ADR-051
+  self-approval caveat applies; no ADR-100; CFG-5b-2/5c/5d/5e deferred.
+  Proof: domain/application/infrastructure tests and ignored real-Nix
+  `config_cfg5b_e2e` (4.93 s warm), root contracts and Nix checks recorded in
+  the verification matrix. Contract: spec §23.2 F1–F6.
 - **Policy v2 for configuration writes, `ProposalDigest`-bound commit
   approvals and config-commit audit (CFG-5a, off by default)**: adds policy
   document version 2 with optional rule `surfaces` (1..=64 byte ids/globs)

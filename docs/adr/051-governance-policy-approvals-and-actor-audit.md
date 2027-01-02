@@ -34,7 +34,7 @@
 > store v3 are unchanged. Apply-side Policy v2, structured audit v6 and the
 > global agent-approval ban defer to CFG-5b.
 >
-> **CFG-5b-1 amendment note (2027-01-02; maintainer direction 2027-01-01,
+> **CFG-5b-1 amendment implemented off by default on `develop` (2027-01-02; maintainer direction 2027-01-01,
 > autonomous roadmap execution — recorded as maintainer direction, not as a
 > verified need; nixfiles use of Policy v2/approvals/apply gate unverified;
 > maintainer continued autonomous execution 2027-01-02; self-approval caveat
@@ -45,7 +45,8 @@
 > agent-approver refusal to every capability with reason `agent_not_allowed`.
 > Structured audit v6/ADR-061 amendment, the ADR-091 gate-digest wire field,
 > forms/descriptor metadata, `secret` value kind and service integration defer
-> to CFG-5b-2–5e; no ADR-100. Contract: spec §23.2 F1–F6.
+> to CFG-5b-2–5e; no ADR-100. Contract: spec §23.2 F1–F6. ADR-060 (approvals
+> v3) and ADR-061 (audit v5) stay unchanged.
 
 > **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. Approvals moved to the daemon-private `approvals.json` v3 with requests/assertions, policy became a strict system/local/platform conjunction with fail-closed reload, and audit became the signed v5 chain — see ADR-058–061.
 

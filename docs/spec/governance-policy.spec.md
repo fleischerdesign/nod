@@ -400,7 +400,8 @@ Feature: Policy v2 rules match resolved option paths, surfaces and systems
     And more than 64 patterns per rule, more than 32 segments or 256 bytes per
       option-path pattern, or surfaces outside 1..=64 bytes fail at load
     And a rule with surfaces or option_paths must match a subject-bearing
-      capability (config_propose, config_commit, config_handover, config_freeze)
+      capability (config_propose, config_commit, config_handover, config_freeze,
+      deploy_apply from CFG-5b-1)
     And an older binary rejects version 2
 
   Scenario: option-path patterns use explain quoting
@@ -479,11 +480,16 @@ Feature: config_commit approvals bind ProposalDigest and config commits are audi
     And config_handover --commit carries no approval id and refuses
       `policy.approval_required` with the commit --approval hint
 
-  Scenario: agents cannot approve config capabilities
+  Scenario: agents never approve any capability (global from CFG-5b-1)
     Given an approver actor with an agent identity
-    When it approves a config_* capability (direct create or pending request)
+    When it approves any capability (direct create, pending request or stored
+      approval use)
     Then it is refused with reason `agent_not_allowed`
-    And platform-signed ApprovalAssertion keeps existing behavior
+    And a signed ApprovalAssertion with a LocalAgent approver is refused
+      policy.approval_invalid with reason `agent_not_allowed`
+    And agents may request and consume approvals
+    And platform-signed ApprovalAssertion keeps existing behavior for other
+      principal kinds
 
   Scenario: one bounded signed audit entry per version-2 config commit
     Given a version 2 policy document is loaded
@@ -502,6 +508,87 @@ Feature: config_commit approvals bind ProposalDigest and config commits are audi
     Then one audit entry with outcome `failed` is recorded
     And when no version 2 document is loaded no audit entry is recorded and
       behavior is unchanged
+```
+
+---
+
+## Feature: Apply-side Policy v2, plan-bound deploy approvals and apply audit (CFG-5b-1)
+
+```gherkin
+@governance @policy @approval @audit @config @adr-051 @adr-095
+Feature: deploy_apply uses a Policy v2 config-gate subject, plan-hash approval and v5 apply audit
+
+  Scenario: deploy_apply derives its Policy v2 subject from the plan-bound config_gate
+    Given a version 2 policy document is loaded and the plan carries config_gate
+    When the gate record is loaded by digest
+    Then GateRecord::verify_digest must hold
+    And base intents come from record.base_commit and revision intents from
+      record.revision_commit
+    And the revision intent-set digest equals record.intent_set_digest
+    And intent_set_delta ids equal record.changed_ids
+    And either mismatch refuses `config.evidence_mismatch`
+    And the subject has the selected surface, plan target hosts with inventory
+      tags/roles and changed-intent paths (subject_basis delta)
+    And a missing gate record or unverified/unavailable base uses all revision
+      intent paths (subject_basis revision_full)
+    And the config subject permit merges with step 1 (approval OR, plan OR,
+      max_hosts min, canary hold max)
+    And step 1 capability/host authorization remains unchanged
+
+  Scenario: restricted apply rules fail closed without a subject
+    Given a version 2 restricted rule matches deploy_apply for the actor
+    When the plan has no config_gate subject
+    Then it refuses `config.policy_subject_unavailable` (exit 3)
+    And the same applies to wildcard or combined capability globs
+    And restricted rules matching sync_apply fail closed with
+      `config.policy_subject_unavailable` while the sync gate-required
+      refusal remains `config.apply_gate_path_unsupported`
+    And rollback_apply, sync_rollback, ADR-089 rollback and ADR-091 local
+      rollback are exempt
+
+  Scenario: one deploy approval binds the existing plan hash
+    Given the existing GitOpsPlan.plan_hash covers config_gate gate_digest,
+      base_revision, revision and base_unverified
+    When deploy_apply requires approval from step 1 or step 2
+    Then one single-use approval is consumed bound to that computed plan hash
+    And no new approval field, store version, TTL or protocol is added
+    And platform-signed ApprovalAssertion plan matching is unchanged
+    And the plan binds the gate digest through plan_hash with the documented
+      config_gate {name, status: passed, detail} convention; no ADR-091 wire
+      field is added
+
+  Scenario: agents never approve any capability
+    Given an actor with an agent identity or a signed ApprovalAssertion with a
+      LocalAgent approver
+    When it attempts to approve any capability
+    Then it is refused with reason `agent_not_allowed`
+    And stored old agent approvals are refused on use
+    And agents may still request and consume approvals
+
+  Scenario: governed applies write one signed v5 audit entry
+    Given a version 2 document is loaded and the F1 apply subject step ran
+    When deploy_apply executes
+    Then one extra audit entry has operation config, capability deploy_apply,
+      outcome applied when every executed host completed (or resumed without
+      failure) and failed otherwise, host local, revision gate commit, approval
+      id when supplied/consumed and run_id matching deploy entries
+    And detail is bounded <=4 KiB redacted canonical JSON
+      {gate_digest, plan_hash, base_revision, revision, intent_set_digest,
+      changed_ids[<=64], surface, systems[<=64], paths[<=64], subject_basis,
+      truncated}
+    And the entry is appended with record_strict after preflight_audit and an
+      append failure merges into the completion error without rollback
+    And version 1 or applies without the F1 subject write no extra entry
+
+  Scenario: CFG-5a gaps are closed
+    Given a Policy v2 subject system missing from host inventory
+    Then subject derivation fails closed `config.policy_subject_unavailable`
+      instead of inventing empty tags/roles
+    And only a Completed rollout phase with concrete base revision and empty
+      revision check verifies a gate base; Failed/Aborted/incomplete rollouts
+      leave base_unverified true
+    And config_subject_required detects restricted version 2 rules by actor
+      and capability globs
 ```
 
 ---
