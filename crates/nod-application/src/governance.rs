@@ -726,6 +726,56 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.reason.as_deref(), Some("used"));
     }
+
+    #[tokio::test]
+    async fn concurrent_config_commit_approval_consume_succeeds_once() {
+        let store = Arc::new(MemoryApprovals {
+            approvals: std::sync::Mutex::new(Vec::new()),
+        });
+        let digest = "a".repeat(64);
+        let approval = Approval {
+            id: Uuid::new_v4(),
+            capability: "config_commit".into(),
+            plan_hash: Some(digest.clone()),
+            created_by: actor(1001, "bob"),
+            created_at: from_unix_secs(1),
+            expires_at: from_unix_secs(100),
+            used_at: None,
+        };
+        store.create(approval.clone()).await.unwrap();
+        let make_check = || DestructiveCheck {
+            capability: "config_commit".into(),
+            permit: PolicyPermit {
+                actor: actor(1000, "alice"),
+                constraints: PolicyConstraints::default(),
+                requires_approval: true,
+            },
+            approvers: vec!["user:bob".into()],
+            computed_plan_hash: Some(digest.clone()),
+            provided_plan_hash: None,
+            approval_id: Some(approval.id.to_string()),
+            approval_assertion: None,
+            plan_supported: true,
+            now: from_unix_secs(10),
+            approvals: Some(store.clone()),
+        };
+        let (first, second) = tokio::join!(
+            enforce_destructive(make_check()),
+            enforce_destructive(make_check())
+        );
+        let successes = [&first, &second]
+            .iter()
+            .filter(|result| result.is_ok())
+            .count();
+        let used = [first, second]
+            .into_iter()
+            .filter_map(Result::err)
+            .filter(|error| error.reason.as_deref() == Some("used"))
+            .count();
+        assert_eq!(successes, 1);
+        assert_eq!(used, 1);
+    }
+
     #[test]
     fn build_actions_have_explicit_policy_mappings() {
         for action in [

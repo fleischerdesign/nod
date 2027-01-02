@@ -154,6 +154,9 @@ pub fn render_commit(report: &CommitReceipt) {
         "proposal_digest={} intent_set_digest={} operation={}",
         report.proposal_digest, report.intent_set_digest, report.operation
     );
+    for warning in &report.warnings {
+        println!("warning: {warning}");
+    }
 }
 
 /// Renders a freeze report as human-readable text.

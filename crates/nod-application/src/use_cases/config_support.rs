@@ -20,7 +20,7 @@ use nod_domain::config_drv_diff::{
 use nod_domain::config_intent::{IntentDocument, IntentScope, IntentSet, LoaderSummary, Selector};
 use nod_domain::config_layer::{
     reason, EvalEnvironment, LoaderFileDetection, Observation, OptionPath, ProofReason,
-    SourceState, SurfaceQuery, SystemClosureObservation, SystemRef,
+    RedactionRules, SourceState, SurfaceQuery, SystemClosureObservation, SystemRef,
 };
 use nod_domain::config_workspace::{anchor_coverage, AnchorCoverage, AnchorState, AnchorStatus};
 use nod_domain::errors::NodError;
@@ -186,6 +186,115 @@ pub(crate) async fn load_subject_intent_set(
         .read_intent_set(&source)
         .await
         .map_err(|error| subject_unavailable(format!("intents unreadable: {error}")))
+}
+
+/// Maximum bytes of the redacted canonical audit detail (A6).
+pub(crate) const MAX_COMMIT_AUDIT_DETAIL_BYTES: usize = 4096;
+/// Maximum systems/paths listed in the audit detail (A6).
+pub(crate) const MAX_COMMIT_AUDIT_LIST_ITEMS: usize = 64;
+
+/// Inputs for the bounded config-commit audit detail.
+#[derive(Clone)]
+pub(crate) struct CommitAuditDetail {
+    /// Proposal digest bound to the commit.
+    pub proposal_digest: String,
+    /// Intent-set digest.
+    pub intent_set_digest: String,
+    /// Lock digest.
+    pub lock_digest: String,
+    /// Loader digest.
+    pub loader_digest: String,
+    /// Evaluator environment digest.
+    pub environment_digest: String,
+    /// Surface id.
+    pub surface: String,
+    /// Subject system names (already sorted).
+    pub systems: Vec<String>,
+    /// Subject option paths as `display_dotted` (already sorted).
+    pub paths: Vec<String>,
+}
+
+fn redacted_scalar(redaction: &RedactionRules, value: &str) -> (String, bool) {
+    let (redacted, _) = redaction.redact_text(value);
+    let redacted = redacted.replace('\n', " ");
+    if redacted.len() <= 256 {
+        return (redacted, false);
+    }
+    let mut end = 256;
+    while !redacted.is_char_boundary(end) {
+        end -= 1;
+    }
+    (redacted[..end].to_string(), true)
+}
+
+/// Builds the bounded, redacted canonical JSON detail for a config-commit
+/// audit entry (≤4 KiB).
+pub(crate) fn commit_audit_detail(
+    redaction: &RedactionRules,
+    detail: &CommitAuditDetail,
+) -> String {
+    let mut truncated = false;
+    let mut take = |value: String| -> (String, bool) {
+        let (value, cut) = redacted_scalar(redaction, &value);
+        truncated |= cut;
+        (value, cut)
+    };
+    let (proposal_digest, _) = take(detail.proposal_digest.clone());
+    let (intent_set_digest, _) = take(detail.intent_set_digest.clone());
+    let (lock_digest, _) = take(detail.lock_digest.clone());
+    let (loader_digest, _) = take(detail.loader_digest.clone());
+    let (environment_digest, _) = take(detail.environment_digest.clone());
+    let (surface, _) = take(detail.surface.clone());
+    if detail.systems.len() > MAX_COMMIT_AUDIT_LIST_ITEMS
+        || detail.paths.len() > MAX_COMMIT_AUDIT_LIST_ITEMS
+    {
+        truncated = true;
+    }
+    let mut systems: Vec<String> = detail
+        .systems
+        .iter()
+        .take(MAX_COMMIT_AUDIT_LIST_ITEMS)
+        .map(|value| redacted_scalar(redaction, value).0)
+        .collect();
+    let mut paths: Vec<String> = detail
+        .paths
+        .iter()
+        .take(MAX_COMMIT_AUDIT_LIST_ITEMS)
+        .map(|value| redacted_scalar(redaction, value).0)
+        .collect();
+    let encode = |truncated: bool, systems: &[String], paths: &[String]| -> String {
+        let value = json!({
+            "proposal_digest": proposal_digest,
+            "intent_set_digest": intent_set_digest,
+            "lock_digest": lock_digest,
+            "loader_digest": loader_digest,
+            "environment_digest": environment_digest,
+            "surface": surface,
+            "systems": systems,
+            "paths": paths,
+            "truncated": truncated,
+        });
+        nod_domain::canonical::canonical_json(&value)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    };
+    let mut encoded = encode(truncated, &systems, &paths);
+    while encoded.len() > MAX_COMMIT_AUDIT_DETAIL_BYTES {
+        truncated = true;
+        if !paths.is_empty() {
+            paths.pop();
+        } else if !systems.is_empty() {
+            systems.pop();
+        } else {
+            // Scalars are already capped so this is unreachable in practice;
+            // keep the value bounded regardless.
+            encoded.truncate(MAX_COMMIT_AUDIT_DETAIL_BYTES);
+            break;
+        }
+        encoded = encode(truncated, &systems, &paths);
+    }
+    encoded
 }
 
 /// Loader summary derived from file detection.
@@ -538,4 +647,58 @@ pub(crate) async fn derivation_diff_for(
         .map(|source| source.snapshot.source_path.to_string_lossy().into_owned())
         .unwrap_or_default();
     diff_derivations(base, candidate, &graph, &base_path, &candidate_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn detail(systems: Vec<String>, paths: Vec<String>) -> CommitAuditDetail {
+        CommitAuditDetail {
+            proposal_digest: "a".repeat(64),
+            intent_set_digest: "b".repeat(64),
+            lock_digest: "lock".into(),
+            loader_digest: "loader".into(),
+            environment_digest: "env".into(),
+            surface: "nixos".into(),
+            systems,
+            paths,
+        }
+    }
+
+    #[test]
+    fn commit_audit_detail_is_bounded_canonical_and_redacted() {
+        let redaction = RedactionRules::default();
+        let short = commit_audit_detail(
+            &redaction,
+            &detail(vec!["alpha".into()], vec!["services.nginx.enable".into()]),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&short).unwrap();
+        assert_eq!(parsed["truncated"], false);
+        assert_eq!(
+            short.as_bytes().to_vec(),
+            nod_domain::canonical::canonical_json(&parsed).unwrap()
+        );
+
+        let paths: Vec<String> = (0..100)
+            .map(|index| format!("services.\"svc-{index}-{}\"", "x".repeat(200)))
+            .collect();
+        let bounded = commit_audit_detail(
+            &redaction,
+            &detail(vec!["password=hunter2".into(), "alpha".into()], paths),
+        );
+        assert!(bounded.len() <= MAX_COMMIT_AUDIT_DETAIL_BYTES);
+        let parsed: serde_json::Value = serde_json::from_str(&bounded).unwrap();
+        assert_eq!(parsed["truncated"], true);
+        assert!(parsed["systems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value == "[REDACTED]"));
+        assert!(parsed["paths"].as_array().unwrap().len() <= MAX_COMMIT_AUDIT_LIST_ITEMS);
+        assert_eq!(
+            bounded.as_bytes().to_vec(),
+            nod_domain::canonical::canonical_json(&parsed).unwrap()
+        );
+    }
 }

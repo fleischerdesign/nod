@@ -14,11 +14,12 @@ use crate::governance::{enforce_destructive, DestructiveCheck, PolicyFailure, Po
 use crate::operations::OperationsContext;
 use crate::use_cases::check_config::{self, CheckRequest};
 use crate::use_cases::config_support::{
-    anchor_coverage_for, collect_stored_document_subject, discover_with_env, ensure_complete,
-    ensure_not_frozen, loader_summary_from_detection, policy_subject_inventory,
-    policy_subject_with_inventory, subject_unavailable, system_names,
+    anchor_coverage_for, collect_stored_document_subject, commit_audit_detail, discover_with_env,
+    ensure_complete, ensure_not_frozen, loader_summary_from_detection, policy_subject_inventory,
+    policy_subject_with_inventory, subject_unavailable, system_names, CommitAuditDetail,
 };
 use nod_domain::actor::Actor;
+use nod_domain::audit::{AuditEntry, AuditOperation};
 use nod_domain::config_intent::{
     canonical_bytes, environment_digest, expected_markers, intent_set_digest, validate_document,
     IntentId, ProposalDigest, ProposalDigestInput,
@@ -26,12 +27,12 @@ use nod_domain::config_intent::{
 use nod_domain::config_layer::{CheckDepth, LoaderFileDetection, SourceState};
 use nod_domain::config_workspace::{
     BranchName, CommitMessage, CommitReceipt, CommitSpec, CommitTarget, EvidenceRecord, NodPath,
-    WorkspaceWrite, CFG4_REPORT_SCHEMA_VERSION, MAX_COMMIT_SUBJECT_CHARS, TRAILER_ACTOR,
-    TRAILER_INTENT_SET_DIGEST, TRAILER_OPERATION, TRAILER_PATCH_DIGEST, TRAILER_PROPOSAL_DIGEST,
-    TRAILER_REVERTS,
+    WorkspaceWrite, CFG4_REPORT_SCHEMA_VERSION, CONFIG_AUDIT_UNAVAILABLE_WARNING,
+    MAX_COMMIT_SUBJECT_CHARS, TRAILER_ACTOR, TRAILER_INTENT_SET_DIGEST, TRAILER_OPERATION,
+    TRAILER_PATCH_DIGEST, TRAILER_PROPOSAL_DIGEST, TRAILER_REVERTS,
 };
 use nod_domain::errors::NodError;
-use nod_domain::governance::PolicyConstraints;
+use nod_domain::governance::{ConfigPolicySubject, PolicyConstraints};
 use nod_domain::ports::config_layer::{EvidenceStorePort, IntentRepoPort, SurfaceAdapterPort};
 use nod_domain::time::now;
 
@@ -148,6 +149,75 @@ fn map_commit_policy_failure(failure: PolicyFailure) -> ApiError {
     } else {
         api
     }
+}
+
+fn audit_detail_for(
+    subject: &ConfigPolicySubject,
+    surface: &str,
+    proposal_digest: &str,
+    intent_set_digest: &str,
+    lock_digest: &str,
+    loader_digest: &str,
+    environment_digest: &str,
+) -> CommitAuditDetail {
+    CommitAuditDetail {
+        proposal_digest: proposal_digest.to_string(),
+        intent_set_digest: intent_set_digest.to_string(),
+        lock_digest: lock_digest.to_string(),
+        loader_digest: loader_digest.to_string(),
+        environment_digest: environment_digest.to_string(),
+        surface: surface.to_string(),
+        systems: subject
+            .systems
+            .iter()
+            .map(|host| host.name.clone())
+            .collect(),
+        paths: subject
+            .paths
+            .iter()
+            .map(|path| path.display_dotted())
+            .collect(),
+    }
+}
+
+fn commit_audit_approval_id(request: &CommitRequest, ctx: &OperationsContext) -> Option<String> {
+    request.approval_id.clone().or_else(|| {
+        ctx.approval_assertion()
+            .map(|assertion| assertion.approval_id)
+    })
+}
+
+/// Records one config-commit audit entry under policy v2; returns `false`
+/// when no audit store is bound or the write fails (caller reports a warning
+/// and never rolls back).
+async fn record_commit_audit(
+    service: &ConfigLayerService,
+    ctx: &OperationsContext,
+    detail: CommitAuditDetail,
+    outcome: &str,
+    revision: Option<&str>,
+    approval_id: Option<&str>,
+) -> bool {
+    let Some(store) = ctx.audit_store_opt() else {
+        tracing::warn!("config commit audit store is unavailable");
+        return false;
+    };
+    let rendered_detail = commit_audit_detail(service.redaction_rules(), &detail);
+    let mut entry = AuditEntry::new("local", AuditOperation::config(), outcome)
+        .with_actor(Some(ctx.actor()))
+        .with_capability(CapabilityId::ConfigCommit.as_str())
+        .with_detail(rendered_detail);
+    if let Some(revision) = revision {
+        entry = entry.with_revision(revision);
+    }
+    if let Some(approval_id) = approval_id {
+        entry = entry.with_approval_id(approval_id);
+    }
+    if let Err(error) = store.record(entry).await {
+        tracing::warn!(%error, "failed to record config commit audit entry");
+        return false;
+    }
+    true
 }
 
 /// Builds the config policy subject for `config_commit` from the evidence
@@ -417,7 +487,7 @@ async fn commit_with_record(
     }
     // A2: derive the subject from touched intents, verify the working-tree
     // intent-set digest and evaluate Policy v2 before anchor coverage/commit.
-    let (permit, _policy_v2) = match ctx {
+    let (permit, audit_subject) = match ctx {
         Some(ctx) if ctx.policy_uses_v2() => {
             let subject = derive_commit_subject(
                 service,
@@ -430,11 +500,11 @@ async fn commit_with_record(
             .await?;
             let permit =
                 ctx.authorize_config_subject(CapabilityId::ConfigCommit.as_str(), &subject)?;
-            (permit, true)
+            (permit, Some(subject))
         }
         Some(ctx) => {
             let permit = ctx.authorize(CapabilityId::ConfigCommit.as_str(), &[], now())?;
-            (permit, false)
+            (permit, None)
         }
         None => (
             PolicyPermit {
@@ -442,9 +512,20 @@ async fn commit_with_record(
                 constraints: PolicyConstraints::default(),
                 requires_approval: false,
             },
-            false,
+            None,
         ),
     };
+    let audit_detail = audit_subject.as_ref().map(|subject| {
+        audit_detail_for(
+            subject,
+            surface.surface_id(),
+            &record.proposal_digest,
+            &record.intent_set_digest,
+            &record.lock_digest,
+            &record.loader_digest,
+            &record.environment_digest,
+        )
+    });
     // B4: every write requires complete anchor coverage before the write.
     let source = service
         .source_fetch
@@ -455,6 +536,7 @@ async fn commit_with_record(
     let anchor_report =
         anchor_coverage_for(service, surface, &source, &systems, &env, deadline).await?;
     ensure_complete(&anchor_report)?;
+    let mut approval_consumed = false;
     if let Some(ctx) = ctx {
         let enforce_now = now();
         enforce_destructive(DestructiveCheck {
@@ -471,6 +553,7 @@ async fn commit_with_record(
         })
         .await
         .map_err(map_commit_policy_failure)?;
+        approval_consumed = request.approval_id.is_some() || ctx.approval_assertion().is_some();
     }
     let spec = CommitSpec {
         head: record.head_commit.clone(),
@@ -483,7 +566,42 @@ async fn commit_with_record(
         reverts: record.reverts.clone(),
         touched_paths: record.touched_paths.clone(),
     };
-    let mut receipt = repo_port.commit(&request.repo, &spec).await?;
+    let mut receipt = match repo_port.commit(&request.repo, &spec).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            if let (Some(ctx), Some(detail)) = (ctx, audit_detail.as_ref()) {
+                if approval_consumed {
+                    let approval_id = commit_audit_approval_id(request, ctx);
+                    let _ = record_commit_audit(
+                        service,
+                        ctx,
+                        detail.clone(),
+                        "failed",
+                        None,
+                        approval_id.as_deref(),
+                    )
+                    .await;
+                }
+            }
+            return Err(error.into());
+        }
+    };
+    let mut audit_warning = false;
+    if let (Some(ctx), Some(detail)) = (ctx, audit_detail.as_ref()) {
+        let approval_id = commit_audit_approval_id(request, ctx);
+        if !record_commit_audit(
+            service,
+            ctx,
+            detail.clone(),
+            "committed",
+            Some(&receipt.commit),
+            approval_id.as_deref(),
+        )
+        .await
+        {
+            audit_warning = true;
+        }
+    }
     repo_port
         .restore_to_head(&request.repo, &record.touched_paths)
         .await?;
@@ -493,6 +611,11 @@ async fn commit_with_record(
     receipt.restored = true;
     receipt.recovered = false;
     receipt.message = rendered;
+    if audit_warning {
+        receipt
+            .warnings
+            .push(CONFIG_AUDIT_UNAVAILABLE_WARNING.to_string());
+    }
     Ok(receipt)
 }
 
@@ -525,6 +648,8 @@ async fn finish_recovery(
         restored: true,
         recovered: true,
         message,
+
+        warnings: Vec::new(),
     })
 }
 
@@ -596,7 +721,7 @@ async fn execute_reprove(
     }
     let in_scope_vec: Vec<String> = in_scope.into_iter().collect();
     let target_paths_vec: Vec<_> = target_paths.into_iter().collect();
-    let (permit, _policy_v2) = match ctx {
+    let (permit, audit_subject) = match ctx {
         Some(ctx) if ctx.policy_uses_v2() => {
             let mut subject_systems = BTreeSet::new();
             let mut subject_paths = BTreeSet::new();
@@ -625,11 +750,11 @@ async fn execute_reprove(
             )?;
             let permit =
                 ctx.authorize_config_subject(CapabilityId::ConfigCommit.as_str(), &subject)?;
-            (permit, true)
+            (permit, Some(subject))
         }
         Some(ctx) => {
             let permit = ctx.authorize(CapabilityId::ConfigCommit.as_str(), &[], now())?;
-            (permit, false)
+            (permit, None)
         }
         None => (
             PolicyPermit {
@@ -637,7 +762,7 @@ async fn execute_reprove(
                 constraints: PolicyConstraints::default(),
                 requires_approval: false,
             },
-            false,
+            None,
         ),
     };
     if let Some(ctx) = ctx {
@@ -761,20 +886,34 @@ async fn execute_reprove(
         .await
         .unwrap_or_else(|_| "none".to_string());
     let loader = loader_summary_from_detection(&surface.loader_file_detection(&candidate_source));
+    let loader_digest_value = loader.digest.clone().unwrap_or_else(|| "none".to_string());
+    let environment_digest_value = environment_digest(&check.environment);
+    let intent_set_digest_value = intent_set_digest(&after_set);
     let mut resolved_scope = BTreeMap::new();
     for name in system_names(&systems) {
         resolved_scope.insert(name.clone(), expected_markers(&after_set, &name));
     }
     let digest_input = ProposalDigestInput {
         base_digest: source_digest(&base_source),
-        lock_digest,
-        intent_set_digest: intent_set_digest(&after_set),
+        lock_digest: lock_digest.clone(),
+        intent_set_digest: intent_set_digest_value.clone(),
         loader_version: loader.version.clone().unwrap_or_else(|| "none".to_string()),
         resolved_scope,
-        environment_digest: environment_digest(&check.environment),
+        environment_digest: environment_digest_value.clone(),
     };
     let computed_digest = ProposalDigest::compute(&digest_input);
     let proposal_digest = computed_digest.as_str().to_string();
+    let audit_detail = audit_subject.as_ref().map(|subject| {
+        audit_detail_for(
+            subject,
+            surface.surface_id(),
+            computed_digest.as_str(),
+            &intent_set_digest_value,
+            &lock_digest,
+            &loader_digest_value,
+            &environment_digest_value,
+        )
+    });
     let target = resolve_target(&request.branch, &proposal_digest)?;
     let reasons: Vec<String> = touched_ids
         .iter()
@@ -823,6 +962,7 @@ async fn execute_reprove(
             return Err(error.into());
         }
     };
+    let mut approval_consumed = false;
     if let Some(ctx) = ctx {
         let enforce_now = now();
         if let Err(failure) = enforce_destructive(DestructiveCheck {
@@ -842,6 +982,7 @@ async fn execute_reprove(
             let _ = repo_port.restore(&request.repo, &receipt).await;
             return Err(map_commit_policy_failure(failure));
         }
+        approval_consumed = request.approval_id.is_some() || ctx.approval_assertion().is_some();
     }
     let spec = CommitSpec {
         head: head.commit.clone(),
@@ -849,7 +990,7 @@ async fn execute_reprove(
         target,
         message: rendered.clone(),
         proposal_digest,
-        intent_set_digest: intent_set_digest(&after_set),
+        intent_set_digest: intent_set_digest_value,
         operation: "propose".to_string(),
         reverts: Vec::new(),
         touched_paths: touched_paths.clone(),
@@ -857,16 +998,51 @@ async fn execute_reprove(
     let mut receipt = match repo_port.commit(&request.repo, &spec).await {
         Ok(receipt) => receipt,
         Err(error) => {
+            if let (Some(ctx), Some(detail)) = (ctx, audit_detail.as_ref()) {
+                if approval_consumed {
+                    let approval_id = commit_audit_approval_id(request, ctx);
+                    let _ = record_commit_audit(
+                        service,
+                        ctx,
+                        detail.clone(),
+                        "failed",
+                        None,
+                        approval_id.as_deref(),
+                    )
+                    .await;
+                }
+            }
             let _ = repo_port.restore(&request.repo, &receipt).await;
             return Err(error.into());
         }
     };
+    let mut audit_warning = false;
+    if let (Some(ctx), Some(detail)) = (ctx, audit_detail.as_ref()) {
+        let approval_id = commit_audit_approval_id(request, ctx);
+        if !record_commit_audit(
+            service,
+            ctx,
+            detail.clone(),
+            "committed",
+            Some(&receipt.commit),
+            approval_id.as_deref(),
+        )
+        .await
+        {
+            audit_warning = true;
+        }
+    }
     repo_port
         .restore_to_head(&request.repo, &touched_paths)
         .await?;
     receipt.restored = true;
     receipt.recovered = false;
     receipt.message = rendered;
+    if audit_warning {
+        receipt
+            .warnings
+            .push(CONFIG_AUDIT_UNAVAILABLE_WARNING.to_string());
+    }
     Ok(receipt)
 }
 

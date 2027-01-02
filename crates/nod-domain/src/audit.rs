@@ -101,6 +101,10 @@ impl AuditOperation {
     pub fn build() -> Self {
         Self("build".into())
     }
+    /// Configuration-layer commit, proposal or workspace operation.
+    pub fn config() -> Self {
+        Self("config".into())
+    }
 
     /// Parses and validates an open operation id.
     pub fn parse(value: impl AsRef<str>) -> Result<Self, crate::errors::NodError> {

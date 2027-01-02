@@ -1658,6 +1658,8 @@ impl IntentRepoPort for GitIntentRepo {
             restored: false,
             recovered: false,
             message: spec.message.clone(),
+
+            warnings: Vec::new(),
         })
     }
 

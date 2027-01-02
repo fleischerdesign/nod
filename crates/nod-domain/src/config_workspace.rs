@@ -799,7 +799,13 @@ pub struct CommitReceipt {
     pub recovered: bool,
     /// Rendered commit message text.
     pub message: String,
+    /// Additive non-fatal warnings (for example `config.audit_unavailable`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
+
+/// Warning token reported when a policy-v2 config-commit audit write fails.
+pub const CONFIG_AUDIT_UNAVAILABLE_WARNING: &str = "config.audit_unavailable";
 
 /// `config_init` outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

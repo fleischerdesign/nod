@@ -68,6 +68,13 @@
         "tree": {
           "description": "Committed tree id.",
           "type": "string"
+        },
+        "warnings": {
+          "description": "Additive non-fatal warnings (for example `config.audit_unavailable`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
