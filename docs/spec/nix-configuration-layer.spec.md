@@ -4583,16 +4583,21 @@ pruning, patch apply/restore exactness), real-Nix ignored e2e
 patch+commit, undo patch refusal, detach patch+commit, nodless plain eval,
 source-coupled freeze; 16.63 s warm), existing CFG-4a/4b e2e (16.55 s/33.41 s),
 CFG-3 full attribution real test (7.63 s), `config_cli` 6/6, `mcp_server`
-11/11, `cli_contract` 22/22, schema snapshots 2/2 (CLI/MCP/contract tests run
-under a private user/mount namespace masking host `/etc/nod` and
-`/var/lib/nod`). Nix checks: intent checks were attempted with
-`nix build --no-link --offline 'git+file://'$PWD'#checks.x86_64-linux.<name>'`;
-the local store lacked pinned nixpkgs bootstrap outputs so offline builds
-failed in dependencies (and `module-eval` also compiles the release nod
-binary and was interrupted after ~13 minutes during an earlier probe);
-therefore no fresh `checks.*` pass is claimed for CFG-4c, and module-eval /
-intent checks were not re-run to completion on this host. This is an honest
-verification gap; the fixture/git e2e ran via the Rust test with real Nix.
+11/11, `cli_contract` 22/22, `state_compat` 13/13, schema snapshots 2/2
+(CLI/MCP/contract/state tests run under a private user/mount namespace
+masking host `/etc/nod` and `/var/lib/nod`, whose identity pin otherwise
+fails without `/var/lib/nod/private/node.key`). `cargo fmt --all -- --check`
+passed; `cargo clippy -p nod-domain -p nod-application -p nod-infrastructure
+-p nod-engine --all-targets -- -D warnings` and `cargo clippy -p nod
+--all-targets -- -D warnings` passed. Nix checks on the clean committed tree
+`846ea73` (Lix 2.95.4, run locally on `mob-nb-01`):
+`nix build --no-link 'git+file://'$PWD'#checks.x86_64-linux.intent-existing-repo-v2'`,
+`...intent-loader-v2` and `...module-eval` all exited 0 (`module-eval`
+finished the release `nod` build phase in 9m28s and evaluated the module
+output). The planned `--offline` invocation initially failed because pinned
+nixpkgs bootstrap outputs (`stdenv-linux-no-cc`) were absent from the local
+store; the passing runs used the configured substituters to fetch that path.
+The fixture/git e2e above also ran via the Rust test with real Nix.
 Limits: `config_gate` proof implementation is direct rather than sharing
 `check_config` report structures; entry point is `config_propose` adopt only
 (no package adopt since derivations do not serialize to JSON); `apply_gate`

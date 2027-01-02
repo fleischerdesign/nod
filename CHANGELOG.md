@@ -202,11 +202,11 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   use unverified; no ADR-100; ADR-076/095 notes updated). Proof: domain/
   application/infrastructure tests, ignored real-Nix CFG-4c e2e (16.63 s
   warm), existing CFG-4a/4b e2e, root CLI/MCP/contract tests and schema
-  snapshots. Limits/verification gap: fresh Nix `checks.*` did not complete
-  offline on this host (missing pinned-nixpkgs bootstrap outputs; module-eval
-  compiles release nod and was interrupted), no real deploy-refusal VM,
-  package adopt unsupported, policy v1 cannot distinguish release from
-  detach.
+  snapshots; Nix checks `intent-existing-repo-v2`, `intent-loader-v2` and
+  `module-eval` passed on clean commit `846ea73` (online substituters after
+  the offline attempt missed bootstrap outputs). Limits: no real
+  deploy-refusal VM, package adopt unsupported, policy v1 cannot distinguish
+  release from detach.
 - **Customer-held deployment authority (ADR-091 core implementation,
   unreleased)**: adds opt-in `authority.kind = "customer_held"` separating
   coordinator scheduling from customer authorization. Strict node config and
