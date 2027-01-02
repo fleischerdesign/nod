@@ -55,7 +55,7 @@ are not accepted.
 | `[integrations.<name>]` | required `command` (provider adapter executable); optional `settings`, `desired`, `apply`, `interval_secs`, `timeout_secs`, `order`, `env`, `env_files`, `policy`, `depends_on`, `failure_policy` (`abort` default or `continue`), `runs_on` (hostname placement); retired `[providers.<name>]` is rejected naming `integrations` |
 | `[secrets.backends.<id>]` | optional `detection_paths`, `secret_globs`, `check_command`, `rekey_command`, `env`, `settings` |
 | `[runtime]` | optional `flake`, `state_dir`, `log`, `json` |
-| `[config_layer]` | Configuration-layer gate (CFG-2/CFG-3): `enabled` (default `false`), optional `intents_dir` (relative path, default `nod/intents`; absolute paths, `..` and dot-only paths are rejected; unknown keys are config errors). This is the only contract gate; there is no NodeConfig or NixOS module option that enables it. CFG-3 writes require layout v1 `intents_dir = "nod/intents"`. |
+| `[config_layer]` | Configuration-layer gate (CFG-2/CFG-3/CFG-4): `enabled` (default `false`), optional `intents_dir` (relative path, default `nod/intents`; absolute paths, `..` and dot-only paths are rejected; unknown keys are config errors), optional `apply_gate` (`"off"` default, `"required"`; CFG-4c plan-hash-bound apply gate; never written by nod). This is the only contract gate; there is no NodeConfig or NixOS module option that enables it. CFG-3 writes require layout v1 `intents_dir = "nod/intents"`. |
 
 Granular `build`/`rollout`/`health_checks`/`hooks` keys mirror the NixOS
 `options.nod.*` surface (camelCase in flake `config.nod` metadata and
@@ -74,19 +74,22 @@ absence only for `intermittent` hosts; always-on offline/missing/stale hosts
 and any observed defect block verification and rollback verification (ADR-090).
 `gone_after_secs` remains only a status label and probe-memory threshold.
 
-### Configuration layer (`[config_layer]`, CFG-2 read-only, CFG-3 greenfield intents, CFG-4a/4b existing-repository intents)
+### Configuration layer (`[config_layer]`, CFG-2 read-only, CFG-3 greenfield intents, CFG-4a/4b/4c existing-repository intents)
 
 CFG-2 adds two read-only operations, `config_check` and `config_explain`,
 CFG-3 adds the state-changing `config_propose` operation and full-depth
 `config_check --full`, and CFG-4a adds `config_init`, `config_commit`,
-`config_freeze` (state-changing) and `config_export` (read-only), and CFG-4b
-extends the same commands with schema v2/loader v2 changes, all gated
-off by default behind the strict `.nod.toml` section:
+`config_freeze` (state-changing) and `config_export` (read-only), CFG-4b
+extends the same commands with schema v2/loader v2 changes, and CFG-4c adds
+`config_gate` and `config_handover` plus adopt/release/detach/gate CLI and
+`export --intent`, all gated off by default behind the strict `.nod.toml`
+section:
 
 ```toml
 [config_layer]
 enabled = true                  # default false
 intents_dir = "nod/intents"     # optional; relative, non-empty, no `..`
+apply_gate = "off"              # optional: "off" (default) or "required"
 ```
 
 `intents_dir` is the ownership prefix used to classify definitions as nod-owned
@@ -97,8 +100,9 @@ catalog/MCP surface omits the configuration operations (default surface is 69
 catalog operations, 67 MCP tools and 35 read-only tools; enabling adds
 `config_check`, `config_explain` and `config_export` as read-only MCP tools
 plus `config_propose`, `config_init`, `config_commit` and `config_freeze` as
-state-changing CLI/catalog-only operations: 76 catalog operations, 70 MCP
-tools and 38 read-only tools). `nod config` bare and `nod check` (the
+state-changing CLI/catalog-only operations; CFG-4c adds `config_gate` and
+`config_handover` as state-changing CLI/catalog-only operations: 78 catalog
+operations, 70 MCP tools and 38 read-only tools). `nod config` bare and `nod check` (the
 repository quality gate) are unchanged. There is no CLI flag, environment variable, JSON
 input field or NixOS module/NodeConfig key that enables the configuration
 layer.
@@ -123,8 +127,18 @@ nod config init [--verify] [--base REV] [--dry-run] [--flake PATH]
 nod config commit [--proposal DIGEST] [--branch [NAME]] [--message TEXT]
                   [--reprove] [--flake PATH]
 nod config undo [REV] --reason TEXT [--dry-run] [--flake PATH]
-nod config export [--system SYSTEM] [--out PATH] [--force] [--flake PATH]
+nod config export [--system SYSTEM] [--intent ID...] [--out PATH] [--force]
+                  [--flake PATH]
 nod config freeze --reason TEXT [--dry-run] [--flake PATH]
+nod config adopt <OPTION> (--on SYSTEM... | --all | --tag TAG | --role ROLE)
+                  --reason TEXT [--dry-run] [--commit [--branch [NAME]]]
+                  [--flake PATH] [--surface ID]
+nod config release <ID>... --patch FILE --reason TEXT [--dry-run] [--commit]
+                  [--flake PATH]
+nod config detach <ID>... [--patch FILE] --reason TEXT [--dry-run] [--commit]
+                  [--flake PATH]
+nod config gate --base REV [--revision REV] [--accept-cross-system SYSTEM...]
+                  [--accept-drift] [--flake PATH]
 ```
 
 `--commit [--branch]` on `set|add|override|retract|propose` runs the proposal
@@ -1575,7 +1589,7 @@ daemon stores audit entries as version 5 hash-chained Ed25519-signed JSONL
   enabled = true` adds the read-only CFG-2 operations `config_check` and
   `config_explain`, read-only CFG-4a `config_export`, and the state-changing
   CLI/catalog-only CFG-3/CFG-4a/CFG-4b operations `config_propose`, `config_init`,
-  `config_commit` and `config_freeze` (76 catalog operations, 70 MCP tools, 38
+  `config_commit`, `config_freeze`, `config_gate` and `config_handover` (78 catalog operations, 70 MCP tools, 38
   read-only tools under `--read-only`; `config_propose`/`config_init`/
   `config_commit`/`config_freeze` are not MCP tools; CFG-4b's
   `exclude-module`/`remove`/`refresh` and `init --upgrade` reuse those catalog

@@ -177,6 +177,36 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   lazy-trees path-key identity is untested, package-list override/remove and
   module-key exclusion are deferred, selectors need `refresh` after label
   changes.
+- **Hand boundary, derivation attribution and apply gate (CFG-4c, off by
+  default)**: adds `config_gate` (StateChanging, MCP no) with committed
+  head/base snapshots, levels 0–4, four-evaluation I3 (`B/C/V_B/V_C`),
+  drift acceptance, deterministic `gate_digest` records under
+  `<git-common-dir>/nod-config/gates/` (0700/0600, atomic, newest 64), and
+  plan-hash-bound apply gate via `[config_layer] apply_gate = "off"|"required"`
+  (optional `GitOpsPlan.config_gate`, omitted when off so existing plan hashes
+  stay byte-identical; sync reconciler refuses
+  `config.apply_gate_path_unsupported`). Adds local-store ATerm derivation
+  graph reader and pure diff attribution (bounds 50k/8 MiB/64 roots/16 paths
+  depth 64, redacted root causes/dependency paths, never env values),
+  source-coupling-aware check/freeze/upgrade gates (`SourceCouplingOnly`
+  accepted; `HandChange`/`UnintendedEffect`), `config_propose` adopt claim
+  with `adopt_equivalent` gate, verified unified patch path (`git apply
+  --check --index` with a 0600 common-dir temp file and byte/index-exact
+  restore), `config_handover` release/detach ownership gates with
+  `origin_unavailable`/unclaimed-system/refusal snippet handling, evidence
+  `patch_digest` plus `Nod-Operation`/`Nod-Patch-Digest` trailers and undo
+  refusal for patch commits, and `config_export --intent` filtering. New
+  catalog operations `config_gate` and `config_handover` raise enabled counts
+  from 76 to 78 (default 69; MCP stays 70/67; read-only 38). Contract: spec
+  §21 E1–E30 (trigger recorded as maintainer direction 2027-01-01; nixfiles
+  use unverified; no ADR-100; ADR-076/095 notes updated). Proof: domain/
+  application/infrastructure tests, ignored real-Nix CFG-4c e2e (16.63 s
+  warm), existing CFG-4a/4b e2e, root CLI/MCP/contract tests and schema
+  snapshots. Limits/verification gap: fresh Nix `checks.*` did not complete
+  offline on this host (missing pinned-nixpkgs bootstrap outputs; module-eval
+  compiles release nod and was interrupted), no real deploy-refusal VM,
+  package adopt unsupported, policy v1 cannot distinguish release from
+  detach.
 - **Customer-held deployment authority (ADR-091 core implementation,
   unreleased)**: adds opt-in `authority.kind = "customer_held"` separating
   coordinator scheduling from customer authorization. Strict node config and

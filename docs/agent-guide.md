@@ -583,7 +583,7 @@ true` including `build_plan`). Enabling the off-by-default `[config_layer]`
 gate adds the read-only CFG-2 operations `config_check`/`config_explain` and
 CFG-4a `config_export` plus the state-changing CLI/catalog-only CFG-3/CFG-4a
 operations `config_propose`, `config_init`, `config_commit` and
-`config_freeze` (76 catalog operations, 70 MCP tools, 38 read-only tools with
+`config_freeze`, `config_gate` and `config_handover` (78 catalog operations, 70 MCP tools, 38 read-only tools with
 `--read-only`; only `config_check`/`config_explain`/`config_export` are MCP
 tools); with the gate off those operations and tools are absent and the
 counts above are unchanged.
@@ -592,11 +592,12 @@ node peers, Nix builds or the store, provider APIs or remote daemon endpoints �
 and false for purely local metadata, audit, approval-request or coordinator
 snapshot operations.
 
-## Configuration layer (`nod config check` / `explain` / `init` / `set|add|override|remove|exclude-module|refresh|retract|propose` / `commit` / `undo` / `export` / `freeze`, CFG-2/CFG-3/CFG-4a/CFG-4b)
+## Configuration layer (`nod config check` / `explain` / `init` / `set|add|override|remove|exclude-module|refresh|retract|propose|adopt|release|detach` / `commit` / `undo` / `export` / `freeze` / `gate`, CFG-2/CFG-3/CFG-4a/CFG-4b/CFG-4c)
 
 CFG-2 read-only check/explain, the CFG-3 greenfield intent compiler, the
-CFG-4a existing-repository intent compiler and the CFG-4b intent schema
-v2/loader v2 slice are an experimental surface,
+CFG-4a existing-repository intent compiler, the CFG-4b intent schema v2/loader
+v2 slice and the CFG-4c hand boundary/apply gate slice are an experimental
+surface,
 **off by default**, enabled only by strict project configuration in
 `.nod.toml`:
 
@@ -604,6 +605,7 @@ v2/loader v2 slice are an experimental surface,
 [config_layer]
 enabled = true                  # default false
 intents_dir = "nod/intents"     # optional; relative, non-empty, no `..`
+apply_gate = "off"              # optional: "off" (default) or "required" (CFG-4c)
 ```
 
 Unknown keys under `[config_layer]` are configuration errors (exit 2).
@@ -613,7 +615,7 @@ gate off, `nod config check` and `nod config explain` return
 `config.feature_disabled` (exit 2) before any evaluation or write, and the
 catalog/MCP surface omits all configuration operations (`config_check`,
 `config_explain`, `config_export`, `config_propose`, `config_init`,
-`config_commit`, `config_freeze`). `nod config` bare and `nod check`
+`config_commit`, `config_freeze`, `config_gate`, `config_handover`). `nod config` bare and `nod check`
 (repository quality gate) are unaffected. CFG-2 check/explain needs no daemon,
 node config, intent file or anchor; CFG-3 writes need a greenfield layout-v1
 repository (`nod/loader.nix`, `nod/intents/<id>.json`, `.gitkeep`) such as the
@@ -649,8 +651,18 @@ nod config init [--verify] [--upgrade] [--base REV] [--dry-run] [--flake PATH]
 nod config commit [--proposal DIGEST] [--branch [NAME]] [--message TEXT]
                   [--reprove] [--flake PATH]
 nod config undo [REV] --reason TEXT [--dry-run] [--flake PATH]
-nod config export [--system SYSTEM] [--out PATH] [--force] [--flake PATH]
+nod config export [--system SYSTEM] [--intent ID...] [--out PATH] [--force]
+                  [--flake PATH]
 nod config freeze --reason TEXT [--dry-run] [--flake PATH]
+nod config adopt <OPTION> (--on SYSTEM... | --all | --tag TAG | --role ROLE)
+                  --reason TEXT [--dry-run] [--commit [--branch [NAME]]]
+                  [--flake PATH] [--surface ID]
+nod config release <ID>... --patch FILE --reason TEXT [--dry-run] [--commit]
+                  [--flake PATH]
+nod config detach <ID>... [--patch FILE] --reason TEXT [--dry-run] [--commit]
+                  [--flake PATH]
+nod config gate --base REV [--revision REV] [--accept-cross-system SYSTEM...]
+                  [--accept-drift] [--flake PATH]
 ```
 
 `--commit [--branch]` on `set|add|override|retract|propose` runs propose then
@@ -2950,3 +2962,60 @@ uses the nod node protocol over Iroh (with an optional TLS gateway fallback). MC
 HTTP/SSE transport; progress notifications are supported only when a client
 supplies a progress token. Secrets are never included in outputs, logs or
 error envelopes.
+
+### Hand boundary, attribution and apply gate (CFG-4c)
+
+- `config_propose` accepts `op:"adopt"` with `path` and `systems`/`selector`;
+  it claims an effective hand-owned value at priority 100 on scalar/record
+  options as an ordinary `set` intent (v1 unless selector; deterministic id).
+  Refusals: `config.adopt_collection_unsupported` (lists/attrsets),
+  `config.locked_by_hand` (≤50), `config.adopt_priority_unsupported` (>100 or
+  not 100/unavailable), `config.adopt_not_hand_owned`,
+  `config.adopt_value_unrepresentable`, `config.adopt_value_diverges`,
+  `config.secret_value_refused`. Gate item `adopt_equivalent` reverts
+  (`adopt_not_equivalent`) when Q values differ or any system's toplevel
+  drvPath/assertions change beyond source coupling.
+- `nod config release <ID>... --patch FILE --reason TEXT [--dry-run]
+  [--commit]` (catalog `config_handover`, StateChanging, MCP no) applies a
+  verified unified patch (UTF-8, ≤1 MiB, ≤64 tracked regular files; only
+  modifications; no create/delete/rename/copy/mode/binary/submodule; paths
+  under `nod/`, `.nod.toml`, `flake.lock`, `.git*` refused; added lines
+  secret-scanned; exact `patch_digest`) on a clean tree at HEAD. Gate:
+  levels 0/1 at Q, all-system equivalence (`Equal` or `SourceCouplingOnly`),
+  release ownership at priority ≤100 only from the intent file with equal
+  effective value; unavailable definition origins revert
+  `origin_unavailable`; shared hand literals reaching unclaimed systems
+  report `release_affects_unclaimed_systems`. Refusals:
+  `release_no_hand_definition`, `patch_invalid` (2),
+  `patch_path_refused`/`patch_does_not_apply` (3),
+  `release_not_equivalent`, `release_ownership_not_moved`. `detach` mirrors
+  with optional patch (patch adds hand definition and deletes intents in the
+  same Q); without patch a matching hand definition must already exist at P
+  else `detach_no_hand_definition` with a rendered Nix snippet in details.
+  Evidence records optional `patch_digest`; commits use
+  `Nod-Operation: adopt|release|detach` and `Nod-Patch-Digest`. Undo works
+  for adopt and detach-without-patch; patch commits fail
+  `config.undo_unsupported` (use `git revert` + `check --full`).
+- `nod config gate --base REV [--revision REV] [--accept-cross-system SYS...]
+  [--accept-drift]` (catalog `config_gate`) proves committed base→revision
+  history: levels 0/1 all systems, level 2 changed paths over S, I2, level 4
+  all systems, four-evaluation I3 (B,C,V_B,V_C; `CrossSystemReference` blocks
+  unless accepted; `SourceCouplingOnly` accepted; hand content changes report
+  `HandChange`; mixed blocks; `Unevaluated` blocks) and drift (blocks unless
+  `accept_drift`). Exit 0 satisfied+recorded under
+  `<git-common-dir>/nod-config/gates/<digest>.json`; exit 1 unsatisfied with
+  report but no record; deterministic `gate_digest` excludes
+  digest/created/actor.
+- `[config_layer] apply_gate = "required"` makes `fleet_plan`/`deploy_apply`
+  require a matching gate record bound to the plan (`GitOpsPlan.config_gate`);
+  when off plans/hashes are byte-identical. Refusals: dirty checkout, missing
+  (run `nod config gate --base <deployed>`), stale env/loader/lock,
+  drv/target mismatch, base mismatch against the rollout store (or
+  `base_unverified` reported when no baseline exists), and
+  `config.apply_gate_path_unsupported` from the sync reconciler. Derivation
+  diffs use local store ATerm graphs with bounded, redacted root causes and
+  dependency paths; check full reports `derivation_diff` and
+  `source_coupling` is a proven I3 pass only for `SourceCouplingOnly`.
+- Attribution/equivalence/check flags: `init --verify` reports
+  `source_coupling_attributed` versus `hand_change`; freeze/upgrade accept
+  `SourceCouplingOnly`; `config_export --intent ID...` filters intents.

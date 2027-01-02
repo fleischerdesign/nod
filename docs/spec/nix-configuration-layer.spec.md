@@ -1,4 +1,4 @@
-# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 implemented; CFG-4a implemented; CFG-4b implemented; CFG-4c specified)
+# nod — Nix Configuration Layer Specification (CFG-0, Accepted; CFG-1 complete; CFG-2 implemented; CFG-3 implemented; CFG-4a implemented; CFG-4b implemented; CFG-4c implemented)
 
 > **Status:** Accepted — ADR-095 revision 2 accepted with conditions
 > (2026-12-31); CFG-1 spike complete with outcome **GO with conditions**
@@ -21,7 +21,7 @@
 > fleet; nixfiles need for tags/packages/exclusions not separately verified).
 > v1 intents and loader v1 stay byte-identical; `config init --upgrade`
 > migrates by equal drvPath. No ADR-100.
-> **CFG-4c hand boundary and rollout contract is specified in §21 (2027-01-01):** trigger recorded as maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet) — recorded as maintainer direction, not as a verified need; nixfiles use of adopt/release/detach or an apply gate is unverified. The lead accepts under ADR-095 D5/D6: (a) optional `GitOpsPlan.config_gate` field and `.nod.toml` key `[config_layer] apply_gate`; (b) the D5 deviation (E8/E20 in §21: derivation-diff attribution before building, with no second build pipeline); (c) the §7.6 deviation (E16 in §21: plan-hash-bound apply gate and its rollout/sync refusals). No ADR-100.
+> **CFG-4c hand boundary and rollout contract is implemented off by default in §21 (2027-01-01):** trigger recorded as maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet) — recorded as maintainer direction, not as a verified need; nixfiles use of adopt/release/detach or an apply gate is unverified. The lead accepts under ADR-095 D5/D6: (a) optional `GitOpsPlan.config_gate` field and `.nod.toml` key `[config_layer] apply_gate`; (b) the D5 deviation (E8/E20 in §21: derivation-diff attribution before building, with no second build pipeline); (c) the §7.6 deviation (E16 in §21: plan-hash-bound apply gate and its rollout/sync refusals). No ADR-100.
 > **Date:** 2026-12-31 (CFG-3 contract §18 added and implemented 2027-01-01; CFG-4b contract §20 added 2027-01-01; CFG-4c contract §21 added 2027-01-01)
 > **Revision:** CFG-0 deep-design revision 2 + CFG-1 spike results. This
 > document and [ADR-095](../adr/095-intent-compiled-configuration-overlays.md)
@@ -4269,8 +4269,8 @@ set/add/override; `nod config refresh <ID>… --reason T`; `nod config init
 
 ## 21. CFG-4c implementation contract — hand boundary and rollout
 
-> **Status:** specified 2027-01-01 on `develop`; implementation lands in the
-> same change series. Trigger: **maintainer direction 2027-01-01 (autonomous
+> **Status:** implemented 2027-01-01 on `develop`, off by default (see §21.3
+> implementation notes, deviations and limits). Trigger: **maintainer direction 2027-01-01 (autonomous
 > roadmap execution; own operations: existing nixfiles fleet)** — recorded as
 > maintainer direction, not as a verified need; nixfiles use of
 > adopt/release/detach or an apply gate is unverified. This section is the
@@ -4496,5 +4496,106 @@ deploy-refusal VM.
 
 ### 21.3 Implementation notes
 
-Implementation status, deviations and exact verification results are
-recorded here and in the verification matrix when the slice lands.
+Implemented on `develop` (2027-01-01) on the approved CFG-4c contract:
+- Derivation attribution: `config_drv_diff` pure module and
+  `DerivationGraphPort`/`AtermDerivationGraph` (ATerm `Derive(...)` parser;
+  verified on Lix 2.95.4 and CppNix 2.35.6, both emit `Derive([`); bounds
+  50k derivations, 8 MiB per `.drv`, 64 root causes, 16 paths depth 64,
+  truncation flags, env values never returned, source paths redacted to
+  `<source>`). `check --full` now computes diffs only for out-of-scope systems
+  whose drvPath changed; `SourceCoupling` is a proven I3 pass only for
+  `SourceCouplingOnly`; `HandChange`/`UnintendedEffect` are additive; freeze
+  and upgrade equivalence gates accept `SourceCouplingOnly`; `init --verify`
+  reports source coupling versus plumbing (`source_coupling_attributed` /
+  `hand_change`). Derivation-diff planning and gate reuse resolve_closures'
+  exact `drv_path`; the plan/gate drvPath probe passed on clean and
+  source-coupled fixtures in `/tmp/opencode`.
+- `config_gate` (new StateChanging catalog operation, MCP no): committed
+  `source_at_revision` snapshots, ancestry check, levels 0/1 all systems,
+  level 2 changed paths over S, I2, level 4 all systems, four-evaluation I3
+  (B, C, V_B, V_C) with the E12 truth table, drift blocking unless accepted.
+  Gate records live under `<git-common-dir>/nod-config/gates/<digest>.json`
+  (0700/0600, atomic, newest 64) through additive `EvidenceStorePort`
+  methods; `gate_digest` hashes the canonical record excluding
+  digest/created/actor. Record field names used:
+  `in_scope_systems` (S), `changed_ids`, `systems[{system,drv_path,in_scope,
+  attribution}]`, `accepts`, `decision`, `base_commit/base_tree`,
+  `revision_commit/revision_tree`, `loader_version/loader_digest`,
+  `lock_digest`, `environment_digest`, `intent_set_digest`, `created`,
+  `actor`.
+- Apply gate: `[config_layer] apply_gate = "off"|"required"` (default `off`,
+  strict mirror; never written by nod), optional `GitOpsPlan.config_gate`
+  omitted when off so existing plan hashes are byte-identical; when required
+  `plan_hash`/approvals cover `{gate_digest, base_revision, revision}`.
+  `GeneratePlanUseCase` checks after `resolve_closures` (covers `fleet_plan`
+  and `deploy_apply`; `deploy_apply` also computes plans when required),
+  verifies clean checkout, missing/stale/dirty/target/drv/base refusals,
+  re-verifies resumed plans by digest, and the sync reconciler refuses
+  `config.apply_gate_path_unsupported`. Deviation/clarification: the plan
+  binding carries an additive optional `base_unverified: true` field
+  (`skip_serializing_if false`) when no rollout baseline exists, so the
+  E16 `base_unverified` report is observable in the plan/schema. The
+  derIVER check uses `loader_file_detection` + `eval_environment` digests.
+- Adopt: `ProposeOp::Adopt` rejects collection lists/attrsets, non-100
+  priority (≤50 `locked_by_hand`, other non-100 including 51..99 and
+  unavailable `adopt_priority_unsupported`), non-hand/no-intent paths,
+  unserializable/secret values and divergent values; writes an ordinary
+  set intent (v1 unless selector), `derive_id` v2 formula; gate item
+  `adopt_equivalent` verifies in-scope values and all-system drvPath+assertion
+  equality/source-coupling; operation/evidence/trailer is `adopt`.
+- Verified patch path and handover: domain `config_patch` parses UTF-8
+  unified diffs ≤1 MiB/≤64 files, only modifications, rejects
+  create/delete/rename/copy/mode/binary/submodule and reserved paths
+  (`nod/`, `.nod.toml`, `flake.lock`, `.git*`), scans added lines for
+  secrets, SHA-256 exact bytes; Git adapter checks tracked regular files at
+  HEAD via `ls-tree`, applies via `git apply --check --index -p1
+  --whitespace=nowarn --` with a 0600 temp file under git-common-dir, captures
+  byte/index receipts and restores exactly (CRLF and quoted odd names tested).
+  `config_handover` (new StateChanging catalog operation) implements release
+  and detach with levels 0/1, all-system equivalence (Equal or
+  SourceCouplingOnly, assertions equal), release ownership at priority ≤100
+  restricted to the intent file with equal effective value, detach ownership
+  all hand definitions/no intent definition/same value,
+  `origin_unavailable` when definition metadata is unavailable,
+  `release_affects_unclaimed_systems` for unclaimed systems, detach-without-
+  patch refusal with rendered snippet details, combined patch+intent write
+  with exact rollback, clean-tree/P==HEAD requirement, fingerprint
+  concurrency checks, dry-run revert and evidence with optional
+  `patch_digest`. Compose trailers add `Nod-Patch-Digest`; undo refuses
+  commits with a patch trailer or non-intent diff (`config.undo_unsupported`)
+  while adopt and detach-without-patch stay undoable. `config_export` gains
+  `--intent`/`intents` filter (`config.intent_not_found` on unknown ids).
+- Catalog counts: enabled 78 (default 69, MCP 70/67/38); new schema snapshots
+  `config_gate.*` and `config_handover.*`; additive updates to
+  `config_propose.input` (`adopt` enum), `config_export.input` (`intents`),
+  `config_check.output`/`config_propose.output` (`derivation_diff`),
+  `capabilities_list.output` and GitOps plan-bearing schemas
+  (`config_gate` optional field). No NodeConfig/NixOS module/state-version
+  change; only `.nod.toml` addition is `apply_gate`; agent guide documents
+  gate and hand-boundary commands.
+
+Verification and deliberate limits: domain tests (520 lib plus property
+suites), application tests (537 lib; `config_existing_repo_service` 13,
+`config_propose_service` 5), infrastructure config_layer tests
+(37 including ATerm parser goldens/bounds, gate store permissions/atomicity/
+pruning, patch apply/restore exactness), real-Nix ignored e2e
+`config_cfg4c_e2e` (adopt+commit, deterministic gate record, release
+patch+commit, undo patch refusal, detach patch+commit, nodless plain eval,
+source-coupled freeze; 16.63 s warm), existing CFG-4a/4b e2e (16.55 s/33.41 s),
+CFG-3 full attribution real test (7.63 s), `config_cli` 6/6, `mcp_server`
+11/11, `cli_contract` 22/22, schema snapshots 2/2 (CLI/MCP/contract tests run
+under a private user/mount namespace masking host `/etc/nod` and
+`/var/lib/nod`). Nix checks: intent checks were attempted with
+`nix build --no-link --offline 'git+file://'$PWD'#checks.x86_64-linux.<name>'`;
+the local store lacked pinned nixpkgs bootstrap outputs so offline builds
+failed in dependencies (and `module-eval` also compiles the release nod
+binary and was interrupted after ~13 minutes during an earlier probe);
+therefore no fresh `checks.*` pass is claimed for CFG-4c, and module-eval /
+intent checks were not re-run to completion on this host. This is an honest
+verification gap; the fixture/git e2e ran via the Rust test with real Nix.
+Limits: `config_gate` proof implementation is direct rather than sharing
+`check_config` report structures; entry point is `config_propose` adopt only
+(no package adopt since derivations do not serialize to JSON); `apply_gate`
+is checked in `fleet_plan`/`deploy_apply` and refused in sync reconciler, with
+no real deploy-refusal VM; policy v1 still cannot distinguish release from
+detach and no audit record/daemon route/MCP writes (CFG-5/7).

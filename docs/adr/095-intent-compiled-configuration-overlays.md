@@ -34,8 +34,8 @@
   invariants 3/4), not purely base evaluation. v1 intents/loader v1 stay
   byte-identical and readable; repositories migrate to v2 via `nod config
   init --upgrade`. No ADR-100 is created for this slice either.
-  **CFG-4c hand boundary and rollout slice is specified in spec §21 and
-  implemented off by default (2027-01-01)** (trigger: maintainer direction
+  **CFG-4c hand boundary and rollout slice is implemented off by default
+  (2027-01-01) as specified in spec §21** (trigger: maintainer direction
   2027-01-01, autonomous roadmap execution, own operations: existing nixfiles
   fleet — recorded as maintainer direction, not as a verified need; nixfiles
   use of adopt/release/detach or an apply gate is unverified). The lead
