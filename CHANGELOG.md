@@ -45,7 +45,7 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   `mob-nb-01` 3.821 s, failed []). Limits: value-only changes without metadata
   changes and unfetched source coupling are not listed (closure brings
   backstop), default-only options omitted, comparison out-of-scope effects not
-  computed.
+  computed. Nix checks on the clean tree (mob-nb-01, Lix 2.95.4): `intent-loader`, `intent-loader-v2`, `intent-existing-repo`, `intent-existing-repo-v2` exit 0 on HEAD `f615911`; `module-eval` exit 0 on `84da04d` (release build 10m49s; HEAD differs only by the CFG-3 test expectation line); root contracts/schema snapshots under private namespace green.
 - **Base/runtime update path and boot assessment (DEC-4, ADR-099)**: makes
   the customer-signed NixOS system closure the single update unit for nod,
   nixpkgs, kernel, initrd, systemd, systemd-boot and the device's contracts,
