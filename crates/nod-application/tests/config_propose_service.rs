@@ -38,7 +38,10 @@ struct NoEvaluator;
 #[async_trait]
 impl EvaluatorPort for NoEvaluator {
     async fn discover_hosts(&self, _: &Path, _: bool) -> Result<Vec<HostEntity>, NodError> {
-        Ok(Vec::new())
+        Ok(vec![
+            HostEntity::new("device", "device", true),
+            HostEntity::new("sibling", "sibling", true),
+        ])
     }
     async fn build_toplevel<'a>(
         &self,
