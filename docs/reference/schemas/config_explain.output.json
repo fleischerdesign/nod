@@ -1,5 +1,179 @@
 {
   "$defs": {
+    "AlternativeComparison": {
+      "description": "Opt-in counterfactual comparison result (F11).",
+      "properties": {
+        "bypassed": {
+          "default": [],
+          "description": "Paths the alternative changes beyond the original (going around the\nrepository alternative skips these), bounded to 64.",
+          "items": {
+            "description": "Non-empty option path segments.",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "candidate": {
+          "description": "Candidate option compared (dropped candidates carry `None`).",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "common": {
+          "default": [],
+          "description": "Paths changed by both the original change and the alternative.",
+          "items": {
+            "description": "Non-empty option path segments.",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "extra": {
+          "default": [],
+          "description": "Paths the original change affects beyond the alternative, bounded to\n64.",
+          "items": {
+            "description": "Non-empty option path segments.",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "limitations": {
+          "default": [],
+          "description": "Limitations (for example `alternative_out_of_scope_not_evaluated`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "method": {
+          "default": "rendered_extension",
+          "description": "Method label (`rendered_extension`).",
+          "type": "string"
+        },
+        "result": {
+          "$ref": "#/$defs/AlternativeComparisonResult",
+          "description": "Comparison outcome."
+        },
+        "verified": {
+          "description": "Whether the target appears in the alternative's brings with the same\nintended value.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "verified",
+        "result"
+      ],
+      "type": "object"
+    },
+    "AlternativeComparisonResult": {
+      "description": "Result of one counterfactual alternative comparison (F11).",
+      "oneOf": [
+        {
+          "description": "Target appears in the alternative's brings with the intended value.",
+          "properties": {
+            "kind": {
+              "const": "verified",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Comparison ran but the target was absent or had a different value.",
+          "properties": {
+            "kind": {
+              "const": "not_verified",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Transient set was refused by admissibility/secret scan and dropped.",
+          "properties": {
+            "kind": {
+              "const": "alternative_not_admissible",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Candidate value is not representable as a JSON literal.",
+          "properties": {
+            "kind": {
+              "const": "alternative_value_unrepresentable",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Comparison was unprovable for another reason.",
+          "properties": {
+            "kind": {
+              "const": "unprovable",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/ProofReason",
+              "description": "Reason."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Comparison did not run (timeout/unavailable).",
+          "properties": {
+            "kind": {
+              "const": "not_evaluated",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/ProofReason",
+              "description": "Reason."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "CheckStatus": {
       "description": "Overall check report status.",
       "oneOf": [
@@ -767,6 +941,13 @@
           "$ref": "#/$defs/ConfigPath",
           "description": "Resolved path (exact option or value path)."
         },
+        "preference": {
+          "description": "CFG-4d non-blocking repo-alternative findings (on by default).",
+          "items": {
+            "$ref": "#/$defs/RepoAlternative"
+          },
+          "type": "array"
+        },
         "reach": {
           "$ref": "#/$defs/ReachReport",
           "description": "Reach across all discovered systems."
@@ -1051,6 +1232,105 @@
           "type": "array"
         }
       },
+      "type": "object"
+    },
+    "RepoAlternative": {
+      "description": "Repo-alternative (\"bypass\") finding (F10). Never blocks anything.",
+      "properties": {
+        "basis": {
+          "$ref": "#/$defs/RepoAlternativeBasis",
+          "description": "Heuristic basis label."
+        },
+        "candidates": {
+          "description": "Candidate repository options, bounded to 4.",
+          "items": {
+            "$ref": "#/$defs/RepoAlternativeCandidate"
+          },
+          "type": "array"
+        },
+        "comparison": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AlternativeComparison"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Opt-in counterfactual comparison (F11)."
+        },
+        "reference_files": {
+          "description": "Winning hand repository definition files of the target on references.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reference_systems": {
+          "description": "Other discovered systems that defined the target in a repository file.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target_path": {
+          "description": "Target option path of the change.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "target_path",
+        "basis"
+      ],
+      "type": "object"
+    },
+    "RepoAlternativeBasis": {
+      "description": "Basis label for a repo-alternative finding (F10). `same_file_declaration`\nis a heuristic, not proof.",
+      "oneOf": [
+        {
+          "const": "same_file_declaration",
+          "description": "Candidate option is declared in a repository file that defines the\ntarget on the reference system.",
+          "type": "string"
+        },
+        {
+          "const": "repo_definition_only",
+          "description": "Candidate option is declared in the repository on both systems, not\nnecessarily in the reference definition file.",
+          "type": "string"
+        }
+      ]
+    },
+    "RepoAlternativeCandidate": {
+      "description": "One candidate repository alternative option (F10).",
+      "properties": {
+        "path": {
+          "description": "Candidate option path.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "type_name": {
+          "description": "Adapter-provided type token.",
+          "type": "string"
+        },
+        "value_on_reference": {
+          "description": "Effective value on the reference system in P."
+        },
+        "value_on_target": {
+          "description": "Effective value on the target system in P."
+        }
+      },
+      "required": [
+        "path",
+        "type_name",
+        "value_on_reference",
+        "value_on_target"
+      ],
       "type": "object"
     },
     "SourceSummary": {

@@ -1,7 +1,7 @@
 //! `config_explain` use case: exact option/value-path explanation with
 //! reach across discovered systems and optional paired base evaluation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use crate::config_layer::{
     RawAccumulator,
 };
 use crate::contract::ApiError;
+use crate::use_cases::config_brings::{preference_from_observations, TargetObservation};
 use nod_domain::config_layer::{
     reason, CheckStatus, ConfigPath, DerivedState, EvalEnvironment, EvalLimits, ExplainReport,
     Observation, ObservationSummary, OptionDescriptor, OptionPath, ProofReason, RawDetail,
@@ -39,6 +40,7 @@ pub struct ExplainRequest {
 }
 
 struct CandidateObservation {
+    descriptor: Option<OptionDescriptor>,
     observation: Option<ObservationSummary>,
     raw: Option<RawDetail>,
     failure: Option<ProofReason>,
@@ -80,11 +82,13 @@ async fn query_candidate(
             raw,
         }) => {
             normalize_observation(&mut observation);
+            let declared = descriptor.is_some();
             CandidateObservation {
+                descriptor,
                 observation: Some(observation),
                 raw,
                 failure: None,
-                declared: descriptor.is_some(),
+                declared,
             }
         }
         Ok(Observation::Value {
@@ -93,6 +97,7 @@ async fn query_candidate(
         }) => {
             normalize_observation(&mut observation);
             CandidateObservation {
+                descriptor: None,
                 observation: Some(observation),
                 raw,
                 failure: None,
@@ -100,6 +105,7 @@ async fn query_candidate(
             }
         }
         Ok(_) => CandidateObservation {
+            descriptor: None,
             observation: None,
             raw: None,
             failure: Some(ProofReason::with_detail(
@@ -109,6 +115,7 @@ async fn query_candidate(
             declared: false,
         },
         Err(error) => CandidateObservation {
+            descriptor: None,
             observation: None,
             raw: if raw { raw_from_error(&error) } else { None },
             failure: Some(reason_from_error(
@@ -379,6 +386,7 @@ pub async fn execute(
     let mut reach_effective: Vec<String> = Vec::new();
     let mut reach_not_evaluated: Vec<ReachNotEvaluated> = Vec::new();
     let mut systems_report: Vec<SystemExplainReport> = Vec::new();
+    let mut reach_observations: BTreeMap<String, TargetObservation> = BTreeMap::new();
 
     for system in &candidate_systems {
         let detailed = detailed_names.is_none_or(|name| name == system.name);
@@ -393,6 +401,13 @@ pub async fn execute(
             limits,
         )
         .await;
+        reach_observations.insert(
+            system.name.clone(),
+            TargetObservation {
+                descriptor: candidate.descriptor.clone(),
+                observation: candidate.observation.clone(),
+            },
+        );
 
         if let Some(ProofReason { code, .. }) = &candidate.failure {
             reach_not_evaluated.push(ReachNotEvaluated {
@@ -608,6 +623,31 @@ pub async fn execute(
         surface.unsupported_surfaces(),
         surface.coverage_limitations(),
     );
+    let mut preference = Vec::new();
+    if let Some(target_option) = path.exact_option() {
+        let target_systems: BTreeSet<String> = match &request.system {
+            Some(system) => [system.clone()].into_iter().collect(),
+            None => candidate_systems
+                .iter()
+                .map(|system| system.name.clone())
+                .collect(),
+        };
+        if let Some(finding) = preference_from_observations(
+            service,
+            surface.as_ref(),
+            &candidate_state,
+            &candidate_systems,
+            &target_systems,
+            target_option,
+            &reach_observations,
+            &env,
+            deadline,
+        )
+        .await
+        {
+            preference.push(finding);
+        }
+    }
     Ok(ExplainReport {
         schema_version: CONFIG_LAYER_SCHEMA_VERSION,
         path,
@@ -623,5 +663,6 @@ pub async fn execute(
             not_evaluated: reach_not_evaluated,
         },
         systems: systems_report,
+        preference,
     })
 }

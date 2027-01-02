@@ -158,6 +158,8 @@ pub async fn execute_intent(
         surface: args.surface,
         undo: None,
         refresh: Vec::new(),
+        brings: args.brings,
+        compare_alternatives: args.compare_alternatives,
     };
     run(ctx, input, args.commit, args.branch, output).await
 }
@@ -192,6 +194,8 @@ pub async fn execute_adopt(
     surface: Option<String>,
     commit: bool,
     branch: Option<String>,
+    brings: bool,
+    compare_alternatives: bool,
     output: &OutputOptions,
 ) -> Result<u8, ApiError> {
     validate_commit_flags(commit, branch.as_deref(), dry_run)?;
@@ -217,6 +221,8 @@ pub async fn execute_adopt(
         surface,
         undo: None,
         refresh: Vec::new(),
+        brings,
+        compare_alternatives,
     };
     run(ctx, input, commit, branch, output).await
 }
@@ -238,6 +244,8 @@ pub async fn execute_exclude_module(
     surface: Option<String>,
     commit: bool,
     branch: Option<String>,
+    brings: bool,
+    compare_alternatives: bool,
     output: &OutputOptions,
 ) -> Result<u8, ApiError> {
     validate_commit_flags(commit, branch.as_deref(), dry_run)?;
@@ -273,6 +281,8 @@ pub async fn execute_exclude_module(
         surface,
         undo: None,
         refresh: Vec::new(),
+        brings,
+        compare_alternatives,
     };
     run(ctx, input, commit, branch, output).await
 }
@@ -295,6 +305,8 @@ pub async fn execute_remove(
     surface: Option<String>,
     commit: bool,
     branch: Option<String>,
+    brings: bool,
+    compare_alternatives: bool,
     output: &OutputOptions,
 ) -> Result<u8, ApiError> {
     validate_commit_flags(commit, branch.as_deref(), dry_run)?;
@@ -350,6 +362,8 @@ pub async fn execute_remove(
         surface,
         undo: None,
         refresh: Vec::new(),
+        brings,
+        compare_alternatives,
     };
     run(ctx, input, commit, branch, output).await
 }
@@ -362,6 +376,8 @@ pub async fn execute_refresh(
     reason: String,
     dry_run: bool,
     surface: Option<String>,
+    brings: bool,
+    compare_alternatives: bool,
     output: &OutputOptions,
 ) -> Result<u8, ApiError> {
     let input = ConfigProposeInput {
@@ -371,6 +387,8 @@ pub async fn execute_refresh(
         surface,
         undo: None,
         refresh: ids,
+        brings,
+        compare_alternatives,
     };
     run(ctx, input, false, None, output).await
 }
@@ -385,6 +403,8 @@ pub async fn execute_retract(
     surface: Option<String>,
     commit: bool,
     branch: Option<String>,
+    brings: bool,
+    compare_alternatives: bool,
     output: &OutputOptions,
 ) -> Result<u8, ApiError> {
     validate_commit_flags(commit, branch.as_deref(), dry_run)?;
@@ -408,6 +428,8 @@ pub async fn execute_retract(
         surface,
         undo: None,
         refresh: Vec::new(),
+        brings,
+        compare_alternatives,
     };
     run(ctx, input, commit, branch, output).await
 }
@@ -421,6 +443,8 @@ pub async fn execute_propose_file(
     surface: Option<String>,
     commit: bool,
     branch: Option<String>,
+    brings: bool,
+    compare_alternatives: bool,
     output: &OutputOptions,
 ) -> Result<u8, ApiError> {
     let raw = std::fs::read_to_string(&file).map_err(|error| {
@@ -440,6 +464,12 @@ pub async fn execute_propose_file(
     }
     if surface.is_some() {
         input.surface = surface;
+    }
+    if brings {
+        input.brings = true;
+    }
+    if compare_alternatives {
+        input.compare_alternatives = true;
     }
     validate_commit_flags(commit, branch.as_deref(), input.dry_run)?;
     run(ctx, input, commit, branch, output).await

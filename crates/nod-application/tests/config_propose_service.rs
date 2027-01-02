@@ -756,6 +756,9 @@ fn set_input(path: &[&str], data: Value, systems: &[&str], dry_run: bool) -> Con
         surface: None,
         undo: None,
         refresh: Vec::new(),
+
+        brings: false,
+        compare_alternatives: false,
     }
 }
 
@@ -1199,6 +1202,9 @@ async fn every_prewrite_refusal_code() {
             surface: None,
             undo: None,
             refresh: Vec::new(),
+
+            brings: false,
+            compare_alternatives: false,
         };
         let error = config_propose(&ctx, input).await.unwrap_err();
         assert_eq!(error.body.code, "config.intent_not_found");
@@ -1382,4 +1388,32 @@ async fn every_prewrite_refusal_code() {
         assert_eq!(error.body.code, code);
         assert_eq!(error.exit_code(), exit);
     }
+}
+
+#[tokio::test]
+async fn cf4d_propose_compare_requires_brings_exit_two_before_evaluation() {
+    let shared = Shared(Arc::new(Mutex::new(FakeState::new())));
+    shared.lock().admissibility.insert(
+        "a.b".into(),
+        nod_domain::config_intent::AdmissibilityObservation {
+            declared: true,
+            collection: nod_domain::config_intent::Collection::None,
+            type_accepts: true,
+            base_priority: Some(100),
+            blocking_files: Vec::new(),
+            declared_in: None,
+            declaration_files: Vec::new(),
+        },
+    );
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        None,
+        "nod/intents",
+    );
+    let mut input = set_input(&["a", "b"], json!(true), &["device"], false);
+    input.compare_alternatives = true;
+    let error = config_propose(&ctx, input).await.unwrap_err();
+    assert_eq!(error.body.code, "config.compare_requires_brings");
+    assert_eq!(error.exit_code(), 2);
 }

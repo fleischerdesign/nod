@@ -502,6 +502,8 @@ async fn execute_reprove(
         base_source: None,
         scope_systems: Some(in_scope_vec.clone()),
         inventory: None,
+        brings: false,
+        compare_alternatives: false,
     };
     let check = match check_config::execute(&check_service, check_request).await {
         Ok(report) => report,

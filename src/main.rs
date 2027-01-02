@@ -989,6 +989,8 @@ async fn run(
                     surface,
                     raw,
                     full,
+                    brings,
+                    compare_alternatives,
                 }),
             ..
         } => {
@@ -1010,6 +1012,8 @@ async fn run(
                 } else {
                     nod::domain::config_layer::CheckDepth::Interactive
                 },
+                brings,
+                compare_alternatives,
             };
             let code = nod::commands::config_check::execute(ctx, input, output).await?;
             return Ok(code);
@@ -1054,6 +1058,8 @@ async fn run(
                     surface,
                     commit,
                     branch,
+                    brings,
+                    compare_alternatives,
                 }),
             ..
         } => {
@@ -1061,7 +1067,19 @@ async fn run(
             let app = governance.production(&flake_path)?;
             let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
             let code = nod::commands::config_propose::execute_adopt(
-                ctx, option, systems, all, tag, role, reason, dry_run, surface, commit, branch,
+                ctx,
+                option,
+                systems,
+                all,
+                tag,
+                role,
+                reason,
+                dry_run,
+                surface,
+                commit,
+                branch,
+                brings,
+                compare_alternatives,
                 output,
             )
             .await?;
@@ -1188,6 +1206,8 @@ async fn run(
                     surface,
                     commit,
                     branch,
+                    brings,
+                    compare_alternatives,
                 }),
             ..
         } => {
@@ -1209,6 +1229,8 @@ async fn run(
                 surface,
                 commit,
                 branch,
+                brings,
+                compare_alternatives,
                 output,
             )
             .await?;
@@ -1232,6 +1254,8 @@ async fn run(
                     surface,
                     commit,
                     branch,
+                    brings,
+                    compare_alternatives,
                 }),
             ..
         } => {
@@ -1239,8 +1263,24 @@ async fn run(
             let app = governance.production(&flake_path)?;
             let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
             let code = nod::commands::config_propose::execute_remove(
-                ctx, option, values, keys, systems, all, tag, role, freeze, reason, id, dry_run,
-                surface, commit, branch, output,
+                ctx,
+                option,
+                values,
+                keys,
+                systems,
+                all,
+                tag,
+                role,
+                freeze,
+                reason,
+                id,
+                dry_run,
+                surface,
+                commit,
+                branch,
+                brings,
+                compare_alternatives,
+                output,
             )
             .await?;
             return Ok(code);
@@ -1253,6 +1293,8 @@ async fn run(
                     dry_run,
                     flake,
                     surface,
+                    brings,
+                    compare_alternatives,
                 }),
             ..
         } => {
@@ -1260,7 +1302,14 @@ async fn run(
             let app = governance.production(&flake_path)?;
             let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
             let code = nod::commands::config_propose::execute_refresh(
-                ctx, ids, reason, dry_run, surface, output,
+                ctx,
+                ids,
+                reason,
+                dry_run,
+                surface,
+                brings,
+                compare_alternatives,
+                output,
             )
             .await?;
             return Ok(code);
@@ -1275,6 +1324,8 @@ async fn run(
                     surface,
                     commit,
                     branch,
+                    brings,
+                    compare_alternatives,
                 }),
             ..
         } => {
@@ -1282,7 +1333,16 @@ async fn run(
             let app = governance.production(&flake_path)?;
             let ctx = OperationsContext::new(Arc::new(app), &flake_path).with_verbose(verbose);
             let code = nod::commands::config_propose::execute_retract(
-                ctx, id, reason, dry_run, surface, commit, branch, output,
+                ctx,
+                id,
+                reason,
+                dry_run,
+                surface,
+                commit,
+                branch,
+                brings,
+                compare_alternatives,
+                output,
             )
             .await?;
             return Ok(code);
@@ -1296,6 +1356,8 @@ async fn run(
                     surface,
                     commit,
                     branch,
+                    brings,
+                    compare_alternatives,
                 }),
             ..
         } => {
@@ -1309,6 +1371,8 @@ async fn run(
                 surface,
                 commit,
                 branch,
+                brings,
+                compare_alternatives,
                 output,
             )
             .await?;
@@ -1367,6 +1431,8 @@ async fn run(
                     reason,
                     dry_run,
                     flake,
+                    brings,
+                    compare_alternatives,
                 }),
             ..
         } => {
@@ -1382,6 +1448,8 @@ async fn run(
                     commit: rev.unwrap_or_else(|| "HEAD".to_string()),
                 }),
                 refresh: Vec::new(),
+                brings,
+                compare_alternatives,
             };
             let code = nod::commands::config_lifecycle::execute_undo(ctx, input, output).await?;
             return Ok(code);

@@ -2724,6 +2724,9 @@ pub struct ProposeReport {
     /// CFG-4b: selector resolutions recorded for this proposal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selector_resolutions: Vec<SelectorResolution>,
+    /// CFG-4d non-blocking repo-alternative findings (on by default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preference: Vec<crate::config_brings::RepoAlternative>,
 }
 
 /// Canonical environment digest used in [`ProposalDigestInput`].
@@ -3318,6 +3321,7 @@ mod tests {
             },
             systems: vec![system],
             drift: Vec::new(),
+            brings: None,
         }
     }
 

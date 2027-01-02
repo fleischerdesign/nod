@@ -547,6 +547,8 @@ fn check_input(paths: &[&str]) -> ConfigCheckInput {
             .collect(),
         raw: false,
         depth: nod_domain::config_layer::CheckDepth::Interactive,
+        brings: false,
+        compare_alternatives: false,
     }
 }
 
@@ -1421,4 +1423,20 @@ fn _unused(
     _: &dyn EvaluationPort,
     _: &dyn EvalCachePort,
 ) {
+}
+
+#[tokio::test]
+async fn cf4d_check_flag_contract_errors_exit_two_before_evaluation() {
+    let ctx = context(FakeSource::new(), FakeSurface::new(), enabled(), None);
+    let mut input = check_input(&[]);
+    input.brings = true;
+    let error = config_check(&ctx, input).await.unwrap_err();
+    assert_eq!(error.body.code, "config.brings_requires_full");
+    assert_eq!(error.exit_code(), 2);
+
+    let mut input = check_input(&[]);
+    input.compare_alternatives = true;
+    let error = config_check(&ctx, input).await.unwrap_err();
+    assert_eq!(error.body.code, "config.compare_requires_brings");
+    assert_eq!(error.exit_code(), 2);
 }

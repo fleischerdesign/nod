@@ -627,8 +627,8 @@ const INDEX_LOOKUP_HELPER: &str = r#"
   declarationFilesRaw = v:
     if !(builtins.isAttrs v) || !(v ? declarations) || !(builtins.isList v.declarations) then [ ]
     else builtins.concatMap (d:
-      if builtins.isAttrs d && d ? file && builtins.isString d.file then [ d.file ]
-      else if builtins.isString d then [ d ]
+      if builtins.isAttrs d && d ? file && builtins.isString d.file then [ (builtins.unsafeDiscardStringContext d.file) ]
+      else if builtins.isString d then [ (builtins.unsafeDiscardStringContext d) ]
       else [ ]) v.declarations;
   declarationFiles = v:
     builtins.attrNames (builtins.listToAttrs (map (file: { name = file; value = true; }) (declarationFilesRaw v)));
@@ -652,7 +652,7 @@ pub(crate) fn definition_index_lambda(only_namespace: Option<&str>) -> String {
         let
           p = if opt ? highestPrio && builtins.isInt opt.highestPrio then opt.highestPrio else 9999;
           defs = if opt ? definitionsWithLocations && builtins.isList opt.definitionsWithLocations then opt.definitionsWithLocations else [ ];
-          rawFiles = builtins.concatMap (d: if builtins.isAttrs d && d ? file && builtins.isString d.file then [ d.file ] else [ ]) defs;
+          rawFiles = builtins.concatMap (d: if builtins.isAttrs d && d ? file && builtins.isString d.file then [ (builtins.unsafeDiscardStringContext d.file) ] else [ ]) defs;
           uniqueFiles = builtins.attrNames (builtins.listToAttrs (map (f: { name = f; value = true; }) rawFiles));
           filesTotal = builtins.length uniqueFiles;
           fileCap = if filesTotal > 64 then 64 else filesTotal;
@@ -2336,8 +2336,8 @@ const LOOKUP_HELPER: &str = r#"
   declarationFilesRaw = v:
     if !(builtins.isAttrs v) || !(v ? declarations) || !(builtins.isList v.declarations) then [ ]
     else builtins.concatMap (d:
-      if builtins.isAttrs d && d ? file && builtins.isString d.file then [ d.file ]
-      else if builtins.isString d then [ d ]
+      if builtins.isAttrs d && d ? file && builtins.isString d.file then [ (builtins.unsafeDiscardStringContext d.file) ]
+      else if builtins.isString d then [ (builtins.unsafeDiscardStringContext d) ]
       else [ ]) v.declarations;
   declarationFiles = v:
     builtins.attrNames (builtins.listToAttrs (map (file: { name = file; value = true; }) (declarationFilesRaw v)));

@@ -387,6 +387,8 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             refresh: Vec::new(),
             inventory: None,
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -411,6 +413,8 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             refresh: Vec::new(),
             inventory: None,
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -435,6 +439,8 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             refresh: Vec::new(),
             inventory: None,
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -463,6 +469,8 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             refresh: Vec::new(),
             inventory: None,
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -521,6 +529,8 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             refresh: Vec::new(),
             inventory: None,
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -573,6 +583,8 @@ async fn real_nix_existing_repo_init_verify_propose_commit_undo_freeze_export() 
             refresh: Vec::new(),
             inventory: None,
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await

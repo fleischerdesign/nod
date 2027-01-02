@@ -14,12 +14,17 @@ use crate::config_layer::{
 };
 use crate::contract::ApiError;
 use crate::selection::TargetSelection;
-use crate::use_cases::config_support::derivation_diff_for;
+use crate::use_cases::config_brings::{
+    apply_alternative_comparisons, direct_paths_for_system, option_brings_for_system,
+    preference_from_observations, prefetch_target_observations,
+};
+use crate::use_cases::config_support::{derivation_diff_for, query_closure};
+use nod_domain::config_brings::{BringsReport, BringsResult, RepoAlternative, SystemBringsReport};
 use nod_domain::config_drv_diff::SystemDerivationDiff;
 use nod_domain::config_intent::{
-    attribute_closure, check_claims, drift_findings, expected_markers, is_reserved_path,
-    validate_document, verify_add_preserved, ClosureAttribution, Collection, DriftFinding,
-    IntentDocument, IntentId, IntentOp, IntentSet, IntentValue, ModuleRef, Selector,
+    attribute_closure, check_claims, drift_findings, expected_markers, intent_set_delta,
+    is_reserved_path, validate_document, verify_add_preserved, ClosureAttribution, Collection,
+    DriftFinding, IntentDocument, IntentId, IntentOp, IntentSet, IntentValue, ModuleRef, Selector,
 };
 use nod_domain::config_layer::{
     reason, BaseViewSummary, ChangeKind, CheckDepth, CheckReport, CheckStatus, ConfigPath,
@@ -55,6 +60,10 @@ pub struct CheckRequest {
     pub scope_systems: Option<Vec<String>>,
     /// Optional fleet inventory for selector drift resolution (CFG-4b C18).
     pub inventory: Option<Vec<HostEntity>>,
+    /// CFG-4d: include in-scope brings (requires full depth).
+    pub brings: bool,
+    /// CFG-4d: opt-in alternative comparison (requires brings).
+    pub compare_alternatives: bool,
 }
 
 struct EvaluatedPath {
@@ -681,6 +690,7 @@ pub async fn execute(
             proof,
             systems: Vec::new(),
             drift: Vec::new(),
+            brings: None,
         });
     }
 
@@ -1146,6 +1156,34 @@ pub async fn execute(
         full_systems: full_systems.clone(),
     };
 
+    let brings_report = if full && request.brings {
+        let base_intent_set = service.read_intent_set(&base_state).await.ok();
+        let discovered_refs: Vec<SystemRef> = candidate_by_name.values().cloned().collect();
+        Some(
+            compute_brings_report(
+                service,
+                surface.as_ref(),
+                &base_state,
+                &candidate_state,
+                &base_by_name,
+                &candidate_by_name,
+                &discovered_refs,
+                base_intent_set.as_ref(),
+                full_intent_set.as_ref(),
+                request.scope_systems.as_deref(),
+                request.system.as_deref(),
+                &full_system_reports,
+                &env,
+                deadline,
+                request.scope_systems.is_none(),
+                request.compare_alternatives,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+
     let base_view_used = outcomes.iter().any(|outcome| outcome.base_view_used);
     let mut system_reports: Vec<SystemCheckReport> = Vec::new();
     for mut outcome in outcomes {
@@ -1224,9 +1262,26 @@ pub async fn execute(
         surface.coverage_limitations(),
     );
     if full {
-        coverage
-            .limitations
-            .push(reason::OPTION_DIFF_DEFERRED.to_string());
+        if request.brings {
+            coverage
+                .limitations
+                .push(reason::BRINGS_DEFINITION_BEARING_ONLY.to_string());
+            coverage
+                .limitations
+                .push(reason::BRINGS_VALUE_ONLY_CHANGES_NOT_LISTED.to_string());
+            coverage
+                .limitations
+                .push(reason::BRINGS_SOURCE_COUPLING_FETCHED_ONLY.to_string());
+            if request.compare_alternatives {
+                coverage
+                    .limitations
+                    .push(reason::ALTERNATIVE_OUT_OF_SCOPE_NOT_EVALUATED.to_string());
+            }
+        } else {
+            coverage
+                .limitations
+                .push(reason::OPTION_DIFF_NOT_REQUESTED.to_string());
+        }
         if cross_reference_seen {
             coverage
                 .limitations
@@ -1274,7 +1329,216 @@ pub async fn execute(
         proof,
         systems: system_reports,
         drift,
+        brings: brings_report,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compute_brings_report(
+    service: &ConfigLayerService,
+    surface: &dyn SurfaceAdapterPort,
+    base_state: &SourceState,
+    candidate_state: &SourceState,
+    base_by_name: &BTreeMap<String, SystemRef>,
+    candidate_by_name: &BTreeMap<String, SystemRef>,
+    discovered_refs: &[SystemRef],
+    base_intent_set: Option<&IntentSet>,
+    candidate_intent_set: Option<&IntentSet>,
+    scope_systems: Option<&[String]>,
+    on_system: Option<&str>,
+    full_system_reports: &BTreeMap<String, FullSystemReport>,
+    env: &EvalEnvironment,
+    deadline: Instant,
+    compute_preference: bool,
+    compare_alternatives: bool,
+) -> BringsReport {
+    let empty_set = IntentSet::new();
+    let base_set = base_intent_set.unwrap_or(&empty_set);
+    let candidate_set = candidate_intent_set.unwrap_or(&empty_set);
+    let delta = intent_set_delta(base_set, candidate_set);
+    let mut scope: BTreeSet<String> = match scope_systems {
+        Some(systems) => systems.iter().cloned().collect(),
+        None => delta.systems.iter().cloned().collect(),
+    };
+    if scope_systems.is_none() {
+        if let Some(system) = on_system {
+            scope.insert(system.to_string());
+        }
+    }
+    let in_scope_systems: Vec<String> = scope.iter().cloned().collect();
+    if in_scope_systems.is_empty() {
+        return BringsReport {
+            result: BringsResult::not_evaluated(reason::NO_INTENT_CHANGE),
+            in_scope_systems: Vec::new(),
+            systems: Vec::new(),
+            preference: Vec::new(),
+        };
+    }
+    let mut systems_reports: Vec<SystemBringsReport> = Vec::new();
+    let mut first_unprovable: Option<ProofReason> = None;
+    let mut first_not_evaluated: Option<ProofReason> = None;
+    for name in &in_scope_systems {
+        let mut result;
+        let mut option_diff = None;
+        let mut derivation_diff = None;
+        match (base_by_name.get(name), candidate_by_name.get(name)) {
+            (Some(base_ref), Some(candidate_ref)) => {
+                let direct_paths =
+                    direct_paths_for_system(base_set, candidate_set, &delta.ids, name);
+                let (option_result, diff) = option_brings_for_system(
+                    service,
+                    surface,
+                    base_state,
+                    candidate_state,
+                    base_ref,
+                    candidate_ref,
+                    env,
+                    &direct_paths,
+                    deadline,
+                )
+                .await;
+                result = option_result;
+                option_diff = diff;
+                let timed_out = matches!(
+                    &result,
+                    BringsResult::NotEvaluated { reason } if reason.code == reason::TIMEOUT
+                );
+                if !timed_out {
+                    let timeout = service.limits.closure_timeout_secs;
+                    let q_drv = full_system_reports
+                        .get(name)
+                        .and_then(|report| report.drv_path.as_deref());
+                    let mut p_timeout = false;
+                    let p_drv = match query_closure(
+                        surface, base_state, base_ref, env, false, false, deadline, timeout,
+                    )
+                    .await
+                    {
+                        Ok(observation) if !observation.evaluation_failed => observation.drv_path,
+                        Err(reason_obj) if reason_obj.code == reason::TIMEOUT => {
+                            p_timeout = true;
+                            None
+                        }
+                        _ => None,
+                    };
+                    if p_timeout {
+                        result = BringsResult::not_evaluated(reason::TIMEOUT);
+                    } else {
+                        derivation_diff = Some(
+                            derivation_diff_for(
+                                service,
+                                p_drv.as_deref(),
+                                q_drv,
+                                Some(base_state),
+                                Some(candidate_state),
+                                deadline,
+                                timeout,
+                            )
+                            .await,
+                        );
+                    }
+                }
+            }
+            _ => {
+                result = BringsResult::not_evaluated(reason::DEFINITION_INDEX_UNAVAILABLE);
+            }
+        }
+        match &result {
+            BringsResult::Unprovable { reason: reason_obj } if first_unprovable.is_none() => {
+                first_unprovable = Some(reason_obj.clone());
+            }
+            BringsResult::NotEvaluated { reason: reason_obj } if first_not_evaluated.is_none() => {
+                first_not_evaluated = Some(reason_obj.clone());
+            }
+            _ => {}
+        }
+        systems_reports.push(SystemBringsReport {
+            system: name.clone(),
+            result,
+            option_diff,
+            derivation_diff,
+        });
+    }
+    let result = if let Some(reason_obj) = first_unprovable {
+        BringsResult::Unprovable { reason: reason_obj }
+    } else if let Some(reason_obj) = first_not_evaluated {
+        BringsResult::NotEvaluated { reason: reason_obj }
+    } else {
+        BringsResult::Proven
+    };
+    let mut preference: Vec<RepoAlternative> = Vec::new();
+    let mut target_scopes: BTreeMap<OptionPath, BTreeSet<String>> = BTreeMap::new();
+    for id in &delta.ids {
+        for document in base_set.get(id).into_iter().chain(candidate_set.get(id)) {
+            let Some(path) = &document.path else {
+                continue;
+            };
+            let systems: BTreeSet<String> = document
+                .scope
+                .systems
+                .iter()
+                .filter(|system| scope.contains(*system))
+                .cloned()
+                .collect();
+            if !systems.is_empty() {
+                target_scopes
+                    .entry(path.clone())
+                    .or_default()
+                    .extend(systems);
+            }
+        }
+    }
+    if compute_preference {
+        for (path, target_systems) in &target_scopes {
+            let observations = prefetch_target_observations(
+                service,
+                surface,
+                base_state,
+                discovered_refs,
+                target_systems,
+                path,
+                env,
+                deadline,
+                true,
+            )
+            .await;
+            if let Some(finding) = preference_from_observations(
+                service,
+                surface,
+                base_state,
+                discovered_refs,
+                target_systems,
+                path,
+                &observations,
+                env,
+                deadline,
+            )
+            .await
+            {
+                preference.push(finding);
+            }
+        }
+        if compare_alternatives && !preference.is_empty() {
+            apply_alternative_comparisons(
+                service,
+                surface,
+                base_state,
+                discovered_refs,
+                &mut preference,
+                &target_scopes,
+                &systems_reports,
+                env,
+                deadline,
+            )
+            .await;
+        }
+    }
+    BringsReport {
+        result,
+        in_scope_systems,
+        systems: systems_reports,
+        preference,
+    }
 }
 
 fn system_status_from_changes(
@@ -2116,6 +2380,7 @@ fn lock_unusable_report(
         proof,
         systems: Vec::new(),
         drift: Vec::new(),
+        brings: None,
     }
 }
 

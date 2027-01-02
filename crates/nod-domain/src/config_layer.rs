@@ -1880,6 +1880,9 @@ pub struct CheckReport {
     /// writes for touched intents but fail `config_check --full` when present.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drift: Vec<DriftFinding>,
+    /// CFG-4d brings report when `--brings` was requested (full depth only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brings: Option<crate::config_brings::BringsReport>,
 }
 
 /// Reach entry for one system that could not be evaluated.
@@ -1950,6 +1953,9 @@ pub struct ExplainReport {
     pub reach: ReachReport,
     /// Per-system reports in deterministic order.
     pub systems: Vec<SystemExplainReport>,
+    /// CFG-4d non-blocking repo-alternative findings (on by default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preference: Vec<crate::config_brings::RepoAlternative>,
 }
 
 /// Inputs to pure state derivation.

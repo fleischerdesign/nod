@@ -546,6 +546,8 @@ async fn real_nix_config_check_and_explain_paired_fixture() {
             base_source: None,
             scope_systems: None,
             inventory: None,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -590,6 +592,8 @@ async fn real_nix_config_check_and_explain_paired_fixture() {
             base_source: None,
             scope_systems: None,
             inventory: None,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -1114,6 +1118,8 @@ fn cfg3_full_request(repo: &Path, scope: &[&str], paths: &[&[&str]]) -> CheckReq
         base_source: None,
         scope_systems: Some(scope.iter().map(|s| s.to_string()).collect()),
         inventory: None,
+        brings: false,
+        compare_alternatives: false,
     }
 }
 

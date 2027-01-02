@@ -1062,6 +1062,9 @@ fn set_input(path: &[&str], systems: &[&str], dry_run: bool) -> ConfigProposeInp
         surface: None,
         undo: None,
         refresh: Vec::new(),
+
+        brings: false,
+        compare_alternatives: false,
     }
 }
 
@@ -1397,6 +1400,9 @@ async fn propose_undo_path_and_conflict() {
             commit: "c0ffee".into(),
         }),
         refresh: Vec::new(),
+
+        brings: false,
+        compare_alternatives: false,
     };
     let result = config_propose(&ctx, input).await.unwrap();
     assert_eq!(result.report.undo_of.as_deref(), Some("c0ffee"));
@@ -1460,6 +1466,9 @@ async fn propose_undo_path_and_conflict() {
                 commit: "c0ffee".into(),
             }),
             refresh: Vec::new(),
+
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -2093,6 +2102,9 @@ async fn commit_remaining_refusals_and_undo_unsupported() {
                 commit: "missing".into(),
             }),
             refresh: Vec::new(),
+
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -2110,6 +2122,9 @@ fn change_input(change: ProposeChangeInput, reason: &str) -> ConfigProposeInput 
         surface: None,
         undo: None,
         refresh: Vec::new(),
+
+        brings: false,
+        compare_alternatives: false,
     }
 }
 
@@ -2487,6 +2502,9 @@ async fn v2_snapshot_override_remove_selectors_and_refresh() {
         surface: None,
         undo: None,
         refresh: Vec::new(),
+
+        brings: false,
+        compare_alternatives: false,
     };
     let error = config_propose(&ctx, input).await.unwrap_err();
     assert_eq!(error.body.code, "config.selector_circular");
@@ -2514,6 +2532,9 @@ async fn v2_snapshot_override_remove_selectors_and_refresh() {
         surface: None,
         undo: None,
         refresh: vec!["override-list".into()],
+
+        brings: false,
+        compare_alternatives: false,
     };
     let report = config_propose(&ctx, input.clone()).await.unwrap().report;
     assert_eq!(report.outcome, ProposeOutcome::Kept, "{:?}", report.gate);

@@ -1,5 +1,179 @@
 {
   "$defs": {
+    "AlternativeComparison": {
+      "description": "Opt-in counterfactual comparison result (F11).",
+      "properties": {
+        "bypassed": {
+          "default": [],
+          "description": "Paths the alternative changes beyond the original (going around the\nrepository alternative skips these), bounded to 64.",
+          "items": {
+            "description": "Non-empty option path segments.",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "candidate": {
+          "description": "Candidate option compared (dropped candidates carry `None`).",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "common": {
+          "default": [],
+          "description": "Paths changed by both the original change and the alternative.",
+          "items": {
+            "description": "Non-empty option path segments.",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "extra": {
+          "default": [],
+          "description": "Paths the original change affects beyond the alternative, bounded to\n64.",
+          "items": {
+            "description": "Non-empty option path segments.",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "limitations": {
+          "default": [],
+          "description": "Limitations (for example `alternative_out_of_scope_not_evaluated`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "method": {
+          "default": "rendered_extension",
+          "description": "Method label (`rendered_extension`).",
+          "type": "string"
+        },
+        "result": {
+          "$ref": "#/$defs/AlternativeComparisonResult",
+          "description": "Comparison outcome."
+        },
+        "verified": {
+          "description": "Whether the target appears in the alternative's brings with the same\nintended value.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "verified",
+        "result"
+      ],
+      "type": "object"
+    },
+    "AlternativeComparisonResult": {
+      "description": "Result of one counterfactual alternative comparison (F11).",
+      "oneOf": [
+        {
+          "description": "Target appears in the alternative's brings with the intended value.",
+          "properties": {
+            "kind": {
+              "const": "verified",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Comparison ran but the target was absent or had a different value.",
+          "properties": {
+            "kind": {
+              "const": "not_verified",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Transient set was refused by admissibility/secret scan and dropped.",
+          "properties": {
+            "kind": {
+              "const": "alternative_not_admissible",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Candidate value is not representable as a JSON literal.",
+          "properties": {
+            "kind": {
+              "const": "alternative_value_unrepresentable",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Comparison was unprovable for another reason.",
+          "properties": {
+            "kind": {
+              "const": "unprovable",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/ProofReason",
+              "description": "Reason."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Comparison did not run (timeout/unavailable).",
+          "properties": {
+            "kind": {
+              "const": "not_evaluated",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/ProofReason",
+              "description": "Reason."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "BaseViewSummary": {
       "description": "Base-view availability in a check report.",
       "properties": {
@@ -25,6 +199,124 @@
         "used"
       ],
       "type": "object"
+    },
+    "BringsAttribution": {
+      "description": "Attribution of one option change in an in-scope brings diff (F8).",
+      "oneOf": [
+        {
+          "const": "direct",
+          "description": "Path is the target of a changed intent applied on this system.",
+          "type": "string"
+        },
+        {
+          "const": "intent",
+          "description": "Winning definition comes from another nod file.",
+          "type": "string"
+        },
+        {
+          "const": "repo",
+          "description": "Winning definition is a hand-owned repository file (base for removals).",
+          "type": "string"
+        },
+        {
+          "const": "external",
+          "description": "All winning definitions are outside the repository.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Attribution could not be established.",
+          "type": "string"
+        }
+      ]
+    },
+    "BringsReport": {
+      "description": "Complete brings report attached to `config_check --full --brings` (F12).",
+      "properties": {
+        "in_scope_systems": {
+          "description": "Resolved in-scope systems compared (sorted).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "preference": {
+          "description": "Repo-alternative findings (non-blocking, F10).",
+          "items": {
+            "$ref": "#/$defs/RepoAlternative"
+          },
+          "type": "array"
+        },
+        "result": {
+          "$ref": "#/$defs/BringsResult",
+          "description": "Aggregate result (proven/unprovable/not_evaluated with first reason)."
+        },
+        "systems": {
+          "description": "Per-system results in sorted system order.",
+          "items": {
+            "$ref": "#/$defs/SystemBringsReport"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "type": "object"
+    },
+    "BringsResult": {
+      "description": "Per-system and top-level brings status (F8/F13/F14).",
+      "oneOf": [
+        {
+          "description": "Both snapshots were complete and diffed.",
+          "properties": {
+            "kind": {
+              "const": "proven",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A proof reason prevented the result (truncation/failed namespace).",
+          "properties": {
+            "kind": {
+              "const": "unprovable",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/ProofReason",
+              "description": "Reason."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Evaluation did not run (timeout, no intent change, unavailable).",
+          "properties": {
+            "kind": {
+              "const": "not_evaluated",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/ProofReason",
+              "description": "Reason."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ChangeKind": {
       "description": "How a path changed between base and candidate.",
@@ -66,6 +358,17 @@
         "base_view": {
           "$ref": "#/$defs/BaseViewSummary",
           "description": "Base-view capability/use summary."
+        },
+        "brings": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BringsReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "CFG-4d brings report when `--brings` was requested (full depth only)."
         },
         "candidate": {
           "$ref": "#/$defs/SourceSummary",
@@ -1181,6 +1484,195 @@
       ],
       "type": "object"
     },
+    "OptionDiff": {
+      "description": "Per-system option diff result (F8).",
+      "properties": {
+        "added": {
+          "default": [],
+          "description": "Added options (value/definition newly present).",
+          "items": {
+            "$ref": "#/$defs/OptionDiffEntry"
+          },
+          "type": "array"
+        },
+        "candidates_total": {
+          "default": 0,
+          "description": "Exact candidates before the 256-listed cut.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "coverage": {
+          "default": "",
+          "description": "Coverage scope token (`explicit_definition_changes`).",
+          "type": "string"
+        },
+        "definition_only": {
+          "default": 0,
+          "description": "Entries whose value is equal but definition files/priority changed;\nnot listed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "modified": {
+          "default": [],
+          "description": "Modified options (bounded value differs).",
+          "items": {
+            "$ref": "#/$defs/OptionDiffEntry"
+          },
+          "type": "array"
+        },
+        "options_total": {
+          "default": 0,
+          "description": "Exact total number of added/removed/modified options before listing\ntruncation (definition-only and source-coupled entries are counted in\ntheir own fields and not listed).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "removed": {
+          "default": [],
+          "description": "Removed options (no longer present).",
+          "items": {
+            "$ref": "#/$defs/OptionDiffEntry"
+          },
+          "type": "array"
+        },
+        "source_coupled": {
+          "default": 0,
+          "description": "Entries equal after substituting the base source path with the\ncandidate source path; not listed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "default": false,
+          "description": "Whether candidate listing was cut to [`MAX_BRINGS_ENTRIES`].",
+          "type": "boolean"
+        },
+        "unclassified": {
+          "default": 0,
+          "description": "Candidates not listed because of the 256 budget.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "OptionDiffEntry": {
+      "description": "One changed option listed in the brings diff.",
+      "properties": {
+        "attribution": {
+          "$ref": "#/$defs/BringsAttribution",
+          "description": "Attribution (first match wins, F8)."
+        },
+        "base_files": {
+          "description": "Base winning definition files.",
+          "items": {
+            "$ref": "#/$defs/SnapshotFile"
+          },
+          "type": "array"
+        },
+        "base_files_total": {
+          "description": "Total base definition files before the 8-entry bound.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "base_highest_prio": {
+          "description": "Base effective/highest priority.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "base_value": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ValueRepr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Base bounded value representation, when present."
+        },
+        "base_value_truncated": {
+          "default": false,
+          "description": "Whether the base value was truncated by the bounded serializer.",
+          "type": "boolean"
+        },
+        "candidate_files": {
+          "description": "Candidate winning definition files.",
+          "items": {
+            "$ref": "#/$defs/SnapshotFile"
+          },
+          "type": "array"
+        },
+        "candidate_files_total": {
+          "description": "Total candidate definition files before the 8-entry bound.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "candidate_highest_prio": {
+          "description": "Candidate effective/highest priority.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "candidate_value": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ValueRepr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Candidate bounded value representation, when present."
+        },
+        "candidate_value_truncated": {
+          "default": false,
+          "description": "Whether the candidate value was truncated by the bounded serializer.",
+          "type": "boolean"
+        },
+        "declared_in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeclarationOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Declaration origin (candidate side, or base for removals)."
+        },
+        "path": {
+          "description": "Changed option path.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "path",
+        "attribution"
+      ],
+      "type": "object"
+    },
     "OriginStatus": {
       "description": "Origin metadata availability for an observation.",
       "properties": {
@@ -1469,6 +1961,105 @@
       ],
       "type": "object"
     },
+    "RepoAlternative": {
+      "description": "Repo-alternative (\"bypass\") finding (F10). Never blocks anything.",
+      "properties": {
+        "basis": {
+          "$ref": "#/$defs/RepoAlternativeBasis",
+          "description": "Heuristic basis label."
+        },
+        "candidates": {
+          "description": "Candidate repository options, bounded to 4.",
+          "items": {
+            "$ref": "#/$defs/RepoAlternativeCandidate"
+          },
+          "type": "array"
+        },
+        "comparison": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AlternativeComparison"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Opt-in counterfactual comparison (F11)."
+        },
+        "reference_files": {
+          "description": "Winning hand repository definition files of the target on references.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reference_systems": {
+          "description": "Other discovered systems that defined the target in a repository file.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target_path": {
+          "description": "Target option path of the change.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "target_path",
+        "basis"
+      ],
+      "type": "object"
+    },
+    "RepoAlternativeBasis": {
+      "description": "Basis label for a repo-alternative finding (F10). `same_file_declaration`\nis a heuristic, not proof.",
+      "oneOf": [
+        {
+          "const": "same_file_declaration",
+          "description": "Candidate option is declared in a repository file that defines the\ntarget on the reference system.",
+          "type": "string"
+        },
+        {
+          "const": "repo_definition_only",
+          "description": "Candidate option is declared in the repository on both systems, not\nnecessarily in the reference definition file.",
+          "type": "string"
+        }
+      ]
+    },
+    "RepoAlternativeCandidate": {
+      "description": "One candidate repository alternative option (F10).",
+      "properties": {
+        "path": {
+          "description": "Candidate option path.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "type_name": {
+          "description": "Adapter-provided type token.",
+          "type": "string"
+        },
+        "value_on_reference": {
+          "description": "Effective value on the reference system in P."
+        },
+        "value_on_target": {
+          "description": "Effective value on the target system in P."
+        }
+      },
+      "required": [
+        "path",
+        "type_name",
+        "value_on_reference",
+        "value_on_target"
+      ],
+      "type": "object"
+    },
     "RootCauseKind": {
       "description": "Classification of a derivation root cause.",
       "oneOf": [
@@ -1483,6 +2074,27 @@
           "type": "string"
         }
       ]
+    },
+    "SnapshotFile": {
+      "description": "One winning-definition file in an option index entry, classified by owner\nlike regular definition metadata.",
+      "properties": {
+        "file": {
+          "default": null,
+          "description": "Repository-relative or `<external>/…` normalized path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner": {
+          "$ref": "#/$defs/DefinitionOwner",
+          "description": "Owner classification (nod, hand or unknown)."
+        }
+      },
+      "required": [
+        "owner"
+      ],
+      "type": "object"
     },
     "SourceSummary": {
       "description": "Wire summary of one source side.",
@@ -1587,6 +2199,46 @@
         "ok",
         "operation",
         "data"
+      ],
+      "type": "object"
+    },
+    "SystemBringsReport": {
+      "description": "Per-system brings report (F8/F9).",
+      "properties": {
+        "derivation_diff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SystemDerivationDiff"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "In-scope derivation diff (`derivation_diff_for` reuse, F9)."
+        },
+        "option_diff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OptionDiff"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Option diff when both snapshots completed."
+        },
+        "result": {
+          "$ref": "#/$defs/BringsResult",
+          "description": "Per-system placement result."
+        },
+        "system": {
+          "description": "System name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system",
+        "result"
       ],
       "type": "object"
     },

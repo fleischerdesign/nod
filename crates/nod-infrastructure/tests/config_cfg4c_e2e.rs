@@ -276,6 +276,8 @@ async fn real_nix_cfg4c_adopt_release_detach_gate_and_source_coupled_freeze() {
             refresh: Vec::new(),
             inventory: None,
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -424,6 +426,8 @@ async fn real_nix_cfg4c_adopt_release_detach_gate_and_source_coupled_freeze() {
             refresh: Vec::new(),
             inventory: None,
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -506,6 +510,8 @@ async fn real_nix_cfg4c_adopt_release_detach_gate_and_source_coupled_freeze() {
             refresh: Vec::new(),
             inventory: None,
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await

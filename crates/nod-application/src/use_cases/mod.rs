@@ -9,6 +9,7 @@ pub mod check_config;
 pub mod check_secrets;
 pub mod collect_garbage;
 pub mod commit_config;
+pub mod config_brings;
 pub mod config_support;
 pub mod copy_closure;
 pub mod deploy_fleet;

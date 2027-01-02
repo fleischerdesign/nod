@@ -428,6 +428,8 @@ async fn real_nix_cfg4b_upgrade_exclude_snapshot_selector_package_freeze() {
             refresh: Vec::new(),
             inventory: Some(inventory.clone()),
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -460,6 +462,8 @@ async fn real_nix_cfg4b_upgrade_exclude_snapshot_selector_package_freeze() {
             refresh: Vec::new(),
             inventory: Some(inventory.clone()),
             confirm_fallout: true,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -510,6 +514,8 @@ async fn real_nix_cfg4b_upgrade_exclude_snapshot_selector_package_freeze() {
             refresh: Vec::new(),
             inventory: Some(inventory),
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -551,6 +557,8 @@ async fn real_nix_cfg4b_upgrade_exclude_snapshot_selector_package_freeze() {
             refresh: Vec::new(),
             inventory: Some(hosts(&[], &["edge"])),
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await
@@ -572,6 +580,8 @@ async fn real_nix_cfg4b_upgrade_exclude_snapshot_selector_package_freeze() {
             refresh: vec![IntentId::parse("set-selector").unwrap()],
             inventory: Some(hosts(&[], &["edge"])),
             confirm_fallout: false,
+            brings: false,
+            compare_alternatives: false,
         },
     )
     .await

@@ -858,6 +858,11 @@ pub fn value_is_serializable_scalar(value: &Value) -> bool {
     )
 }
 
+/// Candidate declaration guard: declared in the repository (Repo origin).
+pub fn repo_alternative_declaration_eligible(origin: DeclarationOrigin) -> bool {
+    origin == DeclarationOrigin::Repo
+}
+
 /// Candidate type guard: `bool` token or a serializable scalar value.
 pub fn bool_or_scalar_guard(type_name: &str, value: &Value) -> bool {
     type_name == "bool" || value_is_serializable_scalar(value)

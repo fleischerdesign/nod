@@ -19,6 +19,9 @@ use crate::config_layer::{
 use crate::contract::ApiError;
 use crate::selection::TargetSelection;
 use crate::use_cases::check_config::{self, CheckRequest};
+use crate::use_cases::config_brings::{
+    apply_alternative_comparisons, preference_from_observations, prefetch_target_observations,
+};
 use crate::use_cases::config_support::{
     anchor_coverage_for, derivation_diff_for, ensure_complete, query_closure,
 };
@@ -122,6 +125,10 @@ pub struct ProposeRequest {
     pub inventory: Option<Vec<nod_domain::host::HostEntity>>,
     /// CFG-4b: confirm non-empty exclusion fallout (C11).
     pub confirm_fallout: bool,
+    /// CFG-4d: include in-scope brings in the proposal check.
+    pub brings: bool,
+    /// CFG-4d: opt-in alternative comparison (requires brings).
+    pub compare_alternatives: bool,
 }
 
 async fn restore_receipt(
@@ -345,6 +352,7 @@ fn no_change_check_report(
         },
         systems: Vec::new(),
         drift: Vec::new(),
+        brings: None,
     }
 }
 
@@ -1262,6 +1270,7 @@ pub async fn execute(
             fallout: Vec::new(),
             drift: Vec::new(),
             selector_resolutions: selector_resolutions.clone(),
+            preference: Vec::new(),
         });
     }
 
@@ -1521,6 +1530,8 @@ pub async fn execute(
         base_source: Some(pre_source.clone()),
         scope_systems: Some(in_scope_vec.clone()),
         inventory: request.inventory.clone(),
+        brings: request.brings,
+        compare_alternatives: request.compare_alternatives,
     };
     let mut check = match check_config::execute(&check_service, check_request).await {
         Ok(report) => report,
@@ -1528,6 +1539,76 @@ pub async fn execute(
             return Err(rollback_error(&repo_port, &request.repo, &receipt, error).await);
         }
     };
+    let mut preference: Vec<nod_domain::config_brings::RepoAlternative> = Vec::new();
+    let mut target_scopes: BTreeMap<OptionPath, BTreeSet<String>> = BTreeMap::new();
+    for change in &prepared_changes {
+        let IntentChange::Upsert(document) = change else {
+            continue;
+        };
+        if document.op == IntentOp::ExcludeModule {
+            continue;
+        }
+        let Some(path) = &document.path else {
+            continue;
+        };
+        let scoped: BTreeSet<String> = document.scope.systems.iter().cloned().collect();
+        if !scoped.is_empty() {
+            target_scopes
+                .entry(path.clone())
+                .or_default()
+                .extend(scoped);
+        }
+    }
+    for (path, target_systems) in &target_scopes {
+        let observations = prefetch_target_observations(
+            service,
+            surface.as_ref(),
+            &pre_source,
+            &systems,
+            target_systems,
+            path,
+            &env,
+            deadline,
+            true,
+        )
+        .await;
+        if let Some(finding) = preference_from_observations(
+            service,
+            surface.as_ref(),
+            &pre_source,
+            &systems,
+            target_systems,
+            path,
+            &observations,
+            &env,
+            deadline,
+        )
+        .await
+        {
+            preference.push(finding);
+        }
+    }
+    if request.compare_alternatives {
+        if let Some(brings_report) = check.brings.as_ref() {
+            if !preference.is_empty() {
+                apply_alternative_comparisons(
+                    service,
+                    surface.as_ref(),
+                    &pre_source,
+                    &systems,
+                    &mut preference,
+                    &target_scopes,
+                    &brings_report.systems,
+                    &env,
+                    deadline,
+                )
+                .await;
+            }
+        }
+    }
+    if let Some(brings_report) = check.brings.as_mut() {
+        brings_report.preference = preference.clone();
+    }
     let exclusion_ids: BTreeSet<IntentId> = prepared_changes
         .iter()
         .filter_map(|change| match change {
@@ -1763,6 +1844,7 @@ pub async fn execute(
         fallout,
         drift,
         selector_resolutions,
+        preference,
     })
 }
 

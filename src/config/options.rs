@@ -228,6 +228,14 @@ pub struct ConfigIntentArgs {
     /// Branch for --commit (omitted value creates nod/<12 hex digest>)
     #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
     pub branch: Option<String>,
+
+    /// Include in-scope brings (CFG-4d)
+    #[arg(long)]
+    pub brings: bool,
+
+    /// Opt-in counterfactual alternative comparison (requires --brings)
+    #[arg(long = "compare-alternatives")]
+    pub compare_alternatives: bool,
 }
 
 /// Subcommands under the existing `nod config` operational configuration command.
@@ -256,6 +264,12 @@ pub enum ConfigCommands {
         /// Run full-depth proof (level 1 schema, three-way I3, level 4)
         #[arg(long)]
         full: bool,
+        /// Include in-scope brings (requires --full; CFG-4d)
+        #[arg(long)]
+        brings: bool,
+        /// Opt-in counterfactual alternative comparison (requires --brings)
+        #[arg(long = "compare-alternatives")]
+        compare_alternatives: bool,
     },
     /// Adopt a hand-owned effective value as a set intent (experimental, off by default)
     Adopt {
@@ -288,6 +302,12 @@ pub enum ConfigCommands {
         /// Commit the kept proposal in the same invocation (two operations, two authorizations)
         #[arg(long)]
         commit: bool,
+        /// Include in-scope brings (CFG-4d)
+        #[arg(long)]
+        brings: bool,
+        /// Opt-in counterfactual alternative comparison (requires --brings)
+        #[arg(long = "compare-alternatives")]
+        compare_alternatives: bool,
         /// Branch for --commit (omitted value creates nod/<12 hex digest>)
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
         branch: Option<String>,
@@ -389,6 +409,12 @@ pub enum ConfigCommands {
         /// Commit the kept proposal in the same invocation (two operations, two authorizations)
         #[arg(long)]
         commit: bool,
+        /// Include in-scope brings (CFG-4d)
+        #[arg(long)]
+        brings: bool,
+        /// Opt-in counterfactual alternative comparison (requires --brings)
+        #[arg(long = "compare-alternatives")]
+        compare_alternatives: bool,
         /// Branch for --commit (omitted value creates nod/<12 hex digest>)
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
         branch: Option<String>,
@@ -436,6 +462,12 @@ pub enum ConfigCommands {
         /// Commit the kept proposal in the same invocation (two operations, two authorizations)
         #[arg(long)]
         commit: bool,
+        /// Include in-scope brings (CFG-4d)
+        #[arg(long)]
+        brings: bool,
+        /// Opt-in counterfactual alternative comparison (requires --brings)
+        #[arg(long = "compare-alternatives")]
+        compare_alternatives: bool,
         /// Branch for --commit (omitted value creates nod/<12 hex digest>)
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
         branch: Option<String>,
@@ -457,6 +489,12 @@ pub enum ConfigCommands {
         /// Surface id (omitted selects the registered surface)
         #[arg(long)]
         surface: Option<String>,
+        /// Include in-scope brings (CFG-4d)
+        #[arg(long)]
+        brings: bool,
+        /// Opt-in counterfactual alternative comparison (requires --brings)
+        #[arg(long = "compare-alternatives")]
+        compare_alternatives: bool,
     },
     /// Retract an existing intent file by id (experimental, off by default)
     Retract {
@@ -477,6 +515,12 @@ pub enum ConfigCommands {
         /// Commit the kept proposal in the same invocation (two operations, two authorizations)
         #[arg(long)]
         commit: bool,
+        /// Include in-scope brings (CFG-4d)
+        #[arg(long)]
+        brings: bool,
+        /// Opt-in counterfactual alternative comparison (requires --brings)
+        #[arg(long = "compare-alternatives")]
+        compare_alternatives: bool,
         /// Branch for --commit (omitted value creates nod/<12 hex digest>)
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
         branch: Option<String>,
@@ -498,6 +542,12 @@ pub enum ConfigCommands {
         /// Commit the kept proposal in the same invocation (two operations, two authorizations)
         #[arg(long)]
         commit: bool,
+        /// Include in-scope brings (CFG-4d)
+        #[arg(long)]
+        brings: bool,
+        /// Opt-in counterfactual alternative comparison (requires --brings)
+        #[arg(long = "compare-alternatives")]
+        compare_alternatives: bool,
         /// Branch for --commit (omitted value creates nod/<12 hex digest>)
         #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
         branch: Option<String>,
@@ -551,6 +601,12 @@ pub enum ConfigCommands {
         /// Flake root
         #[arg(long, default_value = ".")]
         flake: String,
+        /// Include in-scope brings (CFG-4d)
+        #[arg(long)]
+        brings: bool,
+        /// Opt-in counterfactual alternative comparison (requires --brings)
+        #[arg(long = "compare-alternatives")]
+        compare_alternatives: bool,
     },
     /// Prove a committed base-to-revision configuration change and write a deterministic gate record (experimental, off by default)
     Gate {

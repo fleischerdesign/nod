@@ -204,6 +204,11 @@
   "additionalProperties": false,
   "description": "Input for `config_propose` (strict; unknown fields are rejected).",
   "properties": {
+    "brings": {
+      "default": false,
+      "description": "CFG-4d: include in-scope brings in the proposal check.",
+      "type": "boolean"
+    },
     "changes": {
       "default": [],
       "description": "Requested changes in application order (exclusive with `undo`).",
@@ -211,6 +216,11 @@
         "$ref": "#/$defs/ProposeChangeInput"
       },
       "type": "array"
+    },
+    "compare_alternatives": {
+      "default": false,
+      "description": "CFG-4d: opt-in alternative comparison (requires brings).",
+      "type": "boolean"
     },
     "dry_run": {
       "default": false,

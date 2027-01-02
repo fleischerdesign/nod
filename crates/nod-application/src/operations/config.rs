@@ -45,6 +45,12 @@ pub struct ConfigCheckInput {
     /// Check depth (`interactive` default, `full` for CFG-3 proof levels 3/4).
     #[serde(default)]
     pub depth: CheckDepth,
+    /// CFG-4d: include in-scope brings (requires `depth: full`).
+    #[serde(default)]
+    pub brings: bool,
+    /// CFG-4d: opt-in alternative comparison (requires `brings`).
+    #[serde(default)]
+    pub compare_alternatives: bool,
 }
 
 /// Output for `config_check`.
@@ -107,6 +113,20 @@ pub async fn config_check(
         return Err(feature_error());
     }
     authorize_config(ctx, CapabilityId::ConfigCheck.as_str())?;
+    if input.compare_alternatives && !input.brings {
+        return Err(NodError::config_layer(
+            "config.compare_requires_brings",
+            "compare_alternatives requires brings",
+        )
+        .into());
+    }
+    if input.brings && input.depth != CheckDepth::Full {
+        return Err(NodError::config_layer(
+            "config.brings_requires_full",
+            "brings requires check depth full",
+        )
+        .into());
+    }
     let service = ctx.config_layer()?;
     let mut paths = Vec::with_capacity(input.paths.len());
     for segments in input.paths {
@@ -132,6 +152,8 @@ pub async fn config_check(
             base_source: None,
             scope_systems: None,
             inventory,
+            brings: input.brings,
+            compare_alternatives: input.compare_alternatives,
         },
     )
     .await?;
@@ -255,6 +277,12 @@ pub struct ConfigProposeInput {
     /// CFG-4b: refresh selector resolutions and remove snapshots (C18).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refresh: Vec<String>,
+    /// CFG-4d: include in-scope brings in the proposal check.
+    #[serde(default)]
+    pub brings: bool,
+    /// CFG-4d: opt-in alternative comparison (requires brings).
+    #[serde(default)]
+    pub compare_alternatives: bool,
 }
 
 /// Output for `config_propose`.
@@ -295,6 +323,13 @@ pub async fn config_propose(
         return Err(feature_error());
     }
     authorize_config(ctx, CapabilityId::ConfigPropose.as_str())?;
+    if input.compare_alternatives && !input.brings {
+        return Err(NodError::config_layer(
+            "config.compare_requires_brings",
+            "compare_alternatives requires brings",
+        )
+        .into());
+    }
     let service = ctx.config_layer()?;
     let surface_id = service
         .select_surface(input.surface.as_deref())?
@@ -537,6 +572,8 @@ pub async fn config_propose(
             refresh,
             inventory,
             confirm_fallout,
+            brings: input.brings,
+            compare_alternatives: input.compare_alternatives,
         },
     )
     .await?;

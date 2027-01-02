@@ -28,6 +28,16 @@
         "null"
       ]
     },
+    "brings": {
+      "default": false,
+      "description": "CFG-4d: include in-scope brings (requires `depth: full`).",
+      "type": "boolean"
+    },
+    "compare_alternatives": {
+      "default": false,
+      "description": "CFG-4d: opt-in alternative comparison (requires `brings`).",
+      "type": "boolean"
+    },
     "depth": {
       "$ref": "#/$defs/CheckDepth",
       "default": "interactive",
