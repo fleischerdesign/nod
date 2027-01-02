@@ -1298,13 +1298,13 @@ mod tests {
             }),
             ..source_coupled.clone()
         };
-        assert!(!equivalence_gate(&[content_change.clone()]).satisfied);
+        assert!(!equivalence_gate(std::slice::from_ref(&content_change)).satisfied);
         assert!(!upgrade_equivalence_gate(&[content_change]).satisfied);
         let assertion_diff = SystemEquivalence {
             after_failed_assertions: vec!["broken".into()],
             ..source_coupled
         };
-        assert!(!equivalence_gate(&[assertion_diff.clone()]).satisfied);
+        assert!(!equivalence_gate(std::slice::from_ref(&assertion_diff)).satisfied);
         assert!(!upgrade_equivalence_gate(&[assertion_diff]).satisfied);
         // Reused outcome/file action tokens stay serializable.
         let _ = ProposeOutcome::Kept;
