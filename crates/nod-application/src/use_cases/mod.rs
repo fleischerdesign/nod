@@ -3,6 +3,7 @@
 
 pub mod adopt;
 pub mod apply_gate;
+pub mod apply_subject;
 pub mod audit_log;
 pub mod boot_assessment;
 pub mod check_config;
