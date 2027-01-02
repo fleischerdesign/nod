@@ -7,6 +7,17 @@
 - **Deciders:** maintainers
 - **Refines:** ADR-068 (remote trust and authority), ADR-079 (signed pull permits)
 - **Related:** ADR-064 (identity), ADR-069 (self-hosted boundary), ADR-078 (rollout authority), ADR-084 (store-path distribution), [ADR-092](092-remote-device-enrollment.md), [customer-held-deployment-authority.spec.md](../spec/customer-held-deployment-authority.spec.md)
+- **CFG-5b-1 note (2027-01-02):** apply-side Policy v2 uses the existing
+  `GitOpsPlan.plan_hash`, which covers the optional `config_gate` binding
+  (`gate_digest`, `base_revision`, `revision`, `base_unverified`). The
+  documented gate evidence convention is `{name: "config_gate",
+  status: "passed", detail: <gate_digest>}` (plus that plan binding); no
+  ADR-091 wire field is added in CFG-5b-1 (deferred to CFG-5b-2). Trigger:
+  maintainer direction 2027-01-01 (autonomous roadmap execution; own
+  operations: existing nixfiles fleet) — recorded as maintainer direction,
+  not as a verified need; nixfiles use of Policy v2/approvals/apply gate
+  unverified; maintainer continued autonomous execution 2027-01-02; no
+  ADR-100.
 
 ## Context
 

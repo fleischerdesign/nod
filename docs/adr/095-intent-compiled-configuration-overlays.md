@@ -73,6 +73,19 @@
   (apply-side policy v2/structured audit, forms/descriptor metadata,
   `secret` kind, service integration) stay deferred. No ADR-100 is created
   for this slice either.
+  **CFG-5b-1 apply-side Policy v2, plan-hash approval, global agent-approver
+  ban and apply audit slice is specified in spec §23.2 F1–F6** (trigger:
+  maintainer direction 2027-01-01 (autonomous roadmap execution; own
+  operations: existing nixfiles fleet) — recorded as maintainer direction,
+  not as a verified need; nixfiles use of Policy v2/approvals/apply gate
+  unverified; maintainer continued autonomous execution on 2027-01-02;
+  ADR-051 self-approval caveat applies). `deploy_apply` derives a Policy v2
+  subject from the `config_gate` record the plan hash already binds, keeps one
+  deploy approval bound to `GitOpsPlan.plan_hash`, refuses agent approvers for
+  all capabilities and records one signed v5 audit entry under v2. CFG-5b-2
+  (structured audit v6/ADR-061 amendment, ADR-091 gate-digest wire field),
+  CFG-5c (forms/descriptor metadata), CFG-5d (`secret` kind) and CFG-5e
+  (service integration) stay deferred; no ADR-100.
 - **Date:** 2026-12-31 (revision 2; original 2026-12-30)
 - **Deciders:** maintainers
 - **Supersedes (writing model):** [ADR-094](094-intent-based-configuration-layer.md)

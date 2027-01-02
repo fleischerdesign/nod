@@ -5280,3 +5280,115 @@ NixOS module, NodeConfig or state-layout change. Schema snapshots updated for
 (2027-01-02); proof and residual detail is recorded in
 [`docs/verification-matrix.md`](../../verification-matrix.md) and
 [`docs/architecture/implementation-roadmap.md`](../../architecture/implementation-roadmap.md).
+
+### 23.2 CFG-5b-1 trigger record and apply contract (F1–F6)
+
+CFG-5b-1 is the first bounded CFG-5b slice: apply-side Policy v2 for
+`deploy_apply`, one deploy approval bound to `GitOpsPlan.plan_hash`, the
+global agent-approver ban for all capabilities, one signed apply audit entry in
+the existing v5 format and three CFG-5a gap fixes. Trigger: **maintainer
+direction 2027-01-01 (autonomous roadmap execution; own operations: existing
+nixfiles fleet)** — recorded as maintainer direction, not as a verified need;
+nixfiles use of Policy v2/approvals/apply gate unverified. The maintainer
+continued autonomous execution on 2027-01-02. The ADR-051 self-approval caveat
+still applies (a single-maintainer fleet can only use `require_approval` with
+a second local identity). Deferred: CFG-5b-2 (structured audit entry v6 and
+the ADR-061 amendment; the ADR-091 gate-digest wire field), CFG-5c (forms and
+descriptor metadata), CFG-5d (`secret` value kind) and CFG-5e (service tenant
+integration). ADR-060 (approvals v3) and ADR-061 (audit v5) stay unchanged;
+no ADR-100 is created for this slice. No catalog operation, machine DTO, CLI
+flag, MCP tool, NixOS module, `.nod.toml`, NodeConfig, stored state or schema
+snapshot changes.
+
+**F1 Apply-side Policy v2 subject (`deploy_apply`).**
+
+- `CONFIG_SUBJECT_CAPABILITIES` adds `deploy_apply`, so a version-2 rule with
+  `surfaces`/`option_paths` may be validated for and matched against
+  `deploy_apply`. Step 1 authorization stays
+  `ctx.authorize(deploy_apply, policy_hosts)` unchanged.
+- Step 2 runs only when a version-2 document is loaded and the plan carries
+  `GitOpsPlan.config_gate`: after the existing gate existence/resume checks
+  and before `preflight_audit`. It loads the gate record by `gate_digest`
+  (`EvidenceStorePort::get_gate`), requires `GateRecord::verify_digest()`, and
+  reads the base intent set at `record.base_commit` and the revision intent set
+  at `record.revision_commit` (same source/intent read pattern as
+  `use_cases/gate_config.rs`). The revision intent-set digest must equal
+  `record.intent_set_digest` and the `intent_set_delta` ids must equal
+  `record.changed_ids`; either mismatch refuses `config.evidence_mismatch`.
+- The subject surface is the selected surface id; systems are the plan target
+  hosts with inventory tags/roles (`PolicyHost::from_host`); paths are the
+  changed-intent paths. When the gate record or a verified base is unavailable,
+  all revision intent paths are used with `subject_basis = "revision_full"`;
+  otherwise the changed paths are used with `"delta"`.
+- The subject is evaluated through the config-subject authorization API and
+  its permit is merged with step 1: approval OR (`requires_approval`),
+  `plan_required` OR, `max_hosts` min, `canary_hold_secs` max and
+  `require_canary_healthy` OR. A denial uses the existing policy/plan codes.
+- A restricted rule matching `deploy_apply` (including
+  `capabilities = ["*"]` or combined globs, and matching actor) with no
+  subject available refuses `config.policy_subject_unavailable`. `sync_apply`
+  never derives a subject (the sync reconciler keeps its gate-required
+  `config.apply_gate_path_unsupported` refusal), so a restricted rule matching
+  `sync_apply` fails closed with `config.policy_subject_unavailable`.
+- Rollback paths (`rollback_apply`, `sync_rollback`, ADR-089 rollback and
+  ADR-091 local rollback) are exempt. CLI and daemon use the same operation.
+
+**F2 One deploy approval bound to `GitOpsPlan.plan_hash`.** No new approval
+field, store format, TTL or protocol is added. The existing plan hash covers
+`config_gate { gate_digest, base_revision, revision, base_unverified }` through
+canonical `GitOpsPlan` serialization (each field change changes the hash), so
+one `deploy_apply` approval remains bound to the reviewed plan. A
+`require_approval` result from either step is enforced by `enforce_destructive`
+with the computed plan hash; single-use consumption and platform-signed
+`ApprovalAssertion` plan matching are unchanged. The earlier "the plan records
+its proposal digest" wording is dropped: the plan binds the gate digest through
+`plan_hash`, and ADR-091's gate-digest binding is documented as the convention
+`{name: "config_gate", status: "passed", detail: <gate_digest>}` (plus the
+plan binding); the ADR-091 wire field is deferred to CFG-5b-2.
+
+**F3 Global agent-approver ban.** Any actor whose `agent` is set is refused
+as approver for every capability with reason `agent_not_allowed` in
+`ApprovalService::create` (direct approval and approving a pending request),
+`validate_approval` and `validate_request_approval`; stored approvals created
+by an agent before this change are refused when used. A signed
+`ApprovalAssertion` whose `approver.kind` is `PrincipalKind::LocalAgent` is
+refused with `policy.approval_invalid` reason `agent_not_allowed`. Agents may
+still request and consume approvals. The OS-user limitation is documented:
+processes sharing the same uid/user identity are the same approver identity,
+and cross-user approval relies on the daemon-mediated authenticated peer
+identity.
+
+**F4 Apply audit entry.** Under a loaded version-2 document and a governed
+apply (the F1 subject step, non-dry-run), one extra audit entry is written
+through the existing `AuditStorePort` in the existing signed v5 format:
+`operation = "config"`, `outcome = "applied"` when every executed host
+completed (or resumed with no failure) and `"failed"` otherwise, host `local`,
+`capability = "deploy_apply"`, `revision` = the gate revision commit,
+`approval_id` when supplied or consumed, and `run_id` = the deploy run id (the
+correlation field existing deploy entries use). `detail` is bounded ≤4 KiB
+redacted canonical JSON with keys `{gate_digest, plan_hash, base_revision,
+revision, intent_set_digest, changed_ids[≤64], surface, systems[≤64],
+paths[≤64], subject_basis, truncated}`. `preflight_audit` runs before the
+mutation and the entry is appended with `record_strict` like the deploy
+entries; an append failure merges into the completion error without rolling
+back a completed deployment. Version-1 documents and applies without the F1
+subject write no extra entry.
+
+**F5 CFG-5a gap fixes.** (1) `policy_subject_with_inventory` fails closed with
+`config.policy_subject_unavailable` under version 2 when any subject system is
+missing from the inventory; it never invents empty tags/roles. Version-1
+behavior is unchanged and every subject builder is checked. (2) The saved
+rollout revision is treated as a verified base only when the saved phase is
+`Completed` and the revision is non-empty; `Failed`, `Aborted` and incomplete
+phases leave `config_gate.base_unverified = true` even when a revision string
+is present. (3) `PolicySet::config_subject_required(actor, capability)` reports
+whether any version-2 rule with `surfaces`/`option_paths` has matching actor
+and capability globs; apply-side checks use it so restricted rules cannot be
+bypassed, including `capabilities = ["*"]` and combined globs.
+
+**F6 Refusals and stability.** Only existing refusal codes are used
+(`policy.*`, `plan.*`, `config.policy_subject_unavailable`,
+`config.policy_subject_too_large`, `config.evidence_mismatch`, etc.) with exit
+code 3 for refused operations and no new `ApiError` detail fields. Policy v1
+decisions, signing bytes and `policy_digest`, gate-off plan bytes/hashes and
+the v5 audit format stay byte-identical when v2/apply gate are unused.
