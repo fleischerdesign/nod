@@ -13,15 +13,17 @@ use serde_json::Value;
 
 use crate::config_drv_diff::SystemDerivationDiff;
 use crate::config_layer::{
-    is_external_origin_file, is_repo_origin_file, reason, DeclarationOrigin, DefinitionOwner,
-    OptionPath, OptionSnapshotEntry, OptionSnapshotObservation, ProofReason, RedactionRules,
-    SnapshotFile, ValueRepr,
+    is_external_origin_file, is_repo_origin_file, reason, DeclarationOrigin, DefinitionIndexEntry,
+    DefinitionIndexObservation, DefinitionOwner, OptionPath, OptionValueEntry,
+    OptionValuesObservation, ProofReason, RedactionRules, SnapshotFile, ValueRepr,
 };
 
 /// Maximum listed option changes per system (bounds truncation flag).
 pub const MAX_BRINGS_ENTRIES: usize = 256;
-/// Maximum winning definition files carried per snapshot entry.
-pub const MAX_SNAPSHOT_FILES: usize = 8;
+/// Maximum winning definition files carried per index entry.
+pub const MAX_INDEX_FILES: usize = 8;
+/// Coverage token for index-based explicit definition changes (F23).
+pub const COVERAGE_EXPLICIT_DEFINITION_CHANGES: &str = "explicit_definition_changes";
 /// Maximum repo-alternative candidates listed in one finding.
 pub const MAX_REPO_ALTERNATIVE_CANDIDATES: usize = 4;
 /// Maximum candidates attempted for counterfactual comparison.
@@ -129,6 +131,12 @@ pub struct OptionDiffEntry {
     /// Candidate effective/highest priority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_highest_prio: Option<i64>,
+    /// Total base definition files before the 8-entry bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_files_total: Option<u32>,
+    /// Total candidate definition files before the 8-entry bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_files_total: Option<u32>,
     /// Whether the base value was truncated by the bounded serializer.
     #[serde(default)]
     pub base_value_truncated: bool,
@@ -162,7 +170,16 @@ pub struct OptionDiff {
     /// not listed.
     #[serde(default)]
     pub definition_only: u64,
-    /// Whether the listed entries were truncated to [`MAX_BRINGS_ENTRIES`].
+    /// Exact candidates before the 256-listed cut.
+    #[serde(default)]
+    pub candidates_total: u64,
+    /// Candidates not listed because of the 256 budget.
+    #[serde(default)]
+    pub unclassified: u64,
+    /// Coverage scope token (`explicit_definition_changes`).
+    #[serde(default)]
+    pub coverage: String,
+    /// Whether candidate listing was cut to [`MAX_BRINGS_ENTRIES`].
     #[serde(default)]
     pub truncated: bool,
 }
@@ -331,20 +348,6 @@ pub struct RepoAlternative {
     pub comparison: Option<AlternativeComparison>,
 }
 
-/// Whether a snapshot observation is complete enough for a diff (F8).
-pub fn snapshot_bound_reason(observation: &OptionSnapshotObservation) -> Option<ProofReason> {
-    if !observation.failed_namespaces.is_empty() {
-        return Some(ProofReason::with_detail(
-            reason::OPTION_SNAPSHOT_INCOMPLETE,
-            observation.failed_namespaces.join(","),
-        ));
-    }
-    if observation.truncated {
-        return Some(ProofReason::new(reason::OPTION_SNAPSHOT_BOUND_EXCEEDED));
-    }
-    None
-}
-
 /// Substitutes `from` with `to` in every JSON string value and object key.
 pub fn substitute_source_path(value: &Value, from: &str, to: &str) -> Value {
     if from.is_empty() || from == to {
@@ -393,8 +396,8 @@ pub fn value_repr_equal_after_source(
     }
 }
 
-/// Attributes one changed option using winning definitions (first match wins,
-/// F8): direct, intent, repo, external, unknown.
+/// Attributes one changed option using index winning definitions (first match
+/// wins, F23 #5): direct, intent, repo, external, unknown.
 pub fn attribute_change(files: &[SnapshotFile], direct: bool) -> BringsAttribution {
     if direct {
         return BringsAttribution::Direct;
@@ -423,158 +426,428 @@ pub fn attribute_change(files: &[SnapshotFile], direct: bool) -> BringsAttributi
     BringsAttribution::Unknown
 }
 
-fn definitions_differ(base: &OptionSnapshotEntry, candidate: &OptionSnapshotEntry) -> bool {
-    base.highest_prio != candidate.highest_prio || base.files != candidate.files
+/// Candidate kind produced by `index_candidates` (CFG-4d F23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BringsCandidateKind {
+    /// Present only in B.
+    Added,
+    /// Present only in A.
+    Removed,
+    /// Metadata differs between A and B.
+    DefinitionChanged,
+    /// Direct intent target whose metadata is identical or absent in both.
+    Direct,
 }
 
-fn diff_entry(
-    path: OptionPath,
-    base: Option<&OptionSnapshotEntry>,
-    candidate: Option<&OptionSnapshotEntry>,
-    attribution_files: &[SnapshotFile],
+/// One brings candidate selected from definition indexes (F23).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BringsCandidate {
+    /// Option path.
+    pub path: OptionPath,
+    /// Candidate kind.
+    pub kind: BringsCandidateKind,
+    /// Whether the path is a direct target of a changed intent on this system.
+    pub direct: bool,
+    /// A-side index entry, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a: Option<DefinitionIndexEntry>,
+    /// B-side index entry, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b: Option<DefinitionIndexEntry>,
+}
+
+/// Selected brings candidates and value-fetch paths (F23).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CandidateSet {
+    /// Selected candidates (direct first, then path; at most 256).
+    #[serde(default)]
+    pub candidates: Vec<BringsCandidate>,
+    /// Exact candidate count before the 256 cut.
+    #[serde(default)]
+    pub candidates_total: u64,
+    /// Candidates not listed because of the 256 cut.
+    #[serde(default)]
+    pub unclassified: u64,
+    /// A-side paths to fetch values for (removed, definition_changed, direct).
+    #[serde(default)]
+    pub a_value_paths: Vec<OptionPath>,
+    /// B-side paths to fetch values for (added, definition_changed, direct).
+    #[serde(default)]
+    pub b_value_paths: Vec<OptionPath>,
+}
+
+fn metadata_differs(a: &DefinitionIndexEntry, b: &DefinitionIndexEntry) -> bool {
+    a.highest_prio != b.highest_prio
+        || a.definition_count != b.definition_count
+        || a.files_digest != b.files_digest
+        || a.files_total != b.files_total
+}
+
+/// Builds the indexed candidate selection (F23 #1/#2). Direct intent target
+/// paths are always candidates even when absent from both indexes; selection
+/// is sorted direct-first then by path segments and cut at 256.
+pub fn index_candidates(
+    a: &DefinitionIndexObservation,
+    b: &DefinitionIndexObservation,
+    direct: &BTreeSet<OptionPath>,
+) -> CandidateSet {
+    let a_map: BTreeMap<&OptionPath, &DefinitionIndexEntry> =
+        a.entries.iter().map(|entry| (&entry.path, entry)).collect();
+    let b_map: BTreeMap<&OptionPath, &DefinitionIndexEntry> =
+        b.entries.iter().map(|entry| (&entry.path, entry)).collect();
+    let mut paths: BTreeSet<OptionPath> = BTreeSet::new();
+    paths.extend(a_map.keys().map(|path| (*path).clone()));
+    paths.extend(b_map.keys().map(|path| (*path).clone()));
+    paths.extend(direct.iter().cloned());
+    let mut all: Vec<BringsCandidate> = Vec::new();
+    for path in paths {
+        let a_entry = a_map.get(&path).copied();
+        let b_entry = b_map.get(&path).copied();
+        let is_direct = direct.contains(&path);
+        let kind = match (a_entry, b_entry) {
+            (None, Some(_)) => Some(BringsCandidateKind::Added),
+            (Some(_), None) => Some(BringsCandidateKind::Removed),
+            (Some(a_entry), Some(b_entry)) => {
+                if metadata_differs(a_entry, b_entry) {
+                    Some(BringsCandidateKind::DefinitionChanged)
+                } else if is_direct {
+                    Some(BringsCandidateKind::Direct)
+                } else {
+                    None
+                }
+            }
+            (None, None) => {
+                if is_direct {
+                    Some(BringsCandidateKind::Direct)
+                } else {
+                    None
+                }
+            }
+        };
+        let Some(kind) = kind else {
+            continue;
+        };
+        all.push(BringsCandidate {
+            path,
+            kind,
+            direct: is_direct,
+            a: a_entry.cloned(),
+            b: b_entry.cloned(),
+        });
+    }
+    all.sort_by(|left, right| {
+        (!left.direct)
+            .cmp(&(!right.direct))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    let candidates_total = all.len() as u64;
+    let mut candidates: Vec<BringsCandidate> = all.into_iter().take(MAX_BRINGS_ENTRIES).collect();
+    let unclassified = candidates_total.saturating_sub(candidates.len() as u64);
+    let mut a_paths: BTreeSet<OptionPath> = BTreeSet::new();
+    let mut b_paths: BTreeSet<OptionPath> = BTreeSet::new();
+    for candidate in &candidates {
+        let need_a = candidate.direct
+            || matches!(
+                candidate.kind,
+                BringsCandidateKind::Removed | BringsCandidateKind::DefinitionChanged
+            );
+        let need_b = candidate.direct
+            || matches!(
+                candidate.kind,
+                BringsCandidateKind::Added | BringsCandidateKind::DefinitionChanged
+            );
+        if need_a {
+            a_paths.insert(candidate.path.clone());
+        }
+        if need_b {
+            b_paths.insert(candidate.path.clone());
+        }
+    }
+    // Keep deterministic order.
+    candidates.shrink_to_fit();
+    CandidateSet {
+        candidates,
+        candidates_total,
+        unclassified,
+        a_value_paths: a_paths.into_iter().collect(),
+        b_value_paths: b_paths.into_iter().collect(),
+    }
+}
+
+/// Result of classifying fetched values against candidate indexes (F23 #4/#6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BringsClassification {
+    /// Classified option diff.
+    pub diff: OptionDiff,
+    /// Some listed/used value was unavailable/aborted.
+    #[serde(default)]
+    pub value_incomplete: bool,
+    /// Some value fetch exceeded the output bound.
+    #[serde(default)]
+    pub value_bound_exceeded: bool,
+}
+
+struct FetchedValue {
+    value: ValueRepr,
+    truncated: bool,
+    incomplete: bool,
+    bound: bool,
+}
+
+fn value_flags(value: &ValueRepr) -> (bool, bool) {
+    match value {
+        ValueRepr::Unavailable { reason } => match reason.as_deref() {
+            Some("value_output_bound") | Some(reason::OPTION_VALUES_BOUND_EXCEEDED) => {
+                (false, true)
+            }
+            _ => (true, false),
+        },
+        _ => (false, false),
+    }
+}
+
+fn fetched_value(
+    map: &BTreeMap<&OptionPath, &OptionValueEntry>,
+    path: &OptionPath,
+) -> FetchedValue {
+    match map.get(path) {
+        Some(entry) => {
+            let (incomplete, bound) = value_flags(&entry.value);
+            FetchedValue {
+                value: entry.value.clone(),
+                truncated: entry.value_truncated,
+                incomplete,
+                bound,
+            }
+        }
+        None => FetchedValue {
+            value: ValueRepr::unavailable("value_query_aborted"),
+            truncated: false,
+            incomplete: true,
+            bound: false,
+        },
+    }
+}
+
+fn diff_entry_for(
+    candidate: &BringsCandidate,
+    base_value: Option<FetchedValue>,
+    candidate_value: Option<FetchedValue>,
+    listed_kind: BringsCandidateKind,
     direct: bool,
-    declared_in: Option<DeclarationOrigin>,
 ) -> OptionDiffEntry {
-    let base_value = base.map(|entry| entry.value.clone());
-    let candidate_value = candidate.map(|entry| entry.value.clone());
+    let base_files = candidate
+        .a
+        .as_ref()
+        .map(|entry| entry.files.clone())
+        .unwrap_or_default();
+    let candidate_files = candidate
+        .b
+        .as_ref()
+        .map(|entry| entry.files.clone())
+        .unwrap_or_default();
+    let attribution_files: &[SnapshotFile] = match listed_kind {
+        BringsCandidateKind::Removed => &base_files,
+        _ => {
+            if !candidate_files.is_empty() {
+                &candidate_files
+            } else {
+                &base_files
+            }
+        }
+    };
+    let declared_in = match listed_kind {
+        BringsCandidateKind::Removed => candidate.a.as_ref().and_then(|entry| entry.declared_in),
+        _ => candidate
+            .b
+            .as_ref()
+            .and_then(|entry| entry.declared_in)
+            .or_else(|| candidate.a.as_ref().and_then(|entry| entry.declared_in)),
+    };
     OptionDiffEntry {
-        path,
+        path: candidate.path.clone(),
         declared_in,
         attribution: attribute_change(attribution_files, direct),
-        base_value,
-        candidate_value,
-        base_files: base.map(|entry| entry.files.clone()).unwrap_or_default(),
-        candidate_files: candidate
-            .map(|entry| entry.files.clone())
-            .unwrap_or_default(),
-        base_highest_prio: base.and_then(|entry| entry.highest_prio),
-        candidate_highest_prio: candidate.and_then(|entry| entry.highest_prio),
-        base_value_truncated: base.is_some_and(|entry| entry.value_truncated),
-        candidate_value_truncated: candidate.is_some_and(|entry| entry.value_truncated),
+        base_value: base_value.as_ref().map(|value| value.value.clone()),
+        candidate_value: candidate_value.as_ref().map(|value| value.value.clone()),
+        base_files,
+        candidate_files,
+        base_highest_prio: candidate.a.as_ref().map(|entry| entry.highest_prio),
+        candidate_highest_prio: candidate.b.as_ref().map(|entry| entry.highest_prio),
+        base_value_truncated: base_value.as_ref().is_some_and(|value| value.truncated),
+        candidate_value_truncated: candidate_value
+            .as_ref()
+            .is_some_and(|value| value.truncated),
+        base_files_total: candidate.a.as_ref().map(|entry| entry.files_total),
+        candidate_files_total: candidate.b.as_ref().map(|entry| entry.files_total),
     }
 }
 
-/// Pure option snapshot diff (F8). Returns a proof reason when a snapshot is
-/// incomplete (failed namespace) or truncated by a bound.
-pub fn diff_snapshots(
-    base: &OptionSnapshotObservation,
-    candidate: &OptionSnapshotObservation,
-    base_source_path: &str,
-    candidate_source_path: &str,
-    direct_paths: &BTreeSet<OptionPath>,
-) -> Result<OptionDiff, ProofReason> {
-    if let Some(reason) = snapshot_bound_reason(base) {
-        return Err(reason);
-    }
-    if let Some(reason) = snapshot_bound_reason(candidate) {
-        return Err(reason);
-    }
-    let mut base_map: BTreeMap<OptionPath, &OptionSnapshotEntry> = BTreeMap::new();
-    for entry in &base.entries {
-        base_map.insert(entry.path.clone(), entry);
-    }
-    let mut candidate_map: BTreeMap<OptionPath, &OptionSnapshotEntry> = BTreeMap::new();
-    for entry in &candidate.entries {
-        candidate_map.insert(entry.path.clone(), entry);
-    }
-    let mut paths: BTreeSet<OptionPath> = BTreeSet::new();
-    paths.extend(base_map.keys().cloned());
-    paths.extend(candidate_map.keys().cloned());
-
+/// Classifies candidates using fetched A/B values (F23 #4/#5). Only listed
+/// entries are values-classified; source-coupled and definition-only counts
+/// cover fetched candidates only.
+pub fn classify_brings(
+    candidates: &CandidateSet,
+    a_values: &OptionValuesObservation,
+    b_values: &OptionValuesObservation,
+    source_a: &str,
+    source_b: &str,
+) -> BringsClassification {
+    let a_map: BTreeMap<&OptionPath, &OptionValueEntry> = a_values
+        .entries
+        .iter()
+        .map(|entry| (&entry.path, entry))
+        .collect();
+    let b_map: BTreeMap<&OptionPath, &OptionValueEntry> = b_values
+        .entries
+        .iter()
+        .map(|entry| (&entry.path, entry))
+        .collect();
     let mut added: Vec<OptionDiffEntry> = Vec::new();
     let mut removed: Vec<OptionDiffEntry> = Vec::new();
     let mut modified: Vec<OptionDiffEntry> = Vec::new();
     let mut source_coupled = 0u64;
     let mut definition_only = 0u64;
+    let mut value_incomplete = false;
+    let mut value_bound_exceeded = false;
 
-    for path in paths {
-        let base_entry = base_map.get(&path).copied();
-        let candidate_entry = candidate_map.get(&path).copied();
-        let direct = direct_paths.contains(&path);
-        match (base_entry, candidate_entry) {
-            (None, Some(candidate_entry)) => {
-                added.push(diff_entry(
-                    path,
-                    None,
-                    Some(candidate_entry),
-                    &candidate_entry.files,
-                    direct,
-                    candidate_entry.declared_in,
+    let mut absorb = |value: &FetchedValue| {
+        value_incomplete |= value.incomplete;
+        value_bound_exceeded |= value.bound;
+    };
+
+    for candidate in &candidates.candidates {
+        match candidate.kind {
+            BringsCandidateKind::Added => {
+                let b_value = fetched_value(&b_map, &candidate.path);
+                absorb(&b_value);
+                let base_value = if candidate.direct {
+                    let a_value = fetched_value(&a_map, &candidate.path);
+                    absorb(&a_value);
+                    Some(a_value)
+                } else {
+                    None
+                };
+                added.push(diff_entry_for(
+                    candidate,
+                    base_value,
+                    Some(b_value),
+                    BringsCandidateKind::Added,
+                    candidate.direct,
                 ));
             }
-            (Some(base_entry), None) => {
-                removed.push(diff_entry(
-                    path,
-                    Some(base_entry),
-                    None,
-                    &base_entry.files,
-                    direct,
-                    base_entry.declared_in,
+            BringsCandidateKind::Removed => {
+                let a_value = fetched_value(&a_map, &candidate.path);
+                absorb(&a_value);
+                let candidate_value = if candidate.direct {
+                    let b_value = fetched_value(&b_map, &candidate.path);
+                    absorb(&b_value);
+                    Some(b_value)
+                } else {
+                    None
+                };
+                removed.push(diff_entry_for(
+                    candidate,
+                    Some(a_value),
+                    candidate_value,
+                    BringsCandidateKind::Removed,
+                    candidate.direct,
                 ));
             }
-            (Some(base_entry), Some(candidate_entry)) => {
+            BringsCandidateKind::DefinitionChanged | BringsCandidateKind::Direct => {
+                let a_value = fetched_value(&a_map, &candidate.path);
+                let b_value = fetched_value(&b_map, &candidate.path);
+                absorb(&a_value);
+                absorb(&b_value);
+                if a_value.incomplete || a_value.bound || b_value.incomplete || b_value.bound {
+                    modified.push(diff_entry_for(
+                        candidate,
+                        Some(a_value),
+                        Some(b_value),
+                        candidate.kind,
+                        candidate.direct,
+                    ));
+                    continue;
+                }
                 let (equal_after, equal_raw) = value_repr_equal_after_source(
-                    &base_entry.value,
-                    &candidate_entry.value,
-                    base_source_path,
-                    candidate_source_path,
+                    &a_value.value,
+                    &b_value.value,
+                    source_a,
+                    source_b,
                 );
                 if !equal_after {
-                    modified.push(diff_entry(
-                        path,
-                        Some(base_entry),
-                        Some(candidate_entry),
-                        &candidate_entry.files,
-                        direct,
-                        candidate_entry.declared_in,
+                    modified.push(diff_entry_for(
+                        candidate,
+                        Some(a_value),
+                        Some(b_value),
+                        candidate.kind,
+                        candidate.direct,
                     ));
                 } else if !equal_raw {
                     source_coupled += 1;
-                } else if definitions_differ(base_entry, candidate_entry) {
+                } else if candidate.kind == BringsCandidateKind::DefinitionChanged
+                    && candidate.direct
+                {
+                    // Direct with equal values is listed modified only when
+                    // metadata changed (definition_changed).
+                    modified.push(diff_entry_for(
+                        candidate,
+                        Some(a_value),
+                        Some(b_value),
+                        candidate.kind,
+                        candidate.direct,
+                    ));
+                } else {
                     definition_only += 1;
                 }
             }
-            (None, None) => {}
         }
     }
+    let options_total = (added.len() + removed.len() + modified.len()) as u64;
+    let truncated = candidates.unclassified > 0;
+    BringsClassification {
+        diff: OptionDiff {
+            added,
+            removed,
+            modified,
+            options_total,
+            source_coupled,
+            definition_only,
+            candidates_total: candidates.candidates_total,
+            unclassified: candidates.unclassified,
+            coverage: COVERAGE_EXPLICIT_DEFINITION_CHANGES.to_string(),
+            truncated,
+        },
+        value_incomplete,
+        value_bound_exceeded,
+    }
+}
 
-    let total = added.len() + removed.len() + modified.len();
-    let mut truncated = false;
-    if total > MAX_BRINGS_ENTRIES {
-        truncated = true;
-        // Combine sorted by path and keep the first MAX_BRINGS_ENTRIES.
-        let mut combined: Vec<(OptionPath, u8, OptionDiffEntry)> = Vec::with_capacity(total);
-        for entry in added {
-            combined.push((entry.path.clone(), 0, entry));
-        }
-        for entry in removed {
-            combined.push((entry.path.clone(), 1, entry));
-        }
-        for entry in modified {
-            combined.push((entry.path.clone(), 2, entry));
-        }
-        combined.sort_by(|left, right| left.0.cmp(&right.0));
-        combined.truncate(MAX_BRINGS_ENTRIES);
-        added = Vec::new();
-        removed = Vec::new();
-        modified = Vec::new();
-        for (_, kind, entry) in combined {
-            match kind {
-                0 => added.push(entry),
-                1 => removed.push(entry),
-                _ => modified.push(entry),
-            }
-        }
+/// Computes the per-system brings result from complete indexes, candidate
+/// selection and value classification (F23 #6).
+pub fn brings_result(
+    a: &DefinitionIndexObservation,
+    b: &DefinitionIndexObservation,
+    candidates: &CandidateSet,
+    classification: &BringsClassification,
+) -> BringsResult {
+    if !a.failed.is_empty() || !b.failed.is_empty() {
+        return BringsResult::unprovable(reason::DEFINITION_INDEX_INCOMPLETE);
     }
-    Ok(OptionDiff {
-        added,
-        removed,
-        modified,
-        options_total: total as u64,
-        source_coupled,
-        definition_only,
-        truncated,
-    })
+    if a.truncated || b.truncated {
+        return BringsResult::unprovable(reason::DEFINITION_INDEX_BOUND_EXCEEDED);
+    }
+    if candidates.unclassified > 0 {
+        return BringsResult::unprovable(reason::BRINGS_VALUE_BUDGET_EXCEEDED);
+    }
+    if classification.value_incomplete {
+        return BringsResult::unprovable(reason::OPTION_VALUES_INCOMPLETE);
+    }
+    if classification.value_bound_exceeded {
+        return BringsResult::unprovable(reason::OPTION_VALUES_BOUND_EXCEEDED);
+    }
+    BringsResult::Proven
 }
 
 /// Whether a JSON value is a serializable scalar (null/bool/number/string).
@@ -646,7 +919,10 @@ pub fn alternative_verified(diff: &OptionDiff, target: &OptionPath, expected: &V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_layer::{reason, DeclarationOrigin, RedactionRules};
+    use crate::config_layer::{
+        reason, DeclarationOrigin, DefinitionIndexEntry, IndexFailure, OptionValueEntry,
+        OptionValuesObservation,
+    };
 
     fn path(segments: &[&str]) -> OptionPath {
         OptionPath::new(segments.iter().map(|segment| segment.to_string())).unwrap()
@@ -659,235 +935,491 @@ mod tests {
         }
     }
 
-    fn entry(
+    fn index_entry(
         segments: &[&str],
-        value: Value,
-        files: Vec<SnapshotFile>,
         prio: i64,
-        declared_in: DeclarationOrigin,
-    ) -> OptionSnapshotEntry {
-        OptionSnapshotEntry {
+        count: u32,
+        files: Vec<SnapshotFile>,
+        digest: &str,
+        total: u32,
+        declared_in: Option<DeclarationOrigin>,
+    ) -> DefinitionIndexEntry {
+        DefinitionIndexEntry {
             path: path(segments),
-            highest_prio: Some(prio),
+            highest_prio: prio,
+            definition_count: count,
             files,
-            value: ValueRepr::json(value),
-            value_truncated: false,
-            declared_in: Some(declared_in),
+            files_total: total,
+            files_digest: digest.to_string(),
+            declared_in,
+            declaration_files: Vec::new(),
         }
     }
 
-    fn snapshot(entries: Vec<OptionSnapshotEntry>) -> OptionSnapshotObservation {
+    fn index(entries: Vec<DefinitionIndexEntry>) -> DefinitionIndexObservation {
         let scanned = entries.len() as u64;
-        OptionSnapshotObservation {
+        DefinitionIndexObservation {
             entries,
             scanned,
+            skipped_internal: 0,
             truncated: false,
-            failed_namespaces: Vec::new(),
+            failed: Vec::new(),
+        }
+    }
+
+    fn value_entry(segments: &[&str], value: Value) -> OptionValueEntry {
+        OptionValueEntry {
+            path: path(segments),
+            present: true,
+            value: ValueRepr::json(value),
+            value_truncated: false,
+        }
+    }
+
+    fn values(entries: Vec<OptionValueEntry>) -> OptionValuesObservation {
+        OptionValuesObservation {
+            entries,
+            evaluations: 1,
         }
     }
 
     #[test]
-    fn diff_matches_added_removed_modified_and_counts_total() {
-        let base = snapshot(vec![entry(
-            &["a"],
-            serde_json::json!(1),
-            vec![file("modules/a.nix", DefinitionOwner::Hand)],
-            100,
-            DeclarationOrigin::Repo,
-        )]);
-        let candidate = snapshot(vec![
-            entry(
-                &["a"],
-                serde_json::json!(2),
-                vec![file("modules/a.nix", DefinitionOwner::Hand)],
+    fn index_candidates_truth_table_direct_override_and_order() {
+        let repo = vec![file("modules/a.nix", DefinitionOwner::Hand)];
+        let a = index(vec![
+            index_entry(
+                &["removed"],
                 100,
-                DeclarationOrigin::Repo,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
             ),
-            entry(
-                &["b"],
-                serde_json::json!(true),
-                vec![file(
-                    "<external>/nixos/modules/b.nix",
-                    DefinitionOwner::Hand,
-                )],
+            index_entry(
+                &["changed"],
                 100,
-                DeclarationOrigin::External,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["same"],
+                100,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
             ),
         ]);
-        let diff = diff_snapshots(
-            &base,
-            &candidate,
-            "/src/base",
-            "/src/candidate",
-            &BTreeSet::new(),
-        )
-        .unwrap();
-        assert_eq!(diff.added.len(), 1);
-        assert_eq!(diff.added[0].path, path(&["b"]));
-        assert_eq!(diff.added[0].attribution, BringsAttribution::External);
-        assert_eq!(diff.modified.len(), 1);
-        assert_eq!(diff.modified[0].path, path(&["a"]));
-        assert_eq!(diff.modified[0].attribution, BringsAttribution::Repo);
-        assert_eq!(diff.options_total, 2);
-        assert!(!diff.truncated);
-    }
-
-    #[test]
-    fn diff_substitutes_base_source_path_and_counts_source_coupling() {
-        let base = snapshot(vec![entry(
-            &["cfg"],
-            serde_json::json!({"path": "/src/base/file", "nested": ["/src/base/x"]}),
-            vec![file("modules/m.nix", DefinitionOwner::Hand)],
-            100,
-            DeclarationOrigin::Repo,
-        )]);
-        let candidate = snapshot(vec![entry(
-            &["cfg"],
-            serde_json::json!({"path": "/src/candidate/file", "nested": ["/src/candidate/x"]}),
-            vec![file("modules/m.nix", DefinitionOwner::Hand)],
-            100,
-            DeclarationOrigin::Repo,
-        )]);
-        let diff = diff_snapshots(
-            &base,
-            &candidate,
-            "/src/base",
-            "/src/candidate",
-            &BTreeSet::new(),
-        )
-        .unwrap();
-        assert!(diff.added.is_empty() && diff.removed.is_empty() && diff.modified.is_empty());
-        assert_eq!(diff.source_coupled, 1);
-        assert_eq!(diff.options_total, 0);
-    }
-
-    #[test]
-    fn diff_counts_definition_only_changes_not_listed() {
-        let base = snapshot(vec![entry(
-            &["a"],
-            serde_json::json!(1),
-            vec![file("modules/a.nix", DefinitionOwner::Hand)],
-            100,
-            DeclarationOrigin::Repo,
-        )]);
-        let candidate = snapshot(vec![entry(
-            &["a"],
-            serde_json::json!(1),
-            vec![file("modules/b.nix", DefinitionOwner::Hand)],
-            50,
-            DeclarationOrigin::Repo,
-        )]);
-        let diff = diff_snapshots(
-            &base,
-            &candidate,
-            "/src/base",
-            "/src/candidate",
-            &BTreeSet::new(),
-        )
-        .unwrap();
-        assert!(diff.modified.is_empty());
-        assert_eq!(diff.definition_only, 1);
-        assert_eq!(diff.options_total, 0);
-    }
-
-    #[test]
-    fn attribution_order_is_direct_intent_repo_external_unknown() {
-        let nod_file = file("nod/intents/x.json", DefinitionOwner::Nod);
-        let repo_file = file("modules/a.nix", DefinitionOwner::Hand);
-        let external_file = file("<external>/nixos/modules/a.nix", DefinitionOwner::Hand);
-        assert_eq!(
-            attribute_change(std::slice::from_ref(&repo_file), true),
-            BringsAttribution::Direct
-        );
-        assert_eq!(
-            attribute_change(&[nod_file.clone(), repo_file.clone()], false),
-            BringsAttribution::Intent
-        );
-        assert_eq!(
-            attribute_change(&[repo_file.clone(), external_file.clone()], false),
-            BringsAttribution::Repo
-        );
-        assert_eq!(
-            attribute_change(std::slice::from_ref(&external_file), false),
-            BringsAttribution::External
-        );
-        assert_eq!(attribute_change(&[], false), BringsAttribution::Unknown);
-        assert_eq!(
-            attribute_change(&[file("", DefinitionOwner::Unknown)], false),
-            BringsAttribution::Unknown
-        );
-    }
-
-    #[test]
-    fn diff_bounds_listing_to_256_with_exact_total_and_flag() {
-        let entries: Vec<OptionSnapshotEntry> = (0..300)
-            .map(|index| {
-                entry(
-                    &["opt", &format!("k{index:03}")],
-                    serde_json::json!(index),
-                    vec![file("modules/a.nix", DefinitionOwner::Hand)],
-                    100,
-                    DeclarationOrigin::Repo,
-                )
-            })
+        let b = index(vec![
+            index_entry(
+                &["added"],
+                100,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["changed"],
+                50,
+                2,
+                repo.clone(),
+                "d2",
+                2,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["same"],
+                100,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
+            ),
+        ]);
+        let direct: BTreeSet<OptionPath> =
+            [path(&["only_direct"]), path(&["same"]), path(&["changed"])]
+                .into_iter()
+                .collect();
+        let set = index_candidates(&a, &b, &direct);
+        assert_eq!(set.candidates_total, 5);
+        assert_eq!(set.unclassified, 0);
+        let kinds: Vec<(OptionPath, BringsCandidateKind, bool)> = set
+            .candidates
+            .iter()
+            .map(|candidate| (candidate.path.clone(), candidate.kind, candidate.direct))
             .collect();
-        let diff = diff_snapshots(
-            &snapshot(Vec::new()),
-            &snapshot(entries),
-            "/a",
-            "/b",
-            &BTreeSet::new(),
-        )
-        .unwrap();
-        assert_eq!(diff.options_total, 300);
-        assert!(diff.truncated);
-        assert_eq!(diff.added.len(), MAX_BRINGS_ENTRIES);
-        // Sorted by path segments.
-        assert_eq!(diff.added[0].path, path(&["opt", "k000"]));
-        assert_eq!(diff.added[255].path, path(&["opt", "k255"]));
         assert_eq!(
-            diff.added,
-            diff_snapshots(
-                &snapshot(Vec::new()),
-                &snapshot(diff_input_entries()),
-                "/a",
-                "/b",
-                &BTreeSet::new(),
-            )
-            .unwrap()
-            .added
+            kinds,
+            vec![
+                (
+                    path(&["changed"]),
+                    BringsCandidateKind::DefinitionChanged,
+                    true
+                ),
+                (path(&["only_direct"]), BringsCandidateKind::Direct, true),
+                (path(&["same"]), BringsCandidateKind::Direct, true),
+                (path(&["added"]), BringsCandidateKind::Added, false),
+                (path(&["removed"]), BringsCandidateKind::Removed, false),
+            ]
         );
-    }
-
-    fn diff_input_entries() -> Vec<OptionSnapshotEntry> {
-        (0..300)
-            .map(|index| {
-                entry(
-                    &["opt", &format!("k{index:03}")],
-                    serde_json::json!(index),
-                    vec![file("modules/a.nix", DefinitionOwner::Hand)],
-                    100,
-                    DeclarationOrigin::Repo,
-                )
-            })
-            .collect()
+        assert_eq!(
+            set.a_value_paths,
+            vec![
+                path(&["changed"]),
+                path(&["only_direct"]),
+                path(&["removed"]),
+                path(&["same"]),
+            ]
+        );
+        assert_eq!(
+            set.b_value_paths,
+            vec![
+                path(&["added"]),
+                path(&["changed"]),
+                path(&["only_direct"]),
+                path(&["same"]),
+            ]
+        );
     }
 
     #[test]
-    fn snapshot_bounds_and_failed_namespaces_become_reasons() {
-        let mut failed = snapshot(Vec::new());
-        failed.failed_namespaces = vec!["services".into()];
+    fn index_candidates_cuts_at_256_direct_first_and_exact_counts() {
+        let mut b_entries = Vec::new();
+        for index in 0..300 {
+            b_entries.push(index_entry(
+                &[&format!("opt{index:03}")],
+                100,
+                1,
+                Vec::new(),
+                "d",
+                1,
+                Some(DeclarationOrigin::Repo),
+            ));
+        }
+        let b = index(b_entries);
+        let a = index(Vec::new());
+        let direct: BTreeSet<OptionPath> = [path(&["z-direct"])].into_iter().collect();
+        let set = index_candidates(&a, &b, &direct);
+        assert_eq!(set.candidates_total, 301);
+        assert_eq!(set.candidates.len(), 256);
+        assert_eq!(set.unclassified, 45);
+        assert_eq!(set.candidates[0].path, path(&["z-direct"]));
+        assert!(set.candidates[0].direct);
+        assert_eq!(set.candidates[1].path, path(&["opt000"]));
+        assert_eq!(set.candidates[255].path, path(&["opt254"]));
+        // Value-fetch paths cover only the listed candidates.
+        assert!(set.b_value_paths.contains(&path(&["opt254"])));
+        assert!(!set.b_value_paths.contains(&path(&["opt255"])));
+    }
+
+    #[test]
+    fn classify_brings_covers_all_rule_cases() {
+        let repo = vec![file("modules/a.nix", DefinitionOwner::Hand)];
+        let a = index(vec![
+            index_entry(
+                &["removed"],
+                100,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["def_same"],
+                100,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["def_changed"],
+                100,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["source"],
+                100,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["direct_same"],
+                100,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["direct_changed"],
+                100,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
+            ),
+        ]);
+        let b = index(vec![
+            index_entry(
+                &["added"],
+                100,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["def_same"],
+                100,
+                2,
+                repo.clone(),
+                "d2",
+                2,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["def_changed"],
+                100,
+                2,
+                repo.clone(),
+                "d2",
+                2,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["source"],
+                100,
+                2,
+                repo.clone(),
+                "d2",
+                2,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["direct_same"],
+                100,
+                1,
+                repo.clone(),
+                "d1",
+                1,
+                Some(DeclarationOrigin::Repo),
+            ),
+            index_entry(
+                &["direct_changed"],
+                100,
+                2,
+                repo.clone(),
+                "d2",
+                2,
+                Some(DeclarationOrigin::Repo),
+            ),
+        ]);
+        let direct: BTreeSet<OptionPath> = [
+            path(&["direct_same"]),
+            path(&["direct_changed"]),
+            path(&["direct_only"]),
+        ]
+        .into_iter()
+        .collect();
+        let set = index_candidates(&a, &b, &direct);
+        let a_values = values(vec![
+            value_entry(&["removed"], serde_json::json!(false)),
+            value_entry(&["def_same"], serde_json::json!("x")),
+            value_entry(&["def_changed"], serde_json::json!(1)),
+            value_entry(&["source"], serde_json::json!({"path": "/src/a/file"})),
+            value_entry(&["direct_same"], serde_json::json!(1)),
+            value_entry(&["direct_changed"], serde_json::json!(5)),
+            value_entry(&["direct_only"], serde_json::json!("old")),
+        ]);
+        let b_values = values(vec![
+            value_entry(&["added"], serde_json::json!(true)),
+            value_entry(&["def_same"], serde_json::json!("x")),
+            value_entry(&["def_changed"], serde_json::json!(2)),
+            value_entry(&["source"], serde_json::json!({"path": "/src/b/file"})),
+            value_entry(&["direct_same"], serde_json::json!(1)),
+            value_entry(&["direct_changed"], serde_json::json!(5)),
+            value_entry(&["direct_only"], serde_json::json!("new")),
+        ]);
+        let classification = classify_brings(&set, &a_values, &b_values, "/src/a", "/src/b");
+        assert!(!classification.value_incomplete);
+        assert!(!classification.value_bound_exceeded);
+        let diff = &classification.diff;
+        assert_eq!(diff.coverage, COVERAGE_EXPLICIT_DEFINITION_CHANGES);
+        assert_eq!(diff.candidates_total, set.candidates_total);
+        assert_eq!(diff.unclassified, 0);
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].path, path(&["added"]));
+        assert_eq!(diff.added[0].attribution, BringsAttribution::Repo);
+        assert_eq!(diff.removed.len(), 1);
+        assert_eq!(diff.removed[0].path, path(&["removed"]));
+        assert_eq!(diff.removed[0].attribution, BringsAttribution::Repo);
+        let modified_paths: Vec<OptionPath> = diff
+            .modified
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        assert!(modified_paths.contains(&path(&["def_changed"])));
+        assert!(modified_paths.contains(&path(&["direct_changed"])));
+        assert!(modified_paths.contains(&path(&["direct_only"])));
+        assert!(!modified_paths.contains(&path(&["def_same"])));
+        assert!(!modified_paths.contains(&path(&["source"])));
+        assert!(!modified_paths.contains(&path(&["direct_same"])));
+        assert_eq!(diff.source_coupled, 1);
+        // def_same + direct_same (metadata unchanged) are definition-only.
+        assert_eq!(diff.definition_only, 2);
+        assert_eq!(diff.options_total, 5);
+        let direct_only = diff
+            .modified
+            .iter()
+            .find(|entry| entry.path == path(&["direct_only"]))
+            .unwrap();
+        assert_eq!(direct_only.attribution, BringsAttribution::Direct);
+        let direct_changed = diff
+            .modified
+            .iter()
+            .find(|entry| entry.path == path(&["direct_changed"]))
+            .unwrap();
+        assert_eq!(direct_changed.attribution, BringsAttribution::Direct);
+    }
+
+    #[test]
+    fn aborted_and_output_bound_values_mark_incomplete_and_bound() {
+        let repo = vec![file("modules/a.nix", DefinitionOwner::Hand)];
+        let a = index(vec![index_entry(
+            &["x"],
+            100,
+            1,
+            repo.clone(),
+            "d1",
+            1,
+            Some(DeclarationOrigin::Repo),
+        )]);
+        let b = index(vec![index_entry(
+            &["x"],
+            100,
+            2,
+            repo.clone(),
+            "d2",
+            2,
+            Some(DeclarationOrigin::Repo),
+        )]);
+        let set = index_candidates(&a, &b, &BTreeSet::new());
+        let a_values = values(vec![OptionValueEntry {
+            path: path(&["x"]),
+            present: true,
+            value: ValueRepr::json(serde_json::json!(1)),
+            value_truncated: false,
+        }]);
+        let b_values = values(vec![OptionValueEntry {
+            path: path(&["x"]),
+            present: false,
+            value: ValueRepr::unavailable("value_query_aborted"),
+            value_truncated: false,
+        }]);
+        let classification = classify_brings(&set, &a_values, &b_values, "/a", "/b");
+        assert!(classification.value_incomplete);
+        assert!(!classification.value_bound_exceeded);
+        assert_eq!(classification.diff.modified.len(), 1);
+        assert!(matches!(
+            classification.diff.modified[0].candidate_value,
+            Some(ValueRepr::Unavailable { .. })
+        ));
         assert_eq!(
-            snapshot_bound_reason(&failed).unwrap().code,
-            reason::OPTION_SNAPSHOT_INCOMPLETE
+            brings_result(&a, &b, &set, &classification),
+            BringsResult::unprovable(reason::OPTION_VALUES_INCOMPLETE)
         );
-        let mut truncated = snapshot(Vec::new());
+
+        let bound_values = values(vec![OptionValueEntry {
+            path: path(&["x"]),
+            present: false,
+            value: ValueRepr::unavailable("value_output_bound"),
+            value_truncated: false,
+        }]);
+        let bound = classify_brings(&set, &a_values, &bound_values, "/a", "/b");
+        assert!(bound.value_bound_exceeded);
+        assert!(!bound.value_incomplete);
+        assert_eq!(
+            brings_result(&a, &b, &set, &bound),
+            BringsResult::unprovable(reason::OPTION_VALUES_BOUND_EXCEEDED)
+        );
+    }
+
+    #[test]
+    fn brings_result_priority_and_proven_property() {
+        let repo = vec![file("modules/a.nix", DefinitionOwner::Hand)];
+        let a = index(vec![index_entry(
+            &["x"],
+            100,
+            1,
+            repo.clone(),
+            "d1",
+            1,
+            Some(DeclarationOrigin::Repo),
+        )]);
+        let b = index(vec![index_entry(
+            &["x"],
+            100,
+            2,
+            repo.clone(),
+            "d2",
+            2,
+            Some(DeclarationOrigin::Repo),
+        )]);
+        let set = index_candidates(&a, &b, &BTreeSet::new());
+        let a_values = values(vec![value_entry(&["x"], serde_json::json!(1))]);
+        let b_values = values(vec![value_entry(&["x"], serde_json::json!(2))]);
+        let ok = classify_brings(&set, &a_values, &b_values, "/a", "/b");
+        assert_eq!(brings_result(&a, &b, &set, &ok), BringsResult::Proven);
+        assert_eq!(ok.diff.unclassified, 0);
+        assert!(!ok.value_incomplete && !ok.value_bound_exceeded);
+
+        let mut failed = b.clone();
+        failed.failed = vec![IndexFailure {
+            namespace: "services".into(),
+        }];
+        assert_eq!(
+            brings_result(&a, &failed, &set, &ok),
+            BringsResult::unprovable(reason::DEFINITION_INDEX_INCOMPLETE)
+        );
+        let mut truncated = b.clone();
         truncated.truncated = true;
         assert_eq!(
-            snapshot_bound_reason(&truncated).unwrap().code,
-            reason::OPTION_SNAPSHOT_BOUND_EXCEEDED
+            brings_result(&a, &truncated, &set, &ok),
+            BringsResult::unprovable(reason::DEFINITION_INDEX_BOUND_EXCEEDED)
         );
-        assert!(snapshot_bound_reason(&snapshot(Vec::new())).is_none());
+        let mut over = set.clone();
+        over.unclassified = 4;
+        assert_eq!(
+            brings_result(&a, &b, &over, &ok),
+            BringsResult::unprovable(reason::BRINGS_VALUE_BUDGET_EXCEEDED)
+        );
+        let mut incomplete = ok.clone();
+        incomplete.value_incomplete = true;
+        assert_eq!(
+            brings_result(&a, &b, &set, &incomplete),
+            BringsResult::unprovable(reason::OPTION_VALUES_INCOMPLETE)
+        );
     }
 
     #[test]
@@ -951,6 +1483,8 @@ mod tests {
             candidate_files: Vec::new(),
             base_highest_prio: None,
             candidate_highest_prio: None,
+            base_files_total: None,
+            candidate_files_total: None,
             base_value_truncated: false,
             candidate_value_truncated: false,
         });
@@ -969,40 +1503,5 @@ mod tests {
             &path(&["missing"]),
             &serde_json::json!(true)
         ));
-    }
-
-    #[test]
-    fn diff_is_deterministic_and_sorted() {
-        let base = snapshot(Vec::new());
-        let candidate = snapshot(vec![
-            entry(
-                &["z"],
-                serde_json::json!(1),
-                vec![file("modules/a.nix", DefinitionOwner::Hand)],
-                100,
-                DeclarationOrigin::Repo,
-            ),
-            entry(
-                &["a", "b"],
-                serde_json::json!(2),
-                vec![file("modules/a.nix", DefinitionOwner::Hand)],
-                100,
-                DeclarationOrigin::Repo,
-            ),
-            entry(
-                &["a"],
-                serde_json::json!(3),
-                vec![file("modules/a.nix", DefinitionOwner::Hand)],
-                100,
-                DeclarationOrigin::Repo,
-            ),
-        ]);
-        let first = diff_snapshots(&base, &candidate, "/a", "/b", &BTreeSet::new()).unwrap();
-        let second = diff_snapshots(&base, &candidate, "/a", "/b", &BTreeSet::new()).unwrap();
-        assert_eq!(first, second);
-        let paths: Vec<OptionPath> = first.added.iter().map(|entry| entry.path.clone()).collect();
-        let mut sorted = paths.clone();
-        sorted.sort();
-        assert_eq!(paths, sorted);
     }
 }

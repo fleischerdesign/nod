@@ -1328,9 +1328,9 @@ async fn real_nix_cfg3_full_check_untracked_intent_no_false_mismatch() {
 }
 
 #[tokio::test]
-async fn fake_nix_option_snapshot_parses_owner_and_declarations_and_redacts() {
+async fn fake_nix_definition_index_parses_metadata_digest_and_failed_namespaces() {
     use nod_domain::config_layer::{
-        DeclarationOrigin, DefinitionOwner, OptionSnapshotBounds, OptionSnapshotObservation,
+        DeclarationOrigin, DefinitionIndexObservation, DefinitionOwner,
     };
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("source");
@@ -1344,22 +1344,18 @@ async fn fake_nix_option_snapshot_parses_owner_and_declarations_and_redacts() {
   "entries": [
     {
       "path": ["a", "b"],
+      "failed": false,
       "highestPrio": 100,
+      "count": 2,
       "files": ["nod/intents/one.json", "modules/feature.nix", "/nix/store/abc-nixpkgs/nixos/modules/m.nix"],
-      "value": {"kind": "json", "json": "\"password=hunter2\"", "reason": null, "truncated": false},
-      "declarations": ["modules/feature.nix", "<external>/nixos/modules/m.nix"]
+      "filesTotal": 3,
+      "declarations": ["modules/feature.nix"]
     },
-    {
-      "path": ["c"],
-      "highestPrio": null,
-      "files": [],
-      "value": {"kind": "json", "json": "{\"$nod\":\"truncated_string\",\"sha256\":\"abc\",\"bytes\":2000}", "reason": null, "truncated": true},
-      "declarations": []
-    }
+    {"path": ["bad", "leaf"], "failed": true}
   ],
-  "scanned": 2,
-  "truncated": false,
-  "failedNamespaces": []
+  "scanned": 3,
+  "skippedInternal": 5,
+  "truncated": false
 }"#;
     let script = write_script(dir.path(), &eval_script(dir.path(), response));
     let evaluation = NixCliEvaluation::new(
@@ -1372,28 +1368,34 @@ async fn fake_nix_option_snapshot_parses_owner_and_declarations_and_redacts() {
     let observation = evaluation
         .execute(request(
             &source,
-            SurfaceQuery::OptionSnapshot {
-                bounds: OptionSnapshotBounds::default(),
+            SurfaceQuery::DefinitionIndex {
                 counterfactual: Vec::new(),
             },
             false,
         ))
         .await
         .unwrap();
-    let Observation::OptionSnapshot(OptionSnapshotObservation {
+    let Observation::DefinitionIndex(DefinitionIndexObservation {
         entries,
         scanned,
+        skipped_internal,
         truncated,
-        failed_namespaces,
+        failed,
     }) = observation
     else {
-        panic!("expected option snapshot");
+        panic!("expected definition index");
     };
-    assert_eq!(scanned, 2);
+    assert_eq!(scanned, 3);
+    assert_eq!(skipped_internal, 5);
     assert!(!truncated);
-    assert!(failed_namespaces.is_empty());
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].declared_in, Some(DeclarationOrigin::Mixed));
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].namespace, "bad");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].highest_prio, 100);
+    assert_eq!(entries[0].definition_count, 2);
+    assert_eq!(entries[0].files_total, 3);
+    assert_eq!(entries[0].files_digest.len(), 64);
+    assert_eq!(entries[0].declared_in, Some(DeclarationOrigin::Repo));
     assert!(entries[0].files.iter().any(|file| {
         file.file.as_deref() == Some("nod/intents/one.json") && file.owner == DefinitionOwner::Nod
     }));
@@ -1401,17 +1403,10 @@ async fn fake_nix_option_snapshot_parses_owner_and_declarations_and_redacts() {
         file.file.as_deref() == Some("<external>/nixos/modules/m.nix")
             && file.owner == DefinitionOwner::Hand
     }));
-    assert!(matches!(
-        entries[0].value,
-        nod_domain::config_layer::ValueRepr::Redacted { .. }
-    ));
-    assert_eq!(entries[1].declared_in, Some(DeclarationOrigin::Unknown));
-    assert!(entries[1].value_truncated);
 }
 
 #[tokio::test]
-async fn fake_nix_option_snapshot_retries_failing_namespaces() {
-    use nod_domain::config_layer::OptionSnapshotBounds;
+async fn fake_nix_definition_index_retries_failing_namespaces() {
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("source");
     std::fs::create_dir_all(&source_path).unwrap();
@@ -1432,7 +1427,7 @@ elif [ "$1" = "eval" ]; then
     echo "uncaught alpha error" >&2
     exit 1
   elif printf '%s' "$*" | grep -qF 'only = "services";'; then
-    printf '%s\n' '{"entries":[{"path":["services","demo"],"highestPrio":100,"files":["modules/demo.nix"],"value":{"kind":"json","json":"true","reason":null,"truncated":false},"declarations":["modules/demo.nix"]}],"scanned":1,"truncated":false,"failedNamespaces":[]}'
+    printf '%s\n' '{"entries":[{"path":["services","demo"],"failed":false,"highestPrio":100,"count":1,"files":["modules/demo.nix"],"filesTotal":1,"declarations":["modules/demo.nix"]}],"scanned":1,"skippedInternal":0,"truncated":false}'
   else
     echo "unexpected eval" >&2
     exit 2
@@ -1452,24 +1447,243 @@ fi"#;
     let observation = evaluation
         .execute(request(
             &source,
-            SurfaceQuery::OptionSnapshot {
-                bounds: OptionSnapshotBounds::default(),
+            SurfaceQuery::DefinitionIndex {
                 counterfactual: Vec::new(),
             },
             false,
         ))
         .await
         .unwrap();
-    let Observation::OptionSnapshot(observation) = observation else {
-        panic!("expected option snapshot");
+    let Observation::DefinitionIndex(observation) = observation else {
+        panic!("expected definition index");
     };
-    assert_eq!(observation.failed_namespaces, vec!["alpha".to_string()]);
+    assert_eq!(observation.failed.len(), 1);
+    assert_eq!(observation.failed[0].namespace, "alpha");
     assert_eq!(observation.entries.len(), 1);
     assert_eq!(
         observation.entries[0].path,
         OptionPath::new(vec!["services".into(), "demo".into()]).unwrap()
     );
     assert_eq!(observation.scanned, 1);
+}
+
+#[tokio::test]
+async fn fake_nix_option_values_bisects_failing_paths() {
+    use nod_domain::config_layer::OptionValueBounds;
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("source");
+    std::fs::create_dir_all(&source_path).unwrap();
+    std::fs::write(
+        source_path.join("flake.lock"),
+        r#"{"nodes":{"root":{}},"root":"root"}"#,
+    )
+    .unwrap();
+    let body = r#"if [ "$1" = "--version" ]; then
+  printf 'nix (Lix, like Nix) 2.95.4\n'
+elif [ "$1" = "eval" ]; then
+  if printf '%s' "$*" | grep -qF 'bad'; then
+    echo "aborted value" >&2
+    exit 1
+  fi
+  printf '%s\n' '{"entries":[{"path":["a"],"present":true,"value":{"kind":"json","json":"1","reason":null,"truncated":false}},{"path":["bad"],"present":true,"value":{"kind":"json","json":"2","reason":null,"truncated":false}},{"path":["c"],"present":true,"value":{"kind":"json","json":"3","reason":null,"truncated":false}}]}'
+else
+  echo "unexpected fake nix invocation: $*" >&2
+  exit 2
+fi"#;
+    let script = write_script(dir.path(), body);
+    let evaluation = NixCliEvaluation::new(
+        EvalLimits::default(),
+        Some(RedactionRules::default()),
+        "nod/intents",
+    )
+    .with_binary(script.display().to_string());
+    let source = source_state(&source_path, "cand");
+    let paths = vec![
+        OptionPath::new(vec!["a".into()]).unwrap(),
+        OptionPath::new(vec!["bad".into()]).unwrap(),
+        OptionPath::new(vec!["c".into()]).unwrap(),
+    ];
+    let observation = evaluation
+        .execute(request(
+            &source,
+            SurfaceQuery::OptionValues {
+                paths,
+                bounds: OptionValueBounds::default(),
+                counterfactual: Vec::new(),
+            },
+            false,
+        ))
+        .await
+        .unwrap();
+    let Observation::OptionValues(observation) = observation else {
+        panic!("expected option values");
+    };
+    assert_eq!(observation.evaluations, 5);
+    assert_eq!(observation.entries.len(), 3);
+    assert!(matches!(
+        &observation.entries[0].value,
+        nod_domain::config_layer::ValueRepr::Json { value }
+            if value == &serde_json::json!(1)
+    ));
+    assert!(matches!(
+        &observation.entries[1].value,
+        nod_domain::config_layer::ValueRepr::Unavailable { reason: Some(reason) }
+            if reason == "value_query_aborted"
+    ));
+    assert!(!observation.entries[1].present);
+    assert!(matches!(
+        &observation.entries[2].value,
+        nod_domain::config_layer::ValueRepr::Json { value }
+            if value == &serde_json::json!(3)
+    ));
+}
+
+#[tokio::test]
+async fn fake_nix_option_values_caps_evaluations_and_output_bound() {
+    use nod_domain::config_layer::{OptionValueBounds, ValueRepr};
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("source");
+    std::fs::create_dir_all(&source_path).unwrap();
+    std::fs::write(
+        source_path.join("flake.lock"),
+        r#"{"nodes":{"root":{}},"root":"root"}"#,
+    )
+    .unwrap();
+    let body = r#"if [ "$1" = "--version" ]; then
+  printf 'nix (Lix, like Nix) 2.95.4\n'
+elif [ "$1" = "eval" ]; then
+  echo "always failing" >&2
+  exit 1
+else
+  echo "unexpected fake nix invocation: $*" >&2
+  exit 2
+fi"#;
+    let script = write_script(dir.path(), body);
+    let evaluation = NixCliEvaluation::new(
+        EvalLimits::default(),
+        Some(RedactionRules::default()),
+        "nod/intents",
+    )
+    .with_binary(script.display().to_string());
+    let source = source_state(&source_path, "cand");
+    let paths: Vec<OptionPath> = (0..20)
+        .map(|index| OptionPath::new(vec![format!("p{index:02}")]).unwrap())
+        .collect();
+    let observation = evaluation
+        .execute(request(
+            &source,
+            SurfaceQuery::OptionValues {
+                paths,
+                bounds: OptionValueBounds::default(),
+                counterfactual: Vec::new(),
+            },
+            false,
+        ))
+        .await
+        .unwrap();
+    let Observation::OptionValues(observation) = observation else {
+        panic!("expected option values");
+    };
+    assert_eq!(observation.evaluations, 24);
+    assert_eq!(observation.entries.len(), 20);
+    assert!(observation.entries.iter().all(|entry| matches!(
+        &entry.value,
+        ValueRepr::Unavailable { reason: Some(reason) } if reason == "value_query_aborted"
+    )));
+
+    // Output bound: valid JSON larger than the configured cap.
+    let body = r#"if [ "$1" = "--version" ]; then
+  printf 'nix (Lix, like Nix) 2.95.4\n'
+elif [ "$1" = "eval" ]; then
+  printf '%s\n' '{"entries":[{"path":["a"],"present":true,"value":{"kind":"json","json":"true","reason":null,"truncated":false}}]}'
+else
+  exit 2
+fi"#;
+    let script = write_script(dir.path(), body);
+    let evaluation = NixCliEvaluation::new(
+        EvalLimits::default(),
+        Some(RedactionRules::default()),
+        "nod/intents",
+    )
+    .with_binary(script.display().to_string());
+    let bounds = OptionValueBounds {
+        max_output_bytes: 16,
+        ..OptionValueBounds::default()
+    };
+    let observation = evaluation
+        .execute(request(
+            &source,
+            SurfaceQuery::OptionValues {
+                paths: vec![OptionPath::new(vec!["a".into()]).unwrap()],
+                bounds,
+                counterfactual: Vec::new(),
+            },
+            false,
+        ))
+        .await
+        .unwrap();
+    let Observation::OptionValues(observation) = observation else {
+        panic!("expected option values");
+    };
+    assert_eq!(observation.evaluations, 1);
+    assert!(matches!(
+        &observation.entries[0].value,
+        ValueRepr::Unavailable { reason: Some(reason) } if reason == "value_output_bound"
+    ));
+}
+
+#[tokio::test]
+async fn fake_nix_option_values_rejects_invalid_paths_before_eval() {
+    use nod_domain::config_layer::OptionValueBounds;
+    let dir = tempfile::tempdir().unwrap();
+    let source_path = dir.path().join("source");
+    std::fs::create_dir_all(&source_path).unwrap();
+    let body = r#"echo "should not run" >&2
+exit 1"#;
+    let script = write_script(dir.path(), body);
+    let evaluation = NixCliEvaluation::new(
+        EvalLimits::default(),
+        Some(RedactionRules::default()),
+        "nod/intents",
+    )
+    .with_binary(script.display().to_string());
+    let source = source_state(&source_path, "cand");
+    let error = evaluation
+        .execute(request(
+            &source,
+            SurfaceQuery::OptionValues {
+                paths: Vec::new(),
+                bounds: OptionValueBounds::default(),
+                counterfactual: Vec::new(),
+            },
+            false,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        match error {
+            NodError::ConfigLayer { code, .. } => code,
+            other => panic!("unexpected error: {other}"),
+        },
+        "config.invalid_result"
+    );
+    let unsorted = vec![
+        OptionPath::new(vec!["b".into()]).unwrap(),
+        OptionPath::new(vec!["a".into()]).unwrap(),
+    ];
+    let error = evaluation
+        .execute(request(
+            &source,
+            SurfaceQuery::OptionValues {
+                paths: unsorted,
+                bounds: OptionValueBounds::default(),
+                counterfactual: Vec::new(),
+            },
+            false,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, NodError::ConfigLayer { code, .. } if code == "config.invalid_result"));
 }
 
 #[tokio::test]

@@ -190,7 +190,8 @@ fn query_key(system: &str, query: &SurfaceQuery) -> String {
         SurfaceQuery::PackageValue { path } => {
             format!("package_value:{}", path.display_dotted())
         }
-        SurfaceQuery::OptionSnapshot { .. } => "option_snapshot".to_string(),
+        SurfaceQuery::DefinitionIndex { .. } => "definition_index".to_string(),
+        SurfaceQuery::OptionValues { .. } => "option_values".to_string(),
         SurfaceQuery::RepoOptionIndex => "repo_option_index".to_string(),
     };
     format!("{system}|{suffix}")

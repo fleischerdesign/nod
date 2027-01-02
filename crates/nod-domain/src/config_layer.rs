@@ -36,6 +36,14 @@ pub const DEFAULT_CLOSURE_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_CONCURRENCY: u32 = 2;
 /// Default bounded raw detail cap in bytes.
 pub const DEFAULT_RAW_MAX_BYTES: u64 = 16_384;
+/// CFG-4d definition index option cap (F20).
+pub const MAX_DEFINITION_INDEX_OPTIONS: usize = 25_000;
+/// CFG-4d definition index output cap (F20, 32 MiB).
+pub const MAX_DEFINITION_INDEX_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
+/// CFG-4d batched option value path cap (F22).
+pub const MAX_OPTION_VALUES_PATHS: usize = 256;
+/// CFG-4d batched option value evaluator-call cap (F22).
+pub const MAX_OPTION_VALUES_EVALUATIONS: u32 = 24;
 
 /// Stable reason codes used in proof results and derived states.
 pub mod reason {
@@ -171,13 +179,25 @@ pub mod reason {
     pub const OPTION_DIFF_NOT_REQUESTED: &str = "option_diff_not_requested";
     /// CFG-4d: brings covers definition-bearing options only.
     pub const BRINGS_DEFINITION_BEARING_ONLY: &str = "brings_definition_bearing_only";
-    /// CFG-4d: option snapshot could not be completed because a namespace
-    /// failed despite `tryEval`.
-    pub const OPTION_SNAPSHOT_INCOMPLETE: &str = "option_snapshot_incomplete";
-    /// CFG-4d: option snapshot exceeded its option/output bound.
-    pub const OPTION_SNAPSHOT_BOUND_EXCEEDED: &str = "option_snapshot_bound_exceeded";
-    /// CFG-4d: option snapshot query is unavailable/failed.
-    pub const OPTION_SNAPSHOT_UNAVAILABLE: &str = "option_snapshot_unavailable";
+    /// CFG-4d: option definition index had failed namespaces.
+    pub const DEFINITION_INDEX_INCOMPLETE: &str = "definition_index_incomplete";
+    /// CFG-4d: option definition index exceeded its option/output bound.
+    pub const DEFINITION_INDEX_BOUND_EXCEEDED: &str = "definition_index_bound_exceeded";
+    /// CFG-4d: option definition index query unavailable/failed (for example
+    /// IFD on the evaluated host).
+    pub const DEFINITION_INDEX_UNAVAILABLE: &str = "definition_index_unavailable";
+    /// CFG-4d: brings candidate selection exceeded the 256-listed budget.
+    pub const BRINGS_VALUE_BUDGET_EXCEEDED: &str = "brings_value_budget_exceeded";
+    /// CFG-4d: batched option value query incomplete (aborted path).
+    pub const OPTION_VALUES_INCOMPLETE: &str = "option_values_incomplete";
+    /// CFG-4d: batched option value query exceeded its output bound.
+    pub const OPTION_VALUES_BOUND_EXCEEDED: &str = "option_values_bound_exceeded";
+    /// CFG-4d: alternative candidate value was unavailable/aborted.
+    pub const ALTERNATIVE_VALUE_UNAVAILABLE: &str = "alternative_value_unavailable";
+    /// CFG-4d: value-only changes without metadata changes are not listed.
+    pub const BRINGS_VALUE_ONLY_CHANGES_NOT_LISTED: &str = "brings_value_only_changes_not_listed";
+    /// CFG-4d: source-coupling counter covers fetched candidates only.
+    pub const BRINGS_SOURCE_COUPLING_FETCHED_ONLY: &str = "brings_source_coupling_fetched_only";
     /// CFG-4d: no intent changed between the compared intent sets.
     pub const NO_INTENT_CHANGE: &str = "no_intent_change";
     /// CFG-4d: alternative counterfactual was refused by admissibility or
@@ -1287,11 +1307,19 @@ pub enum SurfaceQuery {
         /// Option path.
         path: OptionPath,
     },
-    /// Bounded option snapshot with optional transient counterfactual intents
-    /// (CFG-4d F7).
-    OptionSnapshot {
-        /// Serializer bounds and option/output limits.
-        bounds: OptionSnapshotBounds,
+    /// Metadata-only option definition index with optional transient
+    /// counterfactual intents (CFG-4d F20).
+    DefinitionIndex {
+        /// Transient intents composed through `extendModules`; never written.
+        #[serde(default)]
+        counterfactual: Vec<crate::config_intent::IntentDocument>,
+    },
+    /// Batched bounded option values for up to 256 paths (CFG-4d F22).
+    OptionValues {
+        /// Requested paths (1..=256, sorted unique).
+        paths: Vec<OptionPath>,
+        /// Serializer and output bounds.
+        bounds: OptionValueBounds,
         /// Transient intents composed through `extendModules`; never written.
         #[serde(default)]
         counterfactual: Vec<crate::config_intent::IntentDocument>,
@@ -1430,35 +1458,32 @@ pub struct ModuleGraphObservation {
     pub entries: Vec<ModuleGraphEntry>,
 }
 
-/// Snapshot serializer bounds and option/output caps (CFG-4d F7).
+/// Batched option-value serializer bounds (CFG-4d F19/F22).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct OptionSnapshotBounds {
+pub struct OptionValueBounds {
     /// Maximum serialization depth (default 4).
     pub max_depth: u32,
     /// Maximum items per list/attrs level (default 64).
     pub max_items_per_level: u32,
     /// Maximum string byte length before hashing (default 1024).
     pub max_string_bytes: u32,
-    /// Maximum options included in one snapshot (default 25000).
-    pub max_options: u32,
-    /// Maximum evaluator JSON output bytes (default 32 MiB).
+    /// Maximum evaluator JSON output bytes (default 8 MiB).
     pub max_output_bytes: u64,
 }
 
-impl Default for OptionSnapshotBounds {
+impl Default for OptionValueBounds {
     fn default() -> Self {
         Self {
             max_depth: 4,
             max_items_per_level: 64,
             max_string_bytes: 1024,
-            max_options: 25_000,
-            max_output_bytes: 32 * 1024 * 1024,
+            max_output_bytes: 8 * 1024 * 1024,
         }
     }
 }
 
-/// One winning-definition file in an option snapshot entry, classified by
-/// owner like regular definition metadata.
+/// One winning-definition file in an option index entry, classified by owner
+/// like regular definition metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SnapshotFile {
     /// Repository-relative or `<external>/…` normalized path.
@@ -1468,42 +1493,83 @@ pub struct SnapshotFile {
     pub owner: DefinitionOwner,
 }
 
-/// One option entry in a bounded option snapshot (CFG-4d F7).
+/// Declaration origin field for definition index entries (CFG-4d F20).
+pub type OptionDeclarationOrigin = Option<DeclarationOrigin>;
+
+/// One option metadata entry in the definition index (CFG-4d F20).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct OptionSnapshotEntry {
+pub struct DefinitionIndexEntry {
     /// Option path.
     pub path: OptionPath,
-    /// Effective/highest Nix priority when available.
-    #[serde(default)]
-    pub highest_prio: Option<i64>,
-    /// Winning definition files, sorted, bounded to 8.
+    /// Highest Nix priority (always < 1500).
+    pub highest_prio: i64,
+    /// Number of explicit definitions at the winning priority.
+    pub definition_count: u32,
+    /// Winning definition files, normalized, sorted, bounded to 8.
     #[serde(default)]
     pub files: Vec<SnapshotFile>,
+    /// Total number of winning definition files before the 8-entry bound.
+    pub files_total: u32,
+    /// SHA-256 over the full sorted normalized file list.
+    pub files_digest: String,
+    /// Declaration origin derived from normalized declaration files.
+    #[serde(default)]
+    pub declared_in: OptionDeclarationOrigin,
+    /// Normalized declaration files, bounded to 8.
+    #[serde(default)]
+    pub declaration_files: Vec<String>,
+}
+
+/// Failed namespace entry in a definition index (CFG-4d F20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IndexFailure {
+    /// Top-level option namespace that failed.
+    pub namespace: String,
+}
+
+/// Metadata-only option definition index observation (CFG-4d F20).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DefinitionIndexObservation {
+    /// Entries sorted by option path.
+    #[serde(default)]
+    pub entries: Vec<DefinitionIndexEntry>,
+    /// Explicit options seen before the 25,000 cap (including caught failures).
+    #[serde(default)]
+    pub scanned: u64,
+    /// Internal/invisible options skipped.
+    #[serde(default)]
+    pub skipped_internal: u64,
+    /// Whether `scanned` exceeded 25,000.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Failed namespaces, sorted.
+    #[serde(default)]
+    pub failed: Vec<IndexFailure>,
+}
+
+/// One requested option value entry (CFG-4d F22).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OptionValueEntry {
+    /// Requested option path.
+    pub path: OptionPath,
+    /// Whether the option was present in the evaluated config.
+    pub present: bool,
     /// Bounded/redacted value representation.
     pub value: ValueRepr,
     /// Whether the value was truncated by the bounded serializer.
     #[serde(default)]
     pub value_truncated: bool,
-    /// Declaration origin derived from normalized declaration files.
-    #[serde(default)]
-    pub declared_in: Option<DeclarationOrigin>,
 }
 
-/// Bounded option snapshot observation (CFG-4d F7).
+/// Batched option-values observation (CFG-4d F22).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct OptionSnapshotObservation {
-    /// Entries sorted by option path.
+pub struct OptionValuesObservation {
+    /// One entry per requested path, request order.
     #[serde(default)]
-    pub entries: Vec<OptionSnapshotEntry>,
-    /// Number of options scanned before bounds were applied.
+    pub entries: Vec<OptionValueEntry>,
+    /// Evaluator calls spent (at most 24).
     #[serde(default)]
-    pub scanned: u64,
-    /// Whether the snapshot was truncated by an option/output bound.
-    #[serde(default)]
-    pub truncated: bool,
-    /// Top-level option namespaces whose retry failed (R7 errors).
-    #[serde(default)]
-    pub failed_namespaces: Vec<String>,
+    pub evaluations: u32,
 }
 
 /// One entry of the repository-declared option index (CFG-4d F10).
@@ -1605,8 +1671,10 @@ pub enum Observation {
     },
     /// Package value observation.
     PackageValue(PackageValueObservation),
-    /// Bounded option snapshot observation.
-    OptionSnapshot(OptionSnapshotObservation),
+    /// Metadata-only definition index observation.
+    DefinitionIndex(DefinitionIndexObservation),
+    /// Batched option-values observation.
+    OptionValues(OptionValuesObservation),
     /// Repository-declared option index observation.
     RepoOptionIndex(RepoOptionIndexObservation),
 }

@@ -4607,12 +4607,11 @@ detach and no audit record/daemon route/MCP writes (CFG-5/7).
 
 ## 22. CFG-4d implementation contract — repo-own option preference and in-scope brings
 
-> **Status:** partial on `develop` (2027-01-02) — stopped at the CFG-4d
-> measurement gate (§22.3): declaration provenance, the F7/F8 snapshot query
-> and pure diff, `RepoOptionIndex`, `intent_set_delta` and taken gate
-> refactor are implemented; F5/F6/F9–F12 application/CLI/compare/output work
-> is not started because the measured warm snapshot exceeded 60 s per system
-> (fallback recorded in §22.3). Trigger: **maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet)** — recorded as maintainer direction, not as a verified need; CFG-1 R9 evidence (spec §11.3) shows the repo-feature bypass pattern in nixfiles; nixfiles use of brings/preference output is unverified. This section is the normative contract; there is no ADR-100.
+> **Status:** in progress on `develop` (2027-01-02): declaration provenance,
+> the F19–F26 definition-index/batched-values fallback, pure index diff,
+> `RepoOptionIndex`, `intent_set_delta` and gate refactor are implemented;
+> the original F7 snapshot measurement gate was exceeded and replaced by the
+> approved §22.4 amendment. Trigger: **maintainer direction 2027-01-01 (autonomous roadmap execution; own operations: existing nixfiles fleet)** — recorded as maintainer direction, not as a verified need; CFG-1 R9 evidence (spec §11.3) shows the repo-feature bypass pattern in nixfiles; nixfiles use of brings/preference output is unverified. This section is the normative contract; there is no ADR-100.
 > ADR-095 status records that "prefer" is implemented as reporting. No new
 > stored state, catalog operation, schema version, loader change or
 > NodeConfig/NixOS module/`.nod.toml` key is added by this slice.
@@ -4841,20 +4840,170 @@ Implemented:
   `failed_namespaces=["services"]`, which F8 maps to
   `unprovable(option_snapshot_incomplete)`.
 
-**Measurement gate (exceeded; stopped):**
-- Synthetic fixture (two hosts, repo feature module, `OptionSnapshot`
-  base view false, default bounds, resolved source snapshot):
-  cold 63.188 s, **warm 62.867 s per system**, entries 152 / scanned 152,
-  truncated false, failed_namespaces 1 (`services`), test-process VmHWM
-  10,760 kB. The warm time is dominated by the per-namespace retry required
-  after the R7 `services` failure; it exceeds the 60 s warm threshold.
-- nixfiles scratch copy (`/tmp/opencode/nixfiles-cfg4d-scratch`, read-only
-  copy, never evaluating the checkout itself, `mob-nb-01`): full snapshot
-  evaluation aborted with the expected IFD-disabled error
-  (`openchamber-bun-deps.nix` during evaluation, `allow-import-from-derivation=false`);
-  no complete warm snapshot/time was produced. The cold attempt took about
-  85–105 s including path fetch before failing.
-- **Fallback recorded (not implemented):** definition index (files/priority,
-  no values) + one batched value query for ≤256 changed paths. F5/F6/F9–F12
-  application/CLI/counterfactual/output work remains open; no new catalog
-  operation, schema version, loader, stored state or policy change yet.
+**Measurement gate (original F7 snapshot; exceeded and superseded):**
+- The first `OptionSnapshot` implementation measured warm 62.867 s per system
+  on the synthetic fixture (cold 63.188 s, 152 entries, failed namespaces
+  `["services"]` due to the uncatchable Nixpkgs renamed-option abort; test
+  process VmHWM 10,760 kB) and the nixfiles scratch copy aborted under
+  IFD-disabled evaluation (no complete warm snapshot). Under §22.2 this
+  stopped CFG-4d at commit `d379637`. The approved fallback is recorded in
+  §22.4 and replaces F7/F8 value/selection parts.
+
+**F26 fallback measurement (accepted, continuing; `mob-nb-01`, Lix 2.95.4,
+working tree after `d379637`, scratch copy `/tmp/opencode/nixfiles-cfg4d-scratch`,
+`hom-wrk-01` not reachable/not used):**
+- Synthetic fixture `alpha`: `DefinitionIndex` cold 3.307 s, warm **2.173 s**
+  per system, entries **486**, scanned **486**, skipped_internal **1830**,
+  truncated false, failed **[]** (required functional check passed; the
+  `abortDefault` leaf was not forced), observation bytes 168,349 (parsed JSON
+  size proxy; raw Nix stdout not captured), child max RSS **577,040 kB**
+  (VmHWM test process 8,112 kB). `OptionValues` 256 bench paths: **0.673 s**,
+  entries 256, evaluations 1 (no bisection), observation bytes 25,761.
+  Both within accept budgets (§22.4 F26: ≤15 s/≤1.5 GB/≤8 MiB; ≤10 s).
+- nixfiles scratch `cld-edge-01` (R9 PostgreSQL host): `DefinitionIndex` cold
+  5.135 s, warm **3.114 s**, entries 399, scanned 399, skipped_internal 1988,
+  truncated false, failed **[]**, observation bytes 167,787, child max RSS
+  **744,072 kB** (~727 MiB). Within accept (≤30 s, ≤2 GB).
+- nixfiles scratch `mob-nb-01` (IFD-using host): `DefinitionIndex` cold
+  8.149 s, warm **3.821 s**, entries 414, scanned 414, skipped_internal 1987,
+  truncated false, failed **[]**, observation bytes 173,144, child max RSS
+  795,392 kB (~777 MiB). The metadata-only index avoided forcing values and
+  did not hit the earlier IFD failure; no `not_evaluated` was needed here.
+- Gate result: accepted, continue from commit 2b. No hard stop.
+
+### 22.4 CFG-4d fallback amendment — definition index and batched option values (F19–F30)
+
+This amendment supersedes F7 and the value/selection parts of F8; it amends
+F11/F12/F13/§22.2/§22.3. Core stays derived-only: no stored state, no new
+catalog operation, no loader change, no schema v3, preference non-blocking,
+brings/compare opt-in.
+
+- **F19 What replaces what.** Remove `SurfaceQuery::OptionSnapshot`,
+  `Observation::OptionSnapshot`, `OptionSnapshotEntry`,
+  `OptionSnapshotObservation`, `option_snapshot_lambda`, the old
+  namespace-listing/retry loop and old snapshot tests/integration cases (not
+  ignored). Keep/rename the bounded Nix serializer `ser` and string helper
+  for `OptionValues`; `OptionSnapshotBounds` becomes `OptionValueBounds
+  { max_depth: 4, max_items_per_level: 64, max_string_bytes: 1024,
+  max_output_bytes: 8 MiB }` (no `max_options`).
+- **F20 `SurfaceQuery::DefinitionIndex { counterfactual }` →
+  `Observation::DefinitionIndex(DefinitionIndexObservation { entries, scanned,
+  skipped_internal, truncated, failed: Vec<IndexFailure{namespace}> })`.**
+  Entry: `{path, highest_prio (<1500), definition_count, files (≤8 sorted,
+  normalized + owner-classified), files_total, files_digest (Rust SHA-256
+  over full sorted normalized file list), declared_in, declaration_files
+  (≤8)}`. Selection: options neither internal nor invisible with
+  `highestPrio < 1500` (defaults are priority-1500 definitions; `<1500` is an
+  explicit module definition including `mkDefault` 1000); default-only
+  options never listed. `skipped_internal` counts skipped internal/invisible
+  options. One evaluation walks `cfg.options`, skips `_` names and stops at
+  option nodes; per option metadata is wrapped in
+  `tryEval (deepSeq [...] ...)` emitting `{path, failed=true}` on caught
+  failure, counted in `failed` under namespace `<path[0]>`. Never forces
+  `opt.value`, apply, descriptions or defaults. Files are normalized per side
+  against that side's source root; digest equality survives store-root
+  differences. Uncatchable failure (abort/missing attr/IFD): one retry via a
+  metadata-only namespace listing and one index evaluation per namespace;
+  failing namespaces go to `failed`; if listing fails the query errors
+  `config.evaluation_failed` and the system result is
+  `not_evaluated(definition_index_unavailable)`; IFD-classified failures do
+  not yield partial results (query errors, `not_evaluated`). Bounds: 25,000
+  options; output >32 MiB returns `config.invalid_result` mapped to
+  `unprovable(definition_index_bound_exceeded)`; `closure_timeout_secs`.
+- **F21 Sides/views.** Unchanged F6: propose P vs Q; `check --full` base vs
+  candidate on S; comparison P vs P+counterfactual. Two index evals per
+  in-scope system plus one per compared candidate; P index is computed once
+  per system and reused in application memory for proposal brings and
+  comparison (no cache port change).
+- **F22 `SurfaceQuery::OptionValues { paths (1..=256 sorted unique), bounds,
+  counterfactual }` → `Observation::OptionValues(OptionValuesObservation {
+  entries (one per requested path, request order), evaluations (≤24) })`;
+  entry `{path, present, value: ValueRepr, value_truncated}`.** Empty/>256/
+  unsorted paths are programming errors `config.invalid_result` before
+  evaluation. Per path explicit traversal in `cfg.config` (`lookup`);
+  missing option → `present:false`, `Unavailable{option_not_declared}`; else
+  `tryEval (seq (toJSON (ser 0 v).value) ...)` with bounds (depth 4, 64
+  items/level, >1 KiB strings hash marker, derivation name-only markers,
+  function/unserializable markers); caught failure → `Unavailable{
+  evaluation_failed}`; existing redactor before `ValueRepr`. Uncatchable
+  failure bisects recursively; singleton failure →
+  `Unavailable{value_query_aborted}`; evaluator-call cap 24, unresolved paths
+  also `value_query_aborted`; query still `Ok`. Output cap 8 MiB → every
+  entry `Unavailable{value_output_bound}` →
+  `unprovable(option_values_bound_exceeded)`.
+- **F23 Pure diff.** `index_candidates(a, b, direct)` matches by path:
+  added/removed/definition_changed (`highest_prio`, `definition_count`,
+  `files_digest`, `files_total` differ); identical metadata excluded unless
+  direct. Direct intent target paths are always candidates (including
+  internal/default-only). Sort direct first then path segments; first 256
+  listed; `candidates_total` exact; if more, `unclassified =
+  candidates_total - 256` and result `unprovable(brings_value_budget_exceeded)`
+  with no extra query. Fetch at most one `OptionValues` per side: A for
+  removed/definition_changed/direct, B for added/definition_changed/direct.
+  `classify_brings(candidates, a_values, b_values, source_a, source_b)`:
+  added/removed stay listed; definition_changed equal raw values counted
+  `definition_only` not listed; equal after source-path substitution counted
+  `source_coupled` (fetched only); otherwise modified; direct equal values
+  listed modified only if metadata changed else definition_only; unavailable/
+  aborted values kept in modified with that `ValueRepr` and result
+  `unprovable(option_values_incomplete)`. Attribution first-match
+  (`direct`,`intent`,`repo`,`external`,`unknown`) from index files on B, or A
+  for removals. Per-system result: proven requires both index complete, no
+  failed/truncated/unclassified, every listed value fetched; else unprovable
+  with first applicable `definition_index_incomplete`,
+  `definition_index_bound_exceeded`, `brings_value_budget_exceeded`,
+  `option_values_incomplete`, `option_values_bound_exceeded`; or
+  not_evaluated(`definition_index_unavailable | timeout`). `OptionDiff` gains
+  `candidates_total`, `unclassified`, `coverage = "explicit_definition_changes"`;
+  `options_total` keeps exact classified added+removed+modified count.
+- **F24 Preference after change.** F10 needs no index: reference search
+  stays per-path `Option` queries ≤16 systems needing winning files;
+  `RepoOptionIndex` unchanged metadata-only one eval. `value_on_reference` /
+  `value_on_target` come from one `OptionValues` call per system (≤4
+  reference candidates, ≤4 target P base view; two calls total). Unavailable/
+  aborted candidate values dropped with `alternative_value_unavailable`;
+  non-serializable keeps `alternative_value_unrepresentable`.
+- **F25 Comparison after change.** Per candidate R (≤2): admissibility +
+  secret scan; `DefinitionIndex{counterfactual:[set R=v]}` on P base view;
+  `index_candidates(P_index, alt_index, direct={T,R})`; one
+  `OptionValues{counterfactual}` for selected paths (P side reuses fetched
+  A-values; missing fetched in same single batch); `classify_brings` →
+  OptionDiff; `comparison_sets`/`alternative_verified` same semantics
+  (`verified` = T in alternative listed entries with B-value equal to
+  proposal T value after source substitution; T forced direct so always
+  fetched; T unavailable → `verified:false` + `unprovable(
+  option_values_incomplete)`); method label `rendered_extension`; rename
+  `snapshot_eval_lambda` → `view_eval_lambda`; cost 1 index + 1 value eval
+  per candidate, no write/lock.
+- **F26 Budget and measurement gate (replaces §22.2 gate).** Warm per
+  system/side; child RSS via `libc::getrusage(RUSAGE_CHILDREN).ru_maxrss`.
+  Accept: DefinitionIndex fixture ≤15 s, ≤1.5 GB, output ≤8 MiB, no failed
+  namespaces (hard stop >60 s or >2 GB); nixfiles scratch non-IFD R9 host
+  ≤30 s/≤2 GB (hard stop >60 s or non-IFD failure); OptionValues 256 paths
+  fixture no bisection ≤10 s (hard stop >30 s). Required functional check:
+  fixture index completes with `failed: []`. nixfiles IFD hosts recorded as
+  `not_evaluated(definition_index_unavailable)` with error class, not a
+  failure. Measurement numbers recorded in §22.3 (accepted, continued).
+- **F27 Honest coverage limits.** Keep `brings_definition_bearing_only`,
+  `option_diff_not_requested`, `alternative_out_of_scope_not_evaluated`; add
+  `brings_value_only_changes_not_listed` and
+  `brings_source_coupling_fetched_only`.
+- **F28 Contract surface.** Queries `DefinitionIndex` + `OptionValues` added;
+  `OptionSnapshot` removed; `RepoOptionIndex` unchanged. Reasons: remove
+  `option_snapshot_incomplete`/`option_snapshot_bound_exceeded`/
+  `option_snapshot_unavailable`; add `definition_index_incomplete`,
+  `definition_index_bound_exceeded`, `definition_index_unavailable`,
+  `brings_value_budget_exceeded`, `option_values_incomplete`,
+  `option_values_bound_exceeded`, `alternative_value_unavailable`; keep
+  `no_intent_change`, `alternative_not_admissible`,
+  `alternative_value_unrepresentable`. No new `config.*` error codes; F5
+  exit-2 input errors stay. Output DTOs: `OptionDiff` gains
+  `candidates_total`, `unclassified`, `coverage`; otherwise F12 unchanged.
+- **F29 Proof plan.** Domain `index_candidates` truth table/cut/counts and
+  `classify_brings` rules; property proven implies no unclassified/aborted
+  listed value; infrastructure metadata-only golden string check and fixture
+  with abort leaf; bisection/cap/output-bound tests; digest equality across
+  roots; existing declaration/intent_set_delta/guard tests retained.
+- **F30 Commit plan from `d379637`.** 2b fallback implementation and
+  measurement; 3 index-based diff; 4 check/explain; 5 propose/preference;
+  6 compare alternatives; 7 ignored real-Nix e2e; 8 docs and Nix checks.

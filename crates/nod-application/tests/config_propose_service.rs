@@ -695,12 +695,12 @@ impl FakeSurface {
                     expected_error: None,
                 },
             )),
-            SurfaceQuery::OptionSnapshot { .. } | SurfaceQuery::RepoOptionIndex => {
-                Err(nod_domain::errors::NodError::config_layer(
-                    "config.query_unsupported",
-                    "fake surface does not implement CFG-4d queries",
-                ))
-            }
+            SurfaceQuery::DefinitionIndex { .. }
+            | SurfaceQuery::OptionValues { .. }
+            | SurfaceQuery::RepoOptionIndex => Err(nod_domain::errors::NodError::config_layer(
+                "config.query_unsupported",
+                "fake surface does not implement CFG-4d queries",
+            )),
         }
     }
 }
