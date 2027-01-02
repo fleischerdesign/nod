@@ -666,10 +666,11 @@ pub(crate) async fn apply_alternative_comparisons(
                 unreachable!()
             };
             if !nod_domain::config_brings::value_is_serializable_scalar(&alternative_value) {
-                comparison = Some(AlternativeComparison::refused(
-                    Some(candidate.path.clone()),
+                record_refusal(
+                    &mut comparison,
+                    &candidate.path,
                     AlternativeComparisonResult::AlternativeValueUnrepresentable,
-                ));
+                );
                 refused_indices.push(candidate_index);
                 continue;
             }
@@ -677,19 +678,21 @@ pub(crate) async fn apply_alternative_comparisons(
                 .redaction_rules()
                 .value_contains_secret_in_values(&alternative_value)
             {
-                comparison = Some(AlternativeComparison::refused(
-                    Some(candidate.path.clone()),
+                record_refusal(
+                    &mut comparison,
+                    &candidate.path,
                     AlternativeComparisonResult::AlternativeNotAdmissible,
-                ));
+                );
                 refused_indices.push(candidate_index);
                 continue;
             }
             let reserved = is_reserved_path(&candidate.path, &surface.reserved_prefixes());
             if reserved {
-                comparison = Some(AlternativeComparison::refused(
-                    Some(candidate.path.clone()),
+                record_refusal(
+                    &mut comparison,
+                    &candidate.path,
                     AlternativeComparisonResult::AlternativeNotAdmissible,
-                ));
+                );
                 refused_indices.push(candidate_index);
                 continue;
             }
@@ -716,10 +719,11 @@ pub(crate) async fn apply_alternative_comparisons(
                 _ => false,
             };
             if !admissible {
-                comparison = Some(AlternativeComparison::refused(
-                    Some(candidate.path.clone()),
+                record_refusal(
+                    &mut comparison,
+                    &candidate.path,
                     AlternativeComparisonResult::AlternativeNotAdmissible,
-                ));
+                );
                 refused_indices.push(candidate_index);
                 continue;
             }
@@ -729,10 +733,11 @@ pub(crate) async fn apply_alternative_comparisons(
                 target_name,
                 surface.surface_id(),
             ) else {
-                comparison = Some(AlternativeComparison::refused(
-                    Some(candidate.path.clone()),
+                record_refusal(
+                    &mut comparison,
+                    &candidate.path,
                     AlternativeComparisonResult::AlternativeValueUnrepresentable,
-                ));
+                );
                 refused_indices.push(candidate_index);
                 continue;
             };
@@ -893,15 +898,20 @@ pub(crate) async fn apply_alternative_comparisons(
                     AlternativeComparisonResult::NotEvaluated { reason: reason_obj }
                 }
             };
-            comparison = Some(AlternativeComparison::new(
+            let next = AlternativeComparison::new(
                 Some(candidate.path.clone()),
                 verified,
                 common,
                 bypassed,
                 extra,
                 result,
-            ));
-            break;
+            );
+            if verified || comparison.as_ref().is_none_or(comparison_is_refusal) {
+                comparison = Some(next);
+            }
+            if verified {
+                break;
+            }
         }
         if !refused_indices.is_empty() {
             let refused: BTreeSet<usize> = refused_indices.iter().copied().collect();
@@ -916,6 +926,31 @@ pub(crate) async fn apply_alternative_comparisons(
             finding.comparison = comparison;
         }
     }
+}
+
+fn comparison_is_refusal(comparison: &AlternativeComparison) -> bool {
+    matches!(
+        comparison.result,
+        AlternativeComparisonResult::AlternativeNotAdmissible
+            | AlternativeComparisonResult::AlternativeValueUnrepresentable
+    )
+}
+
+fn record_refusal(
+    slot: &mut Option<AlternativeComparison>,
+    candidate: &OptionPath,
+    result: AlternativeComparisonResult,
+) {
+    if slot
+        .as_ref()
+        .is_some_and(|existing| !comparison_is_refusal(existing))
+    {
+        return;
+    }
+    *slot = Some(AlternativeComparison::refused(
+        Some(candidate.clone()),
+        result,
+    ));
 }
 
 fn transient_set_document(
