@@ -1,8 +1,9 @@
 # nod — Business Plan
 
 > **Status:** Proposed — planning only; prices and targets are untested
-> assumptions.
-> **Date:** 2026-12-30
+> assumptions. Product decisions 2027-01-02 recorded in the
+> [product plan](product-plan.md#product-decisions-2027-01-02).
+> **Date:** 2026-12-30 (cross-references 2027-01-02)
 > **Related:** [product plan](product-plan.md), [roadmap](roadmap.md),
 > [ADR-069](../adr/069-coordinator-worker-and-self-hosted-boundary.md).
 
@@ -90,11 +91,22 @@ Questions for first conversations:
 3. Who takes care of it?
 4. Who else should I talk to?
 
+The website entrance and validation checkpoint were decided on 2027-01-02 as
+product decisions under maintainer delegation (see [product plan § Product
+decisions](product-plan.md#product-decisions-2027-01-02)): the public website
+leads with device makers/Entrance B while existing NixOS users get a clearly
+visible secondary entrance; demand is validated through at least five recorded
+structured conversations in M3.3 using the questions above, with the
+paying-pilot checkpoint below; no feature investments are made on assumed
+demand beyond the demo path.
+
 ## Checkpoint
 
-One paying pilot by the end of June 2027. Without one, reconsider the target
-group before adding features. nod becomes the sole source of income only once
-revenue or a grant covers several months of living costs.
+One paying pilot by the end of June 2027 (checkpoint 2027-06-30; product
+decision 2027-01-02; tracked in the
+[implementation roadmap](implementation-roadmap.md)). Without one, reconsider
+the target group before adding features. nod becomes the sole source of income
+only once revenue or a grant covers several months of living costs.
 
 ## To clarify
 

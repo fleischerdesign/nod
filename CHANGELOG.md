@@ -11,6 +11,70 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 
 ## Unreleased
 
+- **Trusted-builder operation and build location (DEC-3, ADR-100; docs only,
+  2027-01-02)**: accepts ADR-100 as a product decision under maintainer
+  delegation (not a verified market/pilot need): nod core provides
+  local/offline signing/verification and GitOps pull/health/rollback with no
+  tenant/builder service and never runs customer builds in a hosted control
+  plane; the hosted service never holds customer signing keys or signs or
+  substitutes builder statements. Phase 1: every release is built by a
+  customer-appointed trusted builder; customer-owned builder/CI is the default;
+  a customer without one uses one dedicated single-customer builder per pilot
+  (separate machine/VM, no shared Nix store/cache, no
+  coordinator/signer/control-plane or customer application secrets on the
+  builder, repository evaluation/imports/IFD treated as untrusted code under a
+  dedicated unprivileged user/sandbox, outbound network restricted to declared
+  inputs/substituters, CPU/RAM/wall-clock/disk bounds, builds only from a pinned
+  Git revision and `flake.lock`, builder closure/digests and Ed25519-signed
+  trusted-builder statement with customer-pinned `--builder-key`, service only
+  stores/relays statement bytes; provenance and operator log retention; no
+  reproducibility claim). An operated binary cache may serve public/store
+  closures by digest without replacing builder trust. A shared multi-tenant
+  operated builder is deferred (Phase 2 trigger: at least two pilot customers
+  without own builder/consultancy and a paid operating model; requires an
+  accepted spec/ADR update defining per-build ephemeral isolation, isolated
+  stores/caches, no secrets, restricted network, hard quotas, per-customer or
+  per-build builder keys and signed statements, provenance, audit/abuse
+  controls and an external security review; untrusted code never executes in
+  coordinator/signer/control plane). Trusted-builder statement contract, wire
+  formats, schemas and existing code unchanged; `nod authority statement-sign`
+  remains the local/test helper. ADR-091, customer-held spec, product plan,
+  implementation roadmap, roadmap, overview, README and business plan updated.
+- **Remaining DEC-6 product questions resolved (docs only, 2027-01-02)**:
+  recorded as product decisions under maintainer delegation, not verified
+  market/pilot needs, in product plan § Product decisions and implementation
+  roadmap DEC-6: local signing stays mandatory/default for customer-held mode
+  (no service-side signing of release authorizations and no hosted-key
+  weakening; validate usability in M3.2/M4.1; improve local signer UX/key
+  options additively if needed); public website leads with Entrance B (device
+  makers/teams without Nix knowledge) and a clearly visible secondary Entrance
+  A; history moves hosted → self-hosted in full including signatures
+  (documented versioned self-verifying export/import owned by core, customer
+  signatures stay valid without service re-signing, not implemented today,
+  required before any self-hosted/exit claim in M4.3); readable Nix errors
+  continue from real captured failures with typed findings plus raw detail
+  fallback and no full-translation claim; slow-link measurement gate in M3.2
+  (10 Mbit/s down, 2 Mbit/s up, 50 ms RTT plus ~5 Mbit/s; 15 min initial
+  download and 5 min typical incremental update acceptance at 10 Mbit/s, else
+  prioritize closure slimming/cache/delta; publish measured numbers, not
+  guarantees); demand validated via ≥5 recorded M3.3 conversations and one
+  paying pilot by 2027-06-30 (else reconsider target group before adding
+  features; no assumed-demand feature investment beyond demo path); alternatives
+  positioning baseline (NixFleet, Thymis, balena, Mender) with no feature/price
+  comparison table before a dated verified M3.3 evaluation (revisit quarterly);
+  external security review is a mandatory M4.2 gate before customer production
+  (scope ADR-091/092/099, Policy v2/approvals/agent ban, ADR-100
+  builder/trust/hosted-service boundary; findings fixed/re-reviewed; pilots
+  before completion isolated with explicit customer consent; grant/setup
+  revenue); reference hardware is one x86_64 UEFI fanless mini-PC (Intel
+  N100/N305-class or equivalent AMD, 8 GB RAM, 128 GB SSD, dual GbE if
+  available, standard UEFI/systemd-boot; exact model/purchase in M3.2; ARM/SD
+  deferred); nod core owns configuration generation/validation via
+  `nod.deviceProfile`, the canonical `device-container` template and typed
+  intent/config compiler, with the M3.1 UI committing/rendering through core
+  typed operations and no service second truth. No code, schemas, wire formats
+  or contracts change; DEC-3 build location is in ADR-100 above; DEC-6 moves to
+  `Done/recent` with validation evidence tracked as milestone gates.
 - **Apply-side Policy v2 for `deploy_apply`, plan-hash deploy approval, global
   agent-approver ban and apply audit (CFG-5b-1, off by default)**: extends
   Policy v2 restricted rules to `deploy_apply` (added to
@@ -52,7 +116,7 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   operations: existing nixfiles fleet) — recorded as maintainer direction, not
   as a verified need; nixfiles use of Policy v2/approvals/apply gate
   unverified; maintainer continued autonomous execution 2027-01-02; ADR-051
-  self-approval caveat applies; no ADR-100; CFG-5b-2/5c/5d/5e deferred.
+  self-approval caveat applies; no new ADR; CFG-5b-2/5c/5d/5e deferred.
   Proof: domain/application/infrastructure tests and ignored real-Nix
   `config_cfg5b_e2e` (4.93 s warm), root contracts and Nix checks recorded in
   the verification matrix. Contract: spec §23.2 F1–F6.
@@ -104,7 +168,7 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   NixOS module, NodeConfig and state layout unchanged. Contract: spec §23
   G1–G9 + A1–A6 (trigger recorded as maintainer direction 2027-01-01,
   nixfiles use of Policy v2/approvals unverified; ADR-051 self-approval
-  caveat weakens own-operations claim; no ADR-100; CFG-5b–5e deferred).
+  caveat weakens own-operations claim; no new ADR; CFG-5b–5e deferred).
   Proof: domain/application/infrastructure/CLI tests, schema snapshots,
   ignored real-Nix `config_cfg5a_e2e` (propose → commit refused
   `policy.approval_required` → uid:1 approval in private user namespace →
@@ -137,7 +201,7 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   38), no schema version/loader/stored state/NodeConfig/NixOS module/
   `.nod.toml` change, no audit record; policy v1 unchanged. Contract: spec §22
   F1–F18 + approved §22.4 F19–F30 (trigger recorded as maintainer direction
-  2027-01-01, nixfiles use unverified; no ADR-100; "prefer" is reporting
+  2027-01-01, nixfiles use unverified; no new ADR; "prefer" is reporting
   only). Proof: domain/app/infrastructure tests, schema snapshots, ignored
   real-Nix `config_cfg4d_e2e` (8.25 s warm), F26 measurement accepted on
   `mob-nb-01` (fixture index warm 2.173 s, 486 entries, failed [], 577 MB;
@@ -239,7 +303,7 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
 - **Existing-repository intent compiler slice (CFG-4a, off by default)**: adds
   the bounded CFG-4a slice behind the same `.nod.toml [config_layer]
   enabled = true` gate, with layout v1 and canonical loader v1 bytes/digest
-  unchanged (spec §19 B1–B23; no ADR-100; B12 frozen-module deviation recorded
+  unchanged (spec §19 B1–B23; no new ADR; B12 frozen-module deviation recorded
   in ADR-095 status). `config_init` scaffolds only `nod/loader.nix` and
   `nod/intents/.gitkeep` (A13 write model) or verifies read-only anchor
   coverage/inert proof; evaluation-derived coverage (`anchored`/`missing`/
@@ -334,7 +398,7 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   catalog operations `config_gate` and `config_handover` raise enabled counts
   from 76 to 78 (default 69; MCP stays 70/67; read-only 38). Contract: spec
   §21 E1–E30 (trigger recorded as maintainer direction 2027-01-01; nixfiles
-  use unverified; no ADR-100; ADR-076/095 notes updated). Proof: domain/
+  use unverified; no new ADR; ADR-076/095 notes updated). Proof: domain/
   application/infrastructure tests, ignored real-Nix CFG-4c e2e (16.63 s
   warm), existing CFG-4a/4b e2e, root CLI/MCP/contract tests and schema
   snapshots; Nix checks `intent-existing-repo-v2`, `intent-loader-v2` and
@@ -392,7 +456,8 @@ All notable changes to `nod` are documented here. Releases are tagged `v7.x`;
   private-key scans; exact gate results are recorded in the verification
   matrix. Existing modes/config/state/rollback behavior are unchanged; no new
   signing GUI, hosted UI/provisioning or operated trusted-builder path
-  (DEC-3 remains open); no version bump (unreleased).
+  (DEC-3 was later resolved 2027-01-02 by ADR-100 without changing this
+  contract); no version bump (unreleased).
 - **Device health, automatic local rollback, readable errors and offline
   catch-up (M2.4, ADR-098)**: adds `/etc/nod/health.json` (`nod-health/v1`,
   health checks values plus profile `origins`) for daemon + pull-enabled hosts

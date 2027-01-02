@@ -19,8 +19,10 @@
 > one-shot CLI exit, and the 7.2.1 patch fixing Iroh connection caching for
 > same-node-id endpoints with relay-safe direct-only bounded auxiliary
 > endpoints plus the pull-permit range-ticket end-to-end test, the unreleased
-> base/runtime update path implementation (DEC-4, ADR-099) and proposed
-> configuration-layer/implementation-roadmap documentation.
+> base/runtime update path implementation (DEC-4, ADR-099), product decisions
+> for build location (DEC-3, ADR-100) and on the remaining product questions
+> (DEC-6), and proposed configuration-layer/implementation-roadmap
+> documentation.
 >
 > **Next:** `nod` 7.2.1 is released (2026-12-30), the patch release for the
 > corrected Iroh connection cache/relay-safe auxiliary endpoints and added
@@ -708,7 +710,12 @@ against 7.1.1 and the split between this repository and the hosted service:
 - [Customer-held deployment authority](../spec/customer-held-deployment-authority.spec.md)
   ([ADR-091](../adr/091-customer-held-deployment-authorization.md), **accepted
   2026-12-31; core implementation landed unreleased on `develop` 2027-01-01
-  with `vm-authority` proof; DEC-3 and signing GUI/hosted UI remain open**)
+  with `vm-authority` proof; DEC-3 build location and trusted-builder operation
+  resolved 2027-01-02 by
+  [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md)
+  (customer-owned builder/CI default; dedicated single-customer builder per
+  pilot when none; no shared build farm; statement contract unchanged);
+  signing GUI/hosted UI remain open**)
 - [Device images and profiles](../spec/device-images-and-profiles.spec.md)
   (phase 2a device-profile module implemented in M2.3 per
   [ADR-097](../adr/097-device-profile-module.md); phase 2b health/rollback/
@@ -735,6 +742,19 @@ against 7.1.1 and the split between this repository and the hosted service:
   evaluation proof, hand-written Nix first-class; in-place writing model from
   [ADR-094](../adr/094-intent-based-configuration-layer.md) superseded,
   check/evidence direction retained)
+
+**Product decisions 2027-01-02 (delegated by the maintainer):**
+[ADR-100](../adr/100-trusted-builder-operation-and-build-location.md) resolves
+DEC-3 (trusted-builder operation and build location: no shared build farm,
+customer-owned builder/CI default, one dedicated single-customer builder per
+pilot when none, operated cache allowed), and the remaining DEC-6 product
+questions (local signing, website entrance, hosted-to-self-hosted history
+export/import, readable errors, slow-link measurement gate, demand validation
+and paying-pilot checkpoint, alternatives positioning, external security-review
+gate, reference hardware, core configuration ownership) are recorded in the
+[product plan § Product
+decisions](product-plan.md#product-decisions-2027-01-02); validation evidence
+remains tracked as milestone gates.
 
 ### Proposed Nix-augmentation directions (planning only, not committed)
 

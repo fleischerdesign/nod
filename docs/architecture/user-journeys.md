@@ -147,7 +147,9 @@ Consequences for today:
 - A NixOS user reaches a read-only plan through entrance A without changing the
   system.
 - A test moves one setup from individual to team to separate approver, and from
-  hosted to self-hosted, while keeping device identities and history.
+  hosted to self-hosted, while keeping device identities and history
+  (hosted-to-self-hosted history export/import is a 2027-01-02 product
+  commitment, not yet implemented; required before this claim).
 
 ## Open questions
 
@@ -165,6 +167,23 @@ Consequences for today:
    at a time: exactly one new pending entry appears with `first_seen_at` at
    boot and is accepted by node id, never by the display code. The code remains
    a human label, not a credential.
-2. Which entrance does the website lead with, given that A brings recommendation
-   and B brings revenue?
-3. Does history move from hosted to self-hosted in full, including signatures?
+2. ~~Which entrance does the website lead with, given that A brings
+   recommendation and B brings revenue?~~ **Resolved 2027-01-02 (product
+   decision, delegated by the maintainer; see
+   [product plan § Product
+   decisions](product-plan.md#product-decisions-2027-01-02)):** the public
+   website leads with Entrance B (device makers and teams that manage devices
+   without Nix knowledge) with the self-repair message once those parts are
+   implemented; existing NixOS users get a clearly visible secondary Entrance A
+   linking to the CLI, docs and self-hosted quickstart. Public claims remain
+   gated by implemented features; revisit after M3.3 conversations if evidence
+   contradicts.
+3. ~~Does history move from hosted to self-hosted in full, including
+   signatures?~~ **Resolved 2027-01-02 (product decision, delegated by the
+   maintainer):** yes — no lock-in includes history. Signed audit-chain entries
+   and rollout history must be exportable in a documented, versioned,
+   self-verifying format and importable into self-hosted nod; customer-held
+   signatures stay valid (no service re-signing); the service may store/serve
+   but must not be the sole holder. Core owns the format and verifier; it must
+   be specified implementation-ready and implemented before any self-hosted/exit
+   claim (M4.3). Not implemented today.

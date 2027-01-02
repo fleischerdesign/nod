@@ -1,8 +1,9 @@
 # nod — Product Plan
 
 > **Status:** Proposed — planning only for the remaining product phases;
-> M2.1 self-installing device image (layout v1, ADR-096) is implemented.
-> **Date:** 2026-12-30
+> M2.1 self-installing device image (layout v1, ADR-096) is implemented;
+> DEC-3 and DEC-6 product decisions recorded 2027-01-02 (ADR-100).
+> **Date:** 2026-12-30 (product decisions 2027-01-02)
 > **Scope:** Product direction, first end-to-end demo, gap analysis against
 > 7.1.1, and the split between this repository and the hosted service.
 > **Related:** [user journeys](user-journeys.md),
@@ -13,7 +14,9 @@
 > [ADR-021](../adr/021-day0-provisioning-and-scaffolding.md),
 > [ADR-064](../adr/064-node-protocol-and-ed25519-identity.md),
 > [ADR-069](../adr/069-coordinator-worker-and-self-hosted-boundary.md),
-> [ADR-079](../adr/079-signed-pull-permits-and-target-execution.md).
+> [ADR-079](../adr/079-signed-pull-permits-and-target-execution.md),
+> [ADR-091](../adr/091-customer-held-deployment-authorization.md),
+> [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md).
 
 Work described here follows
 [Graduation and sequencing](nix-augmentation.md#graduation-and-sequencing):
@@ -63,6 +66,16 @@ Reaching everyone does not mean building for everyone at once. **Existing NixOS
 users** come first for adoption, because the engine already serves them.
 **Device makers** come first for revenue, and the demo below targets them.
 Enterprise needs shape the architecture now and the feature list later.
+
+**Website entrance (product decision 2027-01-02).** The public website leads
+with **Entrance B** — device makers and teams that manage devices without Nix
+knowledge — with the message "Devices that repair themselves after a bad update,
+even offline" once those parts are implemented, because the first demo and
+revenue target device makers. Existing NixOS users get a clearly visible
+secondary entrance ("Your flake, with plan, health check and rollback across
+all machines") linking to the CLI, docs and self-hosted quickstart. Public
+claims remain gated by implemented features. Revisit after M3.3 conversations
+if evidence contradicts the choice.
 
 ## Product ideas
 
@@ -137,9 +150,19 @@ any regulation. An SBOM can be added once
 
 ## First demo
 
-One uninterrupted flow on one device type. `x86_64-linux` is the proposed first
-platform because the image path (including the M2.1 self-installing layout-v1
-image) targets x86_64 UEFI; ARM/SD images follow later.
+One uninterrupted flow on one device type. `x86_64-linux` is the first platform
+(product decision 2027-01-02) because the image path (including the M2.1
+self-installing layout-v1 image) targets x86_64 UEFI; ARM/SD images follow
+later.
+
+**Reference hardware (product decision 2027-01-02):** one device type only — an
+x86_64 UEFI fanless mini-PC, Intel N100/N305-class (or equivalent AMD), 8 GB
+RAM, 128 GB SSD, dual GbE if available, standard UEFI/systemd-boot, no
+vendor-specific lock-in. The exact model and purchase are recorded in M3.2;
+ARM/SD are deferred. Base/runtime update proof remains QEMU only; hardware
+watchdog, firmware and boot proof belongs to M3.2, which also measures install
+time, update time and closure/image size over a constrained link (see
+[Assumptions and risks](#assumptions-and-risks)).
 
 1. Boot a prepared image on a real device.
 2. The device enrolls and appears in a minimal web dashboard.
@@ -184,8 +207,11 @@ claim implementation:
    not hold in 7.1.1 and is a precondition for hosting customer fleets.
    **ADR-091 Accepted 2026-12-31, normative spec complete (M1.2); core
    implementation landed unreleased on `develop` 2027-01-01 with `vm-authority`
-   proof; DEC-3 trusted-builder operator and signing GUI/hosted UI remain
-   open.**
+   proof; DEC-3 build location and trusted-builder operation resolved 2027-01-02
+   by [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md)
+   (customer-owned builder/CI default; dedicated single-customer builder per
+   pilot when none; no shared build farm; contract unchanged); signing GUI and
+   hosted UI remain open.**
 3. [Device images and profiles](../spec/device-images-and-profiles.spec.md) —
    self-installing images, container-based device systems and the base/runtime
    update path. **Phase 2a device-profile module (M2.3) implemented per
@@ -222,7 +248,7 @@ The web UI and other hosted parts are specified in the service repository.
 |---|---|
 | Image building, enrollment, device-profile module | Web UI and API |
 | Delivery/authorization separation in the protocol | Accounts, tenants, SSO, roles |
-| Container health mapping, readable errors | Operated coordinator, relay and cache |
+| Container health mapping, readable errors | Operated coordinator, relay and cache (no shared build farm; dedicated single-customer builder per engagement per [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md)) |
 | Generic ports, events and audit export | Billing, alerting, retention, reports |
 
 The boundary of ADR-069 stays unchanged: self-hosted nod remains complete, with
@@ -244,18 +270,37 @@ The approval step works as described in
 Pilots run on one isolated instance each. This avoids building tenancy before
 it is needed and limits the damage of a mistake.
 
+Builds are not a hosted service function in the first version
+([ADR-100](../adr/100-trusted-builder-operation-and-build-location.md)): there
+is no shared build farm. Every release is built by a customer-appointed trusted
+builder; a customer-owned builder/CI is the default and preferred route, and a
+customer without one uses one dedicated, single-customer builder per pilot
+operated by the maintainer or a consultancy as part of a setup/support
+engagement. An operated binary cache may serve public/store closures by digest
+in pilots, but it does not replace builder trust and does not make the service a
+builder. A shared multi-tenant operated builder is deferred with an explicit
+trigger and requirements.
+
+There is no lock-in: moving from hosted to self-hosted must keep signed
+audit-chain entries and rollout history with valid signatures, exportable and
+importable in a documented, versioned, self-verifying format (product
+commitment 2027-01-02; not yet specified or implemented, and required before
+any self-hosted/exit claim, M4.3).
+
 ## Assumptions and risks
 
 | Assumption or risk | How it is tested or reduced |
 |---|---|
-| Teams with devices want this without knowing Nix | Conversations before and during M3; the demo test with a person who does not know Nix |
-| Container users value control of the whole system | Compare with the update process they use today |
-| A local signing step is acceptable | Watch pilots use it; measure where they give up |
-| Nix errors can be made understandable | Collect real failures during the demo and check each message |
-| Closure size is acceptable on slow links | Measure first install and typical update on the reference device |
-| Fast development outpaces review | External security review before customer production use; negative tests for every trust rule |
+| Teams with devices want this without knowing Nix | Product decision 2027-01-02: hypothesis to validate; M3.3 structured conversations (≥5 recorded conversations with device makers/Nix consultancies using the business-plan questions); checkpoint one paying pilot by 2027-06-30 (business plan); if missed, reconsider target group before adding features. No feature investments based on assumed demand beyond the demo path |
+| Container users value control of the whole system | Compare with the update process they use today in the M3.3 conversations |
+| A local signing step is acceptable | Product decision 2027-01-02: local signing stays mandatory/default for customer-held mode; no service-side signing of release authorizations and no weakening to hosted keys. CLI + small local desktop signer first; validate usability with a non-Nix person in the M3.2 demo and pilots M4.1; if friction blocks people, improve the local signer UX/key options (additive, e.g. future phone wallet/HSM), not the trust model. Managed mode stays explicit opt-in future |
+| Nix errors can be made understandable | Product decision 2027-01-02: approach proven on real captured assertions (M2.4); continue collecting real failures in M3.2/M4.3 and give each new failure class a typed/readable finding with raw detail fallback; no claim of full translation; public "readable errors" claims only for shown real failure classes |
+| Closure size is acceptable on slow links | Product decision 2027-01-02 measurement gate in M3.2 on the reference hardware over a constrained link (10 Mbit/s down, 2 Mbit/s up, 50 ms RTT; plus a slower ~5 Mbit/s check): record install time (offline image install is unaffected), initial enrollment/update download, typical incremental update and closure/image size. Acceptance for public slow-link claims: a typical device-profile release reaches a device within 15 minutes initial download and a typical incremental update within 5 minutes at 10 Mbit/s; if exceeded, prioritize closure slimming/cache/delta work before making the claim. Publish measured numbers, not guarantees |
+| Fast development outpaces review | Product decision 2027-01-02: external security review is a mandatory gate in M4.2 before any customer production use; scope includes ADR-091 authority/closed remote paths/rollback, ADR-092 enrollment attacks, ADR-099 update/boot fallback, Policy v2/approvals/agent ban (ADR-051/095), ADR-100 builder/trust boundary and hosted-service boundary; findings fixed and re-reviewed. Pilots before completion run isolated with explicit customer consent; use grant/setup revenue for the review |
 | Frequent breaking releases deter users | Compatibility promise and upgrade path stated and implemented before pilots (DEC-4, ADR-099): one customer-signed NixOS closure update unit, boot-level fallback via systemd-boot boot counting/`nod.bootAssessment`, N and N-1 skew with rollback-safe state enforced by 7.2.1 state fixtures, additive protocol/status changes, layout v1 updateable in place with early refusal of layout changes, option renames via `mkRenamedOptionModule`, pinned/bootCounting-capable nixpkgs assertion, image as day-0 installer with reflash recovery |
-| Alternatives already serve part of the need | Compete on whole-system reproducibility, rollback, self-hosting and customer-held keys |
+| Alternatives already serve part of the need | Product decision 2027-01-02 positioning baseline: NixFleet (signed GitOps for NixOS fleets), Thymis (web dashboard/device provisioning), balena and Mender (container device update platforms). Differentiators: whole-system NixOS reproducibility, local/offline health rollback, customer-held keys/local signing, complete self-hosted core/no lock-in. Do not publish a feature/price comparison table before a dated, verified M3.3 evaluation; revisit quarterly |
+| Moving hosted → self-hosted could lose history | Product commitment 2027-01-02 (DEC-6): signed audit-chain entries and rollout history must be exportable in a documented, versioned, self-verifying format and importable into self-hosted nod; customer-held signatures stay valid (no service re-signing); core owns the format and verifier; specify implementation-ready and implement before any self-hosted/exit claim (M4.3). Not implemented today |
+| Customers without their own builder block pilots | Decided by [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md): customer-owned builder/CI is the default; one dedicated single-customer builder per pilot when none; no shared build farm; operated cache allowed without replacing builder trust |
 
 ## Sequence
 
@@ -264,10 +309,14 @@ it is needed and limits the damage of a mistake.
 2. **M2 — Device path:** self-installing image (M2.1 done, ADR-096),
    enrollment end to end (M2.2), device-profile module (M2.3 done, ADR-097),
    container health and rollback in a VM test (M2.4).
-3. **M3 — Demo:** minimal web UI in the service repository, physical hardware,
-   one-page guide.
-4. **M4 — Pilots:** one isolated instance per pilot, long-running devices with a
-   published reliability record, external security review.
+3. **M3 — Demo:** minimal web UI in the service repository (configuration
+   generated/validated through core typed operations), physical hardware on the
+   reference x86_64 UEFI mini-PC, one-page guide, slow-link measurement gate.
+4. **M4 — Pilots:** one isolated instance per pilot, customer-owned builder or
+   one dedicated single-customer builder per pilot when needed (ADR-100),
+   long-running devices with a published reliability record, host-to-self-hosted
+   history export/import before exit/self-hosted claims, external security
+   review (M4.2).
 5. **M5 — Self-service platform:** tenancy, SSO, billing and further templates,
    ordered by what pilots actually needed.
 
@@ -287,11 +336,113 @@ pilot cannot start without it.
 Ordered open work, dependencies, acceptance and decision blockers are tracked
 in the living [implementation roadmap](implementation-roadmap.md).
 
+## Product decisions (2027-01-02)
+
+Recorded as decisions taken under the maintainer's delegation of product
+decisions to the lead session on 2027-01-02 ("Da kannst du doch entscheiden, du
+weißt doch was für Nod wichtig ist und in welche Richtung es sich noch
+entwickeln wird.."), not as verified market or pilot needs. Validation evidence
+is tracked as explicit milestone gates in the
+[implementation roadmap](implementation-roadmap.md)
+(`M3.2`/`M3.3`/`M4.1`/`M4.2`/`M4.3`); the `DEC-6` row is `Done/recent` there.
+Build location and trusted-builder operation (DEC-3) are decided in
+[ADR-100](../adr/100-trusted-builder-operation-and-build-location.md).
+
+1. **Local signing.** Local signing stays mandatory/default for customer-held
+   mode; no service-side signing of release authorizations and no weakening to
+   hosted keys. CLI + small local desktop signer first; validate usability with
+   a non-Nix person in the M3.2 demo and pilots M4.1; if friction blocks
+   people, improve the local signer UX/key options (additive, e.g. future phone
+   wallet/HSM), not the trust model. Managed mode stays explicit opt-in future.
+2. **Website entrance.** The public website leads with **Entrance B** — device
+   makers and teams that manage devices without Nix knowledge — with "Devices
+   that repair themselves after a bad update, even offline" once those parts are
+   implemented, because the first demo and revenue target device makers.
+   Existing NixOS users get a clearly visible secondary entrance ("Your flake,
+   with plan, health check and rollback across all machines") linking to the
+   CLI, docs and self-hosted quickstart. Public claims remain gated by
+   implemented features. Revisit after M3.3 conversations if evidence
+   contradicts.
+3. **History moves hosted → self-hosted in full, including signatures.** Yes —
+   no lock-in includes history. Signed audit-chain entries and rollout history
+   must be exportable in a documented, versioned, self-verifying format and
+   importable into self-hosted nod; customer-held signatures stay valid (no
+   service re-signing); the service may store/serve but must not be the sole
+   holder. Core owns the format and verifier; it must be specified
+   implementation-ready (new spec/ADR amendment if data formats change) and
+   implemented before any self-hosted/exit claim (M4.3). A product commitment,
+   not implemented today.
+4. **Readable Nix errors.** The approach is proven on real captured assertions
+   (M2.4); continue collecting real failures in M3.2/M4.3 and give each new
+   failure class a typed/readable finding with raw detail fallback. No claim of
+   full translation; public "readable errors" claims only for shown real
+   failure classes.
+5. **Closure size and install time on slow links.** Measurement gate in M3.2 on
+   the reference hardware over a constrained link (10 Mbit/s down, 2 Mbit/s up,
+   50 ms RTT; plus a slower ~5 Mbit/s check): record install time (offline
+   image install is unaffected), initial enrollment/update download, typical
+   incremental update and closure/image size. Acceptance for public slow-link
+   claims: a typical device-profile release reaches a device within 15 minutes
+   initial download and a typical incremental update within 5 minutes at
+   10 Mbit/s; if exceeded, prioritize closure slimming/cache/delta work before
+   making the claim. Publish measured numbers, not guarantees.
+6. **Pilot demand.** A hypothesis to validate: M3.3 structured conversations
+   (≥5 recorded conversations with device makers/Nix consultancies using the
+   business-plan questions); checkpoint one paying pilot by 2027-06-30
+   (business plan); if missed, reconsider the target group before adding
+   features. No feature investments based on assumed demand beyond the demo
+   path.
+7. **Alternatives comparison.** Positioning baseline: NixFleet (signed GitOps
+   for NixOS fleets), Thymis (web dashboard/device provisioning), balena and
+   Mender (container device update platforms). Differentiators: whole-system
+   NixOS reproducibility, local/offline health rollback, customer-held
+   keys/local signing, complete self-hosted core/no lock-in. Do not publish a
+   feature/price comparison table before a dated, verified M3.3 evaluation;
+   revisit quarterly.
+8. **External security review.** Mandatory gate in M4.2 before any customer
+   production use; scope includes ADR-091 authority/closed remote
+   paths/rollback, ADR-092 enrollment attacks, ADR-099 update/boot fallback,
+   Policy v2/approvals/agent ban (ADR-051/095), ADR-100 builder/trust boundary
+   and hosted-service boundary; findings fixed and re-reviewed. Pilots before
+   completion run isolated with explicit customer consent; use grant/setup
+   revenue for the review.
+9. **Reference hardware for the physical demo (M3.2).** One device type only —
+   an x86_64 UEFI fanless mini-PC, Intel N100/N305-class (or equivalent AMD),
+   8 GB RAM, 128 GB SSD, dual GbE if available, standard UEFI/systemd-boot, no
+   vendor-specific lock-in; exact model/purchase recorded in M3.2; ARM/SD
+   deferred. Base/runtime update proof remains QEMU only; hardware
+   watchdog/firmware/boot proof belongs to M3.2.
+10. **NixOS configuration for an accepted device.** nod core owns configuration
+    generation/validation via `nod.deviceProfile`, the canonical
+    `device-container` template and the typed intent/config compiler; the
+    service never generates or keeps a competing Nix configuration or second
+    truth. For the first M3.1 demo the service UI collects image
+    reference/env/ports/volumes and commits/renders configuration through core
+    typed operations (template/deviceProfile/intent/config); manual operator
+    assignment of an existing config/profile at enrollment (M2.2) remains
+    valid; hand-written Nix stays first-class.
+
+Already resolved and reaffirmed: screenless device recognition (M2.2),
+Podman runtime and digest-pulled images/credential paths (M2.3), and the
+compatibility promise/upgrade path (DEC-4, ADR-099).
+
 ## Open questions
 
-Direction-specific questions live in the specs above. Remaining here:
+Direction-specific questions live in the specs above. Where builds run is
+resolved by ADR-100; the remaining product questions are resolved or gated in
+[Product decisions (2027-01-02)](#product-decisions-2027-01-02).
 
-1. Where are builds performed for customers without their own builder?
+1. ~~Where are builds performed for customers without their own builder?~~
+   **Resolved 2027-01-02 (DEC-3,
+   [ADR-100](../adr/100-trusted-builder-operation-and-build-location.md)):**
+   every release is built by a customer-appointed trusted builder;
+   customer-owned builder/CI is the default and preferred route; a customer
+   without one uses one dedicated single-customer builder per pilot operated by
+   the maintainer or a consultancy as part of a setup/support engagement; no
+   shared multi-tenant build farm is offered now (trigger and requirements
+   recorded in ADR-100); an operated binary cache may serve public/store
+   closures by digest without replacing builder trust; the trusted-builder
+   statement contract, wire formats and schemas are unchanged.
 2. ~~How are the nod runtime and the base system themselves kept up to date?~~
    **Resolved 2027-01-01 (DEC-4, ADR-099):** one customer-signed NixOS system
    closure is the only update unit (nod package, nixpkgs, kernel, initrd,
