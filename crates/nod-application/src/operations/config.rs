@@ -1,12 +1,19 @@
 //! `config_check` and `config_explain` operations (CFG-2, spec §17).
 
+use std::collections::BTreeSet;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::catalog::CapabilityId;
 use crate::contract::ApiError;
-use crate::operations::OperationsContext;
+use crate::operations::{authorize_config_subject, OperationsContext};
+use crate::use_cases::config_support::{
+    collect_proposed_document_subject, collect_stored_document_subject, load_subject_intent_set,
+    policy_subject_from_stored_documents, policy_subject_inventory, policy_subject_with_inventory,
+    reject_config_approval, resolve_scope_subject_systems,
+};
 use crate::use_cases::{
     check_config, commit_config, explain_config, export_config, freeze_config, gate_config,
     handover_config, init_config,
@@ -96,12 +103,17 @@ fn feature_error() -> ApiError {
 
 fn authorize_config(ctx: &OperationsContext, capability: &str) -> Result<(), ApiError> {
     let permit = ctx.authorize(capability, &[], now())?;
-    if permit.requires_approval {
-        return Err(ApiError::policy_approval_required(format!(
-            "capability '{capability}' requires an approval, which config operations do not consume"
-        )));
-    }
-    Ok(())
+    reject_config_approval(&permit, capability)
+}
+
+/// Authorizes a v2 subject for a config operation that consumes no approval.
+fn authorize_config_subject_only(
+    ctx: &OperationsContext,
+    capability: &str,
+    subject: &nod_domain::governance::ConfigPolicySubject,
+) -> Result<(), ApiError> {
+    let permit = authorize_config_subject(ctx, capability, subject)?;
+    reject_config_approval(&permit, capability)
 }
 
 /// Runs `config_check`.
@@ -322,7 +334,9 @@ pub async fn config_propose(
     if !ctx.features().config_layer_enabled() {
         return Err(feature_error());
     }
-    authorize_config(ctx, CapabilityId::ConfigPropose.as_str())?;
+    if !ctx.policy_uses_v2() {
+        authorize_config(ctx, CapabilityId::ConfigPropose.as_str())?;
+    }
     if input.compare_alternatives && !input.brings {
         return Err(NodError::config_layer(
             "config.compare_requires_brings",
@@ -550,7 +564,7 @@ pub async fn config_propose(
             }
         }
     }
-    let inventory = if needs_inventory {
+    let mut inventory = if needs_inventory {
         match crate::operations::discover_hosts(ctx).await {
             Ok(hosts) => Some(hosts),
             Err(error) if explicit_selector => return Err(error),
@@ -559,6 +573,74 @@ pub async fn config_propose(
     } else {
         None
     };
+    if ctx.policy_uses_v2() {
+        if inventory.is_none() {
+            inventory = Some(policy_subject_inventory(ctx).await?);
+        }
+        let inventory_ref = inventory.as_deref().unwrap_or(&[]);
+        let mut systems = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        let needs_current = changes
+            .iter()
+            .any(|change| matches!(change, ProposeChange::Retract(_)))
+            || !refresh.is_empty()
+            || input.undo.is_some();
+        let current_set = if needs_current {
+            Some(load_subject_intent_set(&service, ctx.flake_path()).await?)
+        } else {
+            None
+        };
+        for change in &changes {
+            match change {
+                ProposeChange::Upsert { document, .. } => collect_proposed_document_subject(
+                    document,
+                    Some(inventory_ref),
+                    &mut systems,
+                    &mut paths,
+                )?,
+                ProposeChange::Remove(spec) => {
+                    resolve_scope_subject_systems(&spec.scope, Some(inventory_ref), &mut systems)?;
+                    paths.insert(spec.path.clone());
+                }
+                ProposeChange::Adopt { path, scope } => {
+                    resolve_scope_subject_systems(scope, Some(inventory_ref), &mut systems)?;
+                    paths.insert(path.clone());
+                }
+                ProposeChange::Retract(id) => {
+                    if let Some(document) = current_set.as_ref().and_then(|set| set.get(id)) {
+                        collect_stored_document_subject(document, &mut systems, &mut paths);
+                    }
+                }
+            }
+        }
+        for id in &refresh {
+            if let Some(document) = current_set.as_ref().and_then(|set| set.get(id)) {
+                collect_stored_document_subject(document, &mut systems, &mut paths);
+            }
+        }
+        if let Some(undo) = &input.undo {
+            let repo_port = service.intent_repo().ok_or_else(|| {
+                ApiError::from(NodError::config_layer(
+                    "config.policy_subject_unavailable",
+                    "no intent repository adapter is bound for undo subject derivation",
+                ))
+            })?;
+            let diff = repo_port
+                .commit_intent_diff(ctx.flake_path(), &undo.commit)
+                .await
+                .map_err(|error| {
+                    ApiError::from(NodError::config_layer(
+                        "config.policy_subject_unavailable",
+                        format!("cannot read undo commit intents: {error}"),
+                    ))
+                })?;
+            let delta = nod_domain::config_intent::intent_set_delta(&diff.before, &diff.after);
+            systems.extend(delta.systems);
+            paths.extend(delta.paths);
+        }
+        let subject = policy_subject_with_inventory(&surface_id, systems, paths, inventory_ref)?;
+        authorize_config_subject_only(ctx, CapabilityId::ConfigPropose.as_str(), &subject)?;
+    }
     let report = propose_config::execute(
         &service,
         propose_config::ProposeRequest {
@@ -736,13 +818,26 @@ pub async fn config_freeze(
     if !ctx.features().config_layer_enabled() {
         return Err(feature_error());
     }
-    authorize_config(ctx, CapabilityId::ConfigFreeze.as_str())?;
+    if !ctx.policy_uses_v2() {
+        authorize_config(ctx, CapabilityId::ConfigFreeze.as_str())?;
+    }
     if input.reason.trim().is_empty() || input.reason.len() > 500 {
         return Err(proposal_input_error(
             "reason must be 1..500 bytes and not blank",
         ));
     }
     let service = ctx.config_layer()?;
+    if ctx.policy_uses_v2() {
+        let surface_id = service.select_surface(None)?.surface_id().to_string();
+        let intent_set = load_subject_intent_set(&service, ctx.flake_path()).await?;
+        let inventory = policy_subject_inventory(ctx).await?;
+        let subject = policy_subject_from_stored_documents(
+            &surface_id,
+            intent_set.iter().map(|(_, document)| document),
+            &inventory,
+        )?;
+        authorize_config_subject_only(ctx, CapabilityId::ConfigFreeze.as_str(), &subject)?;
+    }
     let report = freeze_config::execute(
         &service,
         freeze_config::FreezeRequest {
@@ -895,7 +990,9 @@ pub async fn config_handover(
     if !ctx.features().config_layer_enabled() {
         return Err(feature_error());
     }
-    authorize_config(ctx, CapabilityId::ConfigHandover.as_str())?;
+    if !ctx.policy_uses_v2() {
+        authorize_config(ctx, CapabilityId::ConfigHandover.as_str())?;
+    }
     if input.reason.trim().is_empty() || input.reason.len() > 500 {
         return Err(proposal_input_error(
             "reason must be 1..500 bytes and not blank",
@@ -922,6 +1019,18 @@ pub async fn config_handover(
         .map(|id| IntentId::parse(id))
         .collect::<Result<Vec<_>, _>>()?;
     let service = ctx.config_layer()?;
+    if ctx.policy_uses_v2() {
+        let surface_id = service.select_surface(None)?.surface_id().to_string();
+        let intent_set = load_subject_intent_set(&service, ctx.flake_path()).await?;
+        let unique: BTreeSet<IntentId> = intents.iter().cloned().collect();
+        let inventory = policy_subject_inventory(ctx).await?;
+        let subject = policy_subject_from_stored_documents(
+            &surface_id,
+            unique.iter().filter_map(|id| intent_set.get(id)),
+            &inventory,
+        )?;
+        authorize_config_subject_only(ctx, CapabilityId::ConfigHandover.as_str(), &subject)?;
+    }
     let actor = actor_label(ctx);
     let report = handover_config::execute(
         &service,

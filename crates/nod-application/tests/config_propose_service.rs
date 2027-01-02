@@ -97,6 +97,7 @@ struct FakeState {
     option_override: Option<(String, String, String, ObservationSummary)>,
     evidence: BTreeMap<String, EvidenceRecord>,
     evidence_puts: u32,
+    read_intents_error: Option<NodError>,
 }
 
 impl FakeState {
@@ -130,6 +131,7 @@ impl FakeState {
             option_override: None,
             evidence: BTreeMap::new(),
             evidence_puts: 0,
+            read_intents_error: None,
         }
     }
 }
@@ -165,9 +167,11 @@ impl SourceFetchPort for FakeSource {
         Ok("lockdigest".to_string())
     }
     async fn read_intent_set(&self, source: &SourceState) -> Result<IntentSet, NodError> {
-        Ok(self
-            .0
-            .lock()
+        let state = self.0.lock();
+        if let Some(error) = state.read_intents_error.clone() {
+            return Err(error);
+        }
+        Ok(state
             .revisions
             .get(&source.snapshot.revision)
             .cloned()
@@ -217,9 +221,11 @@ impl IntentRepoPort for FakeRepo {
         Ok(Box::new(LockGuard))
     }
     async fn read_intents(&self, source: &SourceState) -> Result<IntentSet, NodError> {
-        Ok(self
-            .0
-            .lock()
+        let state = self.0.lock();
+        if let Some(error) = state.read_intents_error.clone() {
+            return Err(error);
+        }
+        Ok(state
             .revisions
             .get(&source.snapshot.revision)
             .cloned()
@@ -1416,4 +1422,306 @@ async fn cf4d_propose_compare_requires_brings_exit_two_before_evaluation() {
     let error = config_propose(&ctx, input).await.unwrap_err();
     assert_eq!(error.body.code, "config.compare_requires_brings");
     assert_eq!(error.exit_code(), 2);
+}
+
+fn v2_policy(body: &str) -> PolicySet {
+    PolicySet::from_document(PolicyDocument::from_toml_str(body).unwrap())
+}
+
+fn multi_input(changes: Vec<(Vec<&str>, Vec<&str>)>, reason: &str) -> ConfigProposeInput {
+    ConfigProposeInput {
+        changes: changes
+            .into_iter()
+            .map(|(path, systems)| ProposeChangeInput {
+                op: ProposeOp::Set,
+                path: path.iter().map(|s| s.to_string()).collect(),
+                value: Some(json!({ "kind": "literal", "data": true })),
+                systems: systems.iter().map(|s| s.to_string()).collect(),
+                id: None,
+                order: None,
+                selector: None,
+                module: None,
+                elements: None,
+                keys: None,
+                freeze: false,
+                confirm_fallout: false,
+            })
+            .collect(),
+        reason: reason.into(),
+        dry_run: false,
+        surface: None,
+        undo: None,
+        refresh: Vec::new(),
+        brings: false,
+        compare_alternatives: false,
+    }
+}
+
+#[tokio::test]
+async fn cfg5a_propose_authorizes_policy_v2_subject_before_lock_and_write() {
+    // Allow rule restricted to services.nginx.* permits a matching change.
+    let shared = Shared(Arc::new(Mutex::new(FakeState::new())));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2_policy(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"nginx\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\noption_paths = [\"services.nginx.*\"]\n",
+        )),
+        "nod/intents",
+    );
+    let allowed = config_propose(
+        &ctx,
+        set_input(
+            &["services", "nginx", "enable"],
+            json!(true),
+            &["device"],
+            false,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(allowed.report.outcome, ProposeOutcome::Kept);
+    assert_eq!(shared.lock().lock_calls, 1);
+    assert_eq!(shared.lock().write_calls, 1);
+
+    // Mixed boot + services proposal fails allow rule (every path required).
+    let shared = Shared(Arc::new(Mutex::new(FakeState::new())));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2_policy(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"nginx\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\noption_paths = [\"services.nginx.*\"]\n",
+        )),
+        "nod/intents",
+    );
+    let error = config_propose(
+        &ctx,
+        multi_input(
+            vec![
+                (vec!["boot", "loader", "enable"], vec!["device"]),
+                (vec!["services", "nginx", "enable"], vec!["device"]),
+            ],
+            "mixed",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "policy.denied");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
+    assert_eq!(shared.lock().write_calls, 0);
+
+    // require_approval on boot fails before lock/write for propose (no
+    // approval consumed by non-commit config operations).
+    let shared = Shared(Arc::new(Mutex::new(FakeState::new())));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2_policy(
+            "version = 2\ndefault = \"allow\"\n[[rules]]\nid = \"boot-gate\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"require_approval\"\noption_paths = [\"boot.*\"]\n",
+        )),
+        "nod/intents",
+    );
+    let error = config_propose(
+        &ctx,
+        set_input(
+            &["boot", "loader", "enable"],
+            json!(true),
+            &["device"],
+            false,
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "policy.approval_required");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
+    assert_eq!(shared.lock().write_calls, 0);
+
+    // Surface restriction mismatch.
+    let shared = Shared(Arc::new(Mutex::new(FakeState::new())));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2_policy(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"hm\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\nsurfaces = [\"home-manager\"]\noption_paths = [\"boot.*\"]\n",
+        )),
+        "nod/intents",
+    );
+    let error = config_propose(
+        &ctx,
+        set_input(
+            &["boot", "loader", "enable"],
+            json!(true),
+            &["device"],
+            false,
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "policy.denied");
+    assert_eq!(shared.lock().lock_calls, 0);
+
+    // max_hosts counts subject systems (two explicit systems).
+    let shared = Shared(Arc::new(Mutex::new(FakeState::new())));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2_policy(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"one\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\nmax_hosts = 1\noption_paths = [\"boot.*\"]\n",
+        )),
+        "nod/intents",
+    );
+    let error = config_propose(
+        &ctx,
+        set_input(
+            &["boot", "loader", "enable"],
+            json!(true),
+            &["device", "sibling"],
+            false,
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "policy.max_hosts");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
+
+    // Closed maintenance window (use a different UTC weekday than today).
+    let tomorrow = chrono::Utc::now().date_naive() + chrono::Duration::days(1);
+    let day = match chrono::Datelike::weekday(&tomorrow) {
+        chrono::Weekday::Mon => "Mon",
+        chrono::Weekday::Tue => "Tue",
+        chrono::Weekday::Wed => "Wed",
+        chrono::Weekday::Thu => "Thu",
+        chrono::Weekday::Fri => "Fri",
+        chrono::Weekday::Sat => "Sat",
+        chrono::Weekday::Sun => "Sun",
+    };
+    let shared = Shared(Arc::new(Mutex::new(FakeState::new())));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2_policy(&format!(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"window\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\noption_paths = [\"boot.*\"]\nwindows = [{{ days = [\"{day}\"], start = \"00:00\", end = \"23:59\", timezone = \"UTC\" }}]\n"
+        ))),
+        "nod/intents",
+    );
+    let error = config_propose(
+        &ctx,
+        set_input(
+            &["boot", "loader", "enable"],
+            json!(true),
+            &["device"],
+            false,
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "policy.window_closed");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
+
+    // Subject bound refuses instead of truncating.
+    let shared = Shared(Arc::new(Mutex::new(FakeState::new())));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2_policy("version = 2\ndefault = \"allow\"\n")),
+        "nod/intents",
+    );
+    let too_many = ConfigProposeInput {
+        changes: (0..=1024)
+            .map(|index| ProposeChangeInput {
+                op: ProposeOp::Set,
+                path: vec!["services".to_string(), format!("svc{index}")],
+                value: Some(json!({ "kind": "literal", "data": true })),
+                systems: vec!["device".into()],
+                id: None,
+                order: None,
+                selector: None,
+                module: None,
+                elements: None,
+                keys: None,
+                freeze: false,
+                confirm_fallout: false,
+            })
+            .collect(),
+        reason: "too many paths".into(),
+        dry_run: false,
+        surface: None,
+        undo: None,
+        refresh: Vec::new(),
+        brings: false,
+        compare_alternatives: false,
+    };
+    let error = config_propose(&ctx, too_many).await.unwrap_err();
+    assert_eq!(error.body.code, "config.policy_subject_too_large");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
+
+    // Intents unreadable for a retract subject fails closed.
+    let shared = Shared(Arc::new(Mutex::new(FakeState::new())));
+    shared.lock().read_intents_error = Some(NodError::config_layer(
+        "config.repository_unsupported",
+        "cannot read intents",
+    ));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2_policy(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"allow\"\nactors = [\"*\"]\ncapabilities = [\"config_propose\"]\neffect = \"allow\"\noption_paths = [\"boot.*\"]\n",
+        )),
+        "nod/intents",
+    );
+    let retract = ConfigProposeInput {
+        changes: vec![ProposeChangeInput {
+            op: ProposeOp::Retract,
+            path: Vec::new(),
+            value: None,
+            systems: Vec::new(),
+            id: Some("missing".into()),
+            order: None,
+            selector: None,
+            module: None,
+            elements: None,
+            keys: None,
+            freeze: false,
+            confirm_fallout: false,
+        }],
+        reason: "retract".into(),
+        dry_run: false,
+        surface: None,
+        undo: None,
+        refresh: Vec::new(),
+        brings: false,
+        compare_alternatives: false,
+    };
+    let error = config_propose(&ctx, retract).await.unwrap_err();
+    assert_eq!(error.body.code, "config.policy_subject_unavailable");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
+
+    // Feature gate still refuses before policy evaluation.
+    let shared = Shared(Arc::new(Mutex::new(FakeState::new())));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::none(),
+        Some(v2_policy("version = 2\ndefault = \"deny\"\n")),
+        "nod/intents",
+    );
+    let error = config_propose(
+        &ctx,
+        set_input(
+            &["boot", "loader", "enable"],
+            json!(true),
+            &["device"],
+            false,
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "config.feature_disabled");
+    assert_eq!(error.exit_code(), 2);
+    assert_eq!(shared.lock().lock_calls, 0);
 }

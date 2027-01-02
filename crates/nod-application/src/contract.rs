@@ -794,7 +794,10 @@ impl From<NodError> for ApiError {
                     | "config.apply_gate_target_unknown"
                     | "config.apply_gate_base_mismatch"
                     | "config.apply_gate_path_unsupported"
-                    | "config.gate_base_not_ancestor" => (ErrorKind::Refused, false),
+                    | "config.gate_base_not_ancestor"
+                    | "config.policy_subject_too_large"
+                    | "config.policy_subject_unavailable"
+                    | "config.evidence_mismatch" => (ErrorKind::Refused, false),
                     "config.invalid_path"
                     | "config.ambiguous_option"
                     | "config.intent_invalid"

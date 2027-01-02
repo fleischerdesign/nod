@@ -10,7 +10,7 @@ use nod_domain::actor::Actor;
 use nod_domain::capability::builtin;
 use nod_domain::errors::NodError;
 use nod_domain::governance::{
-    PolicyConstraints, PolicyDecision, PolicyHost, PolicyRequest, PolicySet,
+    ConfigPolicySubject, PolicyConstraints, PolicyDecision, PolicyHost, PolicyRequest, PolicySet,
 };
 use nod_domain::host::HostEntity;
 use nod_domain::ports::approval_store::{ApprovalCheck, ApprovalError, ApprovalStorePort};
@@ -224,6 +224,18 @@ pub fn evaluate_principal_policy(
     hosts: &[PolicyHost],
     now: Timestamp,
 ) -> Result<PolicyPermit, PolicyFailure> {
+    evaluate_principal_policy_with_config(principal, policy, capabilities, hosts, None, now)
+}
+
+/// Evaluates a platform/peer/local principal with an optional config subject.
+pub fn evaluate_principal_policy_with_config(
+    principal: &Principal,
+    policy: Option<&PolicySet>,
+    capabilities: &[&str],
+    hosts: &[PolicyHost],
+    config: Option<&ConfigPolicySubject>,
+    now: Timestamp,
+) -> Result<PolicyPermit, PolicyFailure> {
     let explicit_peer = matches!(
         principal.kind,
         PrincipalKind::Node | PrincipalKind::Platform
@@ -242,9 +254,15 @@ pub fn evaluate_principal_policy(
         });
     };
     let decision = if explicit_peer {
-        policy.evaluate_peer_candidates(principal, capabilities, hosts, now)
+        policy.evaluate_peer_candidates_with_config(principal, capabilities, hosts, config, now)
     } else {
-        policy.evaluate_principal_candidates(principal, capabilities, hosts, now)
+        policy.evaluate_principal_candidates_with_config(
+            principal,
+            capabilities,
+            hosts,
+            config,
+            now,
+        )
     };
     match decision {
         PolicyDecision::Allow { constraints } => Ok(PolicyPermit {
@@ -278,6 +296,19 @@ pub fn evaluate_policy(
     hosts: &[PolicyHost],
     now: Timestamp,
 ) -> Result<PolicyPermit, PolicyFailure> {
+    evaluate_policy_with_config(actor, policy, capability, hosts, None, now)
+}
+
+/// Evaluates policy for one local actor operation with an optional Policy v2
+/// config subject.
+pub fn evaluate_policy_with_config(
+    actor: &Actor,
+    policy: Option<&PolicySet>,
+    capability: &str,
+    hosts: &[PolicyHost],
+    config: Option<&ConfigPolicySubject>,
+    now: Timestamp,
+) -> Result<PolicyPermit, PolicyFailure> {
     let Some(policy) = policy else {
         return Ok(PolicyPermit {
             actor: actor.clone(),
@@ -290,8 +321,7 @@ pub fn evaluate_policy(
         capability: capability.to_string(),
         hosts: hosts.to_vec(),
         now,
-
-        config: None,
+        config: config.cloned(),
     });
     match decision {
         PolicyDecision::Allow { constraints } => Ok(PolicyPermit {

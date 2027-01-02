@@ -2,6 +2,7 @@
 //! loader summaries and config-layer API errors. All I/O stays behind ports.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -9,18 +10,183 @@ use tokio::time::Instant;
 
 use crate::config_layer::{bounded_query, reason_from_error, ConfigLayerService};
 use crate::contract::ApiError;
+use crate::governance::PolicyPermit;
+use crate::operations::{discover_hosts, OperationsContext};
+use crate::selection::TargetSelection;
 use nod_domain::config_drv_diff::{
     diff_derivations, DerivationGraphBounds, SystemDerivationDiff, MAX_DERIVATIONS_VISITED,
     MAX_DRV_BYTES,
 };
-use nod_domain::config_intent::LoaderSummary;
+use nod_domain::config_intent::{IntentDocument, IntentScope, IntentSet, LoaderSummary, Selector};
 use nod_domain::config_layer::{
-    reason, EvalEnvironment, LoaderFileDetection, Observation, ProofReason, SourceState,
-    SurfaceQuery, SystemClosureObservation, SystemRef,
+    reason, EvalEnvironment, LoaderFileDetection, Observation, OptionPath, ProofReason,
+    SourceState, SurfaceQuery, SystemClosureObservation, SystemRef,
 };
 use nod_domain::config_workspace::{anchor_coverage, AnchorCoverage, AnchorState, AnchorStatus};
 use nod_domain::errors::NodError;
+use nod_domain::governance::{ConfigPolicySubject, PolicyHost};
+use nod_domain::host::HostEntity;
 use nod_domain::ports::config_layer::SurfaceAdapterPort;
+
+fn subject_unavailable(detail: impl std::fmt::Display) -> ApiError {
+    ApiError::from(NodError::config_layer(
+        "config.policy_subject_unavailable",
+        format!("cannot derive policy subject: {detail}"),
+    ))
+}
+
+/// Refuses `require_approval` for config operations that consume no approval.
+pub(crate) fn reject_config_approval(
+    permit: &PolicyPermit,
+    capability: &str,
+) -> Result<(), ApiError> {
+    if permit.requires_approval {
+        return Err(ApiError::policy_approval_required(format!(
+            "capability '{capability}' requires an approval, which config operations do not consume"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolves one scope's system names for a policy subject.
+///
+/// Stored intents already carry resolved `scope.systems`; proposed selector
+/// scopes are resolved against the host inventory before evaluation.
+pub(crate) fn resolve_scope_subject_systems(
+    scope: &IntentScope,
+    inventory: Option<&[HostEntity]>,
+    systems: &mut BTreeSet<String>,
+) -> Result<(), ApiError> {
+    let Some(selector) = &scope.selector else {
+        systems.extend(scope.systems.iter().cloned());
+        return Ok(());
+    };
+    let systems_resolved = resolve_selector_subject_systems(selector, inventory)?;
+    systems.extend(systems_resolved);
+    Ok(())
+}
+
+/// Resolves a stored or proposed selector against the host inventory.
+pub(crate) fn resolve_selector_subject_systems(
+    selector: &Selector,
+    inventory: Option<&[HostEntity]>,
+) -> Result<Vec<String>, ApiError> {
+    let Some(inventory) = inventory else {
+        return Err(NodError::config_layer(
+            "config.selector_inventory_unavailable",
+            "fleet inventory is unavailable for selector resolution",
+        )
+        .into());
+    };
+    let selected = TargetSelection::select(
+        inventory.to_vec(),
+        None,
+        selector.tag.as_deref(),
+        selector.role.as_deref(),
+        selector.all,
+        "",
+    );
+    let mut resolved: Vec<String> = selected.into_iter().map(|host| host.name).collect();
+    resolved.sort();
+    resolved.dedup();
+    if resolved.is_empty() {
+        return Err(NodError::config_layer(
+            "config.selector_empty",
+            "selector resolved to no in-scope systems",
+        )
+        .into());
+    }
+    Ok(resolved)
+}
+
+/// Collects path and systems from a proposed document scope.
+pub(crate) fn collect_proposed_document_subject(
+    document: &IntentDocument,
+    inventory: Option<&[HostEntity]>,
+    systems: &mut BTreeSet<String>,
+    paths: &mut BTreeSet<OptionPath>,
+) -> Result<(), ApiError> {
+    resolve_scope_subject_systems(&document.scope, inventory, systems)?;
+    if let Some(path) = &document.path {
+        paths.insert(path.clone());
+    }
+    Ok(())
+}
+
+/// Collects path and resolved systems from a stored intent document.
+pub(crate) fn collect_stored_document_subject(
+    document: &IntentDocument,
+    systems: &mut BTreeSet<String>,
+    paths: &mut BTreeSet<OptionPath>,
+) {
+    systems.extend(document.scope.systems.iter().cloned());
+    if let Some(path) = &document.path {
+        paths.insert(path.clone());
+    }
+}
+
+/// Builds a bounded policy subject from resolved names and the inventory.
+pub(crate) fn policy_subject_with_inventory(
+    surface: &str,
+    systems: BTreeSet<String>,
+    paths: BTreeSet<OptionPath>,
+    inventory: &[HostEntity],
+) -> Result<ConfigPolicySubject, ApiError> {
+    let hosts: Vec<PolicyHost> = systems
+        .iter()
+        .map(|name| {
+            inventory
+                .iter()
+                .find(|host| host.name == *name)
+                .map(PolicyHost::from_host)
+                .unwrap_or_else(|| PolicyHost {
+                    name: name.clone(),
+                    tags: Vec::new(),
+                    roles: Vec::new(),
+                })
+        })
+        .collect();
+    ConfigPolicySubject::new(surface, hosts, paths).map_err(ApiError::from)
+}
+
+/// Discovers host inventory for a policy subject (fail closed on error).
+pub(crate) async fn policy_subject_inventory(
+    ctx: &OperationsContext,
+) -> Result<Vec<HostEntity>, ApiError> {
+    discover_hosts(ctx)
+        .await
+        .map_err(|error| subject_unavailable(format!("host inventory failed: {error}")))
+}
+
+/// Builds a policy subject from stored documents and the operation inventory.
+pub(crate) fn policy_subject_from_stored_documents<'a>(
+    surface: &str,
+    documents: impl IntoIterator<Item = &'a IntentDocument>,
+    inventory: &[HostEntity],
+) -> Result<ConfigPolicySubject, ApiError> {
+    let mut paths = BTreeSet::new();
+    let mut systems = BTreeSet::new();
+    for document in documents {
+        collect_stored_document_subject(document, &mut systems, &mut paths);
+    }
+    policy_subject_with_inventory(surface, systems, paths, inventory)
+}
+
+/// Reads the current working-tree intent set for subject derivation.
+pub(crate) async fn load_subject_intent_set(
+    service: &ConfigLayerService,
+    repo: &Path,
+) -> Result<IntentSet, ApiError> {
+    let source = service
+        .source_fetch
+        .working_tree_source(repo)
+        .await
+        .map_err(|error| subject_unavailable(format!("working tree unavailable: {error}")))?;
+    service
+        .read_intent_set(&source)
+        .await
+        .map_err(|error| subject_unavailable(format!("intents unreadable: {error}")))
+}
 
 /// Loader summary derived from file detection.
 pub(crate) fn loader_summary_from_detection(detection: &LoaderFileDetection) -> LoaderSummary {

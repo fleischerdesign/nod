@@ -10,20 +10,22 @@ use std::sync::Arc;
 
 use crate::context::AppContext;
 use crate::contract::ApiError;
-use crate::governance::{evaluate_policy, evaluate_principal_policy, PolicyPermit};
+use crate::governance::{
+    evaluate_policy_with_config, evaluate_principal_policy_with_config, PolicyPermit,
+};
 use crate::selection::{
     resolve_targets, DefaultScope, TargetAxes, TargetRequirement, TargetSelection,
 };
 use nod_domain::actor::Actor;
 use nod_domain::errors::NodError;
-use nod_domain::governance::{PolicyHost, PolicySet};
+use nod_domain::governance::{ConfigPolicySubject, PolicyHost, PolicySet};
 use nod_domain::host::HostEntity;
 use nod_domain::ports::approval_store::ApprovalStorePort;
 use nod_domain::ports::coordinator::CoordinatorSnapshotStorePort;
 use nod_domain::ports::daemon_control::DaemonControlPort;
 use nod_domain::ports::system::{DefaultSystemPort, SystemPort};
 use nod_domain::store_path::StorePathCancellation;
-use nod_domain::time::Timestamp;
+use nod_domain::time::{now, Timestamp};
 use nod_domain::trust::{ApprovalAssertion, Principal};
 use nod_domain::watch::SyncOptions;
 
@@ -453,19 +455,64 @@ impl OperationsContext {
         hosts: &[PolicyHost],
         now: Timestamp,
     ) -> Result<PolicyPermit, ApiError> {
+        self.authorize_candidates_with_config(capabilities, hosts, None, now)
+    }
+
+    /// Authorizes one operation with an optional Policy v2 config subject.
+    pub fn authorize_candidates_with_config(
+        &self,
+        capabilities: &[&str],
+        hosts: &[PolicyHost],
+        config: Option<&ConfigPolicySubject>,
+        now: Timestamp,
+    ) -> Result<PolicyPermit, ApiError> {
         if let Some(principal) = &self.principal {
-            evaluate_principal_policy(principal, self.policy.as_deref(), capabilities, hosts, now)
-                .map_err(ApiError::from)
+            evaluate_principal_policy_with_config(
+                principal,
+                self.policy.as_deref(),
+                capabilities,
+                hosts,
+                config,
+                now,
+            )
+            .map_err(ApiError::from)
         } else {
-            evaluate_policy(
+            evaluate_policy_with_config(
                 &self.actor(),
                 self.policy.as_deref(),
                 capabilities.first().copied().unwrap_or_default(),
                 hosts,
+                config,
                 now,
             )
             .map_err(ApiError::from)
         }
+    }
+
+    /// Authorizes a config operation with its resolved Policy v2 subject.
+    pub fn authorize_config_subject(
+        &self,
+        capability: &str,
+        subject: &ConfigPolicySubject,
+    ) -> Result<PolicyPermit, ApiError> {
+        self.authorize_config_subject_at(capability, subject, now())
+    }
+
+    /// Authorizes a config operation with an explicit evaluation time.
+    pub fn authorize_config_subject_at(
+        &self,
+        capability: &str,
+        subject: &ConfigPolicySubject,
+        now: Timestamp,
+    ) -> Result<PolicyPermit, ApiError> {
+        self.authorize_candidates_with_config(&[capability], &[], Some(subject), now)
+    }
+
+    /// Whether any loaded policy document is version 2 or newer.
+    pub fn policy_uses_v2(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|policy| policy.has_v2_document())
     }
 
     /// Checks daemon-backed audit availability before a destructive mutation.
@@ -478,6 +525,18 @@ impl OperationsContext {
         }
         Ok(())
     }
+}
+
+/// Authorizes a config operation against the bound Policy v2 subject.
+///
+/// Step 1 of config authorization: v1 documents ignore the subject and decide
+/// exactly like the hostless capability authorization used before CFG-5a.
+pub fn authorize_config_subject(
+    ctx: &OperationsContext,
+    capability: &str,
+    subject: &ConfigPolicySubject,
+) -> Result<PolicyPermit, ApiError> {
+    ctx.authorize_config_subject(capability, subject)
 }
 
 /// Discovers hosts from the operation context's flake.

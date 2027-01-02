@@ -11,11 +11,12 @@ use serde_json::{json, Value};
 use nod_application::config_layer::{ConfigLayerService, FeatureSet};
 use nod_application::context::AppContext;
 use nod_application::operations::config::{
-    config_commit, config_export, config_freeze, config_init, config_propose, ConfigCommitInput,
-    ConfigExportInput, ConfigFreezeInput, ConfigInitInput, ConfigProposeInput, ProposeChangeInput,
-    ProposeOp,
+    config_commit, config_export, config_freeze, config_handover, config_init, config_propose,
+    ConfigCommitInput, ConfigExportInput, ConfigFreezeInput, ConfigHandoverInput, ConfigInitInput,
+    ConfigProposeInput, ProposeChangeInput, ProposeOp,
 };
 use nod_application::operations::OperationsContext;
+use nod_domain::config_handover::HandoverKind;
 use nod_domain::config_intent::{
     base_digest, expected_markers, AdmissibilityObservation, IntentDocument, IntentId, IntentOp,
     IntentScope, IntentSet, IntentValue, IntentWrite, ProposeOutcome, RestoreReport, WriteReceipt,
@@ -2701,6 +2702,153 @@ async fn init_upgrade_equivalence_refusals_and_plain_v1_hint() {
     .unwrap_err();
     assert_eq!(error.body.code, "config.intent_invalid");
     assert_eq!(error.exit_code(), 2);
+}
+
+#[tokio::test]
+async fn cfg5a_freeze_and_handover_authorize_policy_v2_subject_before_write() {
+    let v2 = |body: &str| PolicySet::from_document(PolicyDocument::from_toml_str(body).unwrap());
+    // Freeze allow on the stored intent path.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared
+        .lock()
+        .current_set
+        .set_document(document("set-opt", &["opt"], json!(true), &["alpha"]));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"allow-opt\"\nactors = [\"*\"]\ncapabilities = [\"config_freeze\"]\neffect = \"allow\"\noption_paths = [\"opt\"]\nscope = { tags = [\"edge\"] }\n",
+        )),
+    );
+    let result = config_freeze(
+        &ctx,
+        ConfigFreezeInput {
+            reason: "freeze it".into(),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.report.outcome, ProposeOutcome::Kept);
+    assert_eq!(shared.lock().write_paths_calls, 1);
+
+    // Freeze deny on the intent path fails before lock/write.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared
+        .lock()
+        .current_set
+        .set_document(document("set-opt", &["opt"], json!(true), &["alpha"]));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2(
+            "version = 2\ndefault = \"allow\"\n[[rules]]\nid = \"deny-opt\"\nactors = [\"*\"]\ncapabilities = [\"config_freeze\"]\neffect = \"deny\"\noption_paths = [\"opt\"]\n",
+        )),
+    );
+    let error = config_freeze(
+        &ctx,
+        ConfigFreezeInput {
+            reason: "freeze it".into(),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "policy.denied");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
+    assert_eq!(shared.lock().write_paths_calls, 0);
+
+    // Freeze require_approval refuses (non-commit config operations consume
+    // no approval) before lock/write.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared
+        .lock()
+        .current_set
+        .set_document(document("set-opt", &["opt"], json!(true), &["alpha"]));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2(
+            "version = 2\ndefault = \"allow\"\n[[rules]]\nid = \"approve\"\nactors = [\"*\"]\ncapabilities = [\"config_freeze\"]\neffect = \"require_approval\"\noption_paths = [\"opt\"]\n",
+        )),
+    );
+    let error = config_freeze(
+        &ctx,
+        ConfigFreezeInput {
+            reason: "freeze it".into(),
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "policy.approval_required");
+    assert_eq!(shared.lock().lock_calls, 0);
+
+    // Handover deny on the named intent path fails before lock/write.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared
+        .lock()
+        .current_set
+        .set_document(document("set-opt", &["opt"], json!(true), &["alpha"]));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2(
+            "version = 2\ndefault = \"allow\"\n[[rules]]\nid = \"deny-opt\"\nactors = [\"*\"]\ncapabilities = [\"config_handover\"]\neffect = \"deny\"\noption_paths = [\"opt\"]\n",
+        )),
+    );
+    let error = config_handover(
+        &ctx,
+        ConfigHandoverInput {
+            kind: HandoverKind::Detach,
+            intents: vec!["set-opt".into()],
+            patch: None,
+            reason: "detach it".into(),
+            dry_run: false,
+            commit: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.body.code, "policy.denied");
+    assert_eq!(error.exit_code(), 3);
+    assert_eq!(shared.lock().lock_calls, 0);
+    assert_eq!(shared.lock().write_paths_calls, 0);
+
+    // Handover allow reaches the use case; policy does not deny it.
+    let shared = Shared(Arc::new(Mutex::new(State::new())));
+    shared
+        .lock()
+        .current_set
+        .set_document(document("set-opt", &["opt"], json!(true), &["alpha"]));
+    let ctx = make_context(
+        &shared,
+        FeatureSet::with_config_layer(),
+        Some(v2(
+            "version = 2\ndefault = \"deny\"\n[[rules]]\nid = \"allow-opt\"\nactors = [\"*\"]\ncapabilities = [\"config_handover\"]\neffect = \"allow\"\noption_paths = [\"opt\"]\nscope = { tags = [\"edge\"] }\n",
+        )),
+    );
+    let outcome = config_handover(
+        &ctx,
+        ConfigHandoverInput {
+            kind: HandoverKind::Detach,
+            intents: vec!["set-opt".into()],
+            patch: None,
+            reason: "detach it".into(),
+            dry_run: true,
+            commit: false,
+        },
+    )
+    .await;
+    if let Err(error) = outcome {
+        assert!(
+            !error.body.code.starts_with("policy."),
+            "policy allow must pass authorization: {}",
+            error.body.code
+        );
+    }
+    assert_eq!(shared.lock().lock_calls, 1);
 }
 
 #[tokio::test]
