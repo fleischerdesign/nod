@@ -164,6 +164,21 @@ impl SyncReconcilerUseCase {
                 "the sync reconciler builds its own plan and does not support the required config apply gate; use fleet_plan/deploy_apply",
             ));
         }
+        if self.mode != ReconcileMode::Rollback && !options.dry_run {
+            let authorization = self
+                .authorization
+                .clone()
+                .unwrap_or_else(|| SyncAuthorization::from_app(&self.ctx));
+            if authorization.policy.as_ref().is_some_and(|policy| {
+                policy
+                    .config_subject_required(&authorization.actor, CapabilityId::SyncApply.as_str())
+            }) {
+                return Err(NodError::config_layer(
+                    "config.policy_subject_unavailable",
+                    "sync_apply has no Policy v2 configuration subject; use fleet_plan/deploy_apply with the config apply gate",
+                ));
+            }
+        }
         let cycle_id = cycle_id.unwrap_or_else(CycleId::generate);
         let cycle_started = Instant::now();
         let sink = self.ctx.event_sink();
@@ -4028,6 +4043,118 @@ require_plan = true
             other => panic!("expected plan mismatch, got: {other:?}"),
         }
     }
+    #[tokio::test]
+    async fn restricted_v2_rule_on_sync_apply_fails_closed_without_subject() {
+        let ctx = context(
+            MockGit::new(),
+            MockState::new(),
+            MockEvaluator::new(),
+            MockDeployer::new(),
+        );
+        let authorization = authorization(
+            r#"version = 2
+default = "allow"
+
+[[rules]]
+id = "restricted-apply"
+actors = ["*"]
+capabilities = ["deploy_apply", "sync_apply"]
+effect = "require_approval"
+option_paths = ["boot.*"]
+"#,
+            None,
+        );
+        let error = SyncReconcilerUseCase::new(ctx)
+            .with_authorization(authorization)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![host()])
+            })
+            .await
+            .unwrap_err();
+        match error {
+            NodError::ConfigLayer { code, .. } => {
+                assert_eq!(code, "config.policy_subject_unavailable")
+            }
+            other => panic!("expected subject unavailable, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_required_refusal_wins_over_restricted_policy_rule() {
+        let ctx = Arc::new(
+            AppContext::new(
+                Arc::new(MockEvaluator::new()),
+                Arc::new(MockDeployer::new()),
+                Arc::new(MockDeployer::new()),
+            )
+            .with_git_port(Arc::new(MockGit::new()))
+            .with_sync_state(Arc::new(MockState::new()))
+            .with_config_apply_gate(nod_domain::config_layer::ConfigApplyGate::Required),
+        );
+        let authorization = authorization(
+            r#"version = 2
+default = "allow"
+
+[[rules]]
+id = "restricted-apply"
+actors = ["*"]
+capabilities = ["*"]
+effect = "allow"
+option_paths = ["boot.*"]
+"#,
+            None,
+        );
+        let error = SyncReconcilerUseCase::new(ctx)
+            .with_authorization(authorization)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![host()])
+            })
+            .await
+            .unwrap_err();
+        match error {
+            NodError::ConfigLayer { code, .. } => {
+                assert_eq!(code, "config.apply_gate_path_unsupported")
+            }
+            other => panic!("expected gate path refusal, got: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_rollback_is_exempt_from_restricted_apply_rules() {
+        let mut store = MockState::new();
+        store
+            .expect_load()
+            .returning(|| Ok(Some(SyncState::new("origin/main", "main"))));
+        let ctx = context(
+            MockGit::new(),
+            store,
+            MockEvaluator::new(),
+            MockDeployer::new(),
+        );
+        let authorization = authorization(
+            r#"version = 2
+default = "allow"
+
+[[rules]]
+id = "restricted-apply"
+actors = ["*"]
+capabilities = ["*"]
+effect = "require_approval"
+option_paths = ["boot.*"]
+"#,
+            None,
+        );
+        let report = SyncReconcilerUseCase::new(ctx)
+            .with_mode(ReconcileMode::Rollback)
+            .with_authorization(authorization)
+            .reconcile_once(Path::new("/repo"), &options(), || async {
+                Ok(vec![host()])
+            })
+            .await
+            .unwrap();
+        assert!(report.refused.is_some());
+    }
+
     #[tokio::test]
     async fn policy_denial_applies_even_when_the_revision_is_unchanged() {
         let mut git = MockGit::new();

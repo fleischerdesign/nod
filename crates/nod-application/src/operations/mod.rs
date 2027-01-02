@@ -515,6 +515,14 @@ impl OperationsContext {
             .is_some_and(|policy| policy.has_v2_document())
     }
 
+    /// Whether a restricted Policy v2 rule (surfaces/option_paths) matches
+    /// this actor and capability.
+    pub fn policy_requires_config_subject(&self, capability: &str) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|policy| policy.config_subject_required(&self.actor(), capability))
+    }
+
     /// Checks daemon-backed audit availability before a destructive mutation.
     pub async fn preflight_audit(&self) -> Result<(), ApiError> {
         if let Some(store) = &self.audit_store {

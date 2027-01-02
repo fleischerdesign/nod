@@ -181,6 +181,38 @@ pub fn policy_hosts(hosts: &[HostEntity]) -> Vec<PolicyHost> {
     hosts.iter().map(PolicyHost::from_host).collect()
 }
 
+/// Merges two permits for the same operation (for example a v1-style
+/// authorization step and its Policy v2 config-subject evaluation).
+///
+/// Tightenings combine: approval OR, plan OR, `max_hosts` min, canary hold
+/// max and canary health OR.
+pub fn merge_permits(left: PolicyPermit, right: PolicyPermit) -> PolicyPermit {
+    let max_hosts = match (left.constraints.max_hosts, right.constraints.max_hosts) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    };
+    let canary_hold_secs = match (
+        left.constraints.canary_hold_secs,
+        right.constraints.canary_hold_secs,
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    };
+    PolicyPermit {
+        actor: left.actor,
+        requires_approval: left.requires_approval || right.requires_approval,
+        constraints: PolicyConstraints {
+            plan_required: left.constraints.plan_required || right.constraints.plan_required,
+            max_hosts,
+            canary_hold_secs,
+            require_canary_healthy: left.constraints.require_canary_healthy
+                || right.constraints.require_canary_healthy,
+        },
+    }
+}
+
 /// Evaluates a policy for one operation.
 /// Maps a node capability (`exec.activate`) to the catalog capability used in
 /// policy documents (`deploy_apply`).
@@ -817,6 +849,37 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, "policy.approval_invalid");
         assert_eq!(error.reason.as_deref(), Some("agent_not_allowed"));
+    }
+
+    #[test]
+    fn merged_permits_tighten_every_constraint() {
+        let left = PolicyPermit {
+            actor: actor(1000, "alice"),
+            constraints: PolicyConstraints {
+                plan_required: false,
+                max_hosts: Some(5),
+                canary_hold_secs: Some(10),
+                require_canary_healthy: false,
+            },
+            requires_approval: false,
+        };
+        let right = PolicyPermit {
+            actor: actor(1001, "bob"),
+            constraints: PolicyConstraints {
+                plan_required: true,
+                max_hosts: Some(2),
+                canary_hold_secs: Some(30),
+                require_canary_healthy: true,
+            },
+            requires_approval: true,
+        };
+        let merged = merge_permits(left, right);
+        assert_eq!(merged.actor.user, "alice");
+        assert!(merged.requires_approval);
+        assert!(merged.constraints.plan_required);
+        assert_eq!(merged.constraints.max_hosts, Some(2));
+        assert_eq!(merged.constraints.canary_hold_secs, Some(30));
+        assert!(merged.constraints.require_canary_healthy);
     }
 
     #[test]

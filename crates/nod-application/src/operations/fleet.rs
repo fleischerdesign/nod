@@ -17,7 +17,7 @@ use crate::gitops_build::{
     execute_gitops_distributed_target, plan_gitops_distributed_builds, verify_distributed_summary,
     PreparedGitOpsBuilds,
 };
-use crate::governance::{enforce_destructive, policy_hosts, DestructiveCheck};
+use crate::governance::{enforce_destructive, merge_permits, policy_hosts, DestructiveCheck};
 use crate::observability::OperationEvents;
 use crate::operations::{
     apply_config_to_hosts, discover_hosts, require_selected, select_hosts, validate_scope,
@@ -26,6 +26,8 @@ use crate::operations::{
 use crate::rollout::{RolloutPermitContext, RolloutRecorder};
 use crate::selection::{DefaultScope, TargetRequirement};
 use crate::use_cases::apply_gate::verify_resumed_apply_gate;
+use crate::use_cases::apply_subject::{derive_apply_subject, ApplySubject};
+use crate::use_cases::config_support::subject_unavailable;
 use crate::use_cases::deploy_fleet::{DeployFleetUseCase, FleetSummary};
 use crate::use_cases::detect_drift::DetectDriftUseCase;
 use crate::use_cases::generate_plan::GeneratePlanUseCase;
@@ -706,7 +708,7 @@ pub async fn deploy_apply_inner(
     )?;
     let staged = apply_config_to_hosts(ctx, selected).await?;
     let now = now();
-    let permit = ctx.authorize(
+    let mut permit = ctx.authorize(
         CapabilityId::DeployApply.as_str(),
         &policy_hosts(&staged),
         now,
@@ -744,6 +746,8 @@ pub async fn deploy_apply_inner(
     let mut plan_bundle: Option<(DeploymentPlan, String)> = None;
     let mut rollout_resume: Option<GitOpsRolloutState> = None;
     let mut previous_rollout: Option<GitOpsRolloutState> = None;
+    let mut apply_subject: Option<ApplySubject> = None;
+    let mut apply_plan_hash: Option<String> = None;
     if !dry_run {
         if needs_plan || any_pull || rollout_store.is_some() {
             plan_bundle = Some(
@@ -863,6 +867,54 @@ pub async fn deploy_apply_inner(
                 &declared,
             )
             .await?;
+        }
+        if ctx.policy_uses_v2() {
+            let restricted = ctx.policy_requires_config_subject(CapabilityId::DeployApply.as_str());
+            let gate = plan_bundle
+                .as_ref()
+                .and_then(|(plan, _)| plan.gitops_plan.as_ref())
+                .and_then(|gitops| gitops.config_gate.as_ref())
+                .cloned();
+            let plan_hosts: Vec<String> = plan_bundle
+                .as_ref()
+                .and_then(|(plan, _)| plan.gitops_plan.as_ref())
+                .map(|gitops| {
+                    gitops
+                        .targets
+                        .iter()
+                        .map(|target| target.host.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            match gate {
+                Some(gate) => {
+                    match derive_apply_subject(ctx, &gate, &plan_hosts, &inventory).await {
+                        Ok(subject) => {
+                            let subject_permit = ctx.authorize_config_subject(
+                                CapabilityId::DeployApply.as_str(),
+                                &subject.subject,
+                            )?;
+                            permit = merge_permits(permit, subject_permit);
+                            apply_plan_hash = plan_bundle.as_ref().map(|(_, hash)| hash.clone());
+                            apply_subject = Some(subject);
+                        }
+                        Err(error) => {
+                            let must_fail = restricted
+                                || error.body.code != "config.policy_subject_unavailable";
+                            if must_fail {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if restricted {
+                        return Err(subject_unavailable(
+                            "plan has no config_gate binding; Policy v2 apply subject is unavailable",
+                        ));
+                    }
+                }
+            }
         }
         let computed_plan_hash = if needs_plan {
             plan_bundle.as_ref().map(|(_, hash)| hash.clone())
