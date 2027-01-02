@@ -221,6 +221,7 @@ async fn run(
         Commands::Approve {
             capability,
             plan_hash,
+            proposal_digest,
             ttl,
             request,
             socket,
@@ -229,7 +230,7 @@ async fn run(
             nod::commands::approve::execute_approve(
                 governance.policy.clone(),
                 capability,
-                plan_hash,
+                plan_hash.or(proposal_digest),
                 ttl,
                 request,
                 socket,
@@ -1408,6 +1409,7 @@ async fn run(
                     branch,
                     message,
                     reprove,
+                    approval,
                     flake,
                 }),
             ..
@@ -1420,7 +1422,7 @@ async fn run(
                 branch,
                 message,
                 reprove,
-                approval_id: None,
+                approval_id: approval,
             };
             let code = nod::commands::config_lifecycle::execute_commit(ctx, input, output).await?;
             return Ok(code);

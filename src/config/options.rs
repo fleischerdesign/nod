@@ -584,6 +584,9 @@ pub enum ConfigCommands {
         /// Re-prove the working tree when no evidence record exists
         #[arg(long)]
         reprove: bool,
+        /// Approval id bound to the proposal digest (for require_approval rules)
+        #[arg(long, value_name = "ID")]
+        approval: Option<String>,
         /// Flake root
         #[arg(long, default_value = ".")]
         flake: String,
@@ -964,6 +967,14 @@ pub enum Commands {
         /// Plan hash returned by a plan operation (not used for rollback_apply)
         #[arg(long, value_name = "HASH")]
         plan_hash: Option<String>,
+
+        /// Proposal digest to bind (alias of --plan-hash for config_commit)
+        #[arg(
+            long = "proposal-digest",
+            value_name = "HEX",
+            conflicts_with = "plan_hash"
+        )]
+        proposal_digest: Option<String>,
 
         /// Approval lifetime (for example 15m, 1h, 30s)
         #[arg(long, default_value = "15m", value_name = "DURATION")]
