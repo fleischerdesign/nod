@@ -8,6 +8,7 @@ use nod_domain::config_intent::environment_digest;
 use nod_domain::config_layer::{ConfigApplyGate, LoaderFileDetection};
 use nod_domain::errors::NodError;
 use nod_domain::gitops::{GitOpsPlanConfigGate, SourceSnapshot};
+use nod_domain::rollout::{GitOpsRolloutPhase, GitOpsRolloutState};
 
 fn gate_error(code: &str, detail: impl Into<String>) -> NodError {
     NodError::config_layer(code, detail)
@@ -78,13 +79,13 @@ pub(crate) async fn check_plan_apply_gate(
     let mut base_unverified = true;
     if let Some(rollout_store) = ctx.gitops_rollout() {
         if let Ok(Some(saved)) = rollout_store.load().await {
-            if !saved.revision.is_empty() {
-                if record.base_commit != saved.revision {
+            if let Some(verified_base) = verified_rollout_base(Some(&saved)) {
+                if record.base_commit != verified_base {
                     return Err(gate_error(
                         "config.apply_gate_base_mismatch",
                         format!(
                             "gate base `{}` does not match last rollout revision `{}`",
-                            record.base_commit, saved.revision
+                            record.base_commit, verified_base
                         ),
                     ));
                 }
@@ -251,4 +252,88 @@ pub(crate) async fn verify_resumed_apply_gate(
         }
     }
     Ok(())
+}
+
+/// Returns the saved rollout revision only when that rollout completed
+/// successfully; failed, aborted and incomplete rollouts never verify a base.
+fn verified_rollout_base(saved: Option<&GitOpsRolloutState>) -> Option<&str> {
+    let saved = saved?;
+    (saved.phase == GitOpsRolloutPhase::Completed && !saved.revision.is_empty())
+        .then_some(saved.revision.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nod_domain::control::ScopeSummary;
+    use nod_domain::gitops::{
+        GitOpsAuthority, GitOpsDistribution, GitOpsSource, GitOpsWaves, GITOPS_PLAN_SCHEMA_VERSION,
+    };
+    use nod_domain::time::from_unix_secs;
+
+    fn rollout(phase: GitOpsRolloutPhase, revision: &str) -> GitOpsRolloutState {
+        let plan = nod_domain::gitops::GitOpsPlan {
+            schema_version: GITOPS_PLAN_SCHEMA_VERSION,
+            action: "switch".into(),
+            revision: revision.into(),
+            source: GitOpsSource {
+                remote: "origin".into(),
+                branch: "main".into(),
+                revision: revision.into(),
+                source_path: "/nix/store/source".into(),
+                digest: None,
+                pinned: true,
+            },
+            scope: ScopeSummary::default(),
+            targets: Vec::new(),
+            build_groups: Vec::new(),
+            distribution: Vec::<GitOpsDistribution>::new(),
+            waves: GitOpsWaves {
+                strategy: "all".into(),
+                batch_size: 0,
+                concurrency: 1,
+                fail_fast: false,
+                auto_rollback: false,
+                canary_host: None,
+                canary_hold_secs: 0,
+                require_canary_healthy: false,
+                last_hosts: Vec::new(),
+                waves: Vec::new(),
+            },
+            authority: GitOpsAuthority::default(),
+            distributed_build: None,
+            integrations: Vec::new(),
+            config_gate: None,
+            plan_hash: String::new(),
+        };
+        let mut state = GitOpsRolloutState::from_plan(&plan, from_unix_secs(1_700_000_000));
+        state.phase = phase;
+        state.revision = revision.into();
+        state
+    }
+
+    #[test]
+    fn only_a_completed_rollout_with_a_revision_verifies_the_gate_base() {
+        let completed = rollout(GitOpsRolloutPhase::Completed, "base-rev");
+        assert_eq!(verified_rollout_base(Some(&completed)), Some("base-rev"));
+        assert_eq!(verified_rollout_base(None), None);
+        assert_eq!(
+            verified_rollout_base(Some(&rollout(GitOpsRolloutPhase::Completed, ""))),
+            None
+        );
+        for phase in [
+            GitOpsRolloutPhase::Planned,
+            GitOpsRolloutPhase::Building,
+            GitOpsRolloutPhase::Activating,
+            GitOpsRolloutPhase::RollingBack,
+            GitOpsRolloutPhase::Failed,
+            GitOpsRolloutPhase::Aborted,
+        ] {
+            assert_eq!(
+                verified_rollout_base(Some(&rollout(phase, "base-rev"))),
+                None,
+                "{phase:?}"
+            );
+        }
+    }
 }

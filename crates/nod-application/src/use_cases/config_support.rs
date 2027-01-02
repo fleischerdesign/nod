@@ -126,26 +126,29 @@ pub(crate) fn collect_stored_document_subject(
 }
 
 /// Builds a bounded policy subject from resolved names and the inventory.
+///
+/// Every subject system must be present in the discovered inventory: missing
+/// names fail closed instead of inventing empty tags/roles.
 pub(crate) fn policy_subject_with_inventory(
     surface: &str,
     systems: BTreeSet<String>,
     paths: BTreeSet<OptionPath>,
     inventory: &[HostEntity],
 ) -> Result<ConfigPolicySubject, ApiError> {
-    let hosts: Vec<PolicyHost> = systems
-        .iter()
-        .map(|name| {
-            inventory
-                .iter()
-                .find(|host| host.name == *name)
-                .map(PolicyHost::from_host)
-                .unwrap_or_else(|| PolicyHost {
-                    name: name.clone(),
-                    tags: Vec::new(),
-                    roles: Vec::new(),
-                })
-        })
-        .collect();
+    let mut hosts = Vec::with_capacity(systems.len());
+    let mut missing = Vec::new();
+    for name in &systems {
+        match inventory.iter().find(|host| host.name == *name) {
+            Some(host) => hosts.push(PolicyHost::from_host(host)),
+            None => missing.push(name.clone()),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(subject_unavailable(format!(
+            "subject system(s) missing from host inventory: {}",
+            missing.join(", ")
+        )));
+    }
     ConfigPolicySubject::new(surface, hosts, paths).map_err(ApiError::from)
 }
 
@@ -700,5 +703,22 @@ mod tests {
             bounded.as_bytes().to_vec(),
             nod_domain::canonical::canonical_json(&parsed).unwrap()
         );
+    }
+
+    #[test]
+    fn subject_builder_fails_closed_when_inventory_lacks_a_system() {
+        let mut systems = BTreeSet::new();
+        systems.insert("alpha".to_string());
+        let inventory = vec![HostEntity::new("alpha", "alpha", true)];
+        let subject =
+            policy_subject_with_inventory("nixos", systems.clone(), BTreeSet::new(), &inventory)
+                .unwrap();
+        assert_eq!(subject.systems.len(), 1);
+        assert_eq!(subject.systems[0].name, "alpha");
+
+        let error =
+            policy_subject_with_inventory("nixos", systems, BTreeSet::new(), &[]).unwrap_err();
+        assert_eq!(error.body.code, "config.policy_subject_unavailable");
+        assert!(error.body.message.contains("alpha"));
     }
 }
