@@ -5095,3 +5095,25 @@ brings/compare opt-in.
 - **F30 Commit plan from `d379637`.** 2b fallback implementation and
   measurement; 3 index-based diff; 4 check/explain; 5 propose/preference;
   6 compare alternatives; 7 ignored real-Nix e2e; 8 docs and Nix checks.
+
+## 23. CFG-5 implementation contract — Policy v2, commit approvals and audit
+
+### 23.0 CFG-5a trigger record
+
+CFG-5a is the first bounded CFG-5 slice (Policy v2 for config write
+operations, `config_commit` approvals bound to `ProposalDigest`, and one
+signed config-commit audit entry). Trigger: **maintainer direction 2027-01-01
+(autonomous roadmap execution; own operations: existing nixfiles fleet)** —
+recorded as maintainer direction, not as a verified need; nixfiles use of
+Policy v2/approvals is unverified. Honest caveat: ADR-051 refuses
+self-approval, so a single-maintainer fleet can only use `require_approval`
+with a second local identity, weakening the own-operations claim more than
+CFG-4 did. CFG-5b (apply-side Policy v2 and structured audit fields),
+CFG-5c (forms/descriptor metadata and read-only catalog op/MCP), CFG-5d
+(`secret` value kind) and CFG-5e (service tenant integration) stay deferred;
+no ADR-100 is created for this slice.
+
+### 23.1 CFG-5a resolutions G1–G9 and A1–A6
+
+(Normative contract recorded in this section; implementation is off by
+default behind `[config_layer]`.)

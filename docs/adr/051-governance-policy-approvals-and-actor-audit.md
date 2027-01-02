@@ -1,20 +1,28 @@
 # ADR-051: Governance Policy, Approvals, Plan Binding and Actor Audit
 
-> **Proposed amendment (Policy v2, ADR-095 revision 2, 2026-12-31 — planning
-> only, not implemented):** the configuration layer (ADR-095 revision 2)
-> requires rules that can also match the resolved option path and surface, not
-> only hosts/tags/roles. Planned policy v2 rules gain optional `surfaces` (open
-> surface ids/globs) and `option_paths` (globs over resolved `OptionPath`
-> segments, for example `services.nginx.*` or `boot.*`). Matching runs on paths
-> and systems resolved from the proposal, never on the words typed. First-match
-> order, fail-closed parsing, default effect and "a restricted scope never
-> matches an empty host set" stay unchanged. New read-only capabilities
-> (`config_resolve`, `config_explain`, `config_check`, `config_prove`) and
-> mutating `config_propose` (branch write) stay separate from commit/merge and
-> apply capabilities; commit approvals bind the proposal digest while apply
-> keeps binding the ADR-076 plan hash. The current implementation remains
-> policy v1 until the configuration-layer slice lands and updates the
-> [governance policy spec](../spec/governance-policy.spec.md) and schemas.
+> **Accepted amendment (Policy v2, CFG-5a, 2027-01-02, maintainer direction;
+> see [spec §23](../spec/nix-configuration-layer.spec.md#23-cfg-5-implementation-contract--policy-v2-commit-approvals-and-audit)):**
+> the configuration layer (ADR-095 revision 2) requires rules that can also
+> match the resolved option path and surface, not only hosts/tags/roles.
+> Policy v2 rules gain optional `surfaces` (open surface ids/globs) and
+> `option_paths` (patterns over resolved `OptionPath` segments, for example
+> `services.nginx.*` or `boot.*`). Matching runs on paths and systems resolved
+> from the proposal, never on the words typed. First-match order, fail-closed
+> parsing, default effect and "a restricted scope never matches an empty host
+> set" stay unchanged; v1 documents ignore `config` and keep byte-identical
+> decisions. `config_propose` (branch write) stays separate from commit/merge
+> and apply capabilities; `config_commit` approvals bind the bare 64-hex
+> `ProposalDigest` while apply keeps binding the ADR-076 plan hash. CFG-5a
+> implements this amendment for config write operations and records one signed
+> audit entry per version-2 config commit; apply-side Policy v2, structured
+> audit v6 and forms/service integration remain deferred (spec §23).
+>
+> Trigger recorded: maintainer direction 2027-01-01 (autonomous roadmap
+> execution; own operations: existing nixfiles fleet) — recorded as
+> maintainer direction, not as a verified need; nixfiles use of Policy
+> v2/approvals is unverified. Honest caveat: this ADR refuses self-approval,
+> so a single-maintainer fleet can only use `require_approval` with a second
+> local identity, weakening the own-operations claim more than CFG-4 did.
 
 > **Historical note (I8/I9):** SSH transport, `SshProfile`, and agentless/target-kind modes were removed by the Iroh migration; current remote transport is the nod node protocol over Iroh (optional TLS fallback). SSH references below are historical context. Approvals moved to the daemon-private `approvals.json` v3 with requests/assertions, policy became a strict system/local/platform conjunction with fail-closed reload, and audit became the signed v5 chain — see ADR-058–061.
 

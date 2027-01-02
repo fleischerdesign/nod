@@ -59,6 +59,20 @@
   stored preference state); no new catalog operation, schema version, loader
   change or stored state is added. No ADR-100 is created for this slice
   either.
+  **CFG-5a Policy v2, commit approvals and config-commit audit slice is
+  implemented off by default (2027-01-02) as specified in spec §23** (trigger:
+  maintainer direction 2027-01-01, autonomous roadmap execution; own
+  operations: existing nixfiles fleet — recorded as maintainer direction, not
+  as a verified need; nixfiles use of Policy v2/approvals is unverified; ADR-051
+  refuses self-approval, so a single-maintainer fleet can only use
+  `require_approval` with a second local identity, weakening the own-operations
+  claim more than CFG-4 did). It amends ADR-051 with policy v2 option-path and
+  surface rules, binds `config_commit` approvals to the bare 64-hex
+  `ProposalDigest`, refuses agent approvers for `config_*` capabilities and
+  records one signed audit entry per version-2 config commit. CFG-5b–CFG-5e
+  (apply-side policy v2/structured audit, forms/descriptor metadata,
+  `secret` kind, service integration) stay deferred. No ADR-100 is created
+  for this slice either.
 - **Date:** 2026-12-31 (revision 2; original 2026-12-30)
 - **Deciders:** maintainers
 - **Supersedes (writing model):** [ADR-094](094-intent-based-configuration-layer.md)
